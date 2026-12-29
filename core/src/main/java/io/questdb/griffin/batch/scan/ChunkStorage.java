@@ -28,10 +28,13 @@ import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.read.ChunkWindow;
 import io.questdb.cairo.read.FileReadQueue;
 import io.questdb.cairo.read.FileWindow;
+import io.questdb.cairo.read.IoParquetFile;
 import io.questdb.cairo.read.IoPartition;
 import io.questdb.cairo.read.IoTableReader;
 import io.questdb.cairo.sql.ParquetColumnResolver;
 import io.questdb.griffin.engine.table.parquet.ParquetDecodeProgress;
+import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
+import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
@@ -51,7 +54,6 @@ final class ChunkStorage extends ReadStorage<ChunkWindow> {
     // inherit the full-row-group range of another column
     private final IntList colRangeMax = new IntList();
     private final IntList colRangeMin = new IntList();
-    private final ParquetPartitionDecoder decoder = new ParquetPartitionDecoder();
     // the columns of the file whose chunks the window has a place for, by their indexes there
     private final IntHashSet fileColumns = new IntHashSet();
     private final IntHashSet fullRangeColumns = new IntHashSet();
@@ -60,12 +62,15 @@ final class ChunkStorage extends ReadStorage<ChunkWindow> {
     private final MorselStoragePool<ChunkStorage> pool;
     // file columns actually requested for data decoding in this row group
     private final IntHashSet requestedColumns = new IntHashSet();
-    private final IoTableScan scan;
+    private final ChunkScanHost scan;
+    private @Nullable ParquetDecoder activeDecoder;
+    private @Nullable ParquetFileDecoder fileDecoder;
     private boolean hasPrefetch;
     private int heldScanGeneration;
+    private @Nullable ParquetPartitionDecoder partitionDecoder;
     private long rowGroupRows;
 
-    ChunkStorage(IoTableScan scan, MorselStoragePool<ChunkStorage> pool) {
+    ChunkStorage(ChunkScanHost scan, MorselStoragePool<ChunkStorage> pool) {
         super(new ChunkWindow());
         this.scan = scan;
         this.pool = pool;
@@ -115,7 +120,10 @@ final class ChunkStorage extends ReadStorage<ChunkWindow> {
     @Override
     @Nullable Throwable clear(@Nullable Throwable failure) {
         try {
-            return super.clear(Misc.freeBestEffort(failure, decoder));
+            activeDecoder = null;
+            failure = Misc.freeBestEffort(failure, partitionDecoder);
+            failure = Misc.freeBestEffort(failure, fileDecoder);
+            return super.clear(failure);
         } finally {
             releaseHeldScanBytes();
         }
@@ -130,7 +138,9 @@ final class ChunkStorage extends ReadStorage<ChunkWindow> {
     @Override
     @Nullable Throwable park(@Nullable Throwable failure) {
         try {
-            failure = Misc.freeBestEffort(failure, decoder);
+            activeDecoder = null;
+            failure = Misc.freeBestEffort(failure, partitionDecoder);
+            failure = Misc.freeBestEffort(failure, fileDecoder);
             window.detachPartition();
             return super.park(failure);
         } finally {
@@ -139,7 +149,7 @@ final class ChunkStorage extends ReadStorage<ChunkWindow> {
     }
 
     /**
-     * Transfers {@code bytes} of {@link IoTableScan#holdRowGroup} ownership for {@code generation} to this storage so
+     * Transfers {@code bytes} of {@link ChunkScanHost#holdRowGroup} ownership for {@code generation} to this storage so
      * the scan keeps counting them until {@link #clear} frees the window (or {@link #onPin} detaches them). Returns
      * {@code false} when an active external pin holds the storage.
      */
@@ -151,8 +161,14 @@ final class ChunkStorage extends ReadStorage<ChunkWindow> {
         return heldScanBytes.compareAndSet(0L, bytes);
     }
 
-    ParquetPartitionDecoder getDecoder() {
-        return decoder;
+    ParquetDecoder getDecoder() {
+        assert activeDecoder != null;
+        return activeDecoder;
+    }
+
+    ParquetPartitionDecoder getPartitionDecoder() {
+        assert partitionDecoder != null;
+        return partitionDecoder;
     }
 
     /**
@@ -163,30 +179,65 @@ final class ChunkStorage extends ReadStorage<ChunkWindow> {
      */
     void openRowGroup(IoTableReader reader, FileReadQueue queue, FileWindow.Listener listener, IoPartition partition, int rowGroup,
                       ParquetColumnResolver resolver, @Nullable IntHashSet columns, int extraFileColumn) {
+        resetRowGroupState(
+                partition.getParquetFile().getMetadata().getRowGroupSize(rowGroup),
+                partition.getParquetFile().getMetadata().getColumnCount()
+        );
+        final ParquetMetaFileReader metadata = partition.getParquetFile().getMetadata();
+        if (partitionDecoder == null) {
+            partitionDecoder = new ParquetPartitionDecoder();
+        }
+        activeDecoder = partitionDecoder;
+        window.of(reader, queue, tracker, listener);
+        partitionDecoder.ofExtents(metadata, metadata.getParquetFileSize(), window.getExtentsAddress(), partition.getPartitionIndex(),
+                MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+        fileColumns.clear();
+        if (extraFileColumn >= 0) {
+            fileColumns.add(extraFileColumn);
+        }
+        resolver.listFileColumns(partitionDecoder, columns, fileColumns);
+        window.open(partition, rowGroup, fileColumns);
+    }
+
+    /**
+     * Makes the storage hold row group {@code rowGroup} of external Parquet file {@code file}, which is open, and no
+     * byte of it yet.
+     */
+    void openRowGroup(FileWindow.Listener listener, IoParquetFile file, int rowGroup,
+                      ParquetColumnResolver resolver, @Nullable IntHashSet columns, int extraFileColumn) {
+        final ParquetFileDecoder sourceDecoder = file.getDecoder();
+        resetRowGroupState(
+                sourceDecoder.metadata().getRowGroupSize(rowGroup),
+                sourceDecoder.getColumnCount()
+        );
+        if (fileDecoder == null) {
+            fileDecoder = new ParquetFileDecoder();
+        }
+        activeDecoder = fileDecoder;
+        window.of(scan.getGapBytes(), scan.getQueue(), tracker, listener);
+        fileDecoder.ofExtents(sourceDecoder, window.getExtentsAddress(), file.getOpenId());
+        fileColumns.clear();
+        if (extraFileColumn >= 0) {
+            fileColumns.add(extraFileColumn);
+        }
+        resolver.listFileColumns(fileDecoder, columns, fileColumns);
+        window.open(file, rowGroup, fileColumns);
+    }
+
+    private void resetRowGroupState(long rowCount, int columnCount) {
         resetCopiedBytes();
         if (heldScanBytes.get() != 0L) {
             heldScanBytes.set(0L);
         }
-        final ParquetMetaFileReader metadata = partition.getParquetFile().getMetadata();
-        rowGroupRows = metadata.getRowGroupSize(rowGroup);
+        rowGroupRows = rowCount;
         hasPrefetch = false;
         requestedColumns.clear();
-        final int columnCount = metadata.getColumnCount();
         colRangeMin.setPos(columnCount);
         colRangeMax.setPos(columnCount);
         for (int i = 0; i < columnCount; i++) {
             colRangeMin.setQuick(i, Integer.MAX_VALUE);
             colRangeMax.setQuick(i, 0);
         }
-        window.of(reader, queue, tracker, listener);
-        decoder.ofExtents(metadata, metadata.getParquetFileSize(), window.getExtentsAddress(), partition.getPartitionIndex(),
-                MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
-        fileColumns.clear();
-        if (extraFileColumn >= 0) {
-            fileColumns.add(extraFileColumn);
-        }
-        resolver.listFileColumns(decoder, columns, fileColumns);
-        window.open(partition, rowGroup, fileColumns);
     }
 
     void accountRequestedPrefetch() {
@@ -247,7 +298,8 @@ final class ChunkStorage extends ReadStorage<ChunkWindow> {
     boolean read(ParquetColumnResolver resolver, @Nullable IntHashSet columns, boolean isInclude, int rowLo, int rowHi, long rowsAddr, long rowCount,
                  ParquetDecodeProgress progress, boolean isDataRead) {
         while (window.advance()) {
-            resolver.listMissing(decoder, columns, isInclude, window.getRowGroup(), rowLo, rowHi, rowsAddr, rowCount, progress, tracker);
+            assert activeDecoder != null;
+            resolver.listMissing(activeDecoder, columns, isInclude, window.getRowGroup(), rowLo, rowHi, rowsAddr, rowCount, progress, tracker);
             if (isDataRead) {
                 final int activeCount = resolver.getActiveFileColumnCount();
                 final int rangeLen = colRangeMin.size();

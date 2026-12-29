@@ -5,14 +5,18 @@ use crate::parquet::qdb_metadata::{
 };
 use crate::parquet_read::{ColumnMeta, ParquetDecoder};
 use nonmax::NonMaxU32;
-use parquet2::metadata::ColumnDescriptor;
-use parquet2::read::read_metadata_with_size;
+use parquet2::metadata::{ColumnDescriptor, FileMetaData};
+use parquet2::read::{deserialize_metadata, read_metadata_with_size};
 use parquet2::schema::Repetition;
 use qdb_core::col_type::{ColumnType, ColumnTypeTag};
 use qdb_parquet_meta::convert::resolve_column_id;
 use std::io::{Read, Seek};
 
 pub use qdb_parquet_meta::infer_column_type;
+
+/// Upper bound on Thrift footer length accepted by [`ParquetDecoder::read_from_footer`], matching
+/// Java's `ParquetFile.MAX_THRIFT_FOOTER_BYTES`.
+pub const MAX_FOOTER_BYTES: usize = 128 * 1024 * 1024;
 
 impl ParquetDecoder {
     pub fn read<R: Read + Seek>(
@@ -21,6 +25,33 @@ impl ParquetDecoder {
         file_size: u64,
     ) -> ParquetResult<Self> {
         let metadata = read_metadata_with_size(reader, file_size)?;
+        Self::from_metadata(allocator, metadata)
+    }
+
+    /// Parses Parquet metadata directly from raw Thrift-encoded footer bytes without mapping the
+    /// whole file.
+    pub fn read_from_footer(allocator: QdbAllocator, footer_bytes: &[u8]) -> ParquetResult<Self> {
+        if footer_bytes.is_empty() {
+            let mut err = ParquetError::new(ParquetErrorReason::InvalidLayout);
+            err.add_context("parquet footer is empty");
+            return Err(err);
+        }
+        if footer_bytes.len() > MAX_FOOTER_BYTES {
+            let mut err = ParquetError::new(ParquetErrorReason::InvalidLayout);
+            err.add_context(format!(
+                "parquet footer size {} exceeds limit {}",
+                footer_bytes.len(),
+                MAX_FOOTER_BYTES
+            ));
+            return Err(err);
+        }
+        // Mirror parquet2::read::read_metadata_with_size's Thrift allocation guard.
+        let max_size = footer_bytes.len().saturating_mul(2).saturating_add(1024);
+        let metadata = deserialize_metadata(footer_bytes, max_size)?;
+        Self::from_metadata(allocator, metadata)
+    }
+
+    fn from_metadata(allocator: QdbAllocator, metadata: FileMetaData) -> ParquetResult<Self> {
         let col_len = metadata.schema_descr.columns().len();
         let qdb_meta = extract_qdb_meta(&metadata)?;
 
@@ -622,5 +653,572 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn read_from_footer_rejects_empty_and_corrupt() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        assert!(ParquetDecoder::read_from_footer(allocator.clone(), &[]).is_err());
+        assert!(ParquetDecoder::read_from_footer(allocator.clone(), &[0xFF, 0xFE, 0xFD]).is_err());
+        drop(allocator);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn read_from_footer_and_extents_zero_copy_decode() {
+        use crate::parquet_read::column_chunk::tests::ReadFile;
+        use crate::parquet_read::decode_progress::{DecodeProgress, WantedRows};
+        use crate::parquet_read::{
+            ColumnFilterPacked, DecodeContext, RowGroupBuffers, FILTER_OP_GT,
+        };
+        use parquet2::compression::CompressionOptions;
+
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        let row_count = 32usize;
+        let ints: Vec<i32> = (0..row_count as i32).map(|v| v * 10).collect();
+        let longs: Vec<i64> = (0..row_count as i64).map(|v| 1_000_000 + v).collect();
+        let unused_longs: Vec<i64> = (0..row_count as i64).map(|v| -v - 1).collect();
+
+        // Build QuestDB VARCHAR column with strings > 9 bytes so VarcharSlice borrows page bytes.
+        let mut varchar_data = Vec::new();
+        let mut varchar_aux = Vec::with_capacity(row_count * 16);
+        for i in 0..row_count {
+            let s = format!("zero_copy_varchar_payload_row_{i:04}");
+            let offset = varchar_data.len() as u64;
+            varchar_data.extend_from_slice(s.as_bytes());
+            let header = ((s.len() as u32) << 4) | 0b010; // non-inlined UTF-8 ASCII (bit 1 = ASCII, bit 2 = NULL)
+            varchar_aux.extend_from_slice(&header.to_le_bytes());
+            varchar_aux.extend_from_slice(&s.as_bytes()[..6]);
+            varchar_aux.extend_from_slice(&offset.to_le_bytes()[..6]);
+        }
+
+        // Build QuestDB BINARY column for binary_as_string decoding into VarcharSlice.
+        let mut bin_data = Vec::new();
+        let mut bin_aux = Vec::with_capacity(row_count * 8);
+        for i in 0..row_count {
+            let payload = format!("binary_as_string_entry_{i:04}");
+            let offset = bin_data.len() as u64;
+            bin_aux.extend_from_slice(&offset.to_le_bytes());
+            bin_data.extend_from_slice(&(payload.len() as i64).to_le_bytes());
+            bin_data.extend_from_slice(payload.as_bytes());
+        }
+
+        let columns = vec![
+            Column::from_raw_data(
+                0,
+                "c_int",
+                ColumnType::new(ColumnTypeTag::Int, 0).code(),
+                0,
+                row_count,
+                ints.as_ptr() as *const u8,
+                ints.len() * size_of::<i32>(),
+                null(),
+                0,
+                null(),
+                0,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+            Column::from_raw_data(
+                1,
+                "c_long",
+                ColumnType::new(ColumnTypeTag::Long, 0).code(),
+                0,
+                row_count,
+                longs.as_ptr() as *const u8,
+                longs.len() * size_of::<i64>(),
+                null(),
+                0,
+                null(),
+                0,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+            Column::from_raw_data(
+                2,
+                "c_var",
+                ColumnType::new(ColumnTypeTag::Varchar, 0).code(),
+                0,
+                row_count,
+                varchar_data.as_ptr(),
+                varchar_data.len(),
+                varchar_aux.as_ptr(),
+                varchar_aux.len(),
+                null(),
+                0,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+            Column::from_raw_data(
+                3,
+                "c_bin",
+                ColumnType::new(ColumnTypeTag::Binary, 0).code(),
+                0,
+                row_count,
+                bin_data.as_ptr(),
+                bin_data.len(),
+                bin_aux.as_ptr(),
+                bin_aux.len(),
+                null(),
+                0,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+            Column::from_raw_data(
+                4,
+                "c_unprojected",
+                ColumnType::new(ColumnTypeTag::Long, 0).code(),
+                0,
+                row_count,
+                unused_longs.as_ptr() as *const u8,
+                unused_longs.len() * size_of::<i64>(),
+                null(),
+                0,
+                null(),
+                0,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+        ];
+
+        let partition = Partition { table: "t".to_string(), columns };
+        let mut parquet_buf: Vec<u8> = Vec::new();
+        ParquetWriter::new(Cursor::new(&mut parquet_buf))
+            .with_statistics(true)
+            .with_version(parquet2::write::Version::V1)
+            .with_compression(CompressionOptions::Uncompressed)
+            .with_row_group_size(Some(16))
+            .finish(partition)
+            .unwrap();
+
+        let file_size = parquet_buf.len() as u64;
+        assert!(file_size >= 12);
+        assert_eq!(&parquet_buf[parquet_buf.len() - 4..], b"PAR1");
+        let footer_len = u32::from_le_bytes(
+            parquet_buf[parquet_buf.len() - 8..parquet_buf.len() - 4]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let footer_start = parquet_buf.len() - 8 - footer_len;
+        let footer_bytes = &parquet_buf[footer_start..parquet_buf.len() - 8];
+
+        let footer_decoder =
+            ParquetDecoder::read_from_footer(allocator.clone(), footer_bytes).unwrap();
+        let mmap_decoder =
+            ParquetDecoder::read(allocator.clone(), &mut Cursor::new(&parquet_buf), file_size)
+                .unwrap();
+
+        assert_eq!(footer_decoder.col_count, mmap_decoder.col_count);
+        assert_eq!(footer_decoder.row_count, mmap_decoder.row_count);
+        assert_eq!(footer_decoder.row_group_count, 2);
+        assert_eq!(
+            footer_decoder.chunk_byte_range(0, 0).unwrap(),
+            mmap_decoder.chunk_byte_range(0, 0).unwrap()
+        );
+        assert!(footer_decoder.chunk_byte_range(2, 0).is_err());
+        assert!(footer_decoder.chunk_byte_range(0, 99).is_err());
+
+        // Projected columns omit column 4 (c_unprojected); decode c_var and c_bin as VarcharSlice.
+        let projected = [
+            (0, ColumnType::new(ColumnTypeTag::Int, 0)),
+            (1, ColumnType::new(ColumnTypeTag::Long, 0)),
+            (2, ColumnType::new(ColumnTypeTag::VarcharSlice, 0)),
+            (3, ColumnType::new(ColumnTypeTag::VarcharSlice, 0)),
+        ];
+
+        // 1. Progressive list_missing + zero-copy decode_row_group over FileExtents.
+        let mut read_file = ReadFile::new(&parquet_buf, 0);
+        let mut progress = DecodeProgress::default();
+        progress.begin(false);
+        let mut ext_ctx = DecodeContext::new(null(), file_size);
+        ext_ctx.extents = read_file.extents();
+        ext_ctx.progress = &mut progress;
+        ext_ctx.allow_borrowed_data = true;
+        ext_ctx.allow_unaligned_borrowed_data = true;
+
+        let wanted = WantedRows::Range(0..16);
+        loop {
+            footer_decoder
+                .list_missing(
+                    &mut ext_ctx,
+                    &allocator,
+                    read_file.extents(),
+                    &projected,
+                    0,
+                    &wanted,
+                )
+                .unwrap();
+            if !read_file.read_missing() {
+                break;
+            }
+        }
+        assert!(read_file.rounds() >= 1);
+
+        // Unprojected column 4 bytes must NOT have been read.
+        let (unproj_off, unproj_len) = footer_decoder.chunk_byte_range(0, 4).unwrap();
+        let unproj_end = unproj_off + unproj_len;
+        for (lo, hi) in read_file.reads() {
+            assert!(
+                hi <= unproj_off || lo >= unproj_end,
+                "unprojected column range {unproj_off}..{unproj_end} overlapped read {lo}..{hi}"
+            );
+        }
+
+        // Uncompressed pages are read zero-copy directly from FileExtents, so window_page_bytes
+        // matches mmap (0 decompressed-page bytes needed).
+        let mut mmap_progress = DecodeProgress::default();
+        mmap_progress.begin(false);
+        let mut mmap_measure_ctx = DecodeContext::new(parquet_buf.as_ptr(), file_size);
+        mmap_measure_ctx.progress = &mut mmap_progress;
+        let win_bytes = footer_decoder
+            .window_page_bytes(&mut ext_ctx, &allocator, &projected, 0, 0, 16)
+            .unwrap();
+        let mmap_win_bytes = mmap_decoder
+            .window_page_bytes(&mut mmap_measure_ctx, &allocator, &projected, 0, 0, 16)
+            .unwrap();
+        assert_eq!(win_bytes, mmap_win_bytes);
+        mmap_measure_ctx.progress = std::ptr::null_mut();
+        drop(mmap_measure_ctx);
+        drop(mmap_progress);
+
+        let mut ext_bufs = RowGroupBuffers::new(allocator.clone());
+        let decoded = footer_decoder
+            .decode_row_group(&mut ext_ctx, &mut ext_bufs, &projected, 0, 0, 16)
+            .unwrap();
+        assert_eq!(decoded, 16);
+        assert!(
+            read_file.is_referenced(),
+            "zero-copy decode must pin FileExtents"
+        );
+
+        let mem_lo = read_file.memory_addr();
+        let mem_hi = mem_lo + parquet_buf.len();
+
+        // Uncompressed PLAIN fixed-width INT column must point directly into FileExtents memory.
+        let int_ptr = ext_bufs.column_bufs[0].data_ptr as usize;
+        assert!(
+            int_ptr >= mem_lo && int_ptr < mem_hi,
+            "expected zero-copy INT data_ptr in FileExtents [{mem_lo:#x}, {mem_hi:#x}), got {int_ptr:#x}"
+        );
+
+        // Non-inlined VarcharSlice entries must point directly into FileExtents memory.
+        let var_aux = ext_bufs.column_bufs[2].aux_vec.as_slice();
+        assert_eq!(var_aux.len(), 16 * 16);
+        let first_slice_ptr = u64::from_le_bytes(var_aux[8..16].try_into().unwrap()) as usize;
+        assert!(
+            first_slice_ptr >= mem_lo && first_slice_ptr < mem_hi,
+            "expected zero-copy VarcharSlice ptr in FileExtents [{mem_lo:#x}, {mem_hi:#x}), got {first_slice_ptr:#x}"
+        );
+
+        // Compare every decoded column byte-for-byte with mmap decode.
+        let mut mmap_ctx = DecodeContext::new(parquet_buf.as_ptr(), file_size);
+        let mut mmap_bufs = RowGroupBuffers::new(allocator.clone());
+        let mmap_decoded = mmap_decoder
+            .decode_row_group(&mut mmap_ctx, &mut mmap_bufs, &projected, 0, 0, 16)
+            .unwrap();
+        assert_eq!(mmap_decoded, 16);
+
+        let ext_int_bytes =
+            unsafe { std::slice::from_raw_parts(ext_bufs.column_bufs[0].data_ptr, 16 * 4) };
+        let mmap_int_bytes =
+            unsafe { std::slice::from_raw_parts(mmap_bufs.column_bufs[0].data_ptr, 16 * 4) };
+        assert_eq!(ext_int_bytes, mmap_int_bytes);
+
+        let ext_long_bytes =
+            unsafe { std::slice::from_raw_parts(ext_bufs.column_bufs[1].data_ptr, 16 * 8) };
+        let mmap_long_bytes =
+            unsafe { std::slice::from_raw_parts(mmap_bufs.column_bufs[1].data_ptr, 16 * 8) };
+        assert_eq!(ext_long_bytes, mmap_long_bytes);
+
+        // Verify VarcharSlice string payloads (both c_var and binary_as_string c_bin).
+        for (col_slot, prefix) in [
+            (2usize, "zero_copy_varchar_payload_row_"),
+            (3, "binary_as_string_entry_"),
+        ] {
+            let aux = ext_bufs.column_bufs[col_slot].aux_vec.as_slice();
+            for row in 0..16usize {
+                let entry = &aux[row * 16..(row + 1) * 16];
+                let header = u32::from_le_bytes(entry[0..4].try_into().unwrap());
+                let len = (header >> 4) as usize;
+                let ptr = u64::from_le_bytes(entry[8..16].try_into().unwrap()) as *const u8;
+                let actual = unsafe { std::slice::from_raw_parts(ptr, len) };
+                let expected = format!("{prefix}{row:04}");
+                assert_eq!(actual, expected.as_bytes());
+            }
+        }
+
+        // 2. Filtered decode (both FILL_NULLS = false and FILL_NULLS = true) over FileExtents.
+        let filter_rows: [i64; 3] = [1, 5, 11];
+        let mut ext_filt_bufs = RowGroupBuffers::new(allocator.clone());
+        let mut mmap_filt_bufs = RowGroupBuffers::new(allocator.clone());
+        let ext_filt_n = footer_decoder
+            .decode_row_group_filtered::<false>(
+                &mut ext_ctx,
+                &mut ext_filt_bufs,
+                0,
+                &projected,
+                0,
+                0,
+                16,
+                &filter_rows,
+            )
+            .unwrap();
+        let mmap_filt_n = mmap_decoder
+            .decode_row_group_filtered::<false>(
+                &mut mmap_ctx,
+                &mut mmap_filt_bufs,
+                0,
+                &projected,
+                0,
+                0,
+                16,
+                &filter_rows,
+            )
+            .unwrap();
+        assert_eq!(ext_filt_n, 3);
+        assert_eq!(mmap_filt_n, 3);
+        assert_eq!(
+            ext_filt_bufs.column_bufs[0].data_vec.as_slice(),
+            mmap_filt_bufs.column_bufs[0].data_vec.as_slice()
+        );
+
+        let ext_fill_n = footer_decoder
+            .decode_row_group_filtered::<true>(
+                &mut ext_ctx,
+                &mut ext_filt_bufs,
+                0,
+                &projected[..2],
+                0,
+                0,
+                16,
+                &filter_rows,
+            )
+            .unwrap();
+        let mmap_fill_n = mmap_decoder
+            .decode_row_group_filtered::<true>(
+                &mut mmap_ctx,
+                &mut mmap_filt_bufs,
+                0,
+                &projected[..2],
+                0,
+                0,
+                16,
+                &filter_rows,
+            )
+            .unwrap();
+        assert_eq!(ext_fill_n, 16);
+        assert_eq!(mmap_fill_n, 16);
+        assert_eq!(
+            ext_filt_bufs.column_bufs[0].data_vec.as_slice(),
+            mmap_filt_bufs.column_bufs[0].data_vec.as_slice()
+        );
+
+        // 3. Min/max row-group pruning works with empty file_data (no mmap).
+        let threshold: i32 = 150; // RG 0 has 0..=150, RG 1 has 160..=310
+        let threshold_bytes = threshold.to_le_bytes();
+        let filter_ptr = threshold_bytes.as_ptr() as u64;
+        let filter_buf_end = filter_ptr + threshold_bytes.len() as u64;
+        let packed = ColumnFilterPacked {
+            col_idx_and_count: (1u64 << 32) | ((FILTER_OP_GT as u64) << 56),
+            ptr: filter_ptr,
+            column_type: ColumnType::new(ColumnTypeTag::Int, 0).code() as u64,
+        };
+        assert!(footer_decoder
+            .can_skip_row_group(0, &[], &[packed], filter_buf_end)
+            .unwrap());
+        assert!(!footer_decoder
+            .can_skip_row_group(1, &[], &[packed], filter_buf_end)
+            .unwrap());
+
+        ext_ctx.progress = std::ptr::null_mut();
+        ext_ctx.extents = std::ptr::null();
+        drop(ext_bufs);
+        drop(mmap_bufs);
+        drop(ext_filt_bufs);
+        drop(mmap_filt_bufs);
+        drop(ext_ctx);
+        drop(mmap_ctx);
+        drop(progress);
+        drop(footer_decoder);
+        drop(mmap_decoder);
+        drop(allocator);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn read_from_footer_page_index_prune_and_slice_zero_mmap() {
+        use crate::parquet_read::column_chunk::ByteRange;
+        use crate::parquet_read::page_index::RowRangeResult;
+        use crate::parquet_read::{ColumnFilterPacked, FILTER_OP_BETWEEN};
+        use crate::parquet_write::file::ParquetWriter;
+        use crate::parquet_write::schema::{Column, Partition};
+        use parquet2::compression::CompressionOptions;
+        use qdb_core::col_type::{ColumnType, ColumnTypeTag};
+        use std::io::Cursor;
+        use std::ptr::null;
+
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        let row_count = 4_000usize;
+        let keys: Vec<i64> = (0..row_count as i64).collect();
+        let vals: Vec<i64> = (0..row_count as i64).map(|i| i * 3).collect();
+        let columns = vec![
+            Column::from_raw_data(
+                0,
+                "k",
+                ColumnType::new(ColumnTypeTag::Long, 0).code(),
+                0,
+                row_count,
+                keys.as_ptr() as *const u8,
+                keys.len() * size_of::<i64>(),
+                null(),
+                0,
+                null(),
+                0,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+            Column::from_raw_data(
+                1,
+                "v",
+                ColumnType::new(ColumnTypeTag::Long, 0).code(),
+                0,
+                row_count,
+                vals.as_ptr() as *const u8,
+                vals.len() * size_of::<i64>(),
+                null(),
+                0,
+                null(),
+                0,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+        ];
+
+        let partition = Partition { table: "t_pi".to_string(), columns };
+        let mut parquet_buf: Vec<u8> = Vec::new();
+        ParquetWriter::new(Cursor::new(&mut parquet_buf))
+            .with_statistics(true)
+            .with_version(parquet2::write::Version::V1)
+            .with_compression(CompressionOptions::Uncompressed)
+            .with_row_group_size(Some(row_count))
+            .with_data_page_size(Some(1_024))
+            .finish(partition)
+            .unwrap();
+
+        let file_size = parquet_buf.len() as u64;
+        let footer_len = u32::from_le_bytes(
+            parquet_buf[parquet_buf.len() - 8..parquet_buf.len() - 4]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let footer_start = parquet_buf.len() - 8 - footer_len;
+        let footer_bytes = &parquet_buf[footer_start..parquet_buf.len() - 8];
+
+        let footer_decoder =
+            ParquetDecoder::read_from_footer(allocator.clone(), footer_bytes).unwrap();
+        let mmap_decoder =
+            ParquetDecoder::read(allocator.clone(), &mut Cursor::new(&parquet_buf), file_size)
+                .unwrap();
+
+        assert!(footer_decoder.has_page_index());
+
+        let mut planned: Vec<ByteRange> = Vec::new();
+        footer_decoder.plan_rg_index_ranges(0, &[0], &[0, 1], file_size, 4_096, &mut planned);
+        assert!(
+            !planned.is_empty(),
+            "expected non-empty page index byte ranges"
+        );
+
+        let buffers: Vec<(u64, &[u8])> = planned
+            .iter()
+            .map(|r| (r.lo, &parquet_buf[r.lo as usize..r.hi as usize]))
+            .collect();
+        footer_decoder.load_rg_offset_indexes_from_buffers(0, &[0, 1], file_size, &buffers);
+
+        // BETWEEN [2000, 2150] prunes almost all pages in both explicit-IO and mmap modes identically.
+        let mut bounds = [0u8; 16];
+        bounds[0..8].copy_from_slice(&2_000i64.to_le_bytes());
+        bounds[8..16].copy_from_slice(&2_150i64.to_le_bytes());
+        let filter_ptr = bounds.as_ptr() as u64;
+        let filter_buf_end = filter_ptr + bounds.len() as u64;
+        let packed = ColumnFilterPacked {
+            col_idx_and_count: (2u64 << 32) | ((FILTER_OP_BETWEEN as u64) << 56),
+            ptr: filter_ptr,
+            column_type: ColumnType::new(ColumnTypeTag::Long, 0).code() as u64,
+        };
+
+        let io_pruned = footer_decoder
+            .prune_row_group_pages_from_buffers(0, file_size, &buffers, &[packed], filter_buf_end)
+            .unwrap();
+        let mmap_pruned = mmap_decoder
+            .prune_row_group_pages(0, &parquet_buf, &[packed], filter_buf_end)
+            .unwrap();
+        assert_eq!(io_pruned, mmap_pruned);
+        match io_pruned {
+            RowRangeResult::Ranges(ranges) => {
+                let total_rows: usize = ranges.iter().map(|r| r.end - r.start).sum();
+                assert!(
+                    total_rows < row_count / 4,
+                    "expected sharp page pruning, got {total_rows}/{row_count}"
+                );
+            }
+            other => panic!("expected pruned ranges, got {other:?}"),
+        }
+
+        // Intra-RG slicing with file_data = None uses cached OffsetIndex and matches mmap slices.
+        let mut io_slices = Vec::new();
+        let mut mmap_slices = Vec::new();
+        footer_decoder
+            .compute_rg_page_slices_opt(
+                0,
+                file_size,
+                None,
+                &[0, 1],
+                0,
+                row_count,
+                4,
+                500,
+                &mut io_slices,
+            )
+            .unwrap();
+        mmap_decoder
+            .compute_rg_page_slices(
+                0,
+                &parquet_buf,
+                &[0, 1],
+                0,
+                row_count,
+                4,
+                500,
+                &mut mmap_slices,
+            )
+            .unwrap();
+        assert_eq!(io_slices, mmap_slices);
+        assert!(io_slices.len() > 1, "expected multiple page-aligned slices");
+
+        drop(footer_decoder);
+        drop(mmap_decoder);
+        drop(allocator);
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

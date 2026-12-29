@@ -258,14 +258,14 @@ public class ParquetColumnResolver implements QuietCloseable {
         } else {
             openParquet(frameDecoder, columnIndexes, isInclude, true);
         }
-        if (parquetMetaDecoder == null) {
-            throw CairoException.critical(0).put("missing parquet partition decoder for explicit read");
+        if (activeDecoder == null) {
+            throw CairoException.critical(0).put("missing parquet decoder for explicit read");
         }
         try {
-            parquetMetaDecoder.listMissing(Unsafe.getNativeAllocator(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, memoryTracker), parquetColumns,
+            activeDecoder.listMissing(Unsafe.getNativeAllocator(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, memoryTracker), parquetColumns,
                     rowGroup, rowLo, rowHi, rowsAddr, rowCount, progress);
         } catch (Throwable th) {
-            parquetMetaDecoder.classifyReadFailure(th);
+            classifyReadFailure(th);
             throw th;
         }
     }
@@ -499,8 +499,7 @@ public class ParquetColumnResolver implements QuietCloseable {
             if (legacyDecoder == null) {
                 legacyDecoder = new ParquetFileDecoder();
             }
-            if (activeDecoder != legacyDecoder || legacyDecoder.getFileAddr() != legacyFrame.getFileAddr()
-                    || legacyDecoder.getFileSize() != legacyFrame.getFileSize()) {
+            if (activeDecoder != legacyDecoder || !legacyDecoder.isSamePageFrameBinding(legacyFrame)) {
                 activeDecoder = null;
                 legacyDecoder.of(legacyFrame);
                 buildColumnIdMap(legacyDecoder);

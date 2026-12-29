@@ -1,7 +1,7 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet::qdb_metadata::{QdbMeta, QdbMetaCol};
-use crate::parquet_read::column_chunk::ColumnChunk;
+use crate::parquet_read::column_chunk::{ChunkBytes, ColumnChunk, FileExtents};
 use crate::parquet_read::column_sink::var::copy_varchar_slices;
 use crate::parquet_read::decode::{
     copy_page, decompress_page, decompress_sliced_data, decompress_sliced_data_into,
@@ -11,12 +11,13 @@ use crate::parquet_read::decode_column::{
     decode_column_chunk_filtered_with_options, decode_column_chunk_with_options,
     DecodeColumnOptions,
 };
-use crate::parquet_read::decode_progress::{SharedPage, WindowDecode, WindowPages};
+use crate::parquet_read::decode_progress::{SharedPage, WantedRows, WindowDecode, WindowPages};
 use crate::parquet_read::dictionary_filter::FilterChunk;
 use crate::parquet_read::page::{DataPage, DictPage};
 use crate::parquet_read::page_index::{
     can_skip_by_stats, compute_rg_page_slices, parse_and_validate_column_index,
-    prune_row_group_pages, ColumnPagePruneContext, FilePageIndex, RowRangeResult, StatsInput,
+    prune_row_group_pages, slice_from_buffers, ColumnPagePruneContext, FilePageIndex,
+    RowRangeResult, StatsInput, ValidatedOffsetIndex,
 };
 use crate::parquet_read::{
     ColumnChunkBuffers, ColumnFilterPacked, ColumnFilterValues, ColumnMeta, DecodeContext,
@@ -2138,19 +2139,57 @@ pub(super) fn decompress_varchar_slice_dict_with_copy<'bufs>(
 }
 
 /// The mapped file of `ctx`.
-pub(crate) fn file_of<'f>(ctx: &DecodeContext) -> ParquetResult<&'f [u8]> {
-    if ctx.file_ptr.is_null() || ctx.file_size == 0 {
-        return Err(fmt_err!(
-            InvalidLayout,
-            "mapped parquet file pointer is null or empty"
-        ));
+/// Source of column-chunk bytes for [`ParquetDecoder`]: either a full-file mmap slice or pooled
+/// explicit-IO [`FileExtents`] read directly in place without copying pages.
+#[derive(Clone, Copy)]
+pub(crate) enum FileSource<'a> {
+    File(&'a [u8]),
+    Extents(&'a FileExtents),
+}
+
+pub(crate) fn file_source_of<'f>(ctx: &DecodeContext) -> ParquetResult<FileSource<'f>> {
+    if !ctx.file_ptr.is_null() {
+        if ctx.file_size == 0 {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "mapped parquet file pointer is null or empty"
+            ));
+        }
+        let file_size = usize::try_from(ctx.file_size).map_err(|_| {
+            fmt_err!(
+                InvalidLayout,
+                "file size {} exceeds addressable range",
+                ctx.file_size
+            )
+        })?;
+        // SAFETY: `DecodeContext` is created from a caller-owned mmap region and guarantees
+        // `file_ptr` is valid for `file_size` bytes for the lifetime of the call that uses it.
+        return Ok(FileSource::File(unsafe {
+            slice::from_raw_parts(ctx.file_ptr, file_size)
+        }));
     }
-    // SAFETY: `DecodeContext` is created from a caller-owned mmap region and guarantees
-    // `file_ptr` is valid for `file_size` bytes for the lifetime of the call that uses it.
-    Ok(unsafe { slice::from_raw_parts(ctx.file_ptr, ctx.file_size as usize) })
+    // SAFETY: the owner of `ctx` keeps the `FileExtents` header and backing buffers alive for the
+    // duration of the JNI call.
+    if let Some(extents) = unsafe { ctx.extents.as_ref() } {
+        return Ok(FileSource::Extents(extents));
+    }
+    Err(fmt_err!(
+        InvalidLayout,
+        "mapped parquet file pointer is null or empty"
+    ))
 }
 
 impl ParquetDecoder {
+    pub fn chunk_byte_range(
+        &self,
+        row_group_index: u32,
+        column_index: u32,
+    ) -> ParquetResult<(u64, u64)> {
+        Ok(self
+            .column_chunk_meta(row_group_index, column_index)?
+            .byte_range())
+    }
+
     pub fn row_group_column_has_encoding(
         &self,
         row_group_index: u32,
@@ -2331,6 +2370,7 @@ impl ParquetDecoder {
             ));
         }
         let mut bytes = 0usize;
+        let source = file_source_of(ctx)?;
         for &(column_idx, to_column_type) in columns {
             let Some((col_info, _)) = self.decode_column_info(
                 column_idx as usize,
@@ -2343,21 +2383,17 @@ impl ParquetDecoder {
             };
             let column_metadata =
                 &self.metadata.row_groups[row_group_index as usize].columns()[column_idx as usize];
-            let file = file_of(ctx)?;
             let (chunk_start, chunk_len) = column_metadata.byte_range();
-            let rg_row_count = self.row_group_sizes[row_group_index as usize] as usize;
             let page_index = self.get_or_init_page_index();
-            let offset_index = page_index.as_ref().and_then(|pi| {
-                pi.get_or_load_offset_index_from_file(
-                    row_group_index as usize,
-                    column_idx as usize,
-                    file,
-                    chunk_start,
-                    chunk_len,
-                    rg_row_count,
-                )
-            });
-            let chunk = self.column_chunk(file, column_metadata)?;
+            let offset_index = self.resolve_offset_index(
+                source,
+                page_index,
+                row_group_index as usize,
+                column_idx as usize,
+                chunk_start,
+                chunk_len,
+            );
+            let chunk = self.column_chunk(source, column_metadata)?;
             let parts = progress.chunk(column_idx).begin_with_offset_index(
                 &chunk,
                 row_group_index as usize,
@@ -2387,12 +2423,121 @@ impl ParquetDecoder {
         Ok(bytes)
     }
 
+    /// Tells the owner of `extents` which byte ranges it must read before decoding `wanted` rows
+    /// of `columns` in `row_group_index` through the progress bound to `ctx`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn list_missing(
+        &self,
+        ctx: &mut DecodeContext,
+        allocator: &QdbAllocator,
+        extents: &FileExtents,
+        columns: &[(ParquetColumnIndex, ColumnType)],
+        row_group_index: u32,
+        wanted: &WantedRows,
+    ) -> ParquetResult<()> {
+        // SAFETY: as in `decode_row_group`, the owner of the progress keeps it alive for this call.
+        let progress = unsafe { ctx.progress.as_mut() }.ok_or_else(|| {
+            fmt_err!(
+                InvalidLayout,
+                "missing-range listing without a decode progress"
+            )
+        })?;
+        if row_group_index >= self.row_group_count {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "row group index {} out of range [0,{})",
+                row_group_index,
+                self.row_group_count
+            ));
+        }
+        let rg_idx = row_group_index as usize;
+        let rg_rows = self.row_group_sizes[rg_idx];
+        let mut missing = std::mem::take(&mut ctx.missing);
+        missing.clear();
+        let gap_bytes = extents.gap_bytes();
+        let page_index = self.get_or_init_page_index();
+        let source = FileSource::Extents(extents);
+        let result = (|| -> ParquetResult<()> {
+            for &(column_idx, to_column_type) in columns {
+                let Some((col_info, _)) = self.decode_column_info(
+                    column_idx as usize,
+                    to_column_type,
+                    row_group_index,
+                    rg_rows,
+                )?
+                else {
+                    continue;
+                };
+                let column_metadata =
+                    &self.metadata.row_groups[rg_idx].columns()[column_idx as usize];
+                let (chunk_start, chunk_len) = column_metadata.byte_range();
+                let offset_index = self.resolve_offset_index(
+                    source,
+                    page_index,
+                    rg_idx,
+                    column_idx as usize,
+                    chunk_start,
+                    chunk_len,
+                );
+                let chunk = self.column_chunk(source, column_metadata)?;
+                let parts = progress.chunk(column_idx).begin_with_offset_index(
+                    &chunk,
+                    rg_idx,
+                    col_info.column_type,
+                    allocator,
+                    &mut ctx.decompress_buffer,
+                    &mut ctx.zstd_dctx,
+                    offset_index.as_deref(),
+                )?;
+                if parts.state.has_offset_index {
+                    let intact = parts.state.validate_ready_wanted_headers(
+                        &chunk,
+                        col_info.column_type,
+                        wanted,
+                        &mut ctx.decompress_buffer,
+                        &mut ctx.zstd_dctx,
+                        parts.decompressed_pages,
+                    )?;
+                    if !intact {
+                        if let Some(pi) = page_index {
+                            pi.mark_offset_index_absent(rg_idx, column_idx as usize);
+                        }
+                    }
+                }
+                parts
+                    .state
+                    .list_missing(&chunk, wanted, gap_bytes, &mut missing);
+            }
+            Ok(())
+        })();
+        extents.set_missing(&mut missing);
+        ctx.missing = missing;
+        result
+    }
+
     /// The chunk of column `column_idx` in row group `row_group_index` of `file`, whose
     /// dictionary may filter the rows before `row_group_hi` that
     /// [`Self::decode_row_group`] decodes as `to_column_type`.
     pub fn filter_chunk<'f>(
         &self,
         file: &'f [u8],
+        column_idx: ParquetColumnIndex,
+        to_column_type: ColumnType,
+        row_group_index: u32,
+        row_group_hi: u32,
+    ) -> ParquetResult<FilterChunk<'f>> {
+        self.filter_chunk_from_source(
+            FileSource::File(file),
+            column_idx,
+            to_column_type,
+            row_group_index,
+            row_group_hi,
+        )
+    }
+
+    pub(crate) fn filter_chunk_from_source<'f>(
+        &self,
+        source: FileSource<'f>,
         column_idx: ParquetColumnIndex,
         to_column_type: ColumnType,
         row_group_index: u32,
@@ -2415,20 +2560,17 @@ impl ParquetDecoder {
         let row_group_index = row_group_index as usize;
         let column_metadata = &self.metadata.row_groups[row_group_index].columns()[column];
         let (chunk_start, chunk_len) = column_metadata.byte_range();
-        let rg_row_count = self.row_group_sizes[row_group_index] as usize;
         let page_index = self.get_or_init_page_index();
-        let offset_index = page_index.as_ref().and_then(|pi| {
-            pi.get_or_load_offset_index_from_file(
-                row_group_index,
-                column,
-                file,
-                chunk_start,
-                chunk_len,
-                rg_row_count,
-            )
-        });
+        let offset_index = self.resolve_offset_index(
+            source,
+            page_index,
+            row_group_index,
+            column,
+            chunk_start,
+            chunk_len,
+        );
         Ok(FilterChunk::new(
-            self.column_chunk(file, column_metadata)?,
+            self.column_chunk(source, column_metadata)?,
             column_idx,
             col_info,
             source_type,
@@ -2473,7 +2615,7 @@ impl ParquetDecoder {
 
         let rg_row_count = self.row_group_sizes[row_group_index as usize] as usize;
         if row_group_lo == 0 && (row_group_hi as usize).saturating_mul(2) >= rg_row_count {
-            if let Ok(file_data) = file_of(ctx) {
+            if let Ok(FileSource::File(file_data)) = file_source_of(ctx) {
                 Self::prefetch_row_group_chunks(
                     file_data,
                     self.metadata.row_groups[row_group_index as usize].columns(),
@@ -2733,7 +2875,7 @@ impl ParquetDecoder {
             && (row_group_hi as usize).saturating_mul(2) >= rg_row_count
             && rows_filter.len().saturating_mul(16) >= rg_row_count
         {
-            if let Ok(file_data) = file_of(ctx) {
+            if let Ok(FileSource::File(file_data)) = file_source_of(ctx) {
                 Self::prefetch_row_group_chunks(
                     file_data,
                     self.metadata.row_groups[row_group_index as usize].columns(),
@@ -2844,23 +2986,21 @@ impl ParquetDecoder {
                 1 | 2 => {
                     let column_metadata =
                         &self.metadata.row_groups[row_group_index as usize].columns()[column_idx];
-                    file_of(ctx).and_then(|file| {
+                    file_source_of(ctx).and_then(|source| {
                         let (chunk_start, chunk_len) = column_metadata.byte_range();
-                        let rg_row_count = self.row_group_sizes[row_group_index as usize] as usize;
                         let page_index = self.get_or_init_page_index();
-                        let offset_index = page_index.as_ref().and_then(|pi| {
-                            pi.get_or_load_offset_index_from_file(
-                                row_group_index as usize,
-                                column_idx,
-                                file,
-                                chunk_start,
-                                chunk_len,
-                                rg_row_count,
-                            )
-                        });
-                        let chunk = self.column_chunk(file, column_metadata)?;
-                        let allow_borrowed_varchar =
-                            ctx.allow_borrowed_data || will_copy_varchar_slices;
+                        let offset_index = self.resolve_offset_index(
+                            source,
+                            page_index,
+                            row_group_index as usize,
+                            column_idx,
+                            chunk_start,
+                            chunk_len,
+                        );
+                        let chunk = self.column_chunk(source, column_metadata)?;
+                        let allow_borrowed_varchar = ctx.allow_borrowed_data
+                            || will_copy_varchar_slices
+                            || matches!(source, FileSource::Extents(_));
                         decode_column_chunk_filtered_with_options::<FILL_NULLS>(
                             ctx,
                             column_chunk_bufs,
@@ -3113,24 +3253,22 @@ impl ParquetDecoder {
             ver => Err(fmt_err!(Unsupported, "unsupported parquet version: {ver}")),
         }?;
         let column_metadata = &self.metadata.row_groups[row_group_index].columns()[column_index];
-        let file = file_of(ctx)?;
+        let source = file_source_of(ctx)?;
         let (chunk_start, chunk_len) = column_metadata.byte_range();
-        let rg_row_count = self.row_group_sizes[row_group_index] as usize;
         let page_index = self.get_or_init_page_index();
-        let offset_index = page_index.as_ref().and_then(|pi| {
-            pi.get_or_load_offset_index_from_file(
-                row_group_index,
-                column_index,
-                file,
-                chunk_start,
-                chunk_len,
-                rg_row_count,
-            )
-        });
-        let chunk = self.column_chunk(file, column_metadata)?;
+        let offset_index = self.resolve_offset_index(
+            source,
+            page_index,
+            row_group_index,
+            column_index,
+            chunk_start,
+            chunk_len,
+        );
+        let chunk = self.column_chunk(source, column_metadata)?;
         let allow_borrowed_varchar = ctx.allow_borrowed_data
             || (ctx.copies_varchar_slices
-                && col_info.column_type.tag() == ColumnTypeTag::VarcharSlice);
+                && col_info.column_type.tag() == ColumnTypeTag::VarcharSlice)
+            || matches!(source, FileSource::Extents(_));
         decode_column_chunk_with_options(
             ctx,
             column_chunk_bufs,
@@ -3160,28 +3298,66 @@ impl ParquetDecoder {
         )
     }
 
-    /// The chunk of `column_metadata` in `file`.
+    fn resolve_offset_index(
+        &self,
+        source: FileSource<'_>,
+        page_index: Option<&Arc<FilePageIndex>>,
+        row_group_index: usize,
+        column_index: usize,
+        chunk_start: u64,
+        chunk_len: u64,
+    ) -> Option<Arc<ValidatedOffsetIndex>> {
+        let pi = page_index?;
+        match source {
+            FileSource::File(file) => {
+                let rg_row_count = self.row_group_sizes[row_group_index] as usize;
+                pi.get_or_load_offset_index_from_file(
+                    row_group_index,
+                    column_index,
+                    file,
+                    chunk_start,
+                    chunk_len,
+                    rg_row_count,
+                )
+            }
+            FileSource::Extents(_) => pi.get_cached_offset_index(row_group_index, column_index),
+        }
+    }
+
+    /// The chunk of `column_metadata` in `source`.
     fn column_chunk<'f>(
         &self,
-        file: &'f [u8],
+        source: FileSource<'f>,
         column_metadata: &parquet2::metadata::ColumnChunkMetaData,
     ) -> ParquetResult<ColumnChunk<'f>> {
         let (col_start, col_len) = column_metadata.byte_range();
-        let bytes = usize::try_from(col_start)
-            .ok()
-            .zip(usize::try_from(col_len).ok())
-            .and_then(|(start, len)| file.get(start..start.checked_add(len)?))
-            .ok_or_else(|| {
-                fmt_err!(
-                    Layout,
-                    "column chunk range {}..+{} exceeds the file of {} bytes",
-                    col_start,
-                    col_len,
-                    file.len()
-                )
-            })?;
+        let bytes = match source {
+            FileSource::File(file) => usize::try_from(col_start)
+                .ok()
+                .zip(usize::try_from(col_len).ok())
+                .and_then(|(start, len)| file.get(start..start.checked_add(len)?))
+                .map(ChunkBytes::from)
+                .ok_or_else(|| {
+                    fmt_err!(
+                        Layout,
+                        "column chunk range {}..+{} exceeds the file of {} bytes",
+                        col_start,
+                        col_len,
+                        file.len()
+                    )
+                })?,
+            FileSource::Extents(extents) => {
+                let start = usize::try_from(col_start).map_err(|_| {
+                    fmt_err!(Layout, "column chunk start {} exceeds usize", col_start)
+                })?;
+                let len = usize::try_from(col_len).map_err(|_| {
+                    fmt_err!(Layout, "column chunk length {} exceeds usize", col_len)
+                })?;
+                ChunkBytes::read(extents, start, len)?
+            }
+        };
         Ok(ColumnChunk {
-            bytes: bytes.into(),
+            bytes,
             compression: column_metadata.compression(),
             descriptor: column_metadata.descriptor().descriptor.clone(),
             num_values: column_metadata.num_values(),
@@ -3231,7 +3407,9 @@ impl ParquetDecoder {
             let physical_type = column_metadata.physical_type();
             let (min_bytes, max_bytes) =
                 Self::comparable_min_max(statistics, &physical_type, qdb_column_type);
-            let bloom_bitset = if packed_filter.operation_type() == FILTER_OP_EQ {
+            let bloom_bitset = if packed_filter.operation_type() == FILTER_OP_EQ
+                && !file_data.is_empty()
+            {
                 parquet2::bloom_filter::read_from_slice(column_metadata, file_data).unwrap_or(&[])
             } else {
                 &[]
@@ -3266,12 +3444,90 @@ impl ParquetDecoder {
             .as_ref()
     }
 
+    /// Returns whether the file's metadata advertises any valid `ColumnIndex` or `OffsetIndex`.
+    pub fn has_page_index(&self) -> bool {
+        self.get_or_init_page_index().is_some_and(|pi| {
+            pi.directory().has_any_column_index() || pi.directory().has_any_offset_index()
+        })
+    }
+
+    /// Plans coalesced file byte ranges for the `ColumnIndex` (for `filter_cols`) and unloaded
+    /// `OffsetIndex` (for `filter_cols` + `offset_cols`) of `row_group_index`.
+    pub fn plan_rg_index_ranges(
+        &self,
+        row_group_index: usize,
+        filter_cols: &[usize],
+        offset_cols: &[usize],
+        file_size: u64,
+        gap_bytes: u64,
+        out: &mut Vec<crate::parquet_read::column_chunk::ByteRange>,
+    ) {
+        out.clear();
+        if let Some(pi) = self.get_or_init_page_index() {
+            pi.plan_rg_index_ranges(
+                row_group_index,
+                filter_cols,
+                offset_cols,
+                file_size,
+                gap_bytes,
+                out,
+            );
+        }
+    }
+
+    /// Parses and caches validated `OffsetIndex` entries for `cols` of `row_group_index` directly
+    /// from explicit-IO `buffers` (zero `mmap`).
+    pub fn load_rg_offset_indexes_from_buffers(
+        &self,
+        row_group_index: usize,
+        cols: &[usize],
+        file_size: u64,
+        buffers: &[(u64, &[u8])],
+    ) {
+        let Some(pi) = self.get_or_init_page_index() else {
+            return;
+        };
+        if row_group_index >= self.row_group_count as usize || cols.is_empty() {
+            return;
+        }
+        let rg_rows = self.row_group_sizes[row_group_index] as usize;
+        let columns_meta = self.metadata.row_groups[row_group_index].columns();
+        pi.load_offset_indexes_from_buffers(
+            row_group_index,
+            cols,
+            file_size,
+            rg_rows,
+            buffers,
+            |c| columns_meta.get(c).map(|cm| cm.byte_range()),
+        );
+    }
+
     /// Evaluates page-level `ColumnIndex` + `OffsetIndex` pruning for `row_group_index` over
     /// `file_data` (`mmap` mode). Returns surviving row intervals within `[0, rg_row_count)`.
     pub fn prune_row_group_pages(
         &self,
         row_group_index: u32,
         file_data: &[u8],
+        filters: &[ColumnFilterPacked],
+        filter_buf_end: u64,
+    ) -> ParquetResult<RowRangeResult> {
+        self.prune_row_group_pages_from_buffers(
+            row_group_index,
+            file_data.len() as u64,
+            &[(0u64, file_data)],
+            filters,
+            filter_buf_end,
+        )
+    }
+
+    /// Evaluates page-level `ColumnIndex` + `OffsetIndex` pruning for `row_group_index` over
+    /// explicit-IO (or single-slice mmap) `buffers`. Returns surviving row intervals within
+    /// `[0, rg_row_count)`.
+    pub fn prune_row_group_pages_from_buffers(
+        &self,
+        row_group_index: u32,
+        file_size: u64,
+        buffers: &[(u64, &[u8])],
         filters: &[ColumnFilterPacked],
         filter_buf_end: u64,
     ) -> ParquetResult<RowRangeResult> {
@@ -3295,23 +3551,27 @@ impl ParquetDecoder {
         }
         let columns_meta = self.metadata.row_groups[rg].columns();
         let written_by_qdb = is_written_by_questdb(self.metadata.created_by.as_deref());
-        let file_len = file_data.len() as u64;
 
         prune_row_group_pages(rg_row_count, filters, filter_buf_end, |col_idx| {
             let column_metadata = columns_meta.get(col_idx)?;
             let loc = page_index.directory().get(rg, col_idx)?;
-            let col_idx_range = loc.column_index_range(file_len)?;
-            let (chunk_start, chunk_len) = column_metadata.byte_range();
-            let offset_index = page_index.get_or_load_offset_index_from_file(
-                rg,
-                col_idx,
-                file_data,
-                chunk_start,
-                chunk_len,
-                rg_row_count,
-            )?;
-            let ci_bytes =
-                file_data.get(col_idx_range.start as usize..col_idx_range.end as usize)?;
+            let col_idx_range = loc.column_index_range(file_size)?;
+            let offset_index = match page_index.get_cached_offset_index(rg, col_idx) {
+                Some(oi) => oi,
+                None => {
+                    let (chunk_start, chunk_len) = column_metadata.byte_range();
+                    page_index.load_offset_indexes_from_buffers(
+                        rg,
+                        &[col_idx],
+                        file_size,
+                        rg_row_count,
+                        buffers,
+                        |c| (c == col_idx).then_some((chunk_start, chunk_len)),
+                    );
+                    page_index.get_cached_offset_index(rg, col_idx)?
+                }
+            };
+            let ci_bytes = slice_from_buffers(buffers, col_idx_range)?;
             let column_index = parse_and_validate_column_index(ci_bytes, offset_index.pages.len())?;
             let descriptor = &column_metadata.descriptor().descriptor;
             Some(ColumnPagePruneContext {
@@ -3334,6 +3594,36 @@ impl ParquetDecoder {
         &self,
         row_group_index: u32,
         file_data: &[u8],
+        projected_cols: &[i32],
+        row_lo: usize,
+        row_hi: usize,
+        target_slices: usize,
+        min_slice_rows: usize,
+        out: &mut Vec<Range<usize>>,
+    ) -> ParquetResult<()> {
+        self.compute_rg_page_slices_opt(
+            row_group_index,
+            file_data.len() as u64,
+            Some(file_data),
+            projected_cols,
+            row_lo,
+            row_hi,
+            target_slices,
+            min_slice_rows,
+            out,
+        )
+    }
+
+    /// Computes page-boundary-aligned intra-row-group slices over `[row_lo, row_hi)` of
+    /// `row_group_index`. When `file_data` is `Some`, loads `OffsetIndex` from the mapped file;
+    /// when `None` (explicit IO), uses `OffsetIndex` entries previously loaded via
+    /// [`Self::load_rg_offset_indexes_from_buffers`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_rg_page_slices_opt(
+        &self,
+        row_group_index: u32,
+        file_size: u64,
+        file_data: Option<&[u8]>,
         projected_cols: &[i32],
         row_lo: usize,
         row_hi: usize,
@@ -3364,20 +3654,23 @@ impl ParquetDecoder {
             return Ok(());
         }
         let columns_meta = self.metadata.row_groups[rg].columns();
-        let file_len = file_data.len() as u64;
 
-        // Pick projected column with the largest compressed size that has an OffsetIndex range.
+        // Pick projected column with the largest compressed size that has an OffsetIndex available.
         let mut best_col: Option<(usize, i64)> = None;
         let try_cols = |col_idx: usize, best: &mut Option<(usize, i64)>| {
             let Some(cm) = columns_meta.get(col_idx) else {
                 return;
             };
-            if page_index
-                .directory()
-                .get(rg, col_idx)
-                .and_then(|l| l.offset_index_range(file_len))
-                .is_none()
-            {
+            let has_oi = if file_data.is_some() {
+                page_index
+                    .directory()
+                    .get(rg, col_idx)
+                    .and_then(|l| l.offset_index_range(file_size))
+                    .is_some()
+            } else {
+                page_index.get_cached_offset_index(rg, col_idx).is_some()
+            };
+            if !has_oi {
                 return;
             }
             let compressed = cm.compressed_size();
@@ -3402,15 +3695,21 @@ impl ParquetDecoder {
         }
 
         if let Some((col_idx, _)) = best_col {
-            let (chunk_start, chunk_len) = columns_meta[col_idx].byte_range();
-            if let Some(oi) = page_index.get_or_load_offset_index_from_file(
-                rg,
-                col_idx,
-                file_data,
-                chunk_start,
-                chunk_len,
-                rg_row_count,
-            ) {
+            let oi = match file_data {
+                Some(bytes) => {
+                    let (chunk_start, chunk_len) = columns_meta[col_idx].byte_range();
+                    page_index.get_or_load_offset_index_from_file(
+                        rg,
+                        col_idx,
+                        bytes,
+                        chunk_start,
+                        chunk_len,
+                        rg_row_count,
+                    )
+                }
+                None => page_index.get_cached_offset_index(rg, col_idx),
+            };
+            if let Some(oi) = oi {
                 compute_rg_page_slices(row_lo, row_hi, target_slices, min_slice_rows, &oi, out);
                 return Ok(());
             }

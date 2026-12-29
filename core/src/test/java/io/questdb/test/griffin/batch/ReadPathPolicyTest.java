@@ -310,7 +310,9 @@ public class ReadPathPolicyTest extends AbstractCairoTest {
                     explicit, joinFrames);
             // and so do the drivers of a parallel HORIZON JOIN, which look up the frames of the slave themselves
             assertReadPaths(engine, compiler, context, "SELECT t.a, h.offset, u.b FROM t HORIZON JOIN u RANGE FROM -30s TO 0s STEP 30s AS h", explicit, joinFrames);
-            assertReadPaths(engine, compiler, context, "SELECT x FROM read_parquet('e.parquet')", isExplicitReadMode ? "MAPPED FUNCTION_FRAMES" : mapped);
+            assertReadPaths(engine, compiler, context, "SELECT x FROM read_parquet('e.parquet')", explicit);
+            assertReadPaths(engine, compiler, context, "SELECT touch(SELECT x FROM read_parquet('e.parquet'))",
+                    isExplicitReadMode ? "MAPPED PAGE_FRAME_CONSUMER" : mapped);
 
             // runtime intervals whose bounds keep no template, which each execution extracts again, read as those that
             // build from their template

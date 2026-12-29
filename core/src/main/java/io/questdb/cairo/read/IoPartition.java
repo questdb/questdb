@@ -52,7 +52,7 @@ import org.jetbrains.annotations.Nullable;
  * takes back an open that no thread started; it hands one in progress to the open, which closes the files it opened as
  * it completes. No thread waits for the open but the readers of the files, with saved state.
  */
-public final class IoPartition {
+public final class IoPartition implements ChunkSource {
     private final LongList auxFds = new LongList();
     // per column, whether the open opens only the aux (.i) file and leaves the data (.d) file closed
     private final BoolList auxOnlyColumns = new BoolList();
@@ -253,10 +253,52 @@ public final class IoPartition {
      * Takes a reference for the reads in flight of a released window to an open partition, see
      * {@link #releaseForReads()}.
      */
-    synchronized void acquireForReads() {
+    @Override
+    public synchronized void acquireForReads() {
         assert references > 0 && !open.isPending() : "reads hold a partition whose files are not open";
         references++;
         readReferences++;
+    }
+
+    @Override
+    public void appendErrorDetails(CairoException sink) {
+        sink.put("table=").put(owner.getTableReader().getTableToken().getTableName())
+                .put(", partitionIndex=").put(partitionIndex);
+    }
+
+    @Override
+    public String invalidChunkPrefix() {
+        return "invalid column chunk in _pm file [";
+    }
+
+    @Override
+    public String describeFile() {
+        return "partitionIndex=" + partitionIndex;
+    }
+
+    @Override
+    public long getChunkOffset(int rowGroup, int column) {
+        return getParquetFile().getMetadata().getChunkOffset(rowGroup, column);
+    }
+
+    @Override
+    public long getChunkSize(int rowGroup, int column) {
+        return getParquetFile().getMetadata().getChunkSize(rowGroup, column);
+    }
+
+    @Override
+    public long getFd() {
+        return getParquetFile().getFd();
+    }
+
+    @Override
+    public long getFileSize() {
+        return getParquetFile().getMetadata().getParquetFileSize();
+    }
+
+    @Override
+    public long getOpenId() {
+        return getParquetFile().getOpenId();
     }
 
     /**
@@ -377,7 +419,8 @@ public final class IoPartition {
         return readColumns.get(columnIndex);
     }
 
-    synchronized boolean isOpen() {
+    @Override
+    public synchronized boolean isOpen() {
         return references > 0;
     }
 
@@ -436,7 +479,8 @@ public final class IoPartition {
         getParquetFile().open(path, parquetFileSize, isDirect, parquetMetadataSlot);
     }
 
-    synchronized void releaseForReads() {
+    @Override
+    public synchronized void releaseForReads() {
         assert readReferences > 0;
         readReferences--;
         release();

@@ -62,8 +62,10 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
     private final Metadata metadata = new Metadata();
     private long columnsPtr;
     private long decodeContextPtr;
+    private long extentsAddr;
     private long fileAddr; // mmapped parquet file's address
-    private long fileSize; // mmapped parquet file's size
+    private long fileId;
+    private long fileSize; // parquet file's size
     private boolean owned;
     private long ptr;
     private long rowGroupSizesPtr;
@@ -104,6 +106,123 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
                 (int) (filters.size() / ParquetRowGroupFilter.LONGS_PER_FILTER),
                 filterBufEnd
         );
+    }
+
+    public boolean hasPageIndex() {
+        return ptr != 0 && hasPageIndex0(ptr);
+    }
+
+    public int planRgIndexRanges(
+            int rowGroupIndex,
+            @Nullable DirectLongList filters,
+            @Nullable DirectIntList offsetCols,
+            long fileSize,
+            long gapBytes,
+            DirectLongList outRanges
+    ) {
+        assert ptr != 0;
+        outRanges.clear();
+        if (fileSize <= 0) {
+            return 0;
+        }
+        final long filtersPtr = filters != null && filters.size() > 0 ? filters.getAddress() : 0;
+        final int filterCount = filters != null && filters.size() > 0
+                ? (int) (filters.size() / ParquetRowGroupFilter.LONGS_PER_FILTER)
+                : 0;
+        final long colsPtr = offsetCols != null && offsetCols.size() > 0 ? offsetCols.getAddress() : 0;
+        final int colsCount = offsetCols != null ? (int) offsetCols.size() : 0;
+        if (outRanges.getCapacity() < 16) {
+            outRanges.ensureCapacity(16);
+        }
+        while (true) {
+            final int maxRanges = (int) (outRanges.getCapacity() >>> 1);
+            final int res = planRgIndexRanges0(
+                    ptr,
+                    rowGroupIndex,
+                    filtersPtr,
+                    filterCount,
+                    colsPtr,
+                    colsCount,
+                    fileSize,
+                    gapBytes,
+                    outRanges.getAddress(),
+                    maxRanges
+            );
+            if (res < 0) {
+                final int needed = -res;
+                outRanges.ensureCapacity(2L * needed);
+                continue;
+            }
+            outRanges.setPos(2L * res);
+            return res;
+        }
+    }
+
+    public void loadRgOffsetIndexes(
+            int rowGroupIndex,
+            long fileSize,
+            DirectLongList bufMeta,
+            int bufCount,
+            DirectIntList cols
+    ) {
+        assert ptr != 0;
+        if (fileSize <= 0 || bufCount <= 0 || cols.size() == 0) {
+            return;
+        }
+        loadRgOffsetIndexes0(
+                ptr,
+                rowGroupIndex,
+                fileSize,
+                bufMeta.getAddress(),
+                bufCount,
+                cols.getAddress(),
+                (int) cols.size()
+        );
+    }
+
+    public int pruneRowGroupPagesFromBuffers(
+            int rowGroupIndex,
+            long fileSize,
+            DirectLongList bufMeta,
+            int bufCount,
+            DirectLongList filters,
+            long filterBufEnd,
+            DirectLongList outRanges
+    ) {
+        assert ptr != 0;
+        if (filters.size() == 0 || bufCount <= 0 || fileSize <= 0) {
+            return -1;
+        }
+        assert filters.size() % ParquetRowGroupFilter.LONGS_PER_FILTER == 0;
+        final int filterCount = (int) (filters.size() / ParquetRowGroupFilter.LONGS_PER_FILTER);
+        outRanges.clear();
+        if (outRanges.getCapacity() < 16) {
+            outRanges.ensureCapacity(16);
+        }
+        while (true) {
+            final int maxRanges = (int) (outRanges.getCapacity() >>> 1);
+            final int res = pruneRowGroupPagesFromBuffers0(
+                    ptr,
+                    rowGroupIndex,
+                    fileSize,
+                    bufMeta.getAddress(),
+                    bufCount,
+                    filters.getAddress(),
+                    filterCount,
+                    filterBufEnd,
+                    outRanges.getAddress(),
+                    maxRanges
+            );
+            if (res < -1) {
+                final int needed = -(res + 2);
+                outRanges.ensureCapacity(2L * needed);
+                continue;
+            }
+            if (res > 0) {
+                outRanges.setPos(2L * res);
+            }
+            return res;
+        }
     }
 
     public int pruneRowGroupPages(
@@ -161,7 +280,7 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
         if (rowLo >= rowHi) {
             return 0;
         }
-        if (fileAddr == 0 || fileSize <= 0 || targetSlices <= 1 || minSliceRows <= 0) {
+        if (fileSize <= 0 || targetSlices <= 1 || minSliceRows <= 0) {
             outRanges.add(rowLo);
             outRanges.add(rowHi);
             return 1;
@@ -200,7 +319,9 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
     @Override
     public void close() {
         destroy();
+        extentsAddr = 0;
         fileAddr = 0;
+        fileId = 0;
         fileSize = 0;
     }
 
@@ -212,13 +333,10 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             int rowHi // high row index within the row group, exclusive
     ) {
         assert ptr != 0;
-        if (decodeContextPtr == 0) {
-            // lazy init
-            decodeContextPtr = createDecodeContext(fileAddr, fileSize);
-        }
+        final long context = ensureDecodeContext();
         return decodeRowGroup( // throws CairoException on error
                 ptr,
-                decodeContextPtr,
+                context,
                 rowGroupBuffers.ptr(),
                 columns.getAddress(),
                 (int) (columns.size() >>> 1),
@@ -242,10 +360,7 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             ParquetDecodeProgress progress
     ) {
         assert ptr != 0;
-        if (decodeContextPtr == 0) {
-            decodeContextPtr = createDecodeContext(fileAddr, fileSize);
-        }
-        final long context = decodeContextPtr;
+        final long context = ensureDecodeContext();
         progress.bind(context);
         try {
             decodeRowGroup(rowGroupBuffers, columns, rowGroupIndex, rowLo, rowHi);
@@ -279,10 +394,7 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             boolean allowUnalignedBorrowedData
     ) {
         assert ptr != 0;
-        if (decodeContextPtr == 0) {
-            decodeContextPtr = createDecodeContext(fileAddr, fileSize);
-        }
-        final long context = decodeContextPtr;
+        final long context = ensureDecodeContext();
         final boolean isUnalignedEnabled = allowBorrowedData && allowUnalignedBorrowedData;
         if (progress != null) {
             progress.bind(context);
@@ -327,10 +439,7 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             boolean allowBorrowedData
     ) {
         assert ptr != 0;
-        if (decodeContextPtr == 0) {
-            decodeContextPtr = createDecodeContext(fileAddr, fileSize);
-        }
-        final long context = decodeContextPtr;
+        final long context = ensureDecodeContext();
         ParquetPartitionDecoder.setCopiesVarcharSlices(context, isCopyingVarchars);
         if (progress != null) {
             progress.bind(context);
@@ -355,10 +464,7 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             ParquetDecodeProgress progress
     ) {
         assert ptr != 0;
-        if (decodeContextPtr == 0) {
-            decodeContextPtr = createDecodeContext(fileAddr, fileSize);
-        }
-        final long context = decodeContextPtr;
+        final long context = ensureDecodeContext();
         progress.bind(context);
         try {
             return windowPageBytes(ptr, context, allocator, columns.getAddress(), (int) (columns.size() >>> 1), rowGroupIndex,
@@ -379,13 +485,10 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             long filteredRowsCount
     ) {
         assert ptr != 0;
-        if (decodeContextPtr == 0) {
-            // lazy init
-            decodeContextPtr = createDecodeContext(fileAddr, fileSize);
-        }
+        final long context = ensureDecodeContext();
         decodeRowGroupWithRowFilter(
                 ptr,
-                decodeContextPtr,
+                context,
                 rowGroupBuffers.ptr(),
                 columnOffset,
                 columns.getAddress(),
@@ -411,10 +514,7 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             boolean allowBorrowedData
     ) {
         assert ptr != 0;
-        if (decodeContextPtr == 0) {
-            decodeContextPtr = createDecodeContext(fileAddr, fileSize);
-        }
-        final long context = decodeContextPtr;
+        final long context = ensureDecodeContext();
         try {
             if (allowBorrowedData) {
                 ParquetPartitionDecoder.setAllowBorrowedData(context, true);
@@ -453,13 +553,10 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             long filteredRowsCount
     ) {
         assert ptr != 0;
-        if (decodeContextPtr == 0) {
-            // lazy init
-            decodeContextPtr = createDecodeContext(fileAddr, fileSize);
-        }
+        final long context = ensureDecodeContext();
         decodeRowGroupWithRowFilterFillNulls(
                 ptr,
-                decodeContextPtr,
+                context,
                 rowGroupBuffers.ptr(),
                 columnOffset,
                 columns.getAddress(),
@@ -485,10 +582,7 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             boolean allowBorrowedData
     ) {
         assert ptr != 0;
-        if (decodeContextPtr == 0) {
-            decodeContextPtr = createDecodeContext(fileAddr, fileSize);
-        }
-        final long context = decodeContextPtr;
+        final long context = ensureDecodeContext();
         try {
             if (allowBorrowedData) {
                 ParquetPartitionDecoder.setAllowBorrowedData(context, true);
@@ -505,10 +599,7 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
     public boolean filterByDictionaries(ParquetDictionaryFilter filter, long state, long share, int rowGroup, int rowLo, int rowHi,
                                         ParquetDecodeProgress progress) {
         assert ptr != 0;
-        if (decodeContextPtr == 0) {
-            decodeContextPtr = createDecodeContext(fileAddr, fileSize);
-        }
-        final long context = decodeContextPtr;
+        final long context = ensureDecodeContext();
         progress.bind(context);
         try {
             filter.applyFile(ptr, context, state, share, rowGroup, rowLo, rowHi);
@@ -522,10 +613,7 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
     public boolean filterByDictionariesRf(ParquetDictionaryFilter filter, int rowGroup, int rowLo, int rowHi,
                                           ParquetDecodeProgress progress) {
         assert ptr != 0;
-        if (decodeContextPtr == 0) {
-            decodeContextPtr = createDecodeContext(fileAddr, fileSize);
-        }
-        final long context = decodeContextPtr;
+        final long context = ensureDecodeContext();
         progress.bind(context);
         try {
             filter.applyFileRf(ptr, context, rowGroup, rowLo, rowHi);
@@ -539,13 +627,21 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
     public void setDictColumns(@Nullable DirectLongList words) {
         assert ptr != 0;
         if (words != null && words.size() > 0) {
-            if (decodeContextPtr == 0) {
-                decodeContextPtr = createDecodeContext(fileAddr, fileSize);
-            }
-            ParquetPartitionDecoder.setDictColumns(decodeContextPtr, words.getAddress(), (int) words.size());
+            final long context = ensureDecodeContext();
+            ParquetPartitionDecoder.setDictColumns(context, words.getAddress(), (int) words.size());
         } else if (decodeContextPtr != 0) {
             ParquetPartitionDecoder.setDictColumns(decodeContextPtr, 0, 0);
         }
+    }
+
+    public long getChunkOffset(int rowGroupIndex, int columnIndex) {
+        assert ptr != 0;
+        return chunkOffset(ptr, rowGroupIndex, columnIndex);
+    }
+
+    public long getChunkSize(int rowGroupIndex, int columnIndex) {
+        assert ptr != 0;
+        return chunkSize(ptr, rowGroupIndex, columnIndex);
     }
 
     @Override
@@ -563,13 +659,25 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
         return metadata.getColumnType(columnIndex);
     }
 
+    @Override
+    public long getExtentsAddr() {
+        return extentsAddr;
+    }
+
+    @Override
     public long getFileAddr() {
         return fileAddr;
     }
 
+    @Override
     public long getFileSize() {
         assert fileSize > 0 || fileAddr == 0;
         return fileSize;
+    }
+
+    @Override
+    public long getPageFrameFileId() {
+        return fileId;
     }
 
     @Override
@@ -582,6 +690,46 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
         return true;
     }
 
+    public boolean isSamePageFrameBinding(ParquetFileDecoder other) {
+        return ptr == other.ptr
+                && fileAddr == other.fileAddr
+                && fileSize == other.fileSize
+                && extentsAddr == other.extentsAddr
+                && fileId == other.fileId;
+    }
+
+    @Override
+    public void listMissing(
+            long allocator,
+            DirectIntList columns,
+            int rowGroupIndex,
+            int rowLo,
+            int rowHi,
+            long rowsAddr,
+            long rowCount,
+            ParquetDecodeProgress progress
+    ) {
+        assert ptr != 0 && extentsAddr != 0;
+        final long context = ensureDecodeContext();
+        progress.bind(context);
+        try {
+            listMissing(
+                    ptr,
+                    context,
+                    allocator,
+                    columns.getAddress(),
+                    (int) (columns.size() >>> 1),
+                    rowGroupIndex,
+                    rowLo,
+                    rowHi,
+                    rowsAddr,
+                    rowCount
+            );
+        } finally {
+            ParquetDecodeProgress.unbind(context);
+        }
+    }
+
     public Metadata metadata() {
         assert ptr != 0;
         return metadata;
@@ -592,13 +740,54 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
         assert fileSize > 0;
         destroy();
         this.owned = true;
+        this.extentsAddr = 0;
         this.fileAddr = addr;
+        this.fileId = 0;
         this.fileSize = fileSize;
         final long allocator = Unsafe.getNativeAllocator(memoryTag);
         ptr = create(allocator, addr, fileSize); // throws CairoException on error
         columnsPtr = Unsafe.getLong(ptr + COLUMNS_PTR_OFFSET);
         rowGroupSizesPtr = Unsafe.getLong(ptr + ROW_GROUP_SIZES_PTR_OFFSET);
         metadata.init();
+    }
+
+    /**
+     * Parses Parquet metadata directly from Thrift-encoded footer bytes without mapping the whole file.
+     */
+    public void ofFooter(long footerAddr, long footerLen, long fileSize, int memoryTag) {
+        assert footerAddr != 0;
+        assert footerLen > 0;
+        assert fileSize > 0;
+        destroy();
+        this.owned = true;
+        this.extentsAddr = 0;
+        this.fileAddr = 0;
+        this.fileId = 0;
+        this.fileSize = fileSize;
+        final long allocator = Unsafe.getNativeAllocator(memoryTag);
+        ptr = createFromFooter(allocator, footerAddr, footerLen);
+        columnsPtr = Unsafe.getLong(ptr + COLUMNS_PTR_OFFSET);
+        rowGroupSizesPtr = Unsafe.getLong(ptr + ROW_GROUP_SIZES_PTR_OFFSET);
+        metadata.init();
+    }
+
+    /**
+     * Creates a non-owning explicit-IO view sharing metadata with {@code source} and reading chunk bytes from
+     * {@code extentsAddr} (see {@link io.questdb.cairo.read.ChunkWindow#getExtentsAddress()}).
+     */
+    public void ofExtents(ParquetFileDecoder source, long extentsAddr, long fileId) {
+        assert source.ptr != 0;
+        assert extentsAddr != 0;
+        destroy();
+        this.owned = false;
+        this.fileAddr = 0;
+        this.fileSize = source.fileSize;
+        this.extentsAddr = extentsAddr;
+        this.fileId = fileId;
+        this.ptr = source.ptr;
+        this.columnsPtr = source.columnsPtr;
+        this.rowGroupSizesPtr = source.rowGroupSizesPtr;
+        this.metadata.of(source.metadata);
     }
 
     /**
@@ -618,13 +807,12 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
      * @param other the source decoder whose metadata will be shared (must remain valid)
      */
     public void of(ParquetFileDecoder other) {
+        destroy();
+        this.extentsAddr = other.extentsAddr;
         this.fileAddr = other.fileAddr;
+        this.fileId = other.fileId;
         this.fileSize = other.fileSize;
         this.ptr = other.ptr;
-        if (decodeContextPtr != 0) {
-            destroyDecodeContext(decodeContextPtr);
-            decodeContextPtr = 0;
-        }
         this.columnsPtr = other.columnsPtr;
         this.rowGroupSizesPtr = other.rowGroupSizesPtr;
         this.metadata.of(other.metadata);
@@ -685,6 +873,44 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             int outMaxRanges
     ) throws CairoException;
 
+    private static native boolean hasPageIndex0(long decoderPtr);
+
+    private static native void loadRgOffsetIndexes0(
+            long decoderPtr,
+            int rowGroupIndex,
+            long fileSize,
+            long bufMetaPtr,
+            int bufCount,
+            long colsPtr,
+            int colsCount
+    ) throws CairoException;
+
+    private static native int planRgIndexRanges0(
+            long decoderPtr,
+            int rowGroupIndex,
+            long filtersPtr,
+            int filterCount,
+            long offsetColsPtr,
+            int offsetColsCount,
+            long fileSize,
+            long gapBytes,
+            long outRangesPtr,
+            int outMaxRanges
+    ) throws CairoException;
+
+    private static native int pruneRowGroupPagesFromBuffers0(
+            long decoderPtr,
+            int rowGroupIndex,
+            long fileSize,
+            long bufMetaPtr,
+            int bufCount,
+            long filtersPtr,
+            int filterCount,
+            long filterBufEnd,
+            long outRangesPtr,
+            int outMaxRanges
+    ) throws CairoException;
+
     private static native long columnCountOffset();
 
     private static native long columnIdsOffset();
@@ -699,7 +925,26 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
 
     private static native long columnsPtrOffset();
 
+    private static native long chunkOffset(long decoderPtr, int rowGroupIndex, int columnIndex) throws CairoException;
+
+    private static native long chunkSize(long decoderPtr, int rowGroupIndex, int columnIndex) throws CairoException;
+
     private static native long create(long allocator, long addr, long fileSize) throws CairoException;
+
+    private static native long createFromFooter(long allocator, long footerAddr, long footerLen) throws CairoException;
+
+    private static native void listMissing(
+            long decoderPtr,
+            long decodeContextPtr,
+            long allocator,
+            long columnsPtr,
+            int columnCount,
+            int rowGroupIndex,
+            int rowLo,
+            int rowHi,
+            long rowsAddr,
+            long rowCount
+    ) throws CairoException;
 
     private static native int decodeRowGroup(
             long decoderPtr,
@@ -796,13 +1041,24 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
 
     private static native long unusedBytesOffset();
 
+    private long ensureDecodeContext() {
+        if (decodeContextPtr == 0) {
+            decodeContextPtr = createDecodeContext(fileAddr, fileSize);
+            if (extentsAddr != 0) {
+                ParquetPartitionDecoder.setExtents(decodeContextPtr, extentsAddr);
+            }
+        }
+        return decodeContextPtr;
+    }
+
     private void destroy() {
         if (owned && ptr != 0) {
             destroy(ptr);
-            ptr = 0;
-            columnsPtr = 0;
-            rowGroupSizesPtr = 0;
         }
+        ptr = 0;
+        columnsPtr = 0;
+        rowGroupSizesPtr = 0;
+        owned = false;
         if (decodeContextPtr != 0) {
             destroyDecodeContext(decodeContextPtr);
             decodeContextPtr = 0;

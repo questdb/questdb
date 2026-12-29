@@ -46,8 +46,8 @@ public abstract class FileWindow implements QuietCloseable {
     final WindowReads reads = new WindowReads(this);
     IoPartition partition;
     @Nullable MemoryTracker tracker;
-    // the partition whose files the reads in flight of the released window keep open, see release
-    private @Nullable IoPartition heldPartition;
+    // the file container whose descriptors the reads in flight of the released window keep open, see release
+    private @Nullable ReadFileRef heldFile;
     // the owner the reads in flight of the released window hand its memory back to, see release
     private @Nullable Owner owner;
 
@@ -98,9 +98,10 @@ public abstract class FileWindow implements QuietCloseable {
             assert isSettled;
             return true;
         }
-        assert partition.isOpen();
-        partition.acquireForReads();
-        heldPartition = partition;
+        final ReadFileRef fileRef = getFileRef();
+        assert fileRef != null && fileRef.isOpen();
+        fileRef.acquireForReads();
+        heldFile = fileRef;
         this.owner = owner;
         owner.onHandOff(this);
         final ReleaseObserver observer = reads.getQueue().getReleaseObserver();
@@ -115,6 +116,13 @@ public abstract class FileWindow implements QuietCloseable {
     }
 
     /**
+     * The open file container whose descriptors in-flight reads of this window require.
+     */
+    @Nullable ReadFileRef getFileRef() {
+        return partition;
+    }
+
+    /**
      * Credits the tracker that charges the memory of the window with the bytes it holds, and frees them later without
      * one: the owner of a released window does so when the tracker cannot outlive its own owner, see
      * {@link Owner#onHandOff}.
@@ -126,16 +134,16 @@ public abstract class FileWindow implements QuietCloseable {
      * its owner, once no read holds it, on the thread that completed the last read.
      */
     final void settle() {
-        final IoPartition held = heldPartition;
+        final ReadFileRef held = heldFile;
         final Owner releasedOwner = owner;
         final FileReadQueue queue = reads.getQueue();
         assert held != null && releasedOwner != null;
-        heldPartition = null;
+        heldFile = null;
         owner = null;
         try {
             held.releaseForReads();
         } catch (Throwable th) {
-            LOG.critical().$("could not close the files of a released window [partitionIndex=").$(held.getPartitionIndex())
+            LOG.critical().$("could not close the files of a released window [").$(held.describeFile())
                     .$(", error=").$(th).I$();
         }
         try {

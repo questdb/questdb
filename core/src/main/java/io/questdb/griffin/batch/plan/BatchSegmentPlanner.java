@@ -1546,10 +1546,18 @@ final class BatchSegmentPlanner {
         final ExplainNode node = generator.subqueries.withSubqueries(factory instanceof BatchScanProvider provider
                 ? provider.explain(arguments) : explain(factory, arguments, state.context()), plan);
         if (plan.getRecordName() != null) {
-            if (factory instanceof BatchScanProvider) {
+            if (factory instanceof BatchScanProvider provider) {
                 final GenericRecordMetadata metadata = functionMetadata(plan, sourceMetadata);
-                final PlanRows fields = segmentRows(new PhysicalProviderScan(generator.readPaths, plan, sourceMetadata, false), plan, node,
-                        plan.getRecordSchema(), null, null, null, state.chain.size());
+                final PlanRows fields = segmentRows(
+                        new PhysicalProviderScan(generator.readPaths, plan, sourceMetadata, false, provider.supportsExplicitIo()),
+                        plan,
+                        node,
+                        plan.getRecordSchema(),
+                        null,
+                        null,
+                        null,
+                        state.chain.size()
+                );
                 final Subplan serialFields = fields.serial();
                 PhysicalRecordSource records = null;
                 try {
@@ -1583,14 +1591,20 @@ final class BatchSegmentPlanner {
         }
         final IntList columnIndexes = plan.getSourceColumnIndexes();
         final GenericRecordMetadata metadata = functionMetadata(plan, sourceMetadata);
-        if (factory instanceof BatchScanProvider) {
+        if (factory instanceof BatchScanProvider provider) {
             final int top = state.chain.size() - 1;
             // the drivers filter the rows, so the row groups that statistics prove hold no row can go unread
             final boolean hasPruning = top >= base
                     && state.chain.getQuick(top) instanceof FilterPlan filter
                     && isDriverStage(filter)
                     && state.context().isParquetRowGroupPruningEnabled();
-            final PhysicalProviderScan described = new PhysicalProviderScan(generator.readPaths, plan, metadata, hasPruning);
+            final PhysicalProviderScan described = new PhysicalProviderScan(
+                    generator.readPaths,
+                    plan,
+                    metadata,
+                    hasPruning,
+                    provider.supportsExplicitIo()
+            );
             return segmentRows(described, plan, node.output(plan.getOutput()), plan.getOutput(), null, null, null, base);
         }
         node.output(plan.getOutput());

@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.batch.scan;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.griffin.batch.ExecutionScope;
 import io.questdb.griffin.batch.PhysicalFunctionSource;
 import io.questdb.griffin.batch.join.ScanRuntimeFilter;
@@ -54,11 +55,21 @@ public final class PhysicalProviderScan extends PhysicalTableScan {
     /**
      * The scan of the {@code metadata} columns of the rows of {@code plan}, which skips the frames that statistics prove
      * hold no row matching the drivers' filter when {@code hasPruning} is true, in the read path {@code readPaths}
-     * chooses for the frames of a function.
+     * chooses for the function provider.
      */
-    public PhysicalProviderScan(ReadPathPolicy readPaths, FunctionSourcePlan plan, RecordMetadata metadata, boolean hasPruning) {
-        super(readPaths.ofFunctionScan(plan.getBindingAlias(), plan.getQbName(),
-                plan.getBindingAlias() != null ? plan.getBindingAlias() : "function scan"));
+    public PhysicalProviderScan(
+            ReadPathPolicy readPaths,
+            FunctionSourcePlan plan,
+            RecordMetadata metadata,
+            boolean hasPruning,
+            boolean isExplicitIoSupported
+    ) {
+        super(readPaths.ofFunctionScan(
+                isExplicitIoSupported,
+                plan.getBindingAlias(),
+                plan.getQbName(),
+                plan.getBindingAlias() != null ? plan.getBindingAlias() : "function scan"
+        ));
         this.plan = plan;
         this.metadata = metadata;
         this.hasPruning = hasPruning;
@@ -80,7 +91,7 @@ public final class PhysicalProviderScan extends PhysicalTableScan {
      * or a new one.
      */
     @Override
-    TableScan buildScan(ExecutionScope scope) throws SqlException {
+    MorselScan buildScan(ExecutionScope scope) throws SqlException {
         final FunctionInstantiator instantiator = scope.getFunctionInstantiator();
         final SqlExecutionContext context = scope.getExecutionContext();
         final RecordCursorFactory factory = instantiator.takeSourceFactory(plan, context);
@@ -94,17 +105,37 @@ public final class PhysicalProviderScan extends PhysicalTableScan {
             Misc.free(factory, th);
             throw th;
         }
-        final TableScan tableScan = ((BatchScanProvider) factory).newScan(metadata, conditions);
-        tableScan.setDictColumns(getDictColumns());
+        final BatchScanProvider provider = (BatchScanProvider) factory;
+        final ReadPathPolicy.ReadPath readPath = getReadPath();
+        final MorselScan scan;
+        try {
+            if (readPath.isExplicit()) {
+                scan = provider.newExplicitScan(readPath, context.getCairoEngine().getConfiguration(), metadata, conditions);
+            } else {
+                readPath.onBuild(ReadPathPolicy.Path.MAPPED);
+                scan = provider.newScan(metadata, conditions);
+            }
+        } catch (Throwable th) {
+            Throwable failure = Misc.freeObjListBestEffort(th, conditions);
+            failure = Misc.freeBestEffort(failure, factory);
+            if (failure == th) {
+                throw th;
+            }
+            CairoException.rethrowCleanupFailure(failure);
+            throw th;
+        }
+        if (scan instanceof AbstractTableScan abstractScan) {
+            abstractScan.setDictColumns(getDictColumns());
+        }
         if (hasRuntimeFilters()) {
             try {
-                tableScan.setRuntimeFilters(ScanRuntimeFilter.instantiateAll(getRuntimeFilters(), scope, this));
+                scan.setRuntimeFilters(ScanRuntimeFilter.instantiateAll(getRuntimeFilters(), scope, this));
             } catch (Throwable th) {
-                Misc.free(tableScan, th);
+                Misc.free(scan, th);
                 throw th;
             }
         }
-        return tableScan;
+        return scan;
     }
 
     @Override

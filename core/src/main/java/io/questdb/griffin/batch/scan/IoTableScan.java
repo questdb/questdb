@@ -94,7 +94,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * the row id of each row, its partition counted from one and its row there, and the consumer reads the columns it does
  * not copy back from the files of the execution's snapshot, see {@link IoRetainedRows}.
  */
-final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
+final class IoTableScan extends AbstractTableScan implements SymbolTableSource, ChunkScanHost {
     // cross-row-group read-ahead modes, learned from finished row groups
     static final int PREFETCH_ALL = 2;
     static final int PREFETCH_NONE = 0;
@@ -700,6 +700,11 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
         return count;
     }
 
+    @Override
+    public long getGapBytes() {
+        return ioReader.getGapBytes();
+    }
+
     IoTableReader getIoReader() {
         return ioReader;
     }
@@ -712,7 +717,8 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
         return retainer != null ? retainer.getReadRowBytes() : -1;
     }
 
-    FileReadQueue getQueue() {
+    @Override
+    public FileReadQueue getQueue() {
         return queue;
     }
 
@@ -744,7 +750,8 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
         }
     }
 
-    int getExecutionGeneration() {
+    @Override
+    public int getExecutionGeneration() {
         return (int) (heldRowGroupState.get() >>> HELD_BYTES_BITS);
     }
 
@@ -763,7 +770,8 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
      * Counts the {@code bytes} of memory of the row group that a driver claimed under a memory limit, returning the
      * held byte count ({@code 0} when unlimited so unlimited scans avoid cross-thread CAS traffic).
      */
-    long holdRowGroup(long bytes) {
+    @Override
+    public long holdRowGroup(long bytes) {
         rowGroupBytes = bytes;
         if (!isMemoryLimited()) {
             if (bytes > (8L << 20)) {
@@ -778,7 +786,8 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
         return 0L;
     }
 
-    void recordFullyReadColumns(int partitionIndex, boolean isAllRead, IntHashSet columns) {
+    @Override
+    public void recordFullyReadColumns(int partitionIndex, boolean isAllRead, IntHashSet columns) {
         synchronized (prefetchColumns) {
             isPrefetchAllColumns = isAllRead;
             prefetchPartitionIndex = partitionIndex;
@@ -806,7 +815,8 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
      * {@code bytes} for every driver. A driver then keeps no memory for its next morsel: it may wait itself, behind the
      * claim, and the claim, or a consumer that keeps the rows, may lack what it keeps.
      */
-    boolean isRowGroupMemoryTight(long bytes) {
+    @Override
+    public boolean isRowGroupMemoryTight(long bytes) {
         return waitingClaims.get() > 0 || !hasRoomForRowGroups(bytes * openReaderCount);
     }
 
@@ -822,7 +832,8 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
      * Lets go of the {@code bytes} of a row group, see {@link #holdRowGroup}, as its driver has read it and freed or kept
      * its memory, and wakes the claim that may wait for them.
      */
-    void leaveRowGroup(long bytes) {
+    @Override
+    public void leaveRowGroup(long bytes) {
         leaveRowGroup(bytes, -1);
     }
 
@@ -830,7 +841,8 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
      * Releases {@code bytes} held by a {@link ChunkStorage} of execution {@code generation} (or unconditionally when
      * {@code generation < 0}), ignoring late releases after the scan moved past that execution.
      */
-    void leaveRowGroup(long bytes, int generation) {
+    @Override
+    public void leaveRowGroup(long bytes, int generation) {
         if (bytes <= 0) {
             return;
         }
@@ -970,7 +982,8 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
     /**
      * Takes a storage for the column chunks of a row group, of which the caller holds the reference of its reader.
      */
-    ChunkStorage takeChunkStorage() {
+    @Override
+    public ChunkStorage takeChunkStorage() {
         final ChunkStorage storage = chunkStorages.take(!isMemoryLimited());
         storage.acquire();
         storage.open(tracker);

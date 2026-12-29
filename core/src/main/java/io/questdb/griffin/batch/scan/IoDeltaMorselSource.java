@@ -1666,7 +1666,7 @@ public final class IoDeltaMorselSource extends MorselReaderBase implements FileW
             return false;
         }
         final ChunkStorage storage = currentWindowPin.phase1Base.getParquetStorage();
-        final ParquetPartitionDecoder pqDecoder = storage.getDecoder();
+        final ParquetPartitionDecoder pqDecoder = storage.getPartitionDecoder();
         if (!pqDecoder.isDecodeProgressSupported()) {
             return false;
         }

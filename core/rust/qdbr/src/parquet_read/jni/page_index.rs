@@ -554,6 +554,206 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetParti
 }
 
 #[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_hasPageIndex0(
+    _env: JNIEnv,
+    _class: JClass,
+    decoder: *const ParquetDecoder,
+) -> bool {
+    if decoder.is_null() {
+        return false;
+    }
+    unsafe { &*decoder }.has_page_index()
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_planRgIndexRanges0(
+    mut env: JNIEnv,
+    _class: JClass,
+    decoder: *const ParquetDecoder,
+    row_group_index: i32,
+    filters_ptr: *const ColumnFilterPacked,
+    filter_count: i32,
+    offset_cols_ptr: *const i32,
+    offset_cols_count: i32,
+    file_size: i64,
+    gap_bytes: i64,
+    out_ranges_ptr: *mut u64,
+    out_max_ranges: i32,
+) -> i32 {
+    if decoder.is_null() || row_group_index < 0 || file_size <= 0 {
+        return 0;
+    }
+    let res = (|| -> ParquetResult<i32> {
+        let decoder = unsafe { &*decoder };
+        let mut filter_cols = Vec::new();
+        if filter_count > 0 {
+            if filters_ptr.is_null() {
+                return Err(fmt_err!(InvalidLayout, "filters pointer is null"));
+            }
+            let filters = unsafe { slice::from_raw_parts(filters_ptr, filter_count as usize) };
+            filter_cols.reserve(filters.len());
+            for f in filters {
+                filter_cols.push((f.col_idx_and_count & 0xFFFF_FFFF) as usize);
+            }
+        }
+        let mut offset_cols = Vec::new();
+        if offset_cols_count > 0 {
+            if offset_cols_ptr.is_null() {
+                return Err(fmt_err!(InvalidLayout, "offsetCols pointer is null"));
+            }
+            let raw_cols =
+                unsafe { slice::from_raw_parts(offset_cols_ptr, offset_cols_count as usize) };
+            offset_cols.reserve(raw_cols.len());
+            for &c in raw_cols {
+                if c >= 0 {
+                    offset_cols.push(c as usize);
+                }
+            }
+        }
+        let mut ranges: Vec<ByteRange> = Vec::new();
+        decoder.plan_rg_index_ranges(
+            row_group_index as usize,
+            &filter_cols,
+            &offset_cols,
+            file_size as u64,
+            gap_bytes.max(0) as u64,
+            &mut ranges,
+        );
+        let count = ranges.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        let max_ranges = out_max_ranges.max(0) as usize;
+        if count > max_ranges {
+            return Ok(-(i32::try_from(count).unwrap_or(i32::MAX)));
+        }
+        if out_ranges_ptr.is_null() {
+            return Err(fmt_err!(InvalidLayout, "outRanges pointer is null"));
+        }
+        let dst = unsafe { slice::from_raw_parts_mut(out_ranges_ptr, count * 2) };
+        for (i, r) in ranges.iter().enumerate() {
+            dst[i * 2] = r.lo;
+            dst[i * 2 + 1] = r.hi;
+        }
+        Ok(count as i32)
+    })();
+    match res {
+        Ok(n) => n,
+        Err(mut err) => {
+            err.add_context("error in ParquetFileDecoder.planRgIndexRanges");
+            err.into_cairo_exception().throw(&mut env)
+        }
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_loadRgOffsetIndexes0(
+    mut env: JNIEnv,
+    _class: JClass,
+    decoder: *const ParquetDecoder,
+    row_group_index: i32,
+    file_size: i64,
+    buf_meta_ptr: *const IoBufferSlice,
+    buf_count: i32,
+    cols_ptr: *const i32,
+    cols_count: i32,
+) {
+    if decoder.is_null()
+        || row_group_index < 0
+        || file_size <= 0
+        || buf_count <= 0
+        || cols_count <= 0
+    {
+        return;
+    }
+    let res = (|| -> ParquetResult<()> {
+        let decoder = unsafe { &*decoder };
+        if cols_ptr.is_null() {
+            return Err(fmt_err!(InvalidLayout, "cols pointer is null"));
+        }
+        let raw_cols = unsafe { slice::from_raw_parts(cols_ptr, cols_count as usize) };
+        let mut cols = Vec::with_capacity(raw_cols.len());
+        for &c in raw_cols {
+            if c >= 0 {
+                cols.push(c as usize);
+            }
+        }
+        if cols.is_empty() {
+            return Ok(());
+        }
+        let buffers = unsafe { decode_io_buffers(buf_meta_ptr, buf_count) }?;
+        decoder.load_rg_offset_indexes_from_buffers(
+            row_group_index as usize,
+            &cols,
+            file_size as u64,
+            &buffers,
+        );
+        Ok(())
+    })();
+    if let Err(mut err) = res {
+        err.add_context("error in ParquetFileDecoder.loadRgOffsetIndexes");
+        let _: () = err.into_cairo_exception().throw(&mut env);
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_pruneRowGroupPagesFromBuffers0(
+    mut env: JNIEnv,
+    _class: JClass,
+    decoder: *const ParquetDecoder,
+    row_group_index: i32,
+    file_size: i64,
+    buf_meta_ptr: *const IoBufferSlice,
+    buf_count: i32,
+    filters_ptr: *const ColumnFilterPacked,
+    filter_count: i32,
+    filter_buf_end: u64,
+    out_ranges_ptr: *mut i64,
+    out_max_ranges: i32,
+) -> i32 {
+    if filter_count <= 0 || buf_count <= 0 || file_size <= 0 {
+        return -1;
+    }
+    let res = (|| -> ParquetResult<i32> {
+        if decoder.is_null() {
+            return Err(fmt_err!(InvalidLayout, "decoder pointer is null"));
+        }
+        if row_group_index < 0 {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "negative row group index {}",
+                row_group_index
+            ));
+        }
+        if filters_ptr.is_null() {
+            return Err(fmt_err!(InvalidLayout, "filters pointer is null"));
+        }
+        let decoder = unsafe { &*decoder };
+        let buffers = unsafe { decode_io_buffers(buf_meta_ptr, buf_count) }?;
+        let filters = unsafe { slice::from_raw_parts(filters_ptr, filter_count as usize) };
+        let result = decoder.prune_row_group_pages_from_buffers(
+            row_group_index as u32,
+            file_size as u64,
+            &buffers,
+            filters,
+            filter_buf_end,
+        )?;
+        unsafe { write_prune_result(result, out_ranges_ptr, out_max_ranges) }
+    })();
+    match res {
+        Ok(v) => v,
+        Err(mut err) => {
+            err.add_context("error in ParquetFileDecoder.pruneRowGroupPagesFromBuffers");
+            err.into_cairo_exception().throw(&mut env)
+        }
+    }
+}
+
+#[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_pruneRowGroupPages0(
     mut env: JNIEnv,
@@ -629,12 +829,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
         return 0;
     }
     let res = (|| -> ParquetResult<i32> {
-        if decoder.is_null()
-            || file_ptr.is_null()
-            || file_size <= 0
-            || target_slices <= 1
-            || min_slice_rows <= 0
-        {
+        if decoder.is_null() || file_size <= 0 || target_slices <= 1 || min_slice_rows <= 0 {
             let single = row_lo as usize..row_hi as usize;
             return unsafe {
                 write_slice_result(slice::from_ref(&single), out_ranges_ptr, out_max_ranges)
@@ -648,17 +843,22 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
             ));
         }
         let decoder = unsafe { &*decoder };
-        let len = usize::try_from(file_size)
-            .map_err(|_| fmt_err!(InvalidLayout, "file size exceeds usize"))?;
-        let file_data = unsafe { slice::from_raw_parts(file_ptr, len) };
+        let file_data = if !file_ptr.is_null() {
+            let len = usize::try_from(file_size)
+                .map_err(|_| fmt_err!(InvalidLayout, "file size exceeds usize"))?;
+            Some(unsafe { slice::from_raw_parts(file_ptr, len) })
+        } else {
+            None
+        };
         let projected_cols: &[i32] = if projected_cols_ptr.is_null() || projected_cols_count <= 0 {
             &[]
         } else {
             unsafe { slice::from_raw_parts(projected_cols_ptr, projected_cols_count as usize) }
         };
         let mut slices = Vec::new();
-        decoder.compute_rg_page_slices(
+        decoder.compute_rg_page_slices_opt(
             row_group_index as u32,
+            file_size as u64,
             file_data,
             projected_cols,
             row_lo as usize,

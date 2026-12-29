@@ -593,7 +593,7 @@ final class DeltaBaseReader {
         if (storage == null || decodeCols == null || decodeCols.size() == 0) {
             return;
         }
-        final ParquetPartitionDecoder pqDecoder = storage.getDecoder();
+        final ParquetPartitionDecoder pqDecoder = storage.getPartitionDecoder();
         if (survivorLongs == null) {
             dedupSortVersion = pqDecoder.metadata().getRowGroupDedupSortVersion(rg);
         }

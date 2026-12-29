@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.batch.scan;
 
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.griffin.batch.plan.ExplainNode;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
@@ -41,9 +42,29 @@ public interface BatchScanProvider {
     ExplainNode explain(ObjList<CharSequence> arguments);
 
     /**
+     * Returns an explicit-IO scan ({@code io} / {@code direct_io}) of the {@code metadata} columns when
+     * {@link #supportsExplicitIo()} is true. Closing the scan closes the provider and the conditions.
+     */
+    default MorselScan newExplicitScan(
+            ReadPathPolicy.ReadPath readPath,
+            CairoConfiguration configuration,
+            RecordMetadata metadata,
+            @Nullable ObjList<PushdownFilterCondition> conditions
+    ) {
+        throw new UnsupportedOperationException("explicit IO is not supported by " + getClass().getSimpleName());
+    }
+
+    /**
      * Returns a scan of the {@code metadata} columns, a projection of the provider's metadata, that skips the frames
      * whose statistics prove that no row meets {@code conditions}, which may be null. Closing the scan closes the
      * provider and the conditions.
      */
     TableScan newScan(RecordMetadata metadata, @Nullable ObjList<PushdownFilterCondition> conditions);
+
+    /**
+     * Whether this provider can build an explicit-IO scan via {@link #newExplicitScan}.
+     */
+    default boolean supportsExplicitIo() {
+        return false;
+    }
 }

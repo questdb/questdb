@@ -77,12 +77,13 @@ public final class ChunkWindow extends FileWindow {
     // columns read speculatively by readColumns(), counted in neededBytes only if requested for decode
     private final IntHashSet prefetchedColumns = new IntHashSet();
     private final NativeRanges ranges = new NativeRanges();
+    private long gapBytes;
     private long lastOpenFileId;
     private long neededBytes;
     // the bytes of the file read so far, as ascending ranges apart from each other
     private DirectLongList readRanges = new DirectLongList(LIST_LONGS, MemoryTag.NATIVE_TABLE_READER, true);
-    private IoTableReader reader;
     private int rowGroup;
+    private @Nullable ChunkSource source;
     // takes the next read ranges, and the ranges of the chunks as the window opens
     private DirectLongList spareRanges = new DirectLongList(LIST_LONGS, MemoryTag.NATIVE_TABLE_READER, true);
 
@@ -118,6 +119,12 @@ public final class ChunkWindow extends FileWindow {
         readRanges.close();
         spareRanges.close();
         partition = null;
+        source = null;
+    }
+
+    @Override
+    @Nullable ReadFileRef getFileRef() {
+        return source;
     }
 
     /**
@@ -125,15 +132,14 @@ public final class ChunkWindow extends FileWindow {
      * yet moved into {@link #getNeededBytes()}, without mutating {@code prefetchedColumns}.
      */
     public long getRequestedPrefetchBytes(IntHashSet requestedColumns) {
-        if (partition == null || prefetchedColumns.size() == 0) {
+        if (source == null || prefetchedColumns.size() == 0) {
             return 0;
         }
-        final ParquetMetaFileReader metadata = partition.getParquetFile().getMetadata();
         long bytes = 0;
         for (int i = 0, n = prefetchedColumns.size(); i < n; i++) {
             final int column = prefetchedColumns.get(i);
             if (requestedColumns.contains(column)) {
-                bytes += metadata.getChunkSize(rowGroup, column);
+                bytes += source.getChunkSize(rowGroup, column);
             }
         }
         return bytes;
@@ -149,14 +155,15 @@ public final class ChunkWindow extends FileWindow {
     }
 
     /**
-     * Detaches the partition reference when the owning storage is parked warm so it does not pin a closed
-     * {@link ParquetMetaFileReader} or {@link IoPartition}.
+     * Detaches the file/partition reference when the owning storage is parked warm so it does not pin a closed
+     * {@link ParquetMetaFileReader}, {@link IoPartition}, or {@link IoParquetFile}.
      */
     public void detachPartition() {
         prefetchedColumns.clear();
         lastOpenedColumns.clear();
         lastOpenFileId = 0;
         partition = null;
+        source = null;
     }
 
     @Override
@@ -203,12 +210,20 @@ public final class ChunkWindow extends FileWindow {
      * charges; {@code listener} learns when the reads of a round complete.
      */
     public void of(IoTableReader reader, FileReadQueue queue, @Nullable MemoryTracker tracker, Listener listener) {
+        of(reader.getGapBytes(), queue, tracker, listener);
+    }
+
+    /**
+     * Binds the window to explicit Parquet chunk reads coalescing gaps up to {@code gapBytes}, read through
+     * {@code queue} into memory that {@code tracker} charges; {@code listener} learns when the reads of a round complete.
+     */
+    public void of(long gapBytes, FileReadQueue queue, @Nullable MemoryTracker tracker, Listener listener) {
         reads.of(queue, listener);
         if (this.tracker != tracker) {
             close();
             setMemoryTracker(tracker);
         }
-        this.reader = reader;
+        this.gapBytes = gapBytes;
         extents.reopen();
         readRanges.reopen();
         spareRanges.reopen();
@@ -223,11 +238,25 @@ public final class ChunkWindow extends FileWindow {
      * nothing may read what it held before.
      */
     public void open(IoPartition partition, int rowGroup, IntHashSet columns) {
+        this.partition = partition;
+        openSource(partition, rowGroup, columns);
+    }
+
+    /**
+     * Makes the window hold the chunks of the {@code columns}, indexes in the file, of row group {@code rowGroup} of
+     * external Parquet file {@code file}, which is open, and no byte of them yet.
+     */
+    public void open(IoParquetFile file, int rowGroup, IntHashSet columns) {
+        this.partition = null;
+        openSource(file, rowGroup, columns);
+    }
+
+    private void openSource(ChunkSource source, int rowGroup, IntHashSet columns) {
         assert reads.isSettled() && dueHis.size() == 0 : "window still reads";
-        final long openId = partition.getParquetFile().getOpenId();
-        if (this.partition != null && openId != 0 && lastOpenFileId == openId && this.rowGroup == rowGroup
+        final long openId = source.getOpenId();
+        if (this.source != null && openId != 0 && lastOpenFileId == openId && this.rowGroup == rowGroup
                 && coversColumns(columns)) {
-            this.partition = partition;
+            this.source = source;
             neededBytes = 0;
             prefetchedColumns.clear();
             reads.resetReadBytes();
@@ -235,12 +264,12 @@ public final class ChunkWindow extends FileWindow {
             header.set(HEADER_EXTENT_COUNT, extents.size() / NativeRanges.EXTENT_LONGS);
             header.set(HEADER_READS, readRanges.getAddress());
             header.set(HEADER_READ_COUNT, readRanges.size() / 2);
-            header.set(HEADER_GAP_BYTES, reader.getGapBytes());
+            header.set(HEADER_GAP_BYTES, gapBytes);
             header.set(HEADER_IS_REFERENCED, 0);
             header.set(HEADER_MISSING_COUNT, 0);
             return;
         }
-        this.partition = partition;
+        this.source = source;
         this.rowGroup = rowGroup;
         lastOpenFileId = openId;
         lastOpenedColumns.clear();
@@ -249,11 +278,11 @@ public final class ChunkWindow extends FileWindow {
         prefetchedColumns.clear();
         reads.resetReadBytes();
         readRanges.clear();
-        planExtents(partition.getParquetFile().getMetadata(), rowGroup, columns);
+        planExtents(source, rowGroup, columns);
         header.zero();
         header.set(HEADER_EXTENTS, extents.getAddress());
         header.set(HEADER_EXTENT_COUNT, extents.size() / NativeRanges.EXTENT_LONGS);
-        header.set(HEADER_GAP_BYTES, reader.getGapBytes());
+        header.set(HEADER_GAP_BYTES, gapBytes);
     }
 
     private boolean coversColumns(IntHashSet columns) {
@@ -274,15 +303,14 @@ public final class ChunkWindow extends FileWindow {
      */
     public boolean listFullyReadColumns(IntHashSet fileColumns, IntHashSet target) {
         target.clear();
-        if (partition == null || readRanges.size() == 0) {
+        if (source == null || readRanges.size() == 0) {
             return false;
         }
-        final ParquetMetaFileReader metadata = partition.getParquetFile().getMetadata();
         boolean allRead = true;
         for (int i = 0, n = fileColumns.size(); i < n; i++) {
             final int column = fileColumns.get(i);
-            final long lo = metadata.getChunkOffset(rowGroup, column);
-            final long size = metadata.getChunkSize(rowGroup, column);
+            final long lo = source.getChunkOffset(rowGroup, column);
+            final long size = source.getChunkSize(rowGroup, column);
             if (size == 0) {
                 continue;
             }
@@ -305,13 +333,13 @@ public final class ChunkWindow extends FileWindow {
         if (count == 0) {
             return;
         }
-        final ParquetMetaFileReader metadata = partition.getParquetFile().getMetadata();
+        assert source != null;
         spareRanges.clear();
         int rangeCount = 0;
         for (int i = 0; i < count; i++) {
             final int column = columns.get(i);
-            final long lo = metadata.getChunkOffset(rowGroup, column);
-            final long size = metadata.getChunkSize(rowGroup, column);
+            final long lo = source.getChunkOffset(rowGroup, column);
+            final long size = source.getChunkSize(rowGroup, column);
             if (size > 0) {
                 prefetchedColumns.add(column);
                 spareRanges.add(lo);
@@ -323,8 +351,8 @@ public final class ChunkWindow extends FileWindow {
             return;
         }
         Vect.sortLongIndexAscInPlace(spareRanges.getAddress(), rangeCount);
-        final long alignment = partition.getReadAlignment();
-        final long gapBytes = reader.getGapBytes();
+        final long alignment = source.getReadAlignment();
+        final long gapBytes = this.gapBytes;
         reads.beginPhase();
         boolean isSubmitted = false;
         try {
@@ -376,7 +404,8 @@ public final class ChunkWindow extends FileWindow {
         }
         header.set(HEADER_MISSING_COUNT, 0);
         final long missing = header.get(HEADER_MISSING);
-        final long alignment = partition.getReadAlignment();
+        assert source != null;
+        final long alignment = source.getReadAlignment();
         reads.beginPhase();
         boolean isSubmitted = false;
         try {
@@ -402,7 +431,7 @@ public final class ChunkWindow extends FileWindow {
                 while (next < count && ranges.lo(next) < hi) {
                     next++;
                 }
-                plan.of(ranges.of(missing + (long) first * NativeRanges.RANGE_BYTES, next - first), alignment, reader.getGapBytes());
+                plan.of(ranges.of(missing + (long) first * NativeRanges.RANGE_BYTES, next - first), alignment, gapBytes);
                 neededBytes += plan.getNeededBytes();
                 submit(extents.get((long) extent * NativeRanges.EXTENT_LONGS + 2) - extents.get((long) extent * NativeRanges.EXTENT_LONGS));
                 first = next;
@@ -479,10 +508,10 @@ public final class ChunkWindow extends FileWindow {
     }
 
     private CairoException invalidChunk(int column, long lo, long size) {
-        return CairoException.critical(0).put("invalid column chunk in _pm file [table=")
-                .put(reader.getTableReader().getTableToken().getTableName())
-                .put(", partitionIndex=").put(partition.getPartitionIndex())
-                .put(", rowGroup=").put(rowGroup)
+        assert source != null;
+        final CairoException ex = CairoException.critical(0).put(source.invalidChunkPrefix());
+        source.appendErrorDetails(ex);
+        return ex.put(", rowGroup=").put(rowGroup)
                 .put(", column=").put(column)
                 .put(", offset=").put(lo)
                 .put(", size=").put(size)
@@ -492,14 +521,14 @@ public final class ChunkWindow extends FileWindow {
     /**
      * Gives the chunks their place in memory, those that lie near each other in one extent.
      */
-    private void planExtents(ParquetMetaFileReader metadata, int rowGroup, IntHashSet columns) {
-        final long fileSize = metadata.getParquetFileSize();
+    private void planExtents(ChunkSource source, int rowGroup, IntHashSet columns) {
+        final long fileSize = source.getFileSize();
         spareRanges.clear();
         int count = 0;
         for (int i = 0, n = columns.size(); i < n; i++) {
             final int column = columns.get(i);
-            final long lo = metadata.getChunkOffset(rowGroup, column);
-            final long size = metadata.getChunkSize(rowGroup, column);
+            final long lo = source.getChunkOffset(rowGroup, column);
+            final long size = source.getChunkSize(rowGroup, column);
             if (lo < 0 || size < 0 || lo > fileSize - size) {
                 throw invalidChunk(column, lo, size);
             }
@@ -510,14 +539,14 @@ public final class ChunkWindow extends FileWindow {
             spareRanges.add(lo + size);
             count++;
         }
-        final long alignment = partition.getReadAlignment();
+        final long alignment = source.getReadAlignment();
         if (count == 0) {
             memory.allocate(0, alignment);
             extents.clear();
             return;
         }
         Vect.sortLongIndexAscInPlace(spareRanges.getAddress(), count);
-        plan.of(ranges.of(spareRanges.getAddress(), count), alignment, reader.getGapBytes());
+        plan.of(ranges.of(spareRanges.getAddress(), count), alignment, gapBytes);
         memory.allocate(plan.getReadBytes(), alignment);
         extents.clear();
         long address = memory.getAddress();
@@ -533,10 +562,10 @@ public final class ChunkWindow extends FileWindow {
 
     private CairoException readFailure(FileRead read, long dueHi) {
         final long result = read.getResult();
-        return CairoException.critical(result < 0 ? read.getErrno() : 0).put("could not read parquet file [table=")
-                .put(reader.getTableReader().getTableToken().getTableName())
-                .put(", partitionIndex=").put(partition.getPartitionIndex())
-                .put(", rowGroup=").put(rowGroup)
+        final CairoException ex = CairoException.critical(result < 0 ? read.getErrno() : 0).put("could not read parquet file [");
+        assert source != null;
+        source.appendErrorDetails(ex);
+        return ex.put(", rowGroup=").put(rowGroup)
                 .put(", offset=").put(read.getOffset())
                 .put(", size=").put(dueHi - read.getOffset())
                 .put(", read=").put(result)
@@ -550,7 +579,8 @@ public final class ChunkWindow extends FileWindow {
         spareRanges.clear();
         long next = 0;
         final long size = readRanges.size();
-        final long fileSize = partition.getParquetFile().getMetadata().getParquetFileSize();
+        assert source != null;
+        final long fileSize = source.getFileSize();
         for (int i = 0, n = dueHis.size(); i < n; i++) {
             final FileRead read = fileReads.getQuick(i);
             final long lo = read.getOffset();
@@ -588,7 +618,8 @@ public final class ChunkWindow extends FileWindow {
      * Starts the reads of the plan, of bytes that lie {@code shift} from their offset in the file in memory.
      */
     private void submit(long shift) {
-        final long fd = partition.getParquetFile().getFd();
+        assert source != null;
+        final long fd = source.getFd();
         for (int i = 0, n = plan.getExtentCount(); i < n; i++) {
             final long hi = plan.getAlignedHi(i);
             for (long lo = plan.getAlignedLo(i); lo < hi; lo += MAX_READ_BYTES) {

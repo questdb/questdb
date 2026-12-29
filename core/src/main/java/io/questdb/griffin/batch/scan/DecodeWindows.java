@@ -148,8 +148,10 @@ final class DecodeWindows {
         final ParquetDecoder decoder = frame.getParquetDecoder();
         final long fileAddr = decoder != null ? decoder.getFileAddr() : 0;
         final long fileSize = decoder != null ? decoder.getFileSize() : 0;
-        final long metaAddr = decoder instanceof ParquetPartitionDecoder pd ? pd.getParquetMetaAddr() : 0;
-        final long fileId = decoder instanceof ParquetPartitionDecoder pd ? pd.getPageFrameFileId() : 0;
+        final long metaAddr = decoder instanceof ParquetPartitionDecoder pd
+                ? pd.getParquetMetaAddr()
+                : (decoder != null ? decoder.getExtentsAddr() : 0);
+        final long fileId = decoder != null ? decoder.getPageFrameFileId() : 0;
         final int rg = frame.getParquetRowGroup();
         final boolean isSameRg = progressRowGroup >= 0
                 && progressRowGroup == rg

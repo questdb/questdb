@@ -31,6 +31,8 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.read.IoParquetFile;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
@@ -90,6 +92,13 @@ public class ReadParquetFunctionFactory implements FunctionFactory {
             final Path path = Path.getThreadLocal2("");
             checkPathIsSafeToRead(path, filePath, argPos.getQuick(0), configuration);
             final FilesFacade ff = configuration.getFilesFacade();
+            final ScanReadMode readMode = configuration.resolveBatchReadMode();
+            if (readMode.isExplicit()) {
+                try (ParquetFileDecoder decoder = new ParquetFileDecoder()) {
+                    IoParquetFile.readFooterOnly(ff, path.$(), readMode.isDirectIo(), decoder);
+                    return buildCursorFunction(path, filePath, argPos, context, decoder, isBinaryAsString);
+                }
+            }
             final CairoEngine engine = context.getCairoEngine();
             final ParquetFooterCache footerCache = engine != null ? engine.getParquetFooterCache() : null;
             if (footerCache != null) {
@@ -97,24 +106,7 @@ public class ReadParquetFunctionFactory implements FunctionFactory {
                 Throwable primary = null;
                 try (ParquetFileDecoder decoder = new ParquetFileDecoder()) {
                     decoder.of(cached.getDecoder());
-                    final GenericRecordMetadata metadata = new GenericRecordMetadata();
-                    // `read_parquet` function will request symbols to be converted to varchar
-                    decoder.metadata().copyToSansUnsupported(metadata, true, isBinaryAsString);
-                    // sorting_columns orders the rows of each row group, but says nothing about the order of the row groups.
-                    if (metadata.getTimestampIndex() != -1
-                            && !decoder.areRowGroupsInTimestampOrder(decoder.metadata().getTimestampIndex())) {
-                        metadata.setTimestampIndex(-1);
-                    }
-                    if (metadata.getColumnCount() == 0) {
-                        throw SqlException.$(argPos.getQuick(0), "no supported columns found in parquet file: ").put(filePath);
-                    }
-
-                    context.storeTelemetry(TelemetryEvent.READ_PARQUET, TelemetryOrigin.NO_MATTERS);
-                    if (context.isParallelReadParquetEnabled()) {
-                        return new CursorFunction(new ReadParquetPageFrameRecordCursorFactory(path, metadata, isBinaryAsString));
-                    } else {
-                        return new CursorFunction(new ReadParquetRecordCursorFactory(path, metadata, isBinaryAsString));
-                    }
+                    return buildCursorFunction(path, filePath, argPos, context, decoder, isBinaryAsString);
                 } catch (Throwable th) {
                     primary = th;
                     throw th;
@@ -135,24 +127,7 @@ public class ReadParquetFunctionFactory implements FunctionFactory {
                     ff.madvise(addr, fileSize, Files.POSIX_MADV_RANDOM);
                 }
                 decoder.of(addr, fileSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
-                final GenericRecordMetadata metadata = new GenericRecordMetadata();
-                // `read_parquet` function will request symbols to be converted to varchar
-                decoder.metadata().copyToSansUnsupported(metadata, true, isBinaryAsString);
-                // sorting_columns orders the rows of each row group, but says nothing about the order of the row groups.
-                if (metadata.getTimestampIndex() != -1
-                        && !decoder.areRowGroupsInTimestampOrder(decoder.metadata().getTimestampIndex())) {
-                    metadata.setTimestampIndex(-1);
-                }
-                if (metadata.getColumnCount() == 0) {
-                    throw SqlException.$(argPos.getQuick(0), "no supported columns found in parquet file: ").put(filePath);
-                }
-
-                context.storeTelemetry(TelemetryEvent.READ_PARQUET, TelemetryOrigin.NO_MATTERS);
-                if (context.isParallelReadParquetEnabled()) {
-                    return new CursorFunction(new ReadParquetPageFrameRecordCursorFactory(path, metadata, isBinaryAsString));
-                } else {
-                    return new CursorFunction(new ReadParquetRecordCursorFactory(path, metadata, isBinaryAsString));
-                }
+                return buildCursorFunction(path, filePath, argPos, context, decoder, isBinaryAsString);
             } finally {
                 ff.close(fd);
                 if (addr != 0) {
@@ -165,6 +140,34 @@ public class ReadParquetFunctionFactory implements FunctionFactory {
             // Capture the message before SqlException.$() resets the thread-local singleton under -da.
             final String message = e.getMessage();
             throw SqlException.$(argPos.getQuick(0), "failed to read parquet file: ").put(filePath).put(": ").put(message);
+        }
+    }
+
+    private static Function buildCursorFunction(
+            Path path,
+            CharSequence filePath,
+            IntList argPos,
+            SqlExecutionContext context,
+            ParquetFileDecoder decoder,
+            boolean isBinaryAsString
+    ) throws SqlException {
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        // `read_parquet` function will request symbols to be converted to varchar
+        decoder.metadata().copyToSansUnsupported(metadata, true, isBinaryAsString);
+        // sorting_columns orders the rows of each row group, but says nothing about the order of the row groups.
+        if (metadata.getTimestampIndex() != -1
+                && !decoder.areRowGroupsInTimestampOrder(decoder.metadata().getTimestampIndex())) {
+            metadata.setTimestampIndex(-1);
+        }
+        if (metadata.getColumnCount() == 0) {
+            throw SqlException.$(argPos.getQuick(0), "no supported columns found in parquet file: ").put(filePath);
+        }
+
+        context.storeTelemetry(TelemetryEvent.READ_PARQUET, TelemetryOrigin.NO_MATTERS);
+        if (context.isParallelReadParquetEnabled()) {
+            return new CursorFunction(new ReadParquetPageFrameRecordCursorFactory(path, metadata, isBinaryAsString));
+        } else {
+            return new CursorFunction(new ReadParquetRecordCursorFactory(path, metadata, isBinaryAsString));
         }
     }
 

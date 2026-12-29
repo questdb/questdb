@@ -167,7 +167,7 @@ public final class MorselSource extends MorselReaderBase {
     /**
      * A source of the row groups of {@code scan} whose pages {@code chunks} reads.
      */
-    public MorselSource(CairoConfiguration configuration, IoTableScan scan, int batchRowCount, ChunkReads chunks, boolean isFirst) {
+    MorselSource(CairoConfiguration configuration, MorselFrames scan, int batchRowCount, ChunkReads chunks, boolean isFirst) {
         this(configuration, scan, batchRowCount, null, null, chunks, isFirst);
     }
 

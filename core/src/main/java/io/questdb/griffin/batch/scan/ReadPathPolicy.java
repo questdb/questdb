@@ -114,11 +114,23 @@ public final class ReadPathPolicy {
 
     /**
      * The read path of the scan of a table function whose rows come in page frames, see {@link BatchScanProvider}.
+     * Selects {@link Path#EXPLICIT} when explicit IO is requested and the provider supports it.
      */
-    ReadPath ofFunctionScan(@Nullable CharSequence bindingAlias, @Nullable CharSequence qbName, @Nullable CharSequence scanName) {
+    ReadPath ofFunctionScan(
+            boolean isExplicitIoSupported,
+            @Nullable CharSequence bindingAlias,
+            @Nullable CharSequence qbName,
+            @Nullable CharSequence scanName
+    ) {
         final PlanHints.ReadModeRule rule = planHints != null ? planHints.matchReadModeRule(bindingAlias, qbName) : null;
         final ScanReadMode requested = rule != null ? rule.getMode() : defaultMode;
-        return track(new ReadPath(Path.MAPPED, requested.isExplicit() ? Reason.FUNCTION_FRAMES : Reason.READ_MODE, false, false, requested, rule, scanName));
+        if (!requested.isExplicit()) {
+            return track(new ReadPath(Path.MAPPED, Reason.READ_MODE, false, false, requested, rule, scanName));
+        }
+        if (!isExplicitIoSupported) {
+            return track(new ReadPath(Path.MAPPED, Reason.FUNCTION_FRAMES, false, false, requested, rule, scanName));
+        }
+        return track(new ReadPath(Path.EXPLICIT, Reason.READ_MODE, requested.isDirectIo(), isLateMaterializationEnabled, requested, rule, scanName));
     }
 
     /**

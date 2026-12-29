@@ -11,7 +11,7 @@ use crate::parquet_read::jni::validate_jni_column_types;
 use crate::parquet_read::parquet_meta_decode::{
     filter_chunk, filter_chunk_for_rf, ColumnChunkSource,
 };
-use crate::parquet_read::row_groups::{file_of, ParquetColumnIndex};
+use crate::parquet_read::row_groups::{file_source_of, FileSource, ParquetColumnIndex};
 use crate::parquet_read::{DecodeContext, ParquetDecoder};
 use jni::objects::JClass;
 use jni::JNIEnv;
@@ -327,19 +327,24 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDicti
             rows: row_lo as usize..row_hi as usize,
             share: share as usize,
         };
-        let file = file_of(ctx)?;
-        filter.apply(
-            &mut claim,
-            &mut chunks_of(ctx, 0)?,
-            column_count,
-            |column| {
-                find(columns, column, |index, ty| {
-                    Ok(decoder
-                        .filter_chunk(file, index, ty, row_group_index, row_hi)?
-                        .with_consumed(is_column_consumed(consumed, column)))
-                })
-            },
-        )
+        let source = file_source_of(ctx)?;
+        let extents = match source {
+            FileSource::Extents(extents) => Some(extents),
+            FileSource::File(_) => None,
+        };
+        let gap_bytes = extents.map_or(0, FileExtents::gap_bytes);
+        let mut chunks = chunks_of(ctx, gap_bytes)?;
+        let result = filter.apply(&mut claim, &mut chunks, column_count, |column| {
+            find(columns, column, |index, ty| {
+                Ok(decoder
+                    .filter_chunk_from_source(source, index, ty, row_group_index, row_hi)?
+                    .with_consumed(is_column_consumed(consumed, column)))
+            })
+        });
+        if let Some(extents) = extents {
+            extents.set_missing(chunks.missing);
+        }
+        result
     };
     if let Err(mut error) = run() {
         error.add_context(format!("could not filter row group {row_group_index}"));
@@ -388,21 +393,31 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetDicti
         validate_jni_column_types(columns)?;
         let rf_filters = unsafe { rf_dict_filters_slice(rf_filters_ptr, rf_filter_count) }?;
         let consumed = unsafe { consumed_slice(consumed_bits, consumed_bits_len) }?;
-        let file = file_of(ctx)?;
-        filter.apply_runtime_filters(
+        let source = file_source_of(ctx)?;
+        let extents = match source {
+            FileSource::Extents(extents) => Some(extents),
+            FileSource::File(_) => None,
+        };
+        let gap_bytes = extents.map_or(0, FileExtents::gap_bytes);
+        let mut chunks = chunks_of(ctx, gap_bytes)?;
+        let result = filter.apply_runtime_filters(
             rf_filters,
             row_group_index as usize,
             row_lo as usize..row_hi as usize,
-            &mut chunks_of(ctx, 0)?,
+            &mut chunks,
             column_count,
             |column| {
                 find(columns, column, |index, ty| {
                     Ok(decoder
-                        .filter_chunk(file, index, ty, row_group_index, row_hi)?
+                        .filter_chunk_from_source(source, index, ty, row_group_index, row_hi)?
                         .with_consumed(is_column_consumed(consumed, column)))
                 })
             },
-        )
+        );
+        if let Some(extents) = extents {
+            extents.set_missing(chunks.missing);
+        }
+        result
     };
     if let Err(mut error) = run() {
         error.add_context(format!("could not rf-filter row group {row_group_index}"));

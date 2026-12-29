@@ -34,6 +34,9 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.scan.BatchScanProvider;
 import io.questdb.griffin.batch.plan.ExplainNode;
+import io.questdb.griffin.batch.scan.IoParquetScan;
+import io.questdb.griffin.batch.scan.MorselScan;
+import io.questdb.griffin.batch.scan.ReadPathPolicy;
 import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.std.Misc;
@@ -109,8 +112,23 @@ public class ReadParquetRecordCursorFactory extends ProjectableRecordCursorFacto
     }
 
     @Override
+    public MorselScan newExplicitScan(
+            ReadPathPolicy.ReadPath readPath,
+            CairoConfiguration configuration,
+            RecordMetadata metadata,
+            @Nullable ObjList<PushdownFilterCondition> conditions
+    ) {
+        return new IoParquetScan(readPath, configuration, this, path, metadata, conditions, isBinaryAsString);
+    }
+
+    @Override
     public TableScan newScan(RecordMetadata metadata, @Nullable ObjList<PushdownFilterCondition> conditions) {
         return new TableScan(metadata, new ReadParquetFrames(this, path, metadata, conditions, isBinaryAsString));
+    }
+
+    @Override
+    public boolean supportsExplicitIo() {
+        return true;
     }
 
     @Override

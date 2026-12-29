@@ -27,11 +27,12 @@ package io.questdb.griffin.batch.scan;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.read.FileWindow;
+import io.questdb.cairo.read.IoParquetFile;
 import io.questdb.cairo.read.IoPartition;
 import io.questdb.cairo.sql.ParquetColumnResolver;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.parquet.ParquetDecodeProgress;
-import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
+import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.Misc;
 import org.jetbrains.annotations.Nullable;
@@ -51,7 +52,7 @@ import org.jetbrains.annotations.Nullable;
  */
 final class ChunkReads implements FileWindow.Listener {
     private final IntHashSet fullyReadColumns = new IntHashSet();
-    private final IoTableScan scan;
+    private final ChunkScanHost scan;
     private final ExplicitReadWait wait;
     private SqlExecutionContext context;
     // whether the driver decoded a window in this execution
@@ -65,13 +66,15 @@ final class ChunkReads implements FileWindow.Listener {
     // whether it holds what they need of every column
     private boolean isMorselRead;
     private @Nullable PlanAnalysis metrics;
-    // the partition of the claimed row group, null between claims
+    // the external Parquet file of the claimed row group, null for table-partition scans or between claims
+    private @Nullable IoParquetFile parquetFile;
+    // the partition of the claimed row group, null for external Parquet scans or between claims
     private @Nullable IoPartition partition;
     private long readBytes;
     // holds the claimed row group, and its memory stays for the next one
     private @Nullable ChunkStorage storage;
 
-    ChunkReads(IoTableScan scan, ExplicitReadWait wait) {
+    ChunkReads(ChunkScanHost scan, ExplicitReadWait wait) {
         this.scan = scan;
         this.wait = wait;
     }
@@ -109,27 +112,47 @@ final class ChunkReads implements FileWindow.Listener {
      * {@code searched} is the storage in which the claim searched the row group, with the bytes it read for that, or null.
      * {@code resolver} maps the columns of the scan.
      */
-    ParquetPartitionDecoder claim(IoPartition partition, int rowGroup, @Nullable ChunkStorage searched, ParquetColumnResolver resolver) {
-        assert this.partition == null;
+    ParquetDecoder claim(IoPartition partition, int rowGroup, @Nullable ChunkStorage searched, ParquetColumnResolver resolver) {
+        assert this.partition == null && this.parquetFile == null;
         this.partition = partition;
-        hasDecodedRowGroup = false;
-        isFilterRead = false;
-        isMorselRead = false;
-        if (searched != null || storage != null && storage.isShared()) {
-            final ChunkStorage replaced = storage;
-            storage = searched;
-            CairoException.rethrowCleanupFailure(replaced != null ? replaced.letGo(null) : null);
-        }
-        if (searched != null) {
-            searched.window.setListener(this);
-        } else {
-            if (storage == null) {
-                storage = scan.takeChunkStorage();
-            }
-            storage.openRowGroup(scan.getIoReader(), scan.getQueue(), this, partition, rowGroup, resolver, scan.earlyColumns(), -1);
+        prepareClaimStorage(searched);
+        if (searched == null) {
+            final IoTableScan tableScan = (IoTableScan) scan;
+            storage.openRowGroup(tableScan.getIoReader(), scan.getQueue(), this, partition, rowGroup, resolver, scan.earlyColumns(), -1);
         }
         heldBytes = scan.holdRowGroup(storage.window.getCapacity());
         return storage.getDecoder();
+    }
+
+    /**
+     * Takes row group {@code rowGroup} of external Parquet file {@code file}, whose reference the driver now holds,
+     * and returns its decoder.
+     */
+    ParquetDecoder claim(IoParquetFile file, int rowGroup, @Nullable ChunkStorage prefetched, ParquetColumnResolver resolver) {
+        assert this.partition == null && this.parquetFile == null;
+        this.parquetFile = file;
+        prepareClaimStorage(prefetched);
+        if (prefetched == null) {
+            storage.openRowGroup(this, file, rowGroup, resolver, scan.earlyColumns(), -1);
+        }
+        heldBytes = scan.holdRowGroup(storage.window.getCapacity());
+        return storage.getDecoder();
+    }
+
+    private void prepareClaimStorage(@Nullable ChunkStorage prepared) {
+        hasDecodedRowGroup = false;
+        isFilterRead = false;
+        isMorselRead = false;
+        if (prepared != null || storage != null && storage.isShared()) {
+            final ChunkStorage replaced = storage;
+            storage = prepared;
+            CairoException.rethrowCleanupFailure(replaced != null ? replaced.letGo(null) : null);
+        }
+        if (prepared != null) {
+            prepared.window.setListener(this);
+        } else if (storage == null) {
+            storage = scan.takeChunkStorage();
+        }
     }
 
     /**
@@ -149,9 +172,10 @@ final class ChunkReads implements FileWindow.Listener {
      * may leave, keep the storage and the file.
      */
     @Nullable Throwable finish(@Nullable Throwable failure) {
-        if (partition == null) {
+        if (partition == null && parquetFile == null) {
             return failure;
         }
+        final int fileIndex = partition != null ? partition.getPartitionIndex() : 0;
         if (storage != null) {
             // the reads taken back read no bytes
             storage.window.dropQueuedReads();
@@ -159,7 +183,7 @@ final class ChunkReads implements FileWindow.Listener {
             countReads(storage);
             if (failure == null && (hasDecodedRowGroup || storage.hasPrefetch()) && storage.window.isSettled() && storage.window.getReadBytes() > 0) {
                 final boolean allRead = storage.listFullyReadColumns(fullyReadColumns);
-                scan.recordFullyReadColumns(partition.getPartitionIndex(), allRead, fullyReadColumns);
+                scan.recordFullyReadColumns(fileIndex, allRead, fullyReadColumns);
             }
             if (!storage.window.isSettled() || isMemoryTight() || (heldBytes > 0 && storage.isShared())) {
                 if (heldBytes > 0 && storage.transferHeldScanBytes(heldBytes, scan.getExecutionGeneration())) {
@@ -172,21 +196,32 @@ final class ChunkReads implements FileWindow.Listener {
             scan.leaveRowGroup(heldBytes);
             heldBytes = 0;
         }
-        final IoPartition released = partition;
+        final IoPartition releasedPartition = partition;
         partition = null;
-        try {
-            released.release();
-        } catch (Throwable th) {
-            failure = Misc.foldCleanupFailure(failure, th);
+        if (releasedPartition != null) {
+            try {
+                releasedPartition.release();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
+        final IoParquetFile releasedFile = parquetFile;
+        parquetFile = null;
+        if (releasedFile != null) {
+            try {
+                releasedFile.release();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
         }
         return failure;
     }
 
     /**
-     * Whether a driver that ends its morsel keeps no memory for the next one, see {@link IoTableScan#isRowGroupMemoryTight}.
+     * Whether a driver that ends its morsel keeps no memory for the next one, see {@link ChunkScanHost#isRowGroupMemoryTight}.
      */
     boolean isMemoryTight() {
-        return partition != null && scan.isRowGroupMemoryTight(heldBytes);
+        return (partition != null || parquetFile != null) && scan.isRowGroupMemoryTight(heldBytes);
     }
 
     /**

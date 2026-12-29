@@ -350,6 +350,14 @@ public interface ParquetDecoder extends DecodeResourceReleaser {
     int getColumnType(int columnIndex);
 
     /**
+     * Returns the explicit-IO {@code FileExtents} address bound to this decoder, or {@code 0} when backed by a mapped
+     * file or remote chunk source.
+     */
+    default long getExtentsAddr() {
+        return 0;
+    }
+
+    /**
      * Returns the base address of the parquet data file backing this decoder.
      * Used by the memory pool to detect when the underlying file changes and
      * the decoder needs to be re-initialized.
@@ -363,11 +371,36 @@ public interface ParquetDecoder extends DecodeResourceReleaser {
     long getFileSize();
 
     /**
+     * Returns a stable identity token distinguishing distinct open files or partitions when {@link #getFileAddr()} is
+     * {@code 0} (explicit IO).
+     */
+    default long getPageFrameFileId() {
+        return 0;
+    }
+
+    /**
      * Whether a decode through a {@link ParquetDecodeProgress} resumes the chunks of a row group decoded in
      * windows, so that each of its pages decompresses once.
      */
     default boolean isDecodeProgressSupported() {
         return false;
+    }
+
+    /**
+     * Lists the byte ranges that must be read into the bound {@code FileExtents} before decoding {@code columns} of
+     * rows {@code [rowLo, rowHi)} (or {@code rowCount} filtered rows at {@code rowsAddr}) of {@code rowGroupIndex}.
+     */
+    default void listMissing(
+            long allocator,
+            DirectIntList columns,
+            int rowGroupIndex,
+            int rowLo,
+            int rowHi,
+            long rowsAddr,
+            long rowCount,
+            ParquetDecodeProgress progress
+    ) {
+        throw new UnsupportedOperationException("listMissing is not supported by " + getClass().getSimpleName());
     }
 
     /**

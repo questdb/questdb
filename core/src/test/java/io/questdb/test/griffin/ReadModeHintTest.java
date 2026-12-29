@@ -547,15 +547,22 @@ public class ReadModeHintTest extends AbstractBatchPlanTest {
                     List.of("t:MAPPED:PAGE_FRAME_CONSUMER:buffered"),
                     "read_mode(direct_io) ignored: consumer reads the scan's page frames");
 
-            // 6. FUNCTION_FRAMES (read_parquet)
+            // 6. read_parquet supports explicit io and direct_io with zero fallback notes
             assertFallback(engine, compiler, context,
                     "SELECT /*+ read_mode(direct_io) */ x FROM read_parquet('rm_e.parquet') ORDER BY x",
-                    List.of("read_parquet:MAPPED:FUNCTION_FRAMES:buffered"),
-                    "read_mode(direct_io) ignored: scan reads page frames of a table function");
+                    List.of("read_parquet:EXPLICIT:READ_MODE:direct"));
+            assertFallback(engine, compiler, context,
+                    "SELECT /*+ read_mode(io) */ x FROM read_parquet('rm_e.parquet') ORDER BY x",
+                    List.of("read_parquet:EXPLICIT:READ_MODE:buffered"));
             // read_mode(mmap) on read_parquet succeeds with zero notes
             assertFallback(engine, compiler, context,
                     "SELECT /*+ read_mode(mmap) */ x FROM read_parquet('rm_e.parquet') ORDER BY x",
                     List.of("read_parquet:MAPPED:READ_MODE:buffered"));
+            // touch(read_parquet) requires page frames and falls back cleanly
+            assertFallback(engine, compiler, context,
+                    "SELECT /*+ read_mode(direct_io) */ touch(SELECT x FROM read_parquet('rm_e.parquet'))",
+                    List.of("read_parquet:MAPPED:PAGE_FRAME_CONSUMER:buffered"),
+                    "read_mode(direct_io) ignored: consumer reads the scan's page frames");
 
             // 7. CATALOG_PARTITIONS
             assertFallback(engine, compiler, context,

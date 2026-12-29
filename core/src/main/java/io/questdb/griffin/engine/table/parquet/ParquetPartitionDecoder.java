@@ -1317,7 +1317,7 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
 
     static native void setCopiesVarcharSlices(long decodeContextPtr, boolean isCopying);
 
-    private static native void setExtents(long decodeContextPtr, long extentsPtr);
+    static native void setExtents(long decodeContextPtr, long extentsPtr);
 
     private static native void setPageIndex(long decodeContextPtr, long pageIndexPtr);
 
