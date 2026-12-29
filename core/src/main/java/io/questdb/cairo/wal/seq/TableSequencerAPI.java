@@ -499,9 +499,18 @@ public class TableSequencerAPI implements QuietCloseable {
         }
 
         final TableSequencerImpl tableSequencer = seqRegistry.get(tableToken.getDirName());
-        if (tableSequencer != null && tableSequencer.checkClose()) {
-            LOG.info().$("table is converted to non-WAL, closed table sequencer [table=").$(tableToken).I$();
-            seqRegistry.remove(tableToken.getDirName(), tableSequencer);
+        if (tableSequencer != null) {
+            boolean isClosedNow = false;
+            try {
+                isClosedNow = tableSequencer.checkClose();
+            } finally {
+                if (isClosedNow || tableSequencer.isClosed()) {
+                    seqRegistry.remove(tableToken.getDirName(), tableSequencer);
+                }
+            }
+            if (isClosedNow) {
+                LOG.info().$("table is converted to non-WAL, closed table sequencer [table=").$(tableToken).I$();
+            }
         }
         return !isDropped;
     }
@@ -532,8 +541,15 @@ public class TableSequencerAPI implements QuietCloseable {
         final TableSequencerImpl sequencer = seqRegistry.get(dirName);
         // An entry closed earlier stays registered otherwise, and getTableSequencerEntry() would spin on it: it
         // retries a closed entry without counting the attempt.
-        if (sequencer != null && (sequencer.checkClose() || sequencer.isClosed())) {
-            seqRegistry.remove(dirName, sequencer);
+        if (sequencer != null) {
+            boolean isClosedNow = false;
+            try {
+                isClosedNow = sequencer.checkClose();
+            } finally {
+                if (isClosedNow || sequencer.isClosed()) {
+                    seqRegistry.remove(dirName, sequencer);
+                }
+            }
         }
         purgeTxnTracker(dirName);
         // A reboot also discards the old epoch reservations and the scoreboard's monotonic reader floor.
@@ -852,21 +868,33 @@ public class TableSequencerAPI implements QuietCloseable {
             // nothing to release
             return true;
         }
-        boolean removed = false;
+        boolean isRemoved = false;
+        Throwable failure = null;
         final Iterator<CharSequence> iterator = seqRegistry.keySet().iterator();
         while (iterator.hasNext()) {
             final CharSequence tableDir = iterator.next();
             final TableSequencerImpl sequencer = seqRegistry.get(tableDir);
             if (sequencer != null && deadline >= sequencer.releaseTime && !sequencer.isClosed()) {
-                // Remove from registry only if this thread closed the instance
-                if (sequencer.checkClose()) {
+                boolean isClosedNow = false;
+                try {
+                    isClosedNow = sequencer.checkClose();
+                } catch (Throwable th) {
+                    LOG.critical().$("could not close table sequencer [tableDir=").$safe(tableDir)
+                            .$(", error=").$(th)
+                            .I$();
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                }
+                // Remove from registry whenever this instance transitioned to closed (even if close threw)
+                // so getTableSequencerEntry() cannot spin forever on a registered closed entry.
+                if (isClosedNow || sequencer.isClosed()) {
                     LOG.debug().$("releasing idle table sequencer [tableDir=").$safe(tableDir).I$();
-                    iterator.remove();
-                    removed = true;
+                    seqRegistry.remove(tableDir, sequencer);
+                    isRemoved = true;
                 }
             }
         }
-        return removed;
+        CairoException.rethrowCleanupFailure(failure);
+        return isRemoved;
     }
 
     private void throwIfClosed() {

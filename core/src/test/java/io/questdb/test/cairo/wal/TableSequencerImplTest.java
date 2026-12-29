@@ -25,6 +25,7 @@
 package io.questdb.test.cairo.wal;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
@@ -40,15 +41,16 @@ import io.questdb.cairo.wal.DefaultWalListener;
 import io.questdb.cairo.wal.WalPurgeJob;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.SequencerMetadata;
 import io.questdb.cairo.wal.seq.TableSequencerImpl;
 import io.questdb.cairo.wal.seq.TableTransactionLog;
 import io.questdb.cairo.wal.seq.TableTransactionLogFile;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
+import io.questdb.std.ConcurrentHashMap;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
-import io.questdb.std.ConcurrentHashMap;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
@@ -574,6 +576,221 @@ public class TableSequencerImplTest extends AbstractCairoTest {
                 pathToSequencerFile(path, tableToken, WalUtils.TXNLOG_FILE_NAME);
                 Assert.assertFalse("the structure version read must not create the log", ff.exists(path.$()));
             }
+        });
+    }
+
+    @Test
+    public void testReleaseAllContinuesPastSequencerCloseFailureAndRemovesClosedEntry() throws Exception {
+        final AtomicBoolean failFirstTxnLogClose = new AtomicBoolean();
+        final AtomicBoolean failSecondTxnLogCloseError = new AtomicBoolean();
+        final AtomicBoolean failV1FlushError = new AtomicBoolean();
+        final AtomicBoolean failCtorMetaOpen = new AtomicBoolean();
+        final AtomicBoolean failCtorCloseTxnLog = new AtomicBoolean();
+        final AtomicBoolean failCtorCloseTxnLogError = new AtomicBoolean();
+        final AtomicBoolean failDistressedAddEntry = new AtomicBoolean();
+        final AtomicBoolean failDistressedClose = new AtomicBoolean();
+        final java.util.concurrent.ConcurrentHashMap<Long, String> openFds = new java.util.concurrent.ConcurrentHashMap<>();
+        final AtomicReference<String> firstFailedDir = new AtomicReference<>();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                final String path = openFds.remove(fd);
+                final boolean isClosed = super.close(fd);
+                if (path != null && path.endsWith(WalUtils.TXNLOG_FILE_NAME)) {
+                    if (failFirstTxnLogClose.get() && isCalledFrom("TableSequencerImpl.closeLocked")
+                            && failFirstTxnLogClose.compareAndSet(true, false)) {
+                        firstFailedDir.set(path);
+                        throw CairoException.critical(0).put("injected first sequencer txnlog close failure");
+                    }
+                    if (!failFirstTxnLogClose.get() && failSecondTxnLogCloseError.get()
+                            && isCalledFrom("TableSequencerImpl.closeLocked")
+                            && !path.equals(firstFailedDir.get())
+                            && failSecondTxnLogCloseError.compareAndSet(true, false)) {
+                        throw new CairoError("injected second sequencer txnlog close Error");
+                    }
+                    if (failCtorCloseTxnLog.get() && isCalledFrom("TableSequencerImpl.closeLocked")
+                            && failCtorCloseTxnLog.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected ctor closeLocked txnlog failure");
+                    }
+                    if (failCtorCloseTxnLogError.get() && isCalledFrom("TableSequencerImpl.closeLocked")
+                            && failCtorCloseTxnLogError.compareAndSet(true, false)) {
+                        throw new CairoError("injected ctor closeLocked txnlog Error");
+                    }
+                    if (failDistressedClose.get() && isCalledFrom("TableSequencerImpl.close")
+                            && failDistressedClose.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected distressed sequencer close failure");
+                    }
+                }
+                return isClosed;
+            }
+
+            @Override
+            public boolean closeRemove(long fd, LPSZ path) {
+                openFds.remove(fd);
+                return super.closeRemove(fd, path);
+            }
+
+            @Override
+            public void fdatasync(long fd) {
+                if (failV1FlushError.get() && isCalledFrom("TableTransactionLogV1.flushOnCleanClose")
+                        && failV1FlushError.compareAndSet(true, false)) {
+                    throw new CairoError(CairoException.dataSyncFailureOfFd(this, fd, 5, "fdatasync", "injected V1 flushOnCleanClose Error"));
+                }
+                super.fdatasync(fd);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failCtorMetaOpen.get() && Utf8s.endsWithAscii(name, TableUtils.META_FILE_NAME)
+                        && isCalledFrom("TableSequencerImpl.<init>")
+                        && failCtorMetaOpen.compareAndSet(true, false)) {
+                    throw CairoException.critical(5).put("injected sequencer ctor meta open failure");
+                }
+                if (failDistressedAddEntry.get() && isCalledFrom("TableSequencerImpl.nextTxn")
+                        && failDistressedAddEntry.compareAndSet(true, false)) {
+                    throw CairoException.critical(5).put("injected sequencer nextTxn failure");
+                }
+                final long fd = super.openRW(name, opts);
+                if (fd > -1) {
+                    openFds.put(fd, name.asAsciiCharSequence().toString());
+                }
+                return fd;
+            }
+
+            @Override
+            public long openRWExisting(LPSZ name) {
+                final long fd = super.openRWExisting(name);
+                if (fd > -1) {
+                    openFds.put(fd, name.asAsciiCharSequence().toString());
+                }
+                return fd;
+            }
+        };
+
+        assertMemoryLeak(ff, () -> {
+            // Case 1: TableSequencerAPI.releaseAll() with two open V2 sequencers. First sequencer throws non-Error
+            // CairoException closing _txnlog inside TableTransactionLogV2.close(), second throws CairoError.
+            // releaseEntries() must finish closing both sequencers, remove both closed entries from seqRegistry,
+            // promote CairoError with first exception suppressed, and leak zero fds or native memory.
+            node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 10);
+            execute("CREATE TABLE seq_rel_a (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE seq_rel_b (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO seq_rel_a VALUES (1, '2024-01-01T00:00:00.000000Z')");
+            execute("ALTER TABLE seq_rel_a ADD COLUMN c INT");
+            execute("INSERT INTO seq_rel_b VALUES (2, '2024-01-01T00:00:00.000000Z')");
+            execute("ALTER TABLE seq_rel_b ADD COLUMN c INT");
+            final TableToken tokenA = engine.verifyTableName("seq_rel_a");
+            final TableToken tokenB = engine.verifyTableName("seq_rel_b");
+            engine.releaseAllWalWriters();
+
+            firstFailedDir.set(null);
+            failFirstTxnLogClose.set(true);
+            failSecondTxnLogCloseError.set(true);
+            try {
+                engine.getTableSequencerAPI().releaseAll();
+                Assert.fail("expected CairoError from TableSequencerAPI.releaseAll()");
+            } catch (CairoError expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected second sequencer txnlog close Error");
+                Assert.assertEquals("first sequencer close failure must be suppressed under Error", 1, expected.getSuppressed().length);
+                TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected first sequencer txnlog close failure");
+                Assert.assertFalse("first sequencer close fault must have fired", failFirstTxnLogClose.get());
+                Assert.assertFalse("second sequencer close fault must have fired", failSecondTxnLogCloseError.get());
+            } finally {
+                failFirstTxnLogClose.set(false);
+                failSecondTxnLogCloseError.set(false);
+            }
+            for (String openPath : openFds.values()) {
+                Assert.assertFalse("leaked sequencer fd for seq_rel_a: " + openPath, openPath.contains(tokenA.getDirName()) && openPath.contains(WalUtils.SEQ_DIR));
+                Assert.assertFalse("leaked sequencer fd for seq_rel_b: " + openPath, openPath.contains(tokenB.getDirName()) && openPath.contains(WalUtils.SEQ_DIR));
+            }
+            // Both closed entries must have been removed from seqRegistry (otherwise openSequencer spins forever).
+            engine.getTableSequencerAPI().openSequencer(tokenA);
+            engine.getTableSequencerAPI().openSequencer(tokenB);
+            engine.getTableSequencerAPI().releaseAll();
+
+            // Case 2: TableSequencerImpl.closeLocked() when V1 flushOnCleanClose() throws CairoError wrapping a
+            // data-sync failure must fence SeqTxnTracker, close all sequencer resources, remove entry, and rethrow Error.
+            node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 0);
+            node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+            try {
+                execute("CREATE TABLE seq_v1_flush (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO seq_v1_flush VALUES (1, '2024-01-01T00:00:00.000000Z')");
+                final TableToken v1Token = engine.verifyTableName("seq_v1_flush");
+                final SeqTxnTracker v1Tracker = engine.getTableSequencerAPI().getTxnTracker(v1Token);
+                engine.releaseAllWalWriters();
+                failV1FlushError.set(true);
+                try {
+                    engine.getTableSequencerAPI().releaseAll();
+                    Assert.fail("expected CairoError from V1 flushOnCleanClose()");
+                } catch (CairoError expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "injected V1 flushOnCleanClose Error");
+                    Assert.assertFalse("V1 flushOnCleanClose fault must have fired", failV1FlushError.get());
+                } finally {
+                    failV1FlushError.set(false);
+                }
+                Assert.assertTrue(
+                        "V1 flushOnCleanClose Error must fence durable frontier",
+                        v1Tracker.isDurableFrontierFenced()
+                );
+                for (String openPath : openFds.values()) {
+                    Assert.assertFalse("leaked V1 sequencer fd: " + openPath, openPath.contains(v1Token.getDirName()) && openPath.contains(WalUtils.SEQ_DIR));
+                }
+                engine.getTableSequencerAPI().openSequencer(v1Token);
+                engine.getTableSequencerAPI().releaseAll();
+            } finally {
+                node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+            }
+
+            // Case 3: TableSequencerImpl.<init> failing on _meta open when closeLocked() also throws:
+            // (a) non-Error closeLocked failure must be suppressed under constructor exception;
+            // (b) Error closeLocked failure must be promoted over non-Error constructor exception.
+            failCtorMetaOpen.set(true);
+            failCtorCloseTxnLog.set(true);
+            try {
+                engine.getTableSequencerAPI().openSequencer(tokenA);
+                Assert.fail("expected CairoException from TableSequencerImpl.<init>");
+            } catch (CairoException expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected sequencer ctor meta open failure");
+                Assert.assertEquals("closeLocked failure must be suppressed under ctor exception", 1, expected.getSuppressed().length);
+                TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected ctor closeLocked txnlog failure");
+            } finally {
+                failCtorMetaOpen.set(false);
+                failCtorCloseTxnLog.set(false);
+            }
+            failCtorMetaOpen.set(true);
+            failCtorCloseTxnLogError.set(true);
+            try {
+                engine.getTableSequencerAPI().openSequencer(tokenA);
+                Assert.fail("expected CairoError promoted from TableSequencerImpl.<init> closeLocked()");
+            } catch (CairoError expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected ctor closeLocked txnlog Error");
+                Assert.assertEquals("non-Error ctor failure must be suppressed under closeLocked Error", 1, expected.getSuppressed().length);
+                TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected sequencer ctor meta open failure");
+            } finally {
+                failCtorMetaOpen.set(false);
+                failCtorCloseTxnLogError.set(false);
+            }
+
+            // Case 4: Distressed TableSequencerImpl.close() when checkClose() throws must still remove the closed
+            // sequencer from seqRegistry so the next openSequencer succeeds without spinning.
+            node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 1);
+            execute("CREATE TABLE seq_distressed_close (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken distressedToken = engine.verifyTableName("seq_distressed_close");
+            execute("INSERT INTO seq_distressed_close VALUES (1, '2024-01-01T00:00:00.000000Z')");
+            failDistressedAddEntry.set(true);
+            failDistressedClose.set(true);
+            try {
+                execute("INSERT INTO seq_distressed_close VALUES (2, '2024-01-01T00:00:01.000000Z')");
+                Assert.fail("expected CairoException from distressed sequencer close");
+            } catch (CairoException expected) {
+                Assert.assertFalse("distressed sequencer close fault must have fired", failDistressedClose.get());
+            } finally {
+                failDistressedAddEntry.set(false);
+                failDistressedClose.set(false);
+                node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 0);
+            }
+            engine.getTableSequencerAPI().openSequencer(distressedToken);
+            engine.getTableSequencerAPI().releaseAll();
         });
     }
 
@@ -1287,6 +1504,19 @@ public class TableSequencerImplTest extends AbstractCairoTest {
             assertSequencerMetadata(renamedTableToken, 4, new String[]{"c1", "c2"}, new String[0]);
             assertMaxStructureVersion(renamedTableToken, 4);
         });
+    }
+
+    private static boolean isCalledFrom(String classAndMethod) {
+        final int dotIdx = classAndMethod.indexOf('.');
+        final String classSuffix = dotIdx > 0 ? "." + classAndMethod.substring(0, dotIdx) : null;
+        final String methodName = dotIdx > 0 ? classAndMethod.substring(dotIdx + 1) : classAndMethod;
+        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+            if (methodName.equals(frame.getMethodName())
+                    && (classSuffix == null || frame.getClassName().endsWith(classSuffix))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void testOpenSkipsStaleRenameBeforeLaterDurableRename() throws Exception {

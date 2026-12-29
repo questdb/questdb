@@ -41,6 +41,7 @@ import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.Transient;
@@ -273,15 +274,25 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
 
     @Override
     public void close() {
-        if (txnMem.isOpen()) {
-            long maxTxnInFile = txnMem.getLong(MAX_TXN_OFFSET_64);
-            if (maxTxnInFile != maxTxn.get()) {
-                LOG.info().$("Max txn in the file ").$(maxTxnInFile).$(" but in memory is ").$(maxTxn.get()).$();
+        Throwable failure = null;
+        try {
+            if (txnMem.isOpen()) {
+                long maxTxnInFile = txnMem.getLong(MAX_TXN_OFFSET_64);
+                if (maxTxnInFile != maxTxn.get()) {
+                    LOG.info().$("Max txn in the file ").$(maxTxnInFile).$(" but in memory is ").$(maxTxn.get()).$();
+                }
             }
+            txnMem.close(false);
+        } catch (Throwable th) {
+            failure = th;
         }
-        txnMem.close(false);
-        txnPartMem.close(false);
-        rootPath.close();
+        try {
+            txnPartMem.close(false);
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+        }
+        failure = Misc.freeBestEffortPreferringError(failure, rootPath);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override

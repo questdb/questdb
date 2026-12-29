@@ -789,28 +789,39 @@ public class WriterPool extends AbstractPool {
         }
         final TableToken tableToken = e.writer.getTableToken();
 
-        boolean isDistressed;
-        CairoError rollbackFatal = null;
-        try {
-            e.writer.rollback();
-            // Rollback can change writer state to distressed, do not observe it before rollback
-            isDistressed = e.writer.isDistressed();
-            if (!isDistressed) {
-                if (e.owner != UNALLOCATED) {
-                    e.owner = QUEUE_PROCESSING_OWNER;
+        boolean isDistressed = e.writer.isDistressed() || engine.isDurabilityFailed();
+        Throwable rollbackFailure = null;
+        if (!isDistressed) {
+            try {
+                e.writer.rollback();
+                // Rollback can change writer state to distressed, do not observe it before rollback
+                isDistressed = e.writer.isDistressed();
+                if (!isDistressed) {
+                    if (e.owner != UNALLOCATED) {
+                        e.owner = QUEUE_PROCESSING_OWNER;
+                    }
+                    // We can apply structure changes with ALTER TABLE and do UPDATE(s) before the writer returned to the pool
+                    e.writer.tick(true);
+                    e.writer.goPassive();
                 }
-                // We can apply structure changes with ALTER TABLE and do UPDATE(s) before the writer returned to the pool
-                e.writer.tick(true);
-                e.writer.goPassive();
+            } catch (Throwable ex) {
+                // We are here because of a systemic issues of some kind
+                // one of the known issues is "disk is full" so we could not roll back properly.
+                // In this case we just close TableWriter
+                isDistressed = true;
+                final boolean isAlreadyDistressed = e.writer.isDistressed();
+                e.writer.markDistressed();
+                if (engine.isDataSyncFailureFatal(ex)) {
+                    final CairoError fatal = engine.poisonOnDataSyncFailure(ex);
+                    rollbackFailure = fatal != null ? fatal : ex;
+                } else if (ex instanceof Error && !isAlreadyDistressed) {
+                    rollbackFailure = ex;
+                }
             }
-        } catch (Throwable ex) {
-            // We are here because of a systemic issues of some kind
-            // one of the known issues is "disk is full" so we could not roll back properly.
-            // In this case we just close TableWriter
-            isDistressed = true;
-            if (engine.isDataSyncFailureFatal(ex)) {
-                rollbackFatal = engine.poisonOnDataSyncFailure(ex);
-            }
+        } else {
+            e.writer.markDistressed();
+            // Match rollback()'s cache invalidation for an already-distressed writer without invoking checkDistressed().
+            engine.getTableDiskSizeCache().evict(tableToken);
         }
 
         if (isDistressed) {
@@ -818,7 +829,7 @@ public class WriterPool extends AbstractPool {
             // closing the writer, so concurrent get() and lock() callers retry until eviction
             // finishes instead of reporting a stale or spurious busy reason.
             e.owner = -thread - 3;
-            Throwable closeFailure = rollbackFatal;
+            Throwable closeFailure = rollbackFailure;
             try {
                 closeWriter(thread, e, PoolListener.EV_LOCK_CLOSE, PoolConstants.CR_DISTRESSED);
             } catch (Throwable closeEx) {

@@ -159,10 +159,16 @@ public class SequencerMetadata extends AbstractRecordMetadata implements TableRe
     @Override
     public void close() {
         reset();
+        Throwable failure = null;
         if (metaMem != null) {
-            metaMem.close(false);
+            try {
+                metaMem.close(false);
+            } catch (Throwable th) {
+                failure = th;
+            }
         }
-        Misc.free(roMetaMem);
+        failure = Misc.freeBestEffortPreferringError(failure, roMetaMem);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     public void create(TableStructure tableStruct, TableToken tableToken, Path path, int pathLen, int tableId) {

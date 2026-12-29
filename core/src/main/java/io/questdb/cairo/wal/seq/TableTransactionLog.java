@@ -292,10 +292,22 @@ public class TableTransactionLog implements Closeable {
 
     @Override
     public void close() {
-        txnLogFile = Misc.free(txnLogFile);
-        txnMetaMem.close(false);
-        txnMetaMemIndex.close(false);
+        Throwable failure = null;
+        final TableTransactionLogFile logFile = txnLogFile;
+        txnLogFile = null;
+        failure = Misc.freeBestEffortPreferringError(failure, logFile);
+        try {
+            txnMetaMem.close(false);
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+        }
+        try {
+            txnMetaMemIndex.close(false);
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+        }
         rootPath.clear();
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     /**
