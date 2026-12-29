@@ -5181,7 +5181,15 @@ impl<'a> SliceBacking<'a> {
     }
 }
 
-/// Scans rows `[start, start + n)` of a `VARCHAR_SLICE` column and invokes `scan_run` on each
+/// Callback invoked by [`for_each_slice_run`] for each contiguous single-page run of slices.
+///
+/// Implementations must mark [`on_run`](Self::on_run) `#[inline(always)]` so callers inside
+/// `#[target_feature]` [`SimdTask`]s never emit outlined baseline-SSE closure helpers on x86-64.
+trait SliceRunHandler {
+    fn on_run(&mut self, buf: &[u8], ool_rows: &[u16], ool_offs: &[u32], ool_ends: &[u32]);
+}
+
+/// Scans rows `[start, start + n)` of a `VARCHAR_SLICE` column and invokes `handler` on each
 /// contiguous monotonic byte span within a single backing page. Crossing a page boundary flushes
 /// the accumulated run on the old page and opens a new run on the next page.
 ///
@@ -5197,7 +5205,7 @@ unsafe fn for_each_slice_run(
     n: usize,
     min_len: usize,
     max_len: usize,
-    mut scan_run: impl FnMut(&[u8], &[u16], &[u32], &[u32]),
+    handler: &mut impl SliceRunHandler,
 ) -> Result<bool, BufferChunkStatus> {
     let Some((mut page_start, mut page_end)) = backing.page_bounds(*cur_page) else {
         return Err(BufferChunkStatus::Fallback);
@@ -5212,28 +5220,38 @@ unsafe fn for_each_slice_run(
     let mut has_ool = false;
     let mut is_all_ascii = true;
 
-    for i in 0..n {
-        let physical = start + i;
-        // SAFETY: caller verified `start + n` lies within `entries.aux`.
-        let [low, address] =
-            unsafe { read_at::<[u64; 2]>(entries.aux, physical * SliceEntries::SIZE) };
-        if low & VARCHAR_NULL != 0 {
-            continue;
-        }
-        let size = (low as u32 >> 4) as usize;
-        if size < min_len || size > max_len || size == 0 {
-            continue;
-        }
-        if low & VARCHAR_ASCII == 0 {
-            is_all_ascii = false;
-        }
-        if address == 0 {
-            return Err(BufferChunkStatus::Malformed(physical));
-        }
-        let Some(addr_end) = address.checked_add(size as u64) else {
-            return Err(BufferChunkStatus::Malformed(physical));
+    for i in 0..=n {
+        let next_entry = if i < n {
+            let physical = start + i;
+            // SAFETY: caller verified `start + n` lies within `entries.aux`.
+            let [low, address] =
+                unsafe { read_at::<[u64; 2]>(entries.aux, physical * SliceEntries::SIZE) };
+            if low & VARCHAR_NULL != 0 {
+                continue;
+            }
+            let size = (low as u32 >> 4) as usize;
+            if size < min_len || size > max_len || size == 0 {
+                continue;
+            }
+            if low & VARCHAR_ASCII == 0 {
+                is_all_ascii = false;
+            }
+            if address == 0 {
+                return Err(BufferChunkStatus::Malformed(physical));
+            }
+            let Some(addr_end) = address.checked_add(size as u64) else {
+                return Err(BufferChunkStatus::Malformed(physical));
+            };
+            Some((address, addr_end, size))
+        } else {
+            None
         };
-        if address < page_start || addr_end > page_end {
+
+        let needs_flush = match next_entry {
+            None => true,
+            Some((address, addr_end, _)) => address < page_start || addr_end > page_end,
+        };
+        if needs_flush {
             if ool_count > 0 {
                 let span = prev_end - first_off;
                 if page_start == 0
@@ -5246,7 +5264,7 @@ unsafe fn for_each_slice_run(
                 let buf = unsafe {
                     slice::from_raw_parts((page_start + first_off) as *const u8, span as usize)
                 };
-                scan_run(
+                handler.on_run(
                     buf,
                     &ool_rows[..ool_count],
                     &ool_offs[..ool_count],
@@ -5256,6 +5274,9 @@ unsafe fn for_each_slice_run(
                 has_ool = false;
                 total_bytes = 0;
             }
+            let Some((address, addr_end, _)) = next_entry else {
+                break;
+            };
             let Some((next_idx, next_start, next_end)) =
                 backing.find_page(*cur_page, address, addr_end)
             else {
@@ -5265,6 +5286,9 @@ unsafe fn for_each_slice_run(
             page_start = next_start;
             page_end = next_end;
         }
+        let Some((address, addr_end, size)) = next_entry else {
+            break;
+        };
         let off = address - page_start;
         let end = addr_end - page_start;
         if !has_ool {
@@ -5283,22 +5307,6 @@ unsafe fn for_each_slice_run(
         total_bytes += size as u64;
     }
 
-    if ool_count > 0 {
-        let span = prev_end - first_off;
-        if page_start == 0 || span == 0 || span > total_bytes.saturating_mul(2).saturating_add(4096)
-        {
-            return Err(BufferChunkStatus::Fallback);
-        }
-        // SAFETY: `first_off <= prev_end <= page_end - page_start` inside one page.
-        let buf =
-            unsafe { slice::from_raw_parts((page_start + first_off) as *const u8, span as usize) };
-        scan_run(
-            buf,
-            &ool_rows[..ool_count],
-            &ool_offs[..ool_count],
-            &ool_ends[..ool_count],
-        );
-    }
     Ok(is_all_ascii)
 }
 
@@ -5324,6 +5332,58 @@ impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
 
     #[inline(always)]
     fn run<S: Simd>(self, simd: S) -> BufferChunkStatus {
+        struct NeedleHandler<'a, S: Simd, const DIRECT_WRITE: bool, const HAS_FOLD: bool> {
+            simd: S,
+            needle: &'a SearchNeedle<Utf8>,
+            needle_len: usize,
+            direct_out: &'a mut [u8],
+            candidates: &'a mut [u64; CANDIDATE_WORDS],
+        }
+        impl<S: Simd, const DIRECT_WRITE: bool, const HAS_FOLD: bool> SliceRunHandler
+            for NeedleHandler<'_, S, DIRECT_WRITE, HAS_FOLD>
+        {
+            #[inline(always)]
+            fn on_run(&mut self, buf: &[u8], ool_rows: &[u16], ool_offs: &[u32], ool_ends: &[u32]) {
+                let ool_count = ool_rows.len();
+                let mut search_pos = 0usize;
+                let mut row_idx = 0usize;
+                while let Some(hit) = self
+                    .needle
+                    .find_in_buffer::<HAS_FOLD, _>(self.simd, buf, search_pos)
+                {
+                    row_idx = advance_ool_row(ool_ends, row_idx, hit);
+                    if row_idx >= ool_count {
+                        break;
+                    }
+                    let r_off = ool_offs[row_idx] as usize;
+                    let r_end = ool_ends[row_idx] as usize;
+                    if hit < r_off {
+                        search_pos = r_off;
+                        continue;
+                    }
+                    if hit + self.needle_len > r_end {
+                        row_idx += 1;
+                        if row_idx >= ool_count {
+                            break;
+                        }
+                        search_pos = ool_offs[row_idx] as usize;
+                        continue;
+                    }
+                    let i = ool_rows[row_idx] as usize;
+                    if DIRECT_WRITE {
+                        self.direct_out[i] = 1;
+                    } else {
+                        self.candidates[i >> 6] |= 1u64 << (i & 63);
+                    }
+                    row_idx += 1;
+                    if row_idx >= ool_count {
+                        break;
+                    }
+                    search_pos = ool_offs[row_idx] as usize;
+                }
+            }
+        }
+
         let Self {
             entries,
             backing,
@@ -5340,6 +5400,13 @@ impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
         if needle_len == 0 {
             return BufferChunkStatus::Fallback;
         }
+        let mut handler = NeedleHandler::<S, DIRECT_WRITE, HAS_FOLD> {
+            simd,
+            needle,
+            needle_len,
+            direct_out,
+            candidates,
+        };
         // SAFETY: caller verified `start + n` lies within `entries.aux` and `backing` is live.
         let res = unsafe {
             for_each_slice_run(
@@ -5350,44 +5417,7 @@ impl<const DIRECT_WRITE: bool, const HAS_FOLD: bool> SimdTask
                 n,
                 min_len,
                 max_len,
-                |buf, ool_rows, ool_offs, ool_ends| {
-                    let ool_count = ool_rows.len();
-                    let mut search_pos = 0usize;
-                    let mut row_idx = 0usize;
-                    while let Some(hit) =
-                        needle.find_in_buffer::<HAS_FOLD, _>(simd, buf, search_pos)
-                    {
-                        row_idx = advance_ool_row(ool_ends, row_idx, hit);
-                        if row_idx >= ool_count {
-                            break;
-                        }
-                        let r_off = ool_offs[row_idx] as usize;
-                        let r_end = ool_ends[row_idx] as usize;
-                        if hit < r_off {
-                            search_pos = r_off;
-                            continue;
-                        }
-                        if hit + needle_len > r_end {
-                            row_idx += 1;
-                            if row_idx >= ool_count {
-                                break;
-                            }
-                            search_pos = ool_offs[row_idx] as usize;
-                            continue;
-                        }
-                        let i = ool_rows[row_idx] as usize;
-                        if DIRECT_WRITE {
-                            direct_out[i] = 1;
-                        } else {
-                            candidates[i >> 6] |= 1u64 << (i & 63);
-                        }
-                        row_idx += 1;
-                        if row_idx >= ool_count {
-                            break;
-                        }
-                        search_pos = ool_offs[row_idx] as usize;
-                    }
-                },
+                &mut handler,
             )
         };
         match res {
@@ -5416,6 +5446,55 @@ impl SimdTask for SliceMultiBufferScan<'_> {
 
     #[inline(always)]
     fn run<S: Simd>(self, _simd: S) -> BufferChunkStatus {
+        struct MultiHandler<'a> {
+            prefilter: &'a MultiPrefilter,
+            candidates: &'a mut [u64; CANDIDATE_WORDS],
+        }
+        impl SliceRunHandler for MultiHandler<'_> {
+            #[inline(always)]
+            fn on_run(&mut self, buf: &[u8], ool_rows: &[u16], ool_offs: &[u32], ool_ends: &[u32]) {
+                let ool_count = ool_rows.len();
+                let total = buf.len();
+                let mut pos = 0usize;
+                let mut row_idx = 0usize;
+                while pos < total {
+                    let Some(span) = self
+                        .prefilter
+                        .find(buf, RegexSpan { start: pos, end: total })
+                    else {
+                        break;
+                    };
+                    row_idx = advance_ool_row(ool_ends, row_idx, span.start);
+                    if row_idx >= ool_count {
+                        break;
+                    }
+                    let r_off = ool_offs[row_idx] as usize;
+                    let r_end = ool_ends[row_idx] as usize;
+                    if span.start < r_off {
+                        pos = r_off;
+                        continue;
+                    }
+                    let i = ool_rows[row_idx] as usize;
+                    if span.end <= r_end
+                        || self
+                            .prefilter
+                            .find(
+                                &buf[span.start..r_end],
+                                RegexSpan { start: 0, end: r_end - span.start },
+                            )
+                            .is_some()
+                    {
+                        self.candidates[i >> 6] |= 1u64 << (i & 63);
+                    }
+                    row_idx += 1;
+                    if row_idx >= ool_count {
+                        break;
+                    }
+                    pos = ool_offs[row_idx] as usize;
+                }
+            }
+        }
+
         let Self {
             entries,
             backing,
@@ -5436,6 +5515,7 @@ impl SimdTask for SliceMultiBufferScan<'_> {
                 BufferChunkStatus::Fallback
             };
         }
+        let mut handler = MultiHandler { prefilter, candidates };
         // SAFETY: caller verified `start + n` lies within `entries.aux` and `backing` is live.
         let res = unsafe {
             for_each_slice_run(
@@ -5446,44 +5526,7 @@ impl SimdTask for SliceMultiBufferScan<'_> {
                 n,
                 min_len,
                 usize::MAX,
-                |buf, ool_rows, ool_offs, ool_ends| {
-                    let ool_count = ool_rows.len();
-                    let total = buf.len();
-                    let mut pos = 0usize;
-                    let mut row_idx = 0usize;
-                    while pos < total {
-                        let Some(span) = prefilter.find(buf, RegexSpan { start: pos, end: total })
-                        else {
-                            break;
-                        };
-                        row_idx = advance_ool_row(ool_ends, row_idx, span.start);
-                        if row_idx >= ool_count {
-                            break;
-                        }
-                        let r_off = ool_offs[row_idx] as usize;
-                        let r_end = ool_ends[row_idx] as usize;
-                        if span.start < r_off {
-                            pos = r_off;
-                            continue;
-                        }
-                        let i = ool_rows[row_idx] as usize;
-                        if span.end <= r_end
-                            || prefilter
-                                .find(
-                                    &buf[span.start..r_end],
-                                    RegexSpan { start: 0, end: r_end - span.start },
-                                )
-                                .is_some()
-                        {
-                            candidates[i >> 6] |= 1u64 << (i & 63);
-                        }
-                        row_idx += 1;
-                        if row_idx >= ool_count {
-                            break;
-                        }
-                        pos = ool_offs[row_idx] as usize;
-                    }
-                },
+                &mut handler,
             )
         };
         match res {
@@ -5515,6 +5558,51 @@ impl SimdTask for SliceClassRunBufferScan<'_> {
 
     #[inline(always)]
     fn run<S: Simd>(self, simd: S) -> BufferChunkStatus {
+        struct ClassRunHandler<'a, S: Simd> {
+            simd: S,
+            set: &'a RegexByteSet,
+            min_run: usize,
+            candidates: &'a mut [u64; CANDIDATE_WORDS],
+        }
+        impl<S: Simd> SliceRunHandler for ClassRunHandler<'_, S> {
+            #[inline(always)]
+            fn on_run(&mut self, buf: &[u8], ool_rows: &[u16], ool_offs: &[u32], ool_ends: &[u32]) {
+                let ool_count = ool_rows.len();
+                let mut search_pos = 0usize;
+                let mut row_idx = 0usize;
+                while let Some(hit) =
+                    self.set
+                        .find_run_bytes(self.simd, buf, search_pos, self.min_run)
+                {
+                    row_idx = advance_ool_row(ool_ends, row_idx, hit);
+                    if row_idx >= ool_count {
+                        break;
+                    }
+                    let r_off = ool_offs[row_idx] as usize;
+                    let r_end = ool_ends[row_idx] as usize;
+                    if hit < r_off {
+                        search_pos = r_off;
+                        continue;
+                    }
+                    if hit + self.min_run > r_end {
+                        row_idx += 1;
+                        if row_idx >= ool_count {
+                            break;
+                        }
+                        search_pos = ool_offs[row_idx] as usize;
+                        continue;
+                    }
+                    let i = ool_rows[row_idx] as usize;
+                    self.candidates[i >> 6] |= 1u64 << (i & 63);
+                    row_idx += 1;
+                    if row_idx >= ool_count {
+                        break;
+                    }
+                    search_pos = ool_offs[row_idx] as usize;
+                }
+            }
+        }
+
         let Self {
             entries,
             backing,
@@ -5535,6 +5623,7 @@ impl SimdTask for SliceClassRunBufferScan<'_> {
                 BufferChunkStatus::Fallback
             };
         }
+        let mut handler = ClassRunHandler { simd, set, min_run, candidates };
         // SAFETY: caller verified `start + n` lies within `entries.aux` and `backing` is live.
         let res = unsafe {
             for_each_slice_run(
@@ -5545,38 +5634,7 @@ impl SimdTask for SliceClassRunBufferScan<'_> {
                 n,
                 min_run,
                 usize::MAX,
-                |buf, ool_rows, ool_offs, ool_ends| {
-                    let ool_count = ool_rows.len();
-                    let mut search_pos = 0usize;
-                    let mut row_idx = 0usize;
-                    while let Some(hit) = set.find_run_bytes(simd, buf, search_pos, min_run) {
-                        row_idx = advance_ool_row(ool_ends, row_idx, hit);
-                        if row_idx >= ool_count {
-                            break;
-                        }
-                        let r_off = ool_offs[row_idx] as usize;
-                        let r_end = ool_ends[row_idx] as usize;
-                        if hit < r_off {
-                            search_pos = r_off;
-                            continue;
-                        }
-                        if hit + min_run > r_end {
-                            row_idx += 1;
-                            if row_idx >= ool_count {
-                                break;
-                            }
-                            search_pos = ool_offs[row_idx] as usize;
-                            continue;
-                        }
-                        let i = ool_rows[row_idx] as usize;
-                        candidates[i >> 6] |= 1u64 << (i & 63);
-                        row_idx += 1;
-                        if row_idx >= ool_count {
-                            break;
-                        }
-                        search_pos = ool_offs[row_idx] as usize;
-                    }
-                },
+                &mut handler,
             )
         };
         match res {
