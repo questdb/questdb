@@ -259,7 +259,7 @@ unsafe fn encode_col<I: Isa>(
             if lo == nulls::LONG as u64 && hi == nulls::LONG as u64 {
                 return Ok(true);
             }
-            Ok(write_uuid(lo, hi, out))
+            Ok(write_uuid(simd, lo, hi, out))
         }
         tag::IPV4 => {
             let Some(v) = (unsafe { col.read_fixed::<u32>(logical_row)? }) else {

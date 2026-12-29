@@ -214,32 +214,27 @@ impl<V: Measure, const IS_M4: bool> Buckets<V, IS_M4> {
             extremes: None,
             tail: Sum::default(),
         };
-        rows.partitions.for_each_run(
-            positions,
-            #[inline(always)]
-            |run| {
-                if !is_split(&run) {
-                    return Ok(());
-                }
-                // SAFETY: `new` asked for the room and the values. No other call of the step
-                // writes these flags.
-                unsafe {
-                    self.flags.fill(rows.output_order(), run.lo..run.hi, 0u8);
-                    points.load::<V>(self.series, rows.order, run.lo..run.hi)?;
-                }
-                let sum = Sum::of(points.times());
-                if run.start == run.lo {
-                    parts.tail = sum;
-                    return Ok(());
-                }
-                parts.head = sum;
-                // SAFETY: as above.
-                if sum.points > 0 && unsafe { self.may_share_bucket(rows, &run, sum) } {
-                    parts.extremes = Some(Extremes::of(simd, &points, 0..points.len));
-                }
-                Ok(())
-            },
-        )?;
+        for run in rows.partitions.runs(positions) {
+            if !is_split(&run) {
+                continue;
+            }
+            // SAFETY: `new` asked for the room and the values. No other call of the step
+            // writes these flags.
+            unsafe {
+                self.flags.fill(rows.output_order(), run.lo..run.hi, 0u8);
+                points.load::<V>(self.series, rows.order, run.lo..run.hi)?;
+            }
+            let sum = Sum::of(points.times());
+            if run.start == run.lo {
+                parts.tail = sum;
+                continue;
+            }
+            parts.head = sum;
+            // SAFETY: as above.
+            if sum.points > 0 && unsafe { self.may_share_bucket(rows, &run, sum) } {
+                parts.extremes = Some(Extremes::of(simd, &points, 0..points.len));
+            }
+        }
         // SAFETY: the task has the cell for itself.
         unsafe { self.parts.write(task..task + 1) }?[0] = parts;
         Ok(())
@@ -285,36 +280,35 @@ impl<V: Measure, const IS_M4: bool> Buckets<V, IS_M4> {
         // SAFETY: `new` asked for the values.
         unsafe { points.load::<V>(self.series, rows.order, positions.clone()) }?;
         let mut from = 0;
-        rows.partitions.for_each_run(
-            positions,
-            #[inline(always)]
-            |run| {
-                self.limit.check(&run)?;
-                let to = points.point_at(run.hi, from);
-                let own = from..to;
-                from = to;
-                let (all, before) = if is_split(&run) {
-                    let before = self.splits[task].before.filter(|_| run.start < run.lo);
-                    (self.splits[run.start / TASK].all, before)
-                } else {
-                    // SAFETY: `new` asked for the room, and nothing else uses the rows of a
-                    // partition within the task.
-                    unsafe { self.flags.fill(rows.output_order(), run.lo..run.hi, 0u8) };
-                    (Sum::of(&points.times()[own.clone()]), None)
-                };
-                if all.is_falling {
-                    return Err(falls(
-                        if IS_M4 { "m4" } else { "minmax" },
-                        self.limit.position,
-                    ));
+        for run in rows.partitions.runs(positions) {
+            self.limit.check(&run)?;
+            let to = points.point_at(run.hi, from);
+            let own = from..to;
+            from = to;
+            let (all, before) = if is_split(&run) {
+                let before = self.splits[task].before.filter(|_| run.start < run.lo);
+                (self.splits[run.start / TASK].all, before)
+            } else {
+                // SAFETY: `new` asked for the room, and nothing else uses the rows of a
+                // partition within the task.
+                unsafe { self.flags.fill(rows.output_order(), run.lo..run.hi, 0u8) };
+                (Sum::of(&points.times()[own.clone()]), None)
+            };
+            if all.is_falling {
+                return Err(falls(
+                    if IS_M4 { "m4" } else { "minmax" },
+                    self.limit.position,
+                ));
+            }
+            if all.points <= self.target {
+                for point in own {
+                    self.keep(rows, points.position(point));
                 }
-                if all.points <= self.target {
-                    own.for_each(|point| self.keep(rows, points.position(point)));
-                    return Ok(());
-                }
-                self.pick(simd, rows, &run, &points, own, all, before)
-            },
-        )
+                continue;
+            }
+            self.pick(simd, rows, &run, &points, own, all, before)?;
+        }
+        Ok(())
     }
 
     /// Keeps the points of the buckets that start with one of the points `own`, those of

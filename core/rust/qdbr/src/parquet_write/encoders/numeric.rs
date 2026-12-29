@@ -365,7 +365,7 @@ pub(crate) fn build_statistics<P: NativeType>(
 
 use crate::parquet_write::simd::{
     encode_f32_def_levels, encode_f64_def_levels, encode_i32_def_levels, encode_i64_def_levels,
-    DefLevelResult,
+    pack_non_null_f32, pack_non_null_f64, pack_non_null_i32, pack_non_null_i64, DefLevelResult,
 };
 
 /// Trait for types that can be SIMD-encoded in Parquet pages.
@@ -378,6 +378,9 @@ pub trait SimdEncodable: NativeType {
         compute_stats: bool,
         bloom_hashes: Option<&mut HashSet<u64>>,
     ) -> std::io::Result<DefLevelResult<Self>>;
+
+    /// Compacts non-null values from `slice` as little-endian PLAIN bytes into `buffer`.
+    fn pack_non_null(slice: &[Self], non_null_count: usize, buffer: &mut Vec<u8>);
 
     /// Check if a value represents null.
     fn is_null(&self) -> bool;
@@ -413,10 +416,8 @@ pub trait SimdEncodable: NativeType {
                     };
                     buffer.extend_from_slice(bytes);
                 } else {
-                    // Slow path: filter out nulls
-                    for x in slice.iter().filter(|x| !x.is_null()) {
-                        buffer.extend_from_slice(x.to_bytes().as_ref());
-                    }
+                    // SIMD compaction path for nullable slices.
+                    Self::pack_non_null(slice, non_null_count, &mut buffer);
                 }
                 Ok(buffer)
             }
@@ -453,6 +454,10 @@ impl SimdEncodable for i64 {
         bloom_hashes: Option<&mut HashSet<u64>>,
     ) -> std::io::Result<DefLevelResult<Self>> {
         encode_i64_def_levels(buffer, slice, column_top, compute_stats, bloom_hashes)
+    }
+
+    fn pack_non_null(slice: &[Self], non_null_count: usize, buffer: &mut Vec<u8>) {
+        pack_non_null_i64(slice, non_null_count, buffer);
     }
 
     #[inline(always)]
@@ -493,6 +498,10 @@ impl SimdEncodable for i32 {
         bloom_hashes: Option<&mut HashSet<u64>>,
     ) -> std::io::Result<DefLevelResult<Self>> {
         encode_i32_def_levels(buffer, slice, column_top, compute_stats, bloom_hashes)
+    }
+
+    fn pack_non_null(slice: &[Self], non_null_count: usize, buffer: &mut Vec<u8>) {
+        pack_non_null_i32(slice, non_null_count, buffer);
     }
 
     #[inline(always)]
@@ -536,6 +545,10 @@ impl SimdEncodable for f64 {
         encode_f64_def_levels(buffer, slice, column_top, compute_stats, bloom_hashes)
     }
 
+    fn pack_non_null(slice: &[Self], non_null_count: usize, buffer: &mut Vec<u8>) {
+        pack_non_null_f64(slice, non_null_count, buffer);
+    }
+
     #[inline(always)]
     fn is_null(&self) -> bool {
         self.is_nan()
@@ -559,6 +572,10 @@ impl SimdEncodable for f32 {
         bloom_hashes: Option<&mut HashSet<u64>>,
     ) -> std::io::Result<DefLevelResult<Self>> {
         encode_f32_def_levels(buffer, slice, column_top, compute_stats, bloom_hashes)
+    }
+
+    fn pack_non_null(slice: &[Self], non_null_count: usize, buffer: &mut Vec<u8>) {
+        pack_non_null_f32(slice, non_null_count, buffer);
     }
 
     #[inline(always)]

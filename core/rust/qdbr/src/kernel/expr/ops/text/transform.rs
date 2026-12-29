@@ -32,8 +32,11 @@
 use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::arena::Arena;
+use crate::kernel::expr::errors::Fault;
 use crate::kernel::expr::ops::kernels::{splat, ALL_LANES, LANES};
-use crate::kernel::expr::ops::text::kernels::{compute, heads, lengths, map_views1};
+use crate::kernel::expr::ops::text::kernels::{
+    compute, compute_on, heads, lengths, map_views1, RowView,
+};
 use crate::kernel::expr::ops::text::text_arg;
 use crate::kernel::expr::ops::text::unicode::{is_letter_or_digit, CaseMap, TO_LOWER, TO_UPPER};
 use crate::kernel::expr::ops::text::units::{copy_units, store, Short, Units};
@@ -42,8 +45,9 @@ use crate::kernel::expr::ops::Family;
 use crate::kernel::expr::program::{Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Op};
 use crate::kernel::expr::types::{tag, SqlType};
-use crate::kernel::expr::vector::Vector;
+use crate::kernel::expr::vector::{PerRow, Vector};
 use crate::kernel::expr::view::{map_units, Encoding, Utf16, Utf8, View};
+use crate::kernel::simd::{Simd as Isa, SimdTask};
 use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::{Select, Simd};
 
@@ -111,107 +115,182 @@ const fn case_map<const UPPER: bool>() -> &'static CaseMap {
     }
 }
 
-/// The units [`change_units`] changes at once.
+/// The units [`change_units`] changes at once in its base vector loop.
 const UNITS: usize = 8;
 
-/// Changes the case of the first `len` units of `units`, and of those up to the
-/// end of their chunk of [`UNITS`]: of a chunk at once where the only letters
-/// with another case are those of ASCII.
-#[inline(never)]
-fn change_units<const UPPER: bool>(units: &mut [[u8; 2]], len: usize) {
-    debug_assert!(units.len() >= len.next_multiple_of(UNITS));
-    let map = case_map::<UPPER>();
-    let change = |unit: [u8; 2]| map.map(u16::from_le_bytes(unit)).to_le_bytes();
-    let (chunks, _) = units.as_chunks_mut::<UNITS>();
-    for chunk in chunks.iter_mut().take(len.div_ceil(UNITS)) {
-        let units = Simd::from_array(chunk.map(u16::from_le_bytes));
-        let is_within =
-            |from: u16, to: u16| (units - Simd::splat(from)).simd_lt(Simd::splat(to - from));
-        // ASCII, the scripts from CJK to Yi, Hangul and the halves of pairs
-        if (is_within(0, 0x80) | is_within(0x2E80, 0xA4D0) | is_within(0xAC00, 0xFF00)).all() {
-            let first = if UPPER { b'a' } else { b'A' } as u16;
-            let is_changed = is_within(first, first + 26);
-            let changed = is_changed.select(units ^ Simd::splat(0x20), units);
-            *chunk = changed.to_array().map(u16::to_le_bytes);
-        } else {
-            *chunk = chunk.map(change);
+/// Changes the case of one `N`-unit UTF-16 chunk in SIMD when the only letters
+/// with another case in the chunk are ASCII, falling back to `map` otherwise.
+#[inline(always)]
+fn change_units_chunk<const N: usize, const UPPER: bool>(chunk: &mut [[u8; 2]; N], map: &CaseMap) {
+    // SAFETY: `[[u8; 2]; N]` has identical size to `Simd<u16, N>` and kernels are little-endian.
+    let units = unsafe { (chunk.as_ptr() as *const Simd<u16, N>).read_unaligned() };
+    let is_within =
+        #[inline(always)]
+        |from: u16, to: u16| (units - Simd::splat(from)).simd_lt(Simd::splat(to - from));
+    // ASCII, the scripts from CJK to Yi, Hangul and the halves of pairs
+    if (is_within(0, 0x80) | is_within(0x2E80, 0xA4D0) | is_within(0xAC00, 0xFF00)).all() {
+        let first = if UPPER { b'a' } else { b'A' } as u16;
+        let is_changed = is_within(first, first + 26);
+        let changed = is_changed.select(units ^ Simd::splat(0x20), units);
+        // SAFETY: `chunk` holds `N` writable `[u8; 2]` units.
+        unsafe {
+            (chunk.as_mut_ptr() as *mut Simd<u16, N>).write_unaligned(changed);
         }
+    } else {
+        for unit in chunk.iter_mut() {
+            *unit = map.map(u16::from_le_bytes(*unit)).to_le_bytes();
+        }
+    }
+}
+
+/// Tiered out-of-line case conversion for non-ASCII UTF-16 slices (`Simd::call`).
+struct ChangeUnits<'a, const UPPER: bool> {
+    units: &'a mut [[u8; 2]],
+    len: usize,
+}
+
+impl<const UPPER: bool> SimdTask for ChangeUnits<'_, UPPER> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Isa>(self, _simd: S) {
+        let Self { units, len } = self;
+        let len = len.min(units.len());
+        let map = case_map::<UPPER>();
+        let mut at = 0usize;
+        if S::HAS_WIDE_BYTES {
+            let (chunks, _) = units[..len].as_chunks_mut::<32>();
+            let count = chunks.len();
+            for chunk in chunks {
+                change_units_chunk::<32, UPPER>(chunk, map);
+            }
+            at += count * 32;
+        }
+        if S::HAS_WIDE_BYTES || (cfg!(target_arch = "x86_64") && S::HAS_SHUFFLE) {
+            let (chunks, _) = units[at..len].as_chunks_mut::<16>();
+            let count = chunks.len();
+            for chunk in chunks {
+                change_units_chunk::<16, UPPER>(chunk, map);
+            }
+            at += count * 16;
+        }
+        {
+            let (chunks, _) = units[at..len].as_chunks_mut::<UNITS>();
+            let count = chunks.len();
+            for chunk in chunks {
+                change_units_chunk::<UNITS, UPPER>(chunk, map);
+            }
+            at += count * UNITS;
+        }
+        if at < len {
+            if let Some(chunk) = units[at..].first_chunk_mut::<UNITS>() {
+                change_units_chunk::<UNITS, UPPER>(chunk, map);
+            } else {
+                for unit in &mut units[at..len] {
+                    *unit = map.map(u16::from_le_bytes(*unit)).to_le_bytes();
+                }
+            }
+        }
+    }
+}
+
+/// [`RowView`] adapter for `change_utf16` so `ChangeUnits` runs at the caller's SIMD tier.
+struct ChangeUtf16<'a, const UPPER: bool> {
+    texts: PerRow<'a, View>,
+}
+
+impl<const UPPER: bool> RowView for ChangeUtf16<'_, UPPER> {
+    #[inline(always)]
+    fn view<S: Isa>(&mut self, simd: S, row: usize, arena: &mut Arena) -> Result<View, Fault> {
+        let text = self.texts.at(row);
+        if text.is_empty() {
+            return Ok(text);
+        }
+        // SAFETY: `compute_on` asks for selected rows converted to UTF-16.
+        let units = unsafe { text.units::<Utf16>() };
+        if let Some(short) = Short::of::<Utf16>(units, text.is_ascii()) {
+            return Ok(change_short::<UPPER>(short).store::<Utf16>(arena)?);
+        }
+        Ok(store::<Utf16>(
+            arena,
+            units.len() + UNITS,
+            #[inline(always)]
+            |room| {
+                let to = &mut room[..units.len()];
+                let is_ascii = text.is_ascii() || <Utf16 as Encoding>::is_ascii(units);
+                if is_ascii {
+                    map_units(
+                        units,
+                        to,
+                        #[inline(always)]
+                        |[byte, _]| [change_ascii::<UPPER>(byte), 0],
+                    );
+                } else {
+                    copy_units::<Utf16>(units, to);
+                    simd.call(ChangeUnits::<UPPER> { units: room, len: units.len() });
+                }
+                (units.len(), is_ascii)
+            },
+        )?)
+    }
+}
+
+/// [`RowView`] adapter for `change_utf8` so `ChangeUnits` runs at the caller's SIMD tier.
+struct ChangeUtf8<'a, const UPPER: bool> {
+    texts: PerRow<'a, View>,
+}
+
+impl<const UPPER: bool> RowView for ChangeUtf8<'_, UPPER> {
+    #[inline(always)]
+    fn view<S: Isa>(&mut self, simd: S, row: usize, arena: &mut Arena) -> Result<View, Fault> {
+        let text = self.texts.at(row);
+        if text.is_empty() {
+            return Ok(text);
+        }
+        // SAFETY: `compute_on` asks for selected rows converted to UTF-8.
+        let bytes = unsafe { text.units::<Utf8>() };
+        if let Some(short) = Short::of::<Utf8>(bytes, text.is_ascii()) {
+            return Ok(change_short::<UPPER>(short).store::<Utf16>(arena)?);
+        }
+        let mut is_malformed = false;
+        let view = store::<Utf16>(
+            arena,
+            bytes.len() + DECODE_SPARE,
+            #[inline(always)]
+            |to| {
+                if text.is_ascii() || bytes.is_ascii() {
+                    map_units(
+                        bytes,
+                        &mut to[..bytes.len()],
+                        #[inline(always)]
+                        |byte| [change_ascii::<UPPER>(byte), 0],
+                    );
+                    return (bytes.len(), true);
+                }
+                let Some(len) = decode(bytes, to) else {
+                    is_malformed = true;
+                    return (0, false);
+                };
+                simd.call(ChangeUnits::<UPPER> { units: to, len });
+                (len, false)
+            },
+        )?;
+        Ok(if is_malformed { View::NULL } else { view })
     }
 }
 
 /// `Chars.toLowerCase`, or `Chars.toUpperCase`.
 fn change_utf16<const UPPER: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
-    transform::<Utf16>(
-        cx,
-        args,
-        out,
-        #[inline(always)]
-        |text, units, arena| {
-            if let Some(short) = Short::of::<Utf16>(units, text.is_ascii()) {
-                return change_short::<UPPER>(short).store::<Utf16>(arena);
-            }
-            store::<Utf16>(
-                arena,
-                units.len() + UNITS,
-                #[inline(always)]
-                |room| {
-                    let to = &mut room[..units.len()];
-                    let is_ascii = text.is_ascii() || <Utf16 as Encoding>::is_ascii(units);
-                    if is_ascii {
-                        map_units(
-                            units,
-                            to,
-                            #[inline(always)]
-                            |[byte, _]| [change_ascii::<UPPER>(byte), 0],
-                        );
-                    } else {
-                        copy_units::<Utf16>(units, to);
-                        change_units::<UPPER>(room, units.len());
-                    }
-                    (units.len(), is_ascii)
-                },
-            )
-        },
-    )
+    let a = args.get(0)?;
+    let texts = a.per_row::<View>(cx.rows)?;
+    compute_on(cx, a.is_scalar(), out, ChangeUtf16::<UPPER> { texts })
 }
 
 /// [`change_utf16`] of a VARCHAR: NULL when it is no UTF-8.
 fn change_utf8<const UPPER: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
-    transform::<Utf8>(
-        cx,
-        args,
-        out,
-        #[inline(always)]
-        |text, bytes, arena| {
-            if let Some(short) = Short::of::<Utf8>(bytes, text.is_ascii()) {
-                return change_short::<UPPER>(short).store::<Utf16>(arena);
-            }
-            let mut is_malformed = false;
-            let view = store::<Utf16>(
-                arena,
-                bytes.len() + DECODE_SPARE,
-                #[inline(always)]
-                |to| {
-                    if text.is_ascii() || bytes.is_ascii() {
-                        map_units(
-                            bytes,
-                            &mut to[..bytes.len()],
-                            #[inline(always)]
-                            |byte| [change_ascii::<UPPER>(byte), 0],
-                        );
-                        return (bytes.len(), true);
-                    }
-                    let Some(len) = decode(bytes, to) else {
-                        is_malformed = true;
-                        return (0, false);
-                    };
-                    change_units::<UPPER>(to, len);
-                    (len, false)
-                },
-            )?;
-            Ok(if is_malformed { View::NULL } else { view })
-        },
-    )
+    let a = args.get(0)?;
+    let texts = a.per_row::<View>(cx.rows)?;
+    compute_on(cx, a.is_scalar(), out, ChangeUtf8::<UPPER> { texts })
 }
 
 /// Computes a text from the text of each selected row that has units; NULL and
@@ -468,6 +547,8 @@ mod tests {
 
     #[test]
     fn a_chunk_changes_as_its_units_do() {
+        use crate::kernel::simd::{dispatch, Isa as SimdIsa, Tier};
+
         fn check<const UPPER: bool>() {
             let change = |unit: u16| case_map::<UPPER>().map(unit);
             let units: Vec<u16> = (0..=u16::MAX).collect();
@@ -483,12 +564,62 @@ mod tests {
                 ]
             });
             let mixed: Vec<u16> = mixed.collect();
-            for units in [units, mixed] {
-                let mut changed: Vec<[u8; 2]> = units.iter().map(|x| x.to_le_bytes()).collect();
-                let len = changed.len();
-                change_units::<UPPER>(&mut changed, len);
-                for (unit, changed) in units.into_iter().zip(changed) {
-                    assert_eq!(u16::from_le_bytes(changed), change(unit), "{unit:#x}");
+            for &isa in SimdIsa::ALL {
+                let Ok(tier) = Tier::new(isa) else { continue };
+                for units in [&units, &mixed] {
+                    let mut changed: Vec<[u8; 2]> = units.iter().map(|x| x.to_le_bytes()).collect();
+                    let len = changed.len();
+                    dispatch(tier, ChangeUnits::<UPPER> { units: &mut changed, len });
+                    for (&unit, changed) in units.iter().zip(changed) {
+                        assert_eq!(
+                            u16::from_le_bytes(changed),
+                            change(unit),
+                            "isa={} unit={unit:#x}",
+                            isa.name()
+                        );
+                    }
+                }
+                // Boundary lengths covering 32/16/8-unit SIMD chunks and scalar vs padded tails,
+                // with non-ASCII letters in the tail and canary guards beyond `len`.
+                let sample: [u16; 12] = [
+                    b'a' as u16,
+                    b'Z' as u16,
+                    0x00E9, // Latin small e with acute
+                    0x00C9, // Latin capital E with acute
+                    0x03B1, // Greek small alpha
+                    0x0391, // Greek capital Alpha
+                    0x0416, // Cyrillic capital Zhe
+                    0x0436, // Cyrillic small zhe
+                    0x4E2D, // CJK ideograph
+                    0x0130, // Latin capital I with dot above
+                    b'0' as u16,
+                    0x00DF, // Latin small sharp s
+                ];
+                const CANARY: [u8; 2] = 0xBEEFu16.to_le_bytes();
+                for &len in &[0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 55, 63] {
+                    let input: Vec<u16> = (0..len).map(|i| sample[i % sample.len()]).collect();
+                    for &spare in &[0usize, UNITS] {
+                        let mut buf: Vec<[u8; 2]> = input.iter().map(|x| x.to_le_bytes()).collect();
+                        buf.resize(len + spare + 4, CANARY);
+                        let slice_len = len + spare;
+                        dispatch(
+                            tier,
+                            ChangeUnits::<UPPER> { units: &mut buf[..slice_len], len },
+                        );
+                        for (i, &unit) in input.iter().enumerate() {
+                            assert_eq!(
+                                u16::from_le_bytes(buf[i]),
+                                change(unit),
+                                "isa={} len={len} spare={spare} at={i}",
+                                isa.name()
+                            );
+                        }
+                        assert!(
+                            buf[slice_len..].iter().all(|&u| u == CANARY),
+                            "canary overwritten isa={} len={len} spare={spare}",
+                            isa.name()
+                        );
+                    }
                 }
             }
         }

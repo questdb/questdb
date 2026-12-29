@@ -326,6 +326,7 @@ impl Marks {
     }
 
     /// The marks before `position`, which is at most the number of positions.
+    #[inline(always)]
     pub fn count_before(&self, position: usize) -> usize {
         let task = position / TASK;
         let words = &self.bits()[task * TASK_WORDS..position / WORD];

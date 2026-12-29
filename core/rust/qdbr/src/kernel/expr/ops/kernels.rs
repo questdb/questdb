@@ -241,22 +241,27 @@ pub enum Operand<'a, T: Lane, const N: usize = LANES> {
     Dense(&'a [T]),
 }
 
+#[cold]
+#[inline(never)]
+fn bad_operand_rows(got: usize, rows: usize) -> KernelError {
+    KernelError::invalid(format!("an operand of {got} rows in a batch of {rows}"))
+}
+
 impl<'a, T: Lane, const N: usize> Operand<'a, T, N> {
+    #[inline(always)]
     fn of(cx: &Cx, vector: &'a Vector) -> KernelResult<Self> {
         Self::of_rows(vector, cx.rows)
     }
 
     /// The operand `vector` of a batch of `rows` rows.
+    #[inline(always)]
     pub fn of_rows(vector: &'a Vector, rows: usize) -> KernelResult<Self> {
         if vector.is_scalar() {
             return Ok(Operand::Scalar(splat(vector.first::<T>()?)));
         }
         let values = vector.values::<T>()?;
         if values.len() != rows {
-            return Err(KernelError::invalid(format!(
-                "an operand of {} rows in a batch of {rows}",
-                values.len()
-            )));
+            return Err(bad_operand_rows(values.len(), rows));
         }
         Ok(Operand::Dense(values))
     }

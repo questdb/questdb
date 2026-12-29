@@ -29,10 +29,11 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::vector::Vector;
+use crate::kernel::expr::view::View;
 use crate::kernel::key_columns::{is_pair, with_word, KeyForm, KeyReader, StoredWord};
 use crate::kernel::key_spec::KeySpec;
 use crate::kernel::partition::{Partitioning, Spread};
-use crate::kernel::row_store::scatter;
+use crate::kernel::row_store::{pack_inline_text, scatter, MAX_INLINE_TEXT_BYTES};
 use crate::kernel::simd::Tier;
 use crate::kernel::window::operator::batches::Batch;
 use crate::kernel::window::operator::spec::WindowSpec;
@@ -174,8 +175,238 @@ pub(super) unsafe fn put_values(
         }
     }
     for (at, key) in keys.columns_mut().iter().enumerate() {
-        // SAFETY: forwarded to the caller.
-        unsafe { scatter(key.vector(), own.layout.field(at)?, addresses) }?;
+        let field = own.layout.field(at)?;
+        if own.layout.uses_inline_text(field.ty) {
+            let views = key.vector().values::<View>()?;
+            let offset = field.offset;
+            for (&view, &row) in views.iter().zip(addresses) {
+                let stored = if view.size(field.ty) <= MAX_INLINE_TEXT_BYTES {
+                    // SAFETY: `view` is a readable text of `field.ty` with `size <= 12`.
+                    unsafe { pack_inline_text(view, field.ty) }
+                } else {
+                    view
+                };
+                // SAFETY: `row + offset` is a writable `View` slot in the driver's own row.
+                unsafe { ((row as usize + offset) as *mut View).write_unaligned(stored) };
+            }
+        } else {
+            // SAFETY: forwarded to the caller.
+            unsafe { scatter(key.vector(), field, addresses) }?;
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::TestAllocatorState;
+    use crate::kernel::expr::tests::layouts::{utf16, Column};
+    use crate::kernel::expr::types::SqlType;
+    use crate::kernel::key_columns::{StoredKeys, SymbolKeys};
+    use crate::kernel::key_map::KeyMap;
+    use crate::kernel::simd::Isa;
+
+    /// Pins `put_values` inline-text packing across `NULL`, empty, `1..=4`, `5..=12`, and `>12`
+    /// byte `VARCHAR` and `STRING` partition keys coming from distinct input buffer addresses.
+    /// Without `pack_inline_text`, word 1 carries distinct pointers for `5..=12`-byte keys and
+    /// `KeyMap::number` splits identical keys into distinct partitions.
+    #[test]
+    fn put_values_packs_inline_text_keys_across_distinct_batch_buffers() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+
+        let varchar_keys: Vec<Option<Vec<u8>>> = [None, Some(Vec::new())]
+            .into_iter()
+            .chain((1..=13usize).map(|len| Some((0..len).map(|i| b'a' + (i as u8)).collect())))
+            .chain([Some(b"longer_varchar_partition_key_12345".to_vec())])
+            .collect();
+        let string_keys: Vec<Option<Vec<u8>>> = [None, Some(utf16(""))]
+            .into_iter()
+            .chain((1..=8usize).map(|chars| {
+                let s: String = (0..chars).map(|i| (b'a' + (i as u8)) as char).collect();
+                Some(utf16(&s))
+            }))
+            .chain([Some(utf16("longer_string_partition_key"))])
+            .collect();
+
+        for &isa in Isa::ALL {
+            let Ok(tier) = Tier::new(isa) else { continue };
+
+            // VARCHAR (native + Parquet slice): NULL, "", 1..=13 bytes (1..=4, 5..=12 inline;
+            // 13 and 34 bytes out-of-line) from distinct batch buffers.
+            for (kind, batch_a, batch_b) in [
+                (
+                    "varchar",
+                    Column::varchar(&varchar_keys),
+                    Column::varchar(&varchar_keys),
+                ),
+                (
+                    "varchar_slice",
+                    Column::slices(&varchar_keys),
+                    Column::slices(&varchar_keys),
+                ),
+            ] {
+                let own = KeySpec::new(&[(0, SqlType::VARCHAR)], &alloc).unwrap();
+                let mut reader = KeyReader::new(&own.shape, &alloc).unwrap();
+                let mut map = KeyMap::new(&own.shape, tier, &alloc).unwrap();
+                let mut stored = StoredKeys::new(own.shape.form(), &alloc);
+                let stride = own.layout.stride();
+                let rows = varchar_keys.len();
+
+                let mut store_a = vec![0u64; (rows * stride).div_ceil(8)];
+                let mut store_b = vec![0u64; (rows * stride).div_ceil(8)];
+                let addrs_a: Vec<u64> = (0..rows)
+                    .map(|r| store_a.as_mut_ptr() as u64 + (r * stride) as u64)
+                    .collect();
+                let addrs_b: Vec<u64> = (0..rows)
+                    .map(|r| store_b.as_mut_ptr() as u64 + (r * stride) as u64)
+                    .collect();
+
+                for (col, addrs) in [(&batch_a, &addrs_a), (&batch_b, &addrs_b)] {
+                    let descs = [col.desc()];
+                    // SAFETY: `descs` and `addrs` are valid for the call.
+                    unsafe {
+                        let err = reader
+                            .read(
+                                &own.shape,
+                                &descs,
+                                &own.columns,
+                                rows,
+                                SymbolKeys::Own,
+                                tier,
+                            )
+                            .unwrap();
+                        assert!(err.is_none());
+                        with_word!(own.shape.form(), W => {
+                            for (&word, &row) in reader.words().iter().zip(addrs.iter()) {
+                                (row as *mut W).write_unaligned(W::of(word));
+                            }
+                        });
+                        put_values(&own, &mut reader, addrs).unwrap();
+                    }
+                }
+
+                // Inline keys (NULL, "", 1..=12 bytes) must pack identical canonical slots
+                // regardless of which batch buffer held the input bytes.
+                let field_offset = own.layout.field(0).unwrap().offset;
+                for (r, key) in varchar_keys.iter().enumerate() {
+                    if key
+                        .as_ref()
+                        .is_none_or(|b| b.len() <= MAX_INLINE_TEXT_BYTES)
+                    {
+                        // SAFETY: `addrs_a[r]` and `addrs_b[r]` hold initialized rows.
+                        let (va, vb) = unsafe {
+                            (
+                                ((addrs_a[r] as usize + field_offset) as *const View)
+                                    .read_unaligned(),
+                                ((addrs_b[r] as usize + field_offset) as *const View)
+                                    .read_unaligned(),
+                            )
+                        };
+                        assert_eq!(
+                            (va.head(), va.address()),
+                            (vb.head(), vb.address()),
+                            "{kind} row {r} slot differs isa={}",
+                            isa.name()
+                        );
+                    }
+                }
+
+                let mut nums_a = vec![0u32; rows];
+                let mut nums_b = vec![0u32; rows];
+                // SAFETY: `store_a` and `store_b` remain live and hold packed rows of `own.layout`.
+                unsafe {
+                    stored.read(store_a.as_ptr() as u64, stride, rows).unwrap();
+                    map.number(&mut stored, &mut nums_a).unwrap();
+                    stored.read(store_b.as_ptr() as u64, stride, rows).unwrap();
+                    map.number(&mut stored, &mut nums_b).unwrap();
+                }
+                assert_eq!(map.len(), rows, "{kind} split isa={}", isa.name());
+                assert_eq!(nums_a, nums_b, "{kind} numbers isa={}", isa.name());
+            }
+
+            // STRING (UTF-16LE: NULL, "", 2..=12 bytes inline; 14, 16, 54 bytes out-of-line)
+            {
+                let own = KeySpec::new(&[(0, SqlType::STRING)], &alloc).unwrap();
+                let mut reader = KeyReader::new(&own.shape, &alloc).unwrap();
+                let mut map = KeyMap::new(&own.shape, tier, &alloc).unwrap();
+                let mut stored = StoredKeys::new(own.shape.form(), &alloc);
+                let stride = own.layout.stride();
+                let rows = string_keys.len();
+
+                let batch_a = Column::strings(&string_keys);
+                let batch_b = Column::strings(&string_keys);
+
+                let mut store_a = vec![0u64; (rows * stride).div_ceil(8)];
+                let mut store_b = vec![0u64; (rows * stride).div_ceil(8)];
+                let addrs_a: Vec<u64> = (0..rows)
+                    .map(|r| store_a.as_mut_ptr() as u64 + (r * stride) as u64)
+                    .collect();
+                let addrs_b: Vec<u64> = (0..rows)
+                    .map(|r| store_b.as_mut_ptr() as u64 + (r * stride) as u64)
+                    .collect();
+
+                for (col, addrs) in [(&batch_a, &addrs_a), (&batch_b, &addrs_b)] {
+                    let descs = [col.desc()];
+                    // SAFETY: `descs` and `addrs` are valid for the call.
+                    unsafe {
+                        let err = reader
+                            .read(
+                                &own.shape,
+                                &descs,
+                                &own.columns,
+                                rows,
+                                SymbolKeys::Own,
+                                tier,
+                            )
+                            .unwrap();
+                        assert!(err.is_none());
+                        with_word!(own.shape.form(), W => {
+                            for (&word, &row) in reader.words().iter().zip(addrs.iter()) {
+                                (row as *mut W).write_unaligned(W::of(word));
+                            }
+                        });
+                        put_values(&own, &mut reader, addrs).unwrap();
+                    }
+                }
+
+                let field_offset = own.layout.field(0).unwrap().offset;
+                for (r, key) in string_keys.iter().enumerate() {
+                    if key
+                        .as_ref()
+                        .is_none_or(|b| b.len() <= MAX_INLINE_TEXT_BYTES)
+                    {
+                        // SAFETY: `addrs_a[r]` and `addrs_b[r]` hold initialized rows.
+                        let (va, vb) = unsafe {
+                            (
+                                ((addrs_a[r] as usize + field_offset) as *const View)
+                                    .read_unaligned(),
+                                ((addrs_b[r] as usize + field_offset) as *const View)
+                                    .read_unaligned(),
+                            )
+                        };
+                        assert_eq!(
+                            (va.head(), va.address()),
+                            (vb.head(), vb.address()),
+                            "string row {r} slot differs isa={}",
+                            isa.name()
+                        );
+                    }
+                }
+
+                let mut nums_a = vec![0u32; rows];
+                let mut nums_b = vec![0u32; rows];
+                // SAFETY: `store_a` and `store_b` remain live and hold packed rows of `own.layout`.
+                unsafe {
+                    stored.read(store_a.as_ptr() as u64, stride, rows).unwrap();
+                    map.number(&mut stored, &mut nums_a).unwrap();
+                    stored.read(store_b.as_ptr() as u64, stride, rows).unwrap();
+                    map.number(&mut stored, &mut nums_b).unwrap();
+                }
+                assert_eq!(map.len(), rows, "string split isa={}", isa.name());
+                assert_eq!(nums_a, nums_b, "string numbers isa={}", isa.name());
+            }
+        }
+    }
 }

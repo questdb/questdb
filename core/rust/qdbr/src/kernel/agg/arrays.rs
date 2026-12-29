@@ -382,33 +382,42 @@ impl<O: Position<P>, const P: usize, V: Source> Elementwise<O, P, V> {
         if IS_FIRST {
             forget_first(&mut parts, 0);
         }
-        let mut add = |from: usize, elements: &[Element]| {
+        let mut add = #[inline(always)]
+        |from: usize, elements: &[Element]| {
             let run = part_of(&mut parts, from, elements.len());
             add_run::<O, P, IS_FIRST>(run, elements);
         };
         let array_strides = array.broadcast_strides(self.dims);
         let inner = self.dims - 1;
         let (stride, len) = (array_strides[inner], array.length(inner));
-        walk(array.shape(), [&array_strides, &strides], |[from, to]| {
-            let run = array.run(from, stride, len)?;
-            if run.stride == 1 {
-                add(to, run.elements);
-                return Ok(());
-            }
-            // side by side they add up in the lanes
-            let mut gathered = [Element::default(); GATHERED];
-            let (mut to, mut count) = (to, 0);
-            run.for_each(|value| {
-                gathered[count % GATHERED] = value.to_le_bytes();
-                count += 1;
-                if count == GATHERED {
-                    add(to, &gathered);
-                    (to, count) = (to + GATHERED, 0);
+        walk(
+            array.shape(),
+            [&array_strides, &strides],
+            #[inline(always)]
+            |[from, to]| {
+                let run = array.run(from, stride, len)?;
+                if run.stride == 1 {
+                    add(to, run.elements);
+                    return Ok(());
                 }
-            });
-            add(to, gathered.get(..count).unwrap_or_default());
-            Ok(())
-        })
+                // side by side they add up in the lanes
+                let mut gathered = [Element::default(); GATHERED];
+                let (mut to, mut count) = (to, 0);
+                run.for_each(
+                    #[inline(always)]
+                    |value| {
+                        gathered[count % GATHERED] = value.to_le_bytes();
+                        count += 1;
+                        if count == GATHERED {
+                            add(to, &gathered);
+                            (to, count) = (to + GATHERED, 0);
+                        }
+                    },
+                );
+                add(to, gathered.get(..count).unwrap_or_default());
+                Ok(())
+            },
+        )
     }
 
     /// Adds the rows of `other`, which has some, to `grid`.

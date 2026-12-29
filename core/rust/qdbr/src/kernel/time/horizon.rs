@@ -54,7 +54,7 @@ use crate::kernel::expr::types::SqlType;
 use crate::kernel::lists::{renew_all, renew_swapped, Excess, Renew};
 use crate::kernel::progress::Progress;
 use crate::kernel::row_store::RowBatch;
-use crate::kernel::simd::{dispatch, Tier};
+use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::kernel::sort::run::Loop;
 use crate::kernel::time::clocks::{Clocks, NULL_TIME};
 use crate::kernel::time::lookup::{first_error, Latest, Lookup, RowTimes};
@@ -63,6 +63,8 @@ use crate::kernel::time::table::frames::Table;
 use crate::kernel::time::table::keys::SearchKeys;
 use crate::kernel::time::table::search::{TableSearch, TableSpec};
 use crate::kernel::BATCH_ROWS;
+use std::simd::cmp::SimdPartialEq;
+use std::simd::{i64x4, i64x8, Select};
 use std::sync::Arc;
 
 /// The rows of the output that one search in a table looks for.
@@ -188,6 +190,73 @@ impl HorizonSpec {
     /// All configured offsets in ascending order.
     pub(crate) fn offsets(&self) -> &[i64] {
         &self.offsets
+    }
+}
+
+/// Writes `time + offset` for each of `times` and all of `offsets` in `i64x8` SIMD when both
+/// sides share the same timestamp unit.
+pub(crate) fn add_offsets_same(tier: Tier, times: &[i64], offsets: &[i64], values: &mut [i64]) {
+    dispatch(tier, AddOffsetsSame { times, offsets, values });
+}
+
+struct AddOffsetsSame<'a> {
+    times: &'a [i64],
+    offsets: &'a [i64],
+    values: &'a mut [i64],
+}
+
+impl SimdTask for AddOffsetsSame<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { times, offsets, values } = self;
+        if offsets.is_empty() {
+            return;
+        }
+        if offsets.len() == 1 {
+            let off = offsets[0];
+            let len = times.len().min(values.len());
+            let null_v = i64x8::splat(NULL_TIME);
+            let off_v = i64x8::splat(off);
+            let (t_chunks, t_tail) = times[..len].as_chunks::<8>();
+            let (v_chunks, v_tail) = values[..len].as_chunks_mut::<8>();
+            for (tc, vc) in t_chunks.iter().zip(v_chunks) {
+                let t = i64x8::from_array(*tc);
+                let is_null = t.simd_eq(null_v);
+                *vc = is_null.select(null_v, t + off_v).to_array();
+            }
+            for (&t, v) in t_tail.iter().zip(v_tail) {
+                *v = if t == NULL_TIME {
+                    NULL_TIME
+                } else {
+                    t.wrapping_add(off)
+                };
+            }
+            return;
+        }
+        for (row_vals, &time) in values.chunks_mut(offsets.len()).zip(times) {
+            if time == NULL_TIME {
+                row_vals.fill(NULL_TIME);
+                continue;
+            }
+            let row_offs = &offsets[..row_vals.len()];
+            let tv8 = i64x8::splat(time);
+            let (v8, v_rem8) = row_vals.as_chunks_mut::<8>();
+            let (o8, o_rem8) = row_offs.as_chunks::<8>();
+            for (dst, src) in v8.iter_mut().zip(o8) {
+                *dst = (tv8 + i64x8::from_array(*src)).to_array();
+            }
+            let tv4 = i64x4::splat(time);
+            let (v4, v_tail) = v_rem8.as_chunks_mut::<4>();
+            let (o4, o_tail) = o_rem8.as_chunks::<4>();
+            for (dst, src) in v4.iter_mut().zip(o4) {
+                *dst = (tv4 + i64x4::from_array(*src)).to_array();
+            }
+            for (dst, &offset) in v_tail.iter_mut().zip(o_tail) {
+                *dst = time.wrapping_add(offset);
+            }
+        }
     }
 }
 
@@ -539,9 +608,13 @@ impl HorizonDriver {
         self.through.resize(rows.len(), 0)?;
         let (times, offsets) = (self.times.values()?, self.spec.offsets_of(rows));
         let times = times.get(rows.row..).unwrap_or_default();
-        let bound = #[inline(always)]
-        |time| clocks.through(clocks.fine(time));
-        add_offsets(self.tier, times, offsets, &mut self.through, bound);
+        if clocks.is_same() {
+            add_offsets_same(self.tier, times, offsets, &mut self.through);
+        } else {
+            let bound = #[inline(always)]
+            |time| clocks.through(clocks.fine(time));
+            add_offsets(self.tier, times, offsets, &mut self.through, bound);
+        }
         Ok(())
     }
 
@@ -665,14 +738,7 @@ impl HorizonDriver {
         })?;
         let times = self.times.values()?.get(rows.row..).unwrap_or_default();
         batch.compute(self.spec.time.1, 0, |values, _| {
-            add_offsets(
-                self.tier,
-                times,
-                offsets,
-                values.dense(count)?,
-                #[inline(always)]
-                |time| time,
-            );
+            add_offsets_same(self.tier, times, offsets, values.dense(count)?);
             Ok(())
         })
     }
@@ -724,5 +790,63 @@ impl HorizonDriver {
         let numbers = found.iter().copied().skip(first).take(count);
         // SAFETY: the rows are those that the search kept for this group.
         unsafe { (search.kept()).share(numbers, found.len(), &mut self.found, batch) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::simd::Isa;
+
+    #[test]
+    fn add_offsets_same_matches_scalar_across_tiers() {
+        let times = [
+            NULL_TIME,
+            i64::MIN + 1_000,
+            -10_000,
+            0,
+            1,
+            42_000,
+            NULL_TIME,
+            1_700_000_000_000_000,
+            i64::MAX - 1_000,
+            -5,
+            NULL_TIME,
+            7,
+            13,
+            19,
+            23,
+            29,
+            31,
+            37,
+        ];
+        for &isa in Isa::ALL {
+            let Ok(tier) = Tier::new(isa) else { continue };
+            // Empty offsets should be a clean no-op without panicking.
+            let mut empty_out = [99i64; 4];
+            add_offsets_same(tier, &times, &[], &mut empty_out);
+            assert_eq!(empty_out, [99; 4]);
+
+            for off_len in [1usize, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 25, 65] {
+                let offsets: Vec<i64> = (0..off_len)
+                    .map(|i| (i as i64 - (off_len as i64 / 2)) * 10)
+                    .collect();
+                for &extra_trim in &[0usize, 1, off_len.saturating_sub(1)] {
+                    let full_len = times.len() * off_len;
+                    let out_len = full_len.saturating_sub(extra_trim);
+                    let mut expected = vec![0i64; out_len];
+                    add_offsets(tier, &times, &offsets, &mut expected, |t| t);
+
+                    let mut got = vec![123i64; out_len];
+                    add_offsets_same(tier, &times, &offsets, &mut got);
+                    assert_eq!(
+                        got,
+                        expected,
+                        "isa={} off_len={off_len} out_len={out_len}",
+                        isa.name()
+                    );
+                }
+            }
+        }
     }
 }

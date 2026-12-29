@@ -177,10 +177,11 @@ unsafe fn prefix_at(addr: u64, byte_len: usize) -> u32 {
     }
 }
 
-/// Scalar UTF-8 `LEFT`/`RIGHT` for a lane without `ASCII_FLAG`.
-#[cold]
-#[inline(never)]
+/// UTF-8 `LEFT`/`RIGHT` for a lane without `ASCII_FLAG`, kept inlined into the caller's SIMD tier
+/// with a cold hint so UTF-8 validation and char counting execute with AVX2/AVX-512.
+#[inline(always)]
 fn slice_utf8_slow<const LEFT: bool>(text: View, count: i32) -> View {
+    std::hint::cold_path();
     // SAFETY: called only on selected non-null VARCHAR views.
     let bytes = unsafe { text.units::<Utf8>() };
     let cut = if bytes.is_ascii() {

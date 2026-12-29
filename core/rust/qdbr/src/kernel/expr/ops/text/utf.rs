@@ -713,8 +713,32 @@ pub fn is_utf8(text: &[u8]) -> bool {
 
 /// The units of `text`, valid UTF-8, in UTF-16: a character takes one, and
 /// another when it takes four bytes.
+#[inline(always)]
 pub fn utf16_len(text: &[u8]) -> usize {
-    count_chars(text) + text.iter().filter(|&&byte| byte >= 0xF0).count()
+    const BLOCK: usize = 64;
+    let (chunks, tail) = text.as_chunks::<BLOCK>();
+    let mut total = 0usize;
+    let cont = Simd::<i8, BLOCK>::splat(-0x40);
+    let four = Simd::<u8, BLOCK>::splat(0xF0);
+    for block in chunks {
+        let bytes = Simd::<u8, BLOCK>::from_array(*block);
+        let starts = bytes.cast::<i8>().simd_ge(cont).to_bitmask().count_ones() as usize;
+        let extra = bytes.simd_ge(four).to_bitmask().count_ones() as usize;
+        total += starts + extra;
+    }
+    let (chunks16, tail16) = tail.as_chunks::<16>();
+    let cont16 = Simd::<i8, 16>::splat(-0x40);
+    let four16 = Simd::<u8, 16>::splat(0xF0);
+    for block in chunks16 {
+        let bytes = Simd::<u8, 16>::from_array(*block);
+        let starts = bytes.cast::<i8>().simd_ge(cont16).to_bitmask().count_ones() as usize;
+        let extra = bytes.simd_ge(four16).to_bitmask().count_ones() as usize;
+        total += starts + extra;
+    }
+    for &byte in tail16 {
+        total += (byte as i8 >= -0x40) as usize + (byte >= 0xF0) as usize;
+    }
+    total
 }
 
 /// The bytes that hold the UTF-8 of one unit of UTF-16: three, as a pair of
@@ -1139,5 +1163,35 @@ mod tests {
         assert_eq!(encoded(&[0x41, 0xD83D]), b"A?");
         // a second half stands alone
         assert_eq!(encoded(&[0xDE00, 0x41]), b"?A");
+    }
+
+    #[test]
+    fn utf16_len_matches_encode_utf16_across_tiers() {
+        use crate::kernel::simd::Isa as SimdIsa;
+
+        struct Utf16LenTask<'a>(&'a [u8]);
+        impl SimdTask for Utf16LenTask<'_> {
+            type Output = usize;
+            #[inline(always)]
+            fn run<S: Isa>(self, _: S) -> usize {
+                utf16_len(self.0)
+            }
+        }
+
+        let pieces = ["a", "\u{00e9}", "\u{20ac}", "\u{4e2d}", "\u{1f600}"];
+        let mut s = String::new();
+        for i in 0..80 {
+            s.push_str(pieces[i % pieces.len()]);
+        }
+        let boundaries: Vec<usize> = s.char_indices().map(|(i, _)| i).chain([s.len()]).collect();
+        for &isa in SimdIsa::ALL {
+            let Ok(tier) = Tier::new(isa) else { continue };
+            for &end in &boundaries {
+                let sub = &s[..end];
+                let expected = sub.encode_utf16().count();
+                let got = dispatch(tier, Utf16LenTask(sub.as_bytes()));
+                assert_eq!(got, expected, "isa={} end={end}", isa.name());
+            }
+        }
     }
 }

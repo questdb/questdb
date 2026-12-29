@@ -41,6 +41,9 @@ use crate::kernel::time::lookup::{first_error, RowTimes};
 use crate::kernel::time::reach::{Reach, RowReach};
 use crate::kernel::time::search::{count_all, count_through, is_ascending};
 use std::ops::Range;
+use std::simd::cmp::SimdPartialEq;
+use std::simd::num::SimdInt;
+use std::simd::{i64x8, Select};
 
 /// The keys whose last windows a driver remembers, a power of two.
 const PLACES: usize = 1 << 10;
@@ -255,16 +258,20 @@ impl Frames {
             &mut *self.starts,
         );
         if let (Some(before), Some(after)) = (self.before.constant(), self.after.constant()) {
-            dispatch(
-                self.tier,
-                BoundFrames {
-                    clocks: spec.clocks,
-                    times,
-                    lengths: #[inline(always)]
-                    |_| (before, after),
-                    bounds,
-                },
-            );
+            if spec.clocks.is_same() {
+                bound_same_clock_const(self.tier, times, before, after, bounds);
+            } else {
+                dispatch(
+                    self.tier,
+                    BoundFrames {
+                        clocks: spec.clocks,
+                        times,
+                        lengths: #[inline(always)]
+                        |_| (before, after),
+                        bounds,
+                    },
+                );
+            }
         } else {
             let (before, after) = (self.before.lengths()?, self.after.lengths()?);
             dispatch(
@@ -435,6 +442,132 @@ impl<F: Fn(usize) -> (i64, i64)> SimdTask for BoundFrames<'_, F> {
     }
 }
 
+/// Computes `clamp(t - delta, i64::MIN, i64::MAX)` in `i64x8` for `delta in [-i64::MAX..=i64::MAX + 1]`.
+#[inline(always)]
+fn shift_sat_i64x8(t: i64x8, delta_sub: i128) -> i64x8 {
+    if delta_sub == 0 {
+        t
+    } else if delta_sub == i64::MAX as i128 + 1 {
+        t.saturating_sub(i64x8::splat(i64::MAX))
+            .saturating_sub(i64x8::splat(1))
+    } else if delta_sub > 0 {
+        t.saturating_sub(i64x8::splat(delta_sub as i64))
+    } else {
+        t.saturating_add(i64x8::splat((-delta_sub) as i64))
+    }
+}
+
+/// Computes `clamp(t - delta, i64::MIN, i64::MAX)` for a scalar timestamp.
+#[inline(always)]
+fn shift_sat_i64(t: i64, delta_sub: i128) -> i64 {
+    if delta_sub == 0 {
+        t
+    } else if delta_sub == i64::MAX as i128 + 1 {
+        t.saturating_sub(i64::MAX).saturating_sub(1)
+    } else if delta_sub > 0 {
+        t.saturating_sub(delta_sub as i64)
+    } else {
+        t.saturating_add((-delta_sub) as i64)
+    }
+}
+
+/// Computes same-clock constant window bounds in `i64x8` SIMD without `i128` arithmetic.
+pub(crate) fn bound_same_clock_const(
+    tier: Tier,
+    times: &[i64],
+    before: i64,
+    after: i64,
+    (from, to, starts): (&mut [i64], &mut [i64], &mut [i64]),
+) {
+    let len = times.len().min(from.len()).min(to.len()).min(starts.len());
+    if before == NULL_TIME || after == NULL_TIME || (before as i128 + after as i128) < 0 {
+        from[..len].fill(NULL_TIME);
+        to[..len].fill(NULL_TIME);
+        starts[..len].fill(NULL_TIME);
+        return;
+    }
+    dispatch(
+        tier,
+        BoundFramesSameClock { times, before, after, from, to, starts },
+    );
+}
+
+struct BoundFramesSameClock<'a> {
+    times: &'a [i64],
+    before: i64,
+    after: i64,
+    from: &'a mut [i64],
+    to: &'a mut [i64],
+    starts: &'a mut [i64],
+}
+
+impl SimdTask for BoundFramesSameClock<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) {
+        let Self { times, before, after, from, to, starts } = self;
+        let len = times.len().min(from.len()).min(to.len()).min(starts.len());
+        let (t_chunks, t_tail) = times[..len].as_chunks::<8>();
+        let (f_chunks, f_tail) = from[..len].as_chunks_mut::<8>();
+        let (to_chunks, to_tail) = to[..len].as_chunks_mut::<8>();
+        let (s_chunks, s_tail) = starts[..len].as_chunks_mut::<8>();
+        let null_v = i64x8::splat(NULL_TIME);
+
+        if (0..i64::MAX).contains(&before) && after >= 0 {
+            let before_v = i64x8::splat(before);
+            let before_plus_1_v = i64x8::splat(before + 1);
+            let after_v = i64x8::splat(after);
+            for (((tc, fc), toc), sc) in t_chunks.iter().zip(f_chunks).zip(to_chunks).zip(s_chunks)
+            {
+                let t = i64x8::from_array(*tc);
+                let is_null = t.simd_eq(null_v);
+                *fc = t.saturating_sub(before_plus_1_v).to_array();
+                *toc = is_null.select(null_v, t.saturating_add(after_v)).to_array();
+                *sc = t.saturating_sub(before_v).to_array();
+            }
+            for (((&t, f), to_slot), s) in t_tail.iter().zip(f_tail).zip(to_tail).zip(s_tail) {
+                if t == NULL_TIME {
+                    (*f, *to_slot, *s) = (NULL_TIME, NULL_TIME, NULL_TIME);
+                } else {
+                    *f = t.saturating_sub(before + 1);
+                    *to_slot = t.saturating_add(after);
+                    *s = t.saturating_sub(before);
+                }
+            }
+            return;
+        }
+
+        let d_start = before as i128;
+        let d_from = before as i128 + 1;
+        let d_to = -(after as i128);
+        for (((tc, fc), toc), sc) in t_chunks.iter().zip(f_chunks).zip(to_chunks).zip(s_chunks) {
+            let t = i64x8::from_array(*tc);
+            let sv = shift_sat_i64x8(t, d_start);
+            let fv = shift_sat_i64x8(t, d_from);
+            let tv = shift_sat_i64x8(t, d_to);
+            let is_empty = t.simd_eq(null_v) | tv.simd_eq(null_v);
+            *fc = is_empty.select(null_v, fv).to_array();
+            *toc = is_empty.select(null_v, tv).to_array();
+            *sc = is_empty.select(null_v, sv).to_array();
+        }
+        for (((&t, f), to_slot), s) in t_tail.iter().zip(f_tail).zip(to_tail).zip(s_tail) {
+            if t == NULL_TIME {
+                (*f, *to_slot, *s) = (NULL_TIME, NULL_TIME, NULL_TIME);
+                continue;
+            }
+            let tv = shift_sat_i64(t, d_to);
+            if tv == NULL_TIME {
+                (*f, *to_slot, *s) = (NULL_TIME, NULL_TIME, NULL_TIME);
+            } else {
+                *f = shift_sat_i64(t, d_from);
+                *to_slot = tv;
+                *s = shift_sat_i64(t, d_start);
+            }
+        }
+    }
+}
+
 struct CountFrames<'a, K> {
     places: &'a mut [Place],
     times: &'a [i64],
@@ -594,6 +727,120 @@ fn bound_each(
             *from = clocks.before(Some(first));
             *to = clocks.through(Some(last));
             *start = clocks.through(Some(first));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::simd::Isa;
+    use crate::kernel::test_seed;
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+
+    #[test]
+    fn bound_same_clock_const_matches_scalar_across_tiers() {
+        let clocks = Clocks::new(SqlType::TIMESTAMP_MICRO, SqlType::TIMESTAMP_MICRO).unwrap();
+        let mut rng = StdRng::seed_from_u64(test_seed());
+        let special = [
+            NULL_TIME,
+            i64::MIN + 1,
+            i64::MIN + 2,
+            i64::MIN + 100,
+            -1_000_000,
+            -1,
+            0,
+            1,
+            1_000_000,
+            i64::MAX - 100,
+            i64::MAX - 2,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        let mut base_times = special.to_vec();
+        for _ in 0..80 {
+            base_times.push(rng.random());
+        }
+        let pairs = [
+            (0, 0),
+            (10, 20),
+            (0, i64::MAX),
+            (i64::MAX - 1, 0),
+            (i64::MAX - 1, i64::MAX),
+            (i64::MAX, 0),
+            (i64::MAX, i64::MAX),
+            (-5, 10),
+            (10, -5),
+            (-10, 10),
+            (10, -10),
+            (-10, 5),
+            (5, -10),
+            (-1, -1),
+            (i64::MIN + 1, i64::MAX),
+            (i64::MAX, i64::MIN + 1),
+            (NULL_TIME, 0),
+            (0, NULL_TIME),
+            (NULL_TIME, NULL_TIME),
+        ];
+
+        for &isa in Isa::ALL {
+            let Ok(tier) = Tier::new(isa) else { continue };
+            for &(before, after) in &pairs {
+                for len in [0usize, 1, 2, 7, 8, 9, 15, 16, 17, 63, 64, 65, 73] {
+                    let times = &base_times[..len];
+                    let (mut exp_from, mut exp_to, mut exp_start) =
+                        (vec![0i64; len], vec![0i64; len], vec![0i64; len]);
+                    bound_each(
+                        clocks,
+                        times,
+                        |_| (before, after),
+                        (&mut exp_from, &mut exp_to, &mut exp_start),
+                    );
+
+                    let (mut got_from, mut got_to, mut got_start) =
+                        (vec![42i64; len], vec![42i64; len], vec![42i64; len]);
+                    bound_same_clock_const(
+                        tier,
+                        times,
+                        before,
+                        after,
+                        (&mut got_from, &mut got_to, &mut got_start),
+                    );
+                    assert_eq!(
+                        got_from,
+                        exp_from,
+                        "from mismatch isa={} before={before} after={after} len={len}",
+                        isa.name()
+                    );
+                    assert_eq!(
+                        got_to,
+                        exp_to,
+                        "to mismatch isa={} before={before} after={after} len={len}",
+                        isa.name()
+                    );
+                    assert_eq!(
+                        got_start,
+                        exp_start,
+                        "starts mismatch isa={} before={before} after={after} len={len}",
+                        isa.name()
+                    );
+                }
+            }
+            // Verify trailing output slots past `times.len()` remain untouched on early-return paths.
+            for &(before, after) in &[(NULL_TIME, 0), (0, NULL_TIME), (-10, 5)] {
+                let times = &base_times[..3];
+                let mut f = [77i64; 6];
+                let mut t = [88i64; 6];
+                let mut s = [99i64; 6];
+                bound_same_clock_const(tier, times, before, after, (&mut f, &mut t, &mut s));
+                assert_eq!(&f[..3], &[NULL_TIME; 3]);
+                assert_eq!(&t[..3], &[NULL_TIME; 3]);
+                assert_eq!(&s[..3], &[NULL_TIME; 3]);
+                assert_eq!(&f[3..], &[77; 3]);
+                assert_eq!(&t[3..], &[88; 3]);
+                assert_eq!(&s[3..], &[99; 3]);
+            }
         }
     }
 }

@@ -90,6 +90,7 @@ impl Ranking {
 
     /// What the row at `position` leaves to the next one of the partition that starts at
     /// `start`: its rank, or the number of its group of peers.
+    #[inline(always)]
     fn rank(&self, rows: &Rows, start: usize, position: usize) -> u64 {
         let Some(peers) = rows.peers else {
             return 1;

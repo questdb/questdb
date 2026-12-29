@@ -1074,20 +1074,18 @@ impl<E: Encoding> TextSet<E> {
     /// As for [`View::units`].
     #[inline(always)]
     pub unsafe fn is_one_of_few(&self, view: &View) -> bool {
-        let is_listed = self.few.iter().any(
-            #[inline(always)]
-            |text| {
-                key_of(text) == key_of(view)
-                    && (text.len() <= E::PREFIX_UNITS
-                        // SAFETY: the set owns its texts; the other one is forwarded to the
-                        // caller.
-                        || unsafe {
-                            equal_bytes(E::bytes(text.units::<E>()), E::bytes(view.units::<E>()))
-                        })
-            },
-        );
-        if is_listed {
-            return true;
+        let key = key_of(view);
+        for text in self.few.iter() {
+            if key_of(text) == key
+                && (text.len() <= E::PREFIX_UNITS
+                    // SAFETY: the set owns its texts; the other one is forwarded to the
+                    // caller.
+                    || unsafe {
+                        equal_bytes(E::bytes(text.units::<E>()), E::bytes(view.units::<E>()))
+                    })
+            {
+                return true;
+            }
         }
         match &self.spelled {
             Some(string) => {

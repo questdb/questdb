@@ -856,6 +856,7 @@ impl Finder {
     }
 
     /// Finds the values that the rows of `piece` may take.
+    #[inline(always)]
     fn start(&mut self, values: &Values, piece: &Range<usize>) -> KernelResult<()> {
         self.sources.resize(piece.len(), NONE)?;
         let Some(present) = &values.present else {

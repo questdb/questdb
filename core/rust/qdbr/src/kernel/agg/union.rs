@@ -423,43 +423,56 @@ impl<S: Slot> Union<S> {
         // The first table is the largest, and every element yielded from it is already distinct,
         // so it inserts directly via `find_free` without any equality comparisons.
         if let Some(first) = tables.next() {
-            each_of_part_in_table::<S, HAS_BYTES>(first, parts, part, |batch| {
-                if table.is_full(batch.len()) {
-                    grow_scratch_table(&mut table, parts, batch.len(), memory)?;
-                }
-                let places = parts.places(batch, &table);
-                for (slot, &place) in batch.iter().zip(&places) {
-                    // SAFETY: `table` has room for `batch.len()` distinct elements.
-                    unsafe { *table.find_free(place) = *slot };
-                }
-                table.count += batch.len();
-                Ok(())
-            })?;
+            each_of_part_in_table::<S, HAS_BYTES>(
+                first,
+                parts,
+                part,
+                #[inline(always)]
+                |batch| {
+                    if table.is_full(batch.len()) {
+                        grow_scratch_table(&mut table, parts, batch.len(), memory)?;
+                    }
+                    let places = parts.places(batch, &table);
+                    for (slot, &place) in batch.iter().zip(&places) {
+                        // SAFETY: `table` has room for `batch.len()` distinct elements.
+                        unsafe { *table.find_free(place) = *slot };
+                    }
+                    table.count += batch.len();
+                    Ok(())
+                },
+            )?;
         }
         for src in tables {
-            each_of_part_in_table::<S, HAS_BYTES>(src, parts, part, |batch| {
-                if table.is_full(batch.len()) {
-                    grow_scratch_table(&mut table, parts, batch.len(), memory)?;
-                }
-                let places = parts.places(batch, &table);
-                for (slot, &place) in batch.iter().zip(&places) {
-                    if S::BUCKET > 1 {
-                        // SAFETY: `table.bucket(place)` points to `S::BUCKET` initialized slots.
-                        let bucket =
-                            unsafe { std::slice::from_raw_parts(table.bucket(place), S::BUCKET) };
-                        if slot.is_in(bucket) {
-                            continue;
+            each_of_part_in_table::<S, HAS_BYTES>(
+                src,
+                parts,
+                part,
+                #[inline(always)]
+                |batch| {
+                    if table.is_full(batch.len()) {
+                        grow_scratch_table(&mut table, parts, batch.len(), memory)?;
+                    }
+                    let places = parts.places(batch, &table);
+                    for (slot, &place) in batch.iter().zip(&places) {
+                        if S::BUCKET > 1 {
+                            // SAFETY: `table.bucket(place)` points to `S::BUCKET` initialized slots.
+                            let bucket = unsafe {
+                                std::slice::from_raw_parts(table.bucket(place), S::BUCKET)
+                            };
+                            if slot.is_in(bucket) {
+                                continue;
+                            }
+                        }
+                        // SAFETY: `table` has room for `batch.len()` more elements.
+                        let target = unsafe { &mut *table.find(slot, place) };
+                        if target.is_free() {
+                            *target = *slot;
+                            table.count += 1;
                         }
                     }
-                    // SAFETY: `table` has room for `batch.len()` more elements.
-                    let target = unsafe { &mut *table.find(slot, place) };
-                    if target.is_free() {
-                        *target = *slot;
-                        table.count += 1;
-                    }
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                },
+            )?;
         }
         Ok(table.count)
     }
@@ -498,9 +511,12 @@ fn each_of_part_in_table<S: Slot, const HAS_BYTES: bool>(
             }
         }
         for own in own.chunks(AHEAD) {
-            let count = pack(own, &mut batch, |slot| {
-                !slot.is_free() & (!HAS_BYTES || !slot.is_below(bytes))
-            });
+            let count = pack(
+                own,
+                &mut batch,
+                #[inline(always)]
+                |slot| !slot.is_free() & (!HAS_BYTES || !slot.is_below(bytes)),
+            );
             if count > 0 {
                 f(&batch[..count])?;
             }

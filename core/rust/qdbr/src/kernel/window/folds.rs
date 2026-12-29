@@ -566,10 +566,10 @@ impl<P: Products<N, M>, R: ResultOf<N>, const N: usize, const M: usize> Fold
             if let Some(slices) = dense_doubles(columns, 0, len) {
                 let zero = Simd::<f64, LANES>::splat(0.0);
                 let neg_zero = Simd::<f64, LANES>::splat(-0.0);
-                let start_sums: [Simd<f64, LANES>; N] = std::array::from_fn(
-                    #[inline(always)]
-                    |k| if k == 0 { neg_zero } else { zero },
-                );
+                let mut start_sums = [zero; N];
+                if N > 0 {
+                    start_sums[0] = neg_zero;
+                }
                 let (acc_sums, acc_count) = reduce_columns(
                     simd,
                     slices,
@@ -598,10 +598,10 @@ impl<P: Products<N, M>, R: ResultOf<N>, const N: usize, const M: usize> Fold
                     },
                     #[inline(always)]
                     |a, b| {
-                        let sums = std::array::from_fn(
-                            #[inline(always)]
-                            |k| a.0[k] + b.0[k],
-                        );
+                        let mut sums = [zero; N];
+                        for k in 0..N {
+                            sums[k] = a.0[k] + b.0[k];
+                        }
                         (sums, a.1 + b.1)
                     },
                 );
@@ -660,10 +660,10 @@ impl<P: Products<N, M>, R: ResultOf<N>, const N: usize, const M: usize> WindowFo
         let done = chunks * 8;
         let zero = Simd::<f64, 8>::splat(0.0);
         let neg_zero = Simd::<f64, 8>::splat(-0.0);
-        let mut kept_sums: [Simd<f64, 8>; N] = std::array::from_fn(
-            #[inline(always)]
-            |k| Simd::splat(state.sums[k]),
-        );
+        let mut kept_sums = [zero; N];
+        for k in 0..N {
+            kept_sums[k] = Simd::splat(state.sums[k]);
+        }
         let mut kept_count = Simd::<i64, 8>::splat(state.count);
         for (c, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             let base = c * 8;
@@ -697,13 +697,11 @@ impl<P: Products<N, M>, R: ResultOf<N>, const N: usize, const M: usize> WindowFo
                 .of_lanes(simd, total_sums, total_c.cast())
                 .to_array();
         }
-        let next_state = PowerState {
-            sums: std::array::from_fn(
-                #[inline(always)]
-                |k| kept_sums[k][0],
-            ),
-            count: kept_count[0],
-        };
+        let mut next_sums = [0.0f64; N];
+        for k in 0..N {
+            next_sums[k] = kept_sums[k][0];
+        }
+        let next_state = PowerState { sums: next_sums, count: kept_count[0] };
         // SAFETY: forwarded to the caller.
         unsafe {
             one_by_one_after(
@@ -737,10 +735,10 @@ impl<P: Products<N, M>, R: ResultOf<N>, const N: usize, const M: usize> WindowFo
         let left_len = len - 8 * chunks;
         let zero = Simd::<f64, 8>::splat(0.0);
         let neg_zero = Simd::<f64, 8>::splat(-0.0);
-        let mut kept_sums: [Simd<f64, 8>; N] = std::array::from_fn(
-            #[inline(always)]
-            |k| Simd::splat(state.sums[k]),
-        );
+        let mut kept_sums = [zero; N];
+        for k in 0..N {
+            kept_sums[k] = Simd::splat(state.sums[k]);
+        }
         let mut kept_count = Simd::<i64, 8>::splat(state.count);
         for c in (0..chunks).rev() {
             let base = left_len + c * 8;
@@ -766,13 +764,11 @@ impl<P: Products<N, M>, R: ResultOf<N>, const N: usize, const M: usize> WindowFo
             kept_count = Simd::splat(cnt[0]);
             states.counts[base..base + 8].copy_from_slice(&cnt.to_array());
         }
-        let next_state = PowerState {
-            sums: std::array::from_fn(
-                #[inline(always)]
-                |k| kept_sums[k][0],
-            ),
-            count: kept_count[0],
-        };
+        let mut next_sums = [0.0f64; N];
+        for k in 0..N {
+            next_sums[k] = kept_sums[k][0];
+        }
+        let next_state = PowerState { sums: next_sums, count: kept_count[0] };
         // SAFETY: forwarded to the caller.
         unsafe { one_by_one_back(self, next_state, columns, first, states, left_len) };
     }
@@ -953,15 +949,14 @@ pub(crate) fn finish_power_totals<S: IsaSimd, R: ResultOf<N>, const N: usize>(
         let inv_c = if c0 > 0 { 1.0 / c_f64 } else { 0.0 };
         let inv_c1 = if c0 > 1 { 1.0 / (c_f64 - 1.0) } else { 0.0 };
         for (sc, oc) in s_chunks.iter().zip(o_chunks) {
-            let v: [Simd<f64, 8>; N] = std::array::from_fn(
-                #[inline(always)]
-                |k| {
-                    Simd::from_array(std::array::from_fn(
-                        #[inline(always)]
-                        |i| sc[i].0[k],
-                    ))
-                },
-            );
+            let mut v = [Simd::<f64, 8>::splat(0.0); N];
+            for k in 0..N {
+                let mut lane_vals = [0.0f64; 8];
+                for i in 0..8 {
+                    lane_vals[i] = sc[i].0[k];
+                }
+                v[k] = Simd::from_array(lane_vals);
+            }
             *oc = result
                 .of_lanes_const(simd, v, c_f64, inv_c, inv_c1)
                 .to_array();
@@ -976,15 +971,14 @@ pub(crate) fn finish_power_totals<S: IsaSimd, R: ResultOf<N>, const N: usize>(
     let mut cached_inv_c = 0.0f64;
     let mut cached_inv_c1 = 0.0f64;
     for (((sc, fc), tc), oc) in s_chunks.iter().zip(f_chunks).zip(t_chunks).zip(o_chunks) {
-        let v: [Simd<f64, 8>; N] = std::array::from_fn(
-            #[inline(always)]
-            |k| {
-                Simd::from_array(std::array::from_fn(
-                    #[inline(always)]
-                    |i| sc[i].0[k],
-                ))
-            },
-        );
+        let mut v = [Simd::<f64, 8>::splat(0.0); N];
+        for k in 0..N {
+            let mut lane_vals = [0.0f64; 8];
+            for i in 0..8 {
+                lane_vals[i] = sc[i].0[k];
+            }
+            v[k] = Simd::from_array(lane_vals);
+        }
         let cnt = Simd::<usize, 8>::from_array(*tc) - Simd::<usize, 8>::from_array(*fc);
         let c0 = cnt[0];
         if cnt.simd_eq(Simd::splat(c0)).all() {
@@ -1125,10 +1119,10 @@ impl<P: Products<N, M>, const N: usize, const M: usize> Fold for PowerSums<P, N,
             if let Some(slices) = dense_doubles(columns, 0, len) {
                 let zero = Simd::<f64, LANES>::splat(0.0);
                 let neg_zero = Simd::<f64, LANES>::splat(-0.0);
-                let start: [Simd<f64, LANES>; N] = std::array::from_fn(
-                    #[inline(always)]
-                    |k| if k == 0 { neg_zero } else { zero },
-                );
+                let mut start = [zero; N];
+                if N > 0 {
+                    start[0] = neg_zero;
+                }
                 let acc = reduce_columns(
                     simd,
                     slices,
@@ -1144,10 +1138,11 @@ impl<P: Products<N, M>, const N: usize, const M: usize> Fold for PowerSums<P, N,
                     },
                     #[inline(always)]
                     |a, b| {
-                        std::array::from_fn(
-                            #[inline(always)]
-                            |k| a[k] + b[k],
-                        )
+                        let mut sum = [zero; N];
+                        for k in 0..N {
+                            sum[k] = a[k] + b[k];
+                        }
+                        sum
                     },
                 );
                 for k in 0..N {
@@ -1197,18 +1192,19 @@ impl<P: Products<N, M>, const N: usize, const M: usize> WindowFold for PowerSums
         };
         let chunks = out.len() / 8;
         let done = chunks * 8;
-        let mut kept: [Simd<f64, 8>; N] = std::array::from_fn(
-            #[inline(always)]
-            |k| Simd::splat(state.0[k]),
-        );
+        let zero = Simd::<f64, 8>::splat(0.0);
+        let mut kept = [zero; N];
+        for k in 0..N {
+            kept[k] = Simd::splat(state.0[k]);
+        }
         for (c, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             let base = c * 8;
-            let row_v: [Simd<f64, 8>; M] = std::array::from_fn(
-                #[inline(always)]
-                |m| Simd::from_slice(&slices[m][base..base + 8]),
-            );
+            let mut row_v = [zero; M];
+            for m in 0..M {
+                row_v[m] = Simd::from_slice(&slices[m][base..base + 8]);
+            }
             let prods = self.0.of_lanes(row_v);
-            let mut total = [Simd::<f64, 8>::splat(0.0); N];
+            let mut total = [zero; N];
             for k in 0..N {
                 let none_val = if k == 0 { -0.0 } else { 0.0 };
                 let back_s = after(prods[k], none_val) + kept[k];
@@ -1218,16 +1214,18 @@ impl<P: Products<N, M>, const N: usize, const M: usize> WindowFold for PowerSums
                 total[k] = f_s + back_s;
             }
             for i in 0..8 {
-                dst[i] = Totals(std::array::from_fn(
-                    #[inline(always)]
-                    |k| total[k][i],
-                ));
+                let mut vals = [0.0f64; N];
+                for k in 0..N {
+                    vals[k] = total[k][i];
+                }
+                dst[i] = Totals(vals);
             }
         }
-        let next_state = Totals(std::array::from_fn(
-            #[inline(always)]
-            |k| kept[k][0],
-        ));
+        let mut next_vals = [0.0f64; N];
+        for k in 0..N {
+            next_vals[k] = kept[k][0];
+        }
+        let next_state = Totals(next_vals);
         // SAFETY: forwarded to the caller.
         unsafe {
             one_by_one_after(
@@ -1259,16 +1257,17 @@ impl<P: Products<N, M>, const N: usize, const M: usize> WindowFold for PowerSums
         };
         let chunks = len / 8;
         let left_len = len - 8 * chunks;
-        let mut kept: [Simd<f64, 8>; N] = std::array::from_fn(
-            #[inline(always)]
-            |k| Simd::splat(state.0[k]),
-        );
+        let zero = Simd::<f64, 8>::splat(0.0);
+        let mut kept = [zero; N];
+        for k in 0..N {
+            kept[k] = Simd::splat(state.0[k]);
+        }
         for c in (0..chunks).rev() {
             let base = left_len + c * 8;
-            let row_v: [Simd<f64, 8>; M] = std::array::from_fn(
-                #[inline(always)]
-                |m| Simd::from_slice(&slices[m][base..base + 8]),
-            );
+            let mut row_v = [zero; M];
+            for m in 0..M {
+                row_v[m] = Simd::from_slice(&slices[m][base..base + 8]);
+            }
             let prods = self.0.of_lanes(row_v);
             for k in 0..N {
                 let none_val = if k == 0 { -0.0 } else { 0.0 };
@@ -1277,10 +1276,11 @@ impl<P: Products<N, M>, const N: usize, const M: usize> WindowFold for PowerSums
                 states.sums[k][base..base + 8].copy_from_slice(&s.to_array());
             }
         }
-        let next_state = Totals(std::array::from_fn(
-            #[inline(always)]
-            |k| kept[k][0],
-        ));
+        let mut next_vals = [0.0f64; N];
+        for k in 0..N {
+            next_vals[k] = kept[k][0];
+        }
+        let next_state = Totals(next_vals);
         // SAFETY: forwarded to the caller.
         unsafe { one_by_one_back(self, next_state, columns, first, states, left_len) };
     }

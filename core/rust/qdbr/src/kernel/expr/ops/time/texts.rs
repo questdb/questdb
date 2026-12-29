@@ -60,6 +60,7 @@ use crate::kernel::expr::registry::{
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::vector::{PerRow, Sel, Value, Vector};
 use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View};
+use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask};
 
 pub(in crate::kernel::expr::ops) const FAMILY: Family =
     Family::new(resolve).with_conversions(conversion);
@@ -543,24 +544,41 @@ fn print_interval<E: Ink>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelR
     match bound_type(SqlType::of(imm(cx.imms, 0)? as i32)) {
         Some(SqlType::TIMESTAMP_NANO) => {
             let printer = bound_printer(&NANOS)?;
-            print_intervals::<E>(cx, intervals, out, printer.stride(), |bounds, texts| {
-                printer.fill::<E>(bounds, texts)
-            })
+            print_intervals::<E>(
+                cx,
+                intervals,
+                out,
+                printer.stride(),
+                #[inline(always)]
+                |bounds, texts| printer.fill::<E>(bounds, texts),
+            )
         }
         Some(_) => {
             let printer = bound_printer(&MICROS)?;
-            print_intervals::<E>(cx, intervals, out, printer.stride(), |bounds, texts| {
-                printer.fill::<E>(bounds, texts)
-            })
+            print_intervals::<E>(
+                cx,
+                intervals,
+                out,
+                printer.stride(),
+                #[inline(always)]
+                |bounds, texts| printer.fill::<E>(bounds, texts),
+            )
         }
-        None => print_intervals::<E>(cx, intervals, out, NUMBER_UNITS, |bounds, texts| {
-            let mut lengths = [0; ROWS];
-            let (texts, _) = texts.as_chunks_mut::<NUMBER_UNITS>();
-            for ((bound, text), length) in bounds.iter().zip(texts).zip(&mut lengths) {
-                *length = print_number::<E>(*bound, text);
-            }
-            lengths
-        }),
+        None => print_intervals::<E>(
+            cx,
+            intervals,
+            out,
+            NUMBER_UNITS,
+            #[inline(always)]
+            |bounds, texts| {
+                let mut lengths = [0; ROWS];
+                let (texts, _) = texts.as_chunks_mut::<NUMBER_UNITS>();
+                for ((bound, text), length) in bounds.iter().zip(texts).zip(&mut lengths) {
+                    *length = print_number::<E>(*bound, text);
+                }
+                lengths
+            },
+        ),
     }
 }
 
@@ -568,6 +586,7 @@ fn print_interval<E: Ink>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelR
 const NUMBER_UNITS: usize = 20;
 
 /// Writes the decimal digits of `value` and returns their count.
+#[inline(always)]
 fn print_number<E: Ink>(value: i64, text: &mut [E::Unit]) -> u32 {
     let mut digits = [0u8; NUMBER_UNITS];
     let mut at = NUMBER_UNITS;
@@ -598,6 +617,95 @@ const NULL_TEXT: &[u8; 4] = b"null";
 /// The units of an interval besides those of its bounds.
 const FRAME_UNITS: usize = "('', '')".len();
 
+struct PrintIntervals<'a, 'c, E, F> {
+    cx: &'a mut Cx<'c>,
+    intervals: PerRow<'a, [u64; 2]>,
+    out: &'a mut Vector,
+    stride: usize,
+    print: F,
+    encoding: std::marker::PhantomData<E>,
+}
+
+impl<E: Ink, F: Fn(&[i64], &mut [E::Unit]) -> [u32; ROWS]> SimdTask
+    for PrintIntervals<'_, '_, E, F>
+{
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, _: S) -> KernelResult<()> {
+        let Self { cx, intervals, out, stride, print, .. } = self;
+        let is_shared = matches!(intervals, PerRow::Shared(_));
+        let (rows, sel) = if is_shared {
+            (1, Sel::All(1))
+        } else {
+            (cx.rows, cx.sel)
+        };
+        let mut texts = [E::unit(0); BOUND_UNITS];
+        if stride * ROWS > BOUND_UNITS {
+            return Err(KernelError::invalid(
+                "the bounds of an interval are too long",
+            ));
+        }
+        let views = out.dense::<View>(rows)?;
+        let arena = text_arena(&mut cx.texts)?;
+        let mut chunks = Chunks::<[u64; 2], INTERVALS>::new(sel, [0; 2]);
+        while chunks.next(
+            #[inline(always)]
+            |row| {
+                let interval = intervals.at(row);
+                if interval == to_words(Bounds::NULL) {
+                    views[row] = View::NULL;
+                    return None;
+                }
+                Some(interval)
+            },
+        ) {
+            let (rows, intervals) = chunks.rows();
+            let mut bounds = [0; ROWS];
+            for (bound, &word) in bounds.iter_mut().zip(intervals.as_flattened()) {
+                *bound = word as i64;
+            }
+            let bounds = &bounds[..2 * intervals.len()];
+            let lengths = print(bounds, &mut texts);
+            for (index, &row) in rows.iter().enumerate() {
+                let longest = FRAME_UNITS + 2 * stride.max(NULL_TEXT.len());
+                let room = E::units(arena.reserve(longest * size_of::<E::Unit>(), 1)?);
+                let mut len = 0;
+                let mut put = #[inline(always)]
+                |text: &[E::Unit]| {
+                    room[len..len + text.len()].copy_from_slice(text);
+                    len += text.len();
+                };
+                let ink = #[inline(always)]
+                |c: u8| [E::unit(c as u16)];
+                for at in [2 * index, 2 * index + 1] {
+                    if at % 2 == 0 {
+                        put(&ink(b'('));
+                    } else {
+                        put(&ink(b','));
+                        put(&ink(b' '));
+                    }
+                    if bounds[at] == LONG_NULL {
+                        put(&NULL_TEXT.map(|c| E::unit(c as u16)));
+                    } else {
+                        put(&ink(b'\''));
+                        let from = at * stride;
+                        put(&texts[from..from + lengths[at] as usize]);
+                        put(&ink(b'\''));
+                    }
+                }
+                put(&ink(b')'));
+                let text = E::written(arena.commit(len * size_of::<E::Unit>())?);
+                views[row as usize] = View::text::<E>(text, true)?;
+            }
+        }
+        if is_shared {
+            out.share_first()?;
+        }
+        Ok(())
+    }
+}
+
 fn print_intervals<E: Ink>(
     cx: &mut Cx,
     intervals: &Vector,
@@ -606,68 +714,16 @@ fn print_intervals<E: Ink>(
     print: impl Fn(&[i64], &mut [E::Unit]) -> [u32; ROWS],
 ) -> KernelResult<()> {
     let intervals = intervals.per_row::<[u64; 2]>(cx.rows)?;
-    let is_shared = matches!(intervals, PerRow::Shared(_));
-    let (rows, sel) = if is_shared {
-        (1, Sel::All(1))
-    } else {
-        (cx.rows, cx.sel)
-    };
-    let mut texts = [E::unit(0); BOUND_UNITS];
-    if stride * ROWS > BOUND_UNITS {
-        return Err(KernelError::invalid(
-            "the bounds of an interval are too long",
-        ));
-    }
-    let views = out.dense::<View>(rows)?;
-    let arena = text_arena(&mut cx.texts)?;
-    let mut chunks = Chunks::<[u64; 2], INTERVALS>::new(sel, [0; 2]);
-    while chunks.next(|row| {
-        let interval = intervals.at(row);
-        if interval == to_words(Bounds::NULL) {
-            views[row] = View::NULL;
-            return None;
-        }
-        Some(interval)
-    }) {
-        let (rows, intervals) = chunks.rows();
-        let mut bounds = [0; ROWS];
-        for (bound, &word) in bounds.iter_mut().zip(intervals.as_flattened()) {
-            *bound = word as i64;
-        }
-        let bounds = &bounds[..2 * intervals.len()];
-        let lengths = print(bounds, &mut texts);
-        for (index, &row) in rows.iter().enumerate() {
-            let longest = FRAME_UNITS + 2 * stride.max(NULL_TEXT.len());
-            let room = E::units(arena.reserve(longest * size_of::<E::Unit>(), 1)?);
-            let mut len = 0;
-            let mut put = |text: &[E::Unit]| {
-                room[len..len + text.len()].copy_from_slice(text);
-                len += text.len();
-            };
-            let ink = |c: u8| [E::unit(c as u16)];
-            for at in [2 * index, 2 * index + 1] {
-                if at % 2 == 0 {
-                    put(&ink(b'('));
-                } else {
-                    put(&ink(b','));
-                    put(&ink(b' '));
-                }
-                if bounds[at] == LONG_NULL {
-                    put(&NULL_TEXT.map(|c| E::unit(c as u16)));
-                } else {
-                    put(&ink(b'\''));
-                    let from = at * stride;
-                    put(&texts[from..from + lengths[at] as usize]);
-                    put(&ink(b'\''));
-                }
-            }
-            put(&ink(b')'));
-            let text = E::written(arena.commit(len * size_of::<E::Unit>())?);
-            views[row as usize] = View::text::<E>(text, true)?;
-        }
-    }
-    if is_shared {
-        out.share_first()?;
-    }
-    Ok(())
+    let tier = cx.tier;
+    dispatch(
+        tier,
+        PrintIntervals::<E, _> {
+            cx,
+            intervals,
+            out,
+            stride,
+            print,
+            encoding: std::marker::PhantomData,
+        },
+    )
 }

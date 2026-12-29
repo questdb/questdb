@@ -95,6 +95,12 @@ pub struct Vector {
 /// How many batches have wide values after one whose values were not compact.
 const WIDE_BATCHES: u8 = 15;
 
+#[cold]
+#[inline(never)]
+fn bad_per_row(got: usize, rows: usize) -> KernelError {
+    KernelError::invalid(format!("an operand of {got} rows in a batch of {rows}"))
+}
+
 impl Vector {
     /// A vector of no values, which has no room.
     pub const fn new(width: usize) -> Self {
@@ -293,16 +299,14 @@ impl Vector {
 
     /// The values as a kernel that computes row by row reads them, in a
     /// batch of `rows` rows.
+    #[inline(always)]
     pub fn per_row<T: Value>(&self, rows: usize) -> KernelResult<PerRow<'_, T>> {
         if self.is_scalar {
             return Ok(PerRow::Shared(self.first::<T>()?));
         }
         let values = self.values::<T>()?;
         if values.len() != rows {
-            return Err(KernelError::invalid(format!(
-                "an operand of {} rows in a batch of {rows}",
-                values.len()
-            )));
+            return Err(bad_per_row(values.len(), rows));
         }
         Ok(PerRow::Each(values))
     }

@@ -572,13 +572,16 @@ fn extreme<const IS_MAX: bool>(array: &Array) -> KernelResult<f64> {
     if result == 0.0 {
         // the first of the zeros, which may differ in their signs
         let mut zero = None;
-        array.for_each_run(|run| {
-            if zero.is_none() {
-                let mut elements = run.elements.iter().step_by(run.stride.max(1)).map(double);
-                zero = elements.find(|&value| value == 0.0);
-            }
-            Ok(())
-        })?;
+        array.for_each_run(
+            #[inline(always)]
+            |run| {
+                if zero.is_none() {
+                    let mut elements = run.elements.iter().step_by(run.stride.max(1)).map(double);
+                    zero = elements.find(|&value| value == 0.0);
+                }
+                Ok(())
+            },
+        )?;
         result = zero.unwrap_or(result);
     }
     Ok(if is_finite(result) { result } else { NULL })

@@ -89,8 +89,9 @@ use crate::kernel::simd::{dispatch, KeyRange, Simd, SimdTask, Tier, Words, CHUNK
 pub use codes::{Code, CodeFormat, KeyCodes, CODE_WORDS};
 use std::hint::select_unpredictable;
 use std::ops::{Deref, DerefMut};
-use std::simd::num::SimdUint;
-use std::simd::u8x16;
+use std::simd::cmp::SimdPartialEq;
+use std::simd::num::{SimdFloat, SimdUint};
+use std::simd::{f64x8, u8x16};
 use std::slice;
 pub use symbols::{
     has_place_for_each, BuildSymbols, Name, SymbolIndex, SymbolKeys, Translation, Translator,
@@ -1445,6 +1446,7 @@ fn run_of<T>(values: &[T], first: Option<u32>, len: usize) -> Option<&[T]> {
 ///
 /// # Safety
 /// As for [`KeyReader::compare`].
+#[inline(always)]
 pub unsafe fn has_same_key(
     shape: &KeyShape,
     layout: &RowLayout,
@@ -1542,11 +1544,36 @@ fn canonical_f64_bits(bytes: [u8; 8]) -> u64 {
     }
 }
 
+/// Compares two contiguous slices of little-endian `f64` bytes with canonical NaN equality
+/// (all NaNs equal, `-0.0` distinct from `+0.0`) using 8-lane SIMD vectors.
+#[inline(always)]
+pub(crate) fn is_same_contiguous_f64(xs: &[[u8; 8]], ys: &[[u8; 8]]) -> bool {
+    if xs.len() != ys.len() {
+        return false;
+    }
+    let (x_chunks, x_tail) = xs.as_chunks::<8>();
+    let (y_chunks, y_tail) = ys.as_chunks::<8>();
+    for (xc, yc) in x_chunks.iter().zip(y_chunks) {
+        // SAFETY: `[[u8; 8]; 8]` is 64 contiguous little-endian bytes, identical in layout to `f64x8`.
+        let x = unsafe { (xc.as_ptr() as *const f64x8).read_unaligned() };
+        let y = unsafe { (yc.as_ptr() as *const f64x8).read_unaligned() };
+        let eq = x.to_bits().simd_eq(y.to_bits()) | (x.is_nan() & y.is_nan());
+        if !eq.all() {
+            return false;
+        }
+    }
+    x_tail
+        .iter()
+        .zip(y_tail)
+        .all(|(&x, &y)| canonical_f64_bits(x) == canonical_f64_bits(y))
+}
+
 /// Compares two ARRAY views by logical type, shape, and row-major elements regardless of
 /// `array_type` header bits, alignment padding, or `DERIVED_FLAG` representation.
 ///
 /// # Safety
 /// Both views are readable ARRAY views.
+#[inline(always)]
 unsafe fn is_same_array(a: View, b: View, ty: SqlType) -> bool {
     if a.is_null() || b.is_null() {
         return a.is_null() == b.is_null();
@@ -1561,10 +1588,7 @@ unsafe fn is_same_array(a: View, b: View, ty: SqlType) -> bool {
         return false;
     }
     if let (Some(xs), Some(ys)) = (aa.contiguous(), bb.contiguous()) {
-        return xs
-            .iter()
-            .zip(ys)
-            .all(|(&x, &y)| canonical_f64_bits(x) == canonical_f64_bits(y));
+        return is_same_contiguous_f64(xs, ys);
     }
     let dims = aa.dims();
     let (a_strides, b_strides) = (aa.broadcast_strides(dims), bb.broadcast_strides(dims));
@@ -1575,12 +1599,19 @@ unsafe fn is_same_array(a: View, b: View, ty: SqlType) -> bool {
     let ok = walk(
         aa.shape(),
         [&a_strides, &b_strides],
+        #[inline(always)]
         |[at_a, at_b]| -> KernelResult<()> {
             if !is_equal {
                 return Ok(());
             }
             let xs = aa.run(at_a, sa, len)?.elements;
             let ys = bb.run(at_b, sb, len)?.elements;
+            if sa == 1 && sb == 1 {
+                if !is_same_contiguous_f64(xs, ys) {
+                    is_equal = false;
+                }
+                return Ok(());
+            }
             for i in 0..len {
                 let x = canonical_f64_bits(xs[i * sa]);
                 let y = canonical_f64_bits(ys[i * sb]);
@@ -1859,6 +1890,7 @@ fn word_of_view(value: View, ty: SqlType) -> u64 {
 ///
 /// # Safety
 /// `value` is a readable non-null ARRAY view.
+#[inline(always)]
 pub(crate) unsafe fn hash_array(value: View, ty: SqlType) -> u64 {
     // SAFETY: forwarded to the caller.
     let Ok(Some(array)) = (unsafe { Array::read(value, ty) }) else {
@@ -1869,13 +1901,22 @@ pub(crate) unsafe fn hash_array(value: View, ty: SqlType) -> u64 {
     for &dim in array.shape() {
         hash = fold_word(hash, u32::from_le_bytes(dim) as u64);
     }
-    let _ = array.for_each_run(|run| {
-        for i in 0..run.len {
-            let elem = run.elements[i * run.stride];
+    if let Some(elems) = array.contiguous() {
+        for &elem in elems {
             hash = fold_word(hash, canonical_f64_bits(elem));
         }
-        Ok(())
-    });
+    } else {
+        let _ = array.for_each_run(
+            #[inline(always)]
+            |run| {
+                for i in 0..run.len {
+                    let elem = run.elements[i * run.stride];
+                    hash = fold_word(hash, canonical_f64_bits(elem));
+                }
+                Ok(())
+            },
+        );
+    }
     finish_columns(hash)
 }
 
@@ -2187,6 +2228,100 @@ mod tests {
                     b[at] ^= 1;
                     assert!(!is_same(&b), "{size} {at}");
                     b[at] ^= 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn contiguous_f64_arrays_compare_canonical_nan_and_signed_zero_across_tiers() {
+        struct CheckSameF64<'a>(&'a [[u8; 8]], &'a [[u8; 8]]);
+        impl SimdTask for CheckSameF64<'_> {
+            type Output = bool;
+            #[inline(always)]
+            fn run<S: Simd>(self, _: S) -> bool {
+                is_same_contiguous_f64(self.0, self.1)
+            }
+        }
+
+        let nans: [u64; 4] = [
+            0x7FF8_0000_0000_0000,
+            0xFFF8_0000_0000_0000,
+            0x7FF0_0000_0000_0001,
+            0xFFF8_0000_0000_0042,
+        ];
+        let specials: [f64; 10] = [
+            f64::NEG_INFINITY,
+            f64::MIN,
+            -1.25,
+            -f64::MIN_POSITIVE,
+            -0.0,
+            0.0,
+            f64::MIN_POSITIVE,
+            1.25,
+            f64::MAX,
+            f64::INFINITY,
+        ];
+        let to_bytes = |vals: &[f64], pad: usize| -> Vec<u8> {
+            let mut buf = vec![0xAAu8; pad];
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            buf
+        };
+
+        for &isa in Isa::ALL {
+            let Ok(tier) = Tier::new(isa) else { continue };
+            for len in [0usize, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 67] {
+                let mut a = Vec::with_capacity(len);
+                let mut b = Vec::with_capacity(len);
+                for i in 0..len {
+                    if i % 5 == 0 {
+                        a.push(f64::from_bits(nans[i % nans.len()]));
+                        b.push(f64::from_bits(nans[(i + 1) % nans.len()]));
+                    } else {
+                        let v = specials[i % specials.len()];
+                        a.push(v);
+                        b.push(v);
+                    }
+                }
+                for pad in [0usize, 1, 3, 7] {
+                    let ab = to_bytes(&a, pad);
+                    let bb = to_bytes(&b, pad);
+                    assert!(
+                        dispatch(
+                            tier,
+                            CheckSameF64(
+                                ab[pad..].as_chunks::<8>().0,
+                                bb[pad..].as_chunks::<8>().0
+                            ),
+                        ),
+                        "expected equal isa={} len={len} pad={pad}",
+                        isa.name()
+                    );
+                }
+                for flip in 0..len {
+                    let mut c = b.clone();
+                    c[flip] = if a[flip].is_nan() {
+                        0.0
+                    } else if a[flip] == 0.0 {
+                        // Flip sign of zero: +0.0 and -0.0 must be distinct.
+                        f64::from_bits(a[flip].to_bits() ^ (1u64 << 63))
+                    } else if a[flip].is_infinite() {
+                        -a[flip]
+                    } else {
+                        f64::from_bits(nans[0])
+                    };
+                    let ab = to_bytes(&a, 0);
+                    let cb = to_bytes(&c, 0);
+                    assert!(
+                        !dispatch(
+                            tier,
+                            CheckSameF64(ab.as_chunks::<8>().0, cb.as_chunks::<8>().0),
+                        ),
+                        "expected mismatch isa={} len={len} flip={flip}",
+                        isa.name()
+                    );
                 }
             }
         }

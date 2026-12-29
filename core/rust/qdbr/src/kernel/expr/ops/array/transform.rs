@@ -273,7 +273,13 @@ fn flatten(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
                     },
                 );
             }
-            Ok(write(arena, ty, &[length], |out| array.copy_to(out))?)
+            Ok(write(
+                arena,
+                ty,
+                &[length],
+                #[inline(always)]
+                |out| array.copy_to(out),
+            )?)
         },
     )
 }

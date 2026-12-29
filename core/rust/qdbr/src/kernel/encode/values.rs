@@ -37,6 +37,7 @@ use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::view::Utf16;
 use crate::kernel::simd::Simd as Isa;
 use std::ptr::copy_nonoverlapping;
+use std::simd::{u32x16, u32x4, u32x8, u8x16};
 use std::slice;
 
 /// Safe, bounds-checked, zero-panic writer into a caller-provided raw byte buffer.
@@ -75,27 +76,77 @@ impl BufWriter {
     }
 
     /// Records cumulative byte end offsets for `count` contiguous fixed-length rows starting at
-    /// `start_pos` in the output buffer.
+    /// `start_pos` in the output buffer using full-width SIMD arithmetic progressions.
     ///
     /// # Safety
     /// `start_idx + count` must be `<= max_rows` validated when constructing this writer.
     #[inline(always)]
-    pub unsafe fn record_fixed_row_ends(
+    pub unsafe fn record_fixed_row_ends<I: Isa>(
         &mut self,
+        _simd: I,
         start_idx: usize,
         count: usize,
         start_pos: usize,
         row_len: usize,
     ) {
-        if !self.row_ends.is_null() {
-            let mut end = self.row_ends_base + start_pos as u32;
-            let step = row_len as u32;
-            for r in 0..count {
-                end += step;
-                // SAFETY: caller guarantees `start_idx + r < max_rows` and `end <= i32::MAX`.
+        if self.row_ends.is_null() || count == 0 {
+            return;
+        }
+        let mut base = self.row_ends_base + start_pos as u32;
+        let step = row_len as u32;
+        // SAFETY: caller guarantees `start_idx + count <= max_rows` and all offsets <= i32::MAX.
+        let mut dst = unsafe { self.row_ends.add(start_idx) };
+        let mut rem = count;
+        if I::HAS_WIDE_BYTES && rem >= 16 {
+            let ramp = u32x16::from_array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+            let mut cur = u32x16::splat(base) + ramp * u32x16::splat(step);
+            let inc = u32x16::splat(step.wrapping_mul(16));
+            while rem >= 16 {
+                // SAFETY: `rem >= 16` writable `u32` slots remain at `dst`.
                 unsafe {
-                    *self.row_ends.add(start_idx + r) = end;
+                    (dst as *mut u32x16).write_unaligned(cur);
+                    dst = dst.add(16);
                 }
+                cur += inc;
+                base = base.wrapping_add(step.wrapping_mul(16));
+                rem -= 16;
+            }
+        }
+        if (I::HAS_WIDE_BYTES || (cfg!(target_arch = "x86_64") && I::HAS_SHUFFLE)) && rem >= 8 {
+            let ramp = u32x8::from_array([1, 2, 3, 4, 5, 6, 7, 8]);
+            let mut cur = u32x8::splat(base) + ramp * u32x8::splat(step);
+            let inc = u32x8::splat(step.wrapping_mul(8));
+            while rem >= 8 {
+                // SAFETY: `rem >= 8` writable `u32` slots remain at `dst`.
+                unsafe {
+                    (dst as *mut u32x8).write_unaligned(cur);
+                    dst = dst.add(8);
+                }
+                cur += inc;
+                base = base.wrapping_add(step.wrapping_mul(8));
+                rem -= 8;
+            }
+        }
+        if rem >= 4 {
+            let ramp = u32x4::from_array([1, 2, 3, 4]);
+            let mut cur = u32x4::splat(base) + ramp * u32x4::splat(step);
+            let inc = u32x4::splat(step.wrapping_mul(4));
+            while rem >= 4 {
+                // SAFETY: `rem >= 4` writable `u32` slots remain at `dst`.
+                unsafe {
+                    (dst as *mut u32x4).write_unaligned(cur);
+                    dst = dst.add(4);
+                }
+                cur += inc;
+                base = base.wrapping_add(step.wrapping_mul(4));
+                rem -= 4;
+            }
+        }
+        for r in 0..rem {
+            base = base.wrapping_add(step);
+            // SAFETY: `r < rem` lies within `start_idx + count <= max_rows`.
+            unsafe {
+                *dst.add(r) = base;
             }
         }
     }
@@ -1105,14 +1156,40 @@ pub fn write_ipv4(addr: u32, out: &mut BufWriter) -> bool {
 
 /// Writes a non-null UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) into `out`.
 #[inline(always)]
-pub fn write_uuid(lo: u64, hi: u64, out: &mut BufWriter) -> bool {
+pub fn write_uuid<I: Isa>(simd: I, lo: u64, hi: u64, out: &mut BufWriter) -> bool {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let Some(dst) = out.reserve(36) else {
         return false;
     };
-    let mut buf = [0u8; 36];
     let hi_bytes = hi.to_be_bytes();
     let lo_bytes = lo.to_be_bytes();
+    if I::HAS_SHUFFLE {
+        let mut raw = [0u8; 16];
+        raw[..8].copy_from_slice(&hi_bytes);
+        raw[8..].copy_from_slice(&lo_bytes);
+        let bytes = u8x16::from_array(raw);
+        let lut = u8x16::from_array(*HEX);
+        let hi_hex = simd.shuffle(lut, bytes >> u8x16::splat(4));
+        let lo_hex = simd.shuffle(lut, bytes & u8x16::splat(0x0F));
+        let (first16, second16) = hi_hex.interleave(lo_hex);
+        let f = first16.to_array();
+        let s = second16.to_array();
+        // SAFETY: `dst` has >= 36 writable bytes; each segment lies within `0..36`.
+        unsafe {
+            copy_nonoverlapping(f.as_ptr(), dst, 8);
+            *dst.add(8) = b'-';
+            copy_nonoverlapping(f.as_ptr().add(8), dst.add(9), 4);
+            *dst.add(13) = b'-';
+            copy_nonoverlapping(f.as_ptr().add(12), dst.add(14), 4);
+            *dst.add(18) = b'-';
+            copy_nonoverlapping(s.as_ptr(), dst.add(19), 4);
+            *dst.add(23) = b'-';
+            copy_nonoverlapping(s.as_ptr().add(4), dst.add(24), 12);
+        }
+        out.advance(36);
+        return true;
+    }
+    let mut buf = [0u8; 36];
     let mut p = 0usize;
     for (idx, &b) in hi_bytes.iter().enumerate() {
         if idx == 4 || idx == 6 {
@@ -1482,4 +1559,161 @@ pub fn write_decimal_pg_binary(
         let _ = out.push_be16(g);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::simd::{dispatch, Isa as SimdIsa, SimdTask, Tier};
+    use crate::kernel::test_seed;
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+
+    #[test]
+    fn record_fixed_row_ends_matches_scalar_across_tiers() {
+        struct RecordTask<'a> {
+            row_ends: &'a mut [u32],
+            row_ends_base: u32,
+            start_idx: usize,
+            count: usize,
+            start_pos: usize,
+            row_len: usize,
+        }
+        impl SimdTask for RecordTask<'_> {
+            type Output = ();
+            #[inline(always)]
+            fn run<S: Isa>(self, simd: S) {
+                let mut buf = [0u8; 1];
+                // SAFETY: `row_ends` is live and `start_idx + count <= row_ends.len()`.
+                let mut writer = unsafe {
+                    BufWriter::new(
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                        self.row_ends.as_mut_ptr(),
+                        self.row_ends_base,
+                    )
+                };
+                // SAFETY: caller ensures bounds.
+                unsafe {
+                    writer.record_fixed_row_ends(
+                        simd,
+                        self.start_idx,
+                        self.count,
+                        self.start_pos,
+                        self.row_len,
+                    );
+                }
+            }
+        }
+
+        const SENTINEL: u32 = 0xDEAD_BEEF;
+        for &isa in SimdIsa::ALL {
+            let Ok(tier) = Tier::new(isa) else { continue };
+            for &start_idx in &[0usize, 1, 7, 13] {
+                for &row_ends_base in &[0u32, 17, 4_096] {
+                    for &start_pos in &[0usize, 5, 1_000] {
+                        for &row_len in &[1usize, 4, 8, 17, 36] {
+                            for count in [0usize, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 70] {
+                                let total = start_idx + count + 4;
+                                let mut got = vec![SENTINEL; total];
+                                let mut expected = vec![SENTINEL; total];
+                                for r in 0..count {
+                                    expected[start_idx + r] = row_ends_base
+                                        .wrapping_add(start_pos as u32)
+                                        .wrapping_add(((r + 1) * row_len) as u32);
+                                }
+                                dispatch(
+                                    tier,
+                                    RecordTask {
+                                        row_ends: &mut got,
+                                        row_ends_base,
+                                        start_idx,
+                                        count,
+                                        start_pos,
+                                        row_len,
+                                    },
+                                );
+                                assert_eq!(
+                                    got,
+                                    expected,
+                                    "isa={} start_idx={start_idx} count={count} row_len={row_len}",
+                                    isa.name()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn write_uuid_matches_hex_oracle_across_tiers() {
+        struct UuidTask<'a> {
+            lo: u64,
+            hi: u64,
+            buf: &'a mut [u8],
+        }
+        impl SimdTask for UuidTask<'_> {
+            type Output = (bool, usize);
+            #[inline(always)]
+            fn run<S: Isa>(self, simd: S) -> (bool, usize) {
+                // SAFETY: `self.buf` is live for the duration of `writer`.
+                let mut writer = unsafe {
+                    BufWriter::new(
+                        self.buf.as_mut_ptr(),
+                        self.buf.len(),
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                let ok = write_uuid(simd, self.lo, self.hi, &mut writer);
+                (ok, writer.pos())
+            }
+        }
+
+        fn format_oracle(lo: u64, hi: u64) -> String {
+            let h = hi.to_be_bytes();
+            let l = lo.to_be_bytes();
+            format!(
+                "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                h[0], h[1], h[2], h[3],
+                h[4], h[5],
+                h[6], h[7],
+                l[0], l[1],
+                l[2], l[3], l[4], l[5], l[6], l[7],
+            )
+        }
+
+        let mut rng = StdRng::seed_from_u64(test_seed());
+        let mut cases = vec![
+            (0u64, 0u64),
+            (u64::MAX, u64::MAX),
+            (0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210),
+            (0x0011_2233_4455_6677, 0x8899_aabb_ccdd_eeff),
+        ];
+        for _ in 0..100 {
+            cases.push((rng.random(), rng.random()));
+        }
+
+        for &isa in SimdIsa::ALL {
+            let Ok(tier) = Tier::new(isa) else { continue };
+            for &(lo, hi) in &cases {
+                let expected = format_oracle(lo, hi);
+                let mut buf = [0xAAu8; 40];
+                let (ok, written) = dispatch(tier, UuidTask { lo, hi, buf: &mut buf[..36] });
+                assert!(ok, "isa={}", isa.name());
+                assert_eq!(written, 36);
+                assert_eq!(&buf[..36], expected.as_bytes(), "isa={}", isa.name());
+                assert_eq!(&buf[36..], &[0xAA; 4]);
+            }
+            for short_cap in [0usize, 1, 15, 35] {
+                let mut buf = vec![0x55u8; short_cap];
+                let (ok, written) = dispatch(tier, UuidTask { lo: 1, hi: 2, buf: &mut buf });
+                assert!(!ok, "isa={} short_cap={short_cap}", isa.name());
+                assert_eq!(written, 0);
+                assert!(buf.iter().all(|&b| b == 0x55));
+            }
+        }
+    }
 }

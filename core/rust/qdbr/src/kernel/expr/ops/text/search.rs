@@ -31,12 +31,12 @@
 //! `strpos(v, 'a')`. For a constant, these kernels search the VARCHAR itself.
 
 use crate::allocator::{AcVec, QdbAllocator};
-use crate::kernel::error::KernelResult;
+use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::Fault;
 use crate::kernel::expr::input::{
     fail_column_errors, load_pattern_matches_cached, ColumnDesc, DictBitCache, PatternHead,
 };
-use crate::kernel::expr::ops::kernels::{boolean, rows, splat, ALL_LANES, LANES};
+use crate::kernel::expr::ops::kernels::{boolean, splat, ALL_LANES, LANES};
 use crate::kernel::expr::ops::text::find::find;
 use crate::kernel::expr::ops::text::kernels::{
     heads, is_ascii, is_null, lengths, longer_than, map1, map2, settle, Views,
@@ -54,8 +54,10 @@ use crate::kernel::expr::registry::{
 };
 use crate::kernel::expr::rows::keep_present;
 use crate::kernel::expr::types::{nulls, tag, SqlType};
-use crate::kernel::expr::vector::Vector;
+use crate::kernel::expr::vector::{PerRow, Sel, Vector};
 use crate::kernel::expr::view::{Utf16, Utf8, View, LEN_MASK};
+use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask};
+use std::marker::PhantomData;
 use std::mem::size_of;
 use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
 use std::simd::Mask;
@@ -413,6 +415,76 @@ impl Counted for Utf8 {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn row_outside_batch(row: usize) -> KernelError {
+    KernelError::invalid(format!("row {row} outside the batch"))
+}
+
+struct PositionTask<'a, E, const AS_STRING: bool> {
+    texts: PerRow<'a, View>,
+    needles: PerRow<'a, View>,
+    sel: Sel<'a>,
+    rows: usize,
+    is_scalar: bool,
+    out: &'a mut Vector,
+    encoding: PhantomData<E>,
+}
+
+#[inline(always)]
+fn eval_position_row<E: Counted, const AS_STRING: bool>(
+    texts: PerRow<'_, View>,
+    needles: PerRow<'_, View>,
+    row: usize,
+) -> i32 {
+    let text = texts.at(row);
+    if text.is_null() {
+        // its other operand is unread
+        return nulls::INT;
+    }
+    let needle = needles.at(row);
+    // SAFETY: `eval_position_row` runs only for selected rows, whose text is a VARCHAR here.
+    if needle.is_null() || AS_STRING && !unsafe { is_string(text) } {
+        return nulls::INT;
+    }
+    if needle.is_empty() {
+        return 1;
+    }
+    // SAFETY: `eval_position_row` runs only for selected rows, whose operands the program
+    // converted to the encoding.
+    let (text, needle) = unsafe { (text.units::<E>(), needle.units::<E>()) };
+    find::<E>(text, needle).map_or(0, |at| E::position::<AS_STRING>(text, at) as i32)
+}
+
+impl<E: Counted, const AS_STRING: bool> SimdTask for PositionTask<'_, E, AS_STRING> {
+    type Output = KernelResult<()>;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, _: S) -> KernelResult<()> {
+        if self.is_scalar {
+            let value = eval_position_row::<E, AS_STRING>(self.texts, self.needles, 0);
+            return self.out.set_scalar(value);
+        }
+        let values = self.out.dense::<i32>(self.rows)?;
+        let (texts, needles) = (self.texts, self.needles);
+        match self.sel {
+            Sel::All(_) => {
+                for (row, slot) in values.iter_mut().enumerate() {
+                    *slot = eval_position_row::<E, AS_STRING>(texts, needles, row);
+                }
+            }
+            Sel::Rows(selected) => {
+                for &row in selected {
+                    let row = row as usize;
+                    let slot = values.get_mut(row).ok_or_else(|| row_outside_batch(row))?;
+                    *slot = eval_position_row::<E, AS_STRING>(texts, needles, row);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// `Chars.indexOf` and `Utf8s.strpos`: the position of the second text in the
 /// first; that of an empty one is 1. With `AS_STRING`, reads a VARCHAR as a
 /// STRING.
@@ -423,29 +495,17 @@ fn position<E: Counted, const AS_STRING: bool>(
 ) -> KernelResult<()> {
     let (a, b) = (args.get(0)?, args.get(1)?);
     let (texts, needles) = (a.per_row::<View>(cx.rows)?, b.per_row::<View>(cx.rows)?);
-    rows::<i32>(
-        cx,
-        out,
-        a.is_scalar() && b.is_scalar(),
-        #[inline(always)]
-        |row| {
-            let text = texts.at(row);
-            if text.is_null() {
-                // its other operand is unread
-                return Ok(nulls::INT);
-            }
-            let needle = needles.at(row);
-            // SAFETY: `rows` asks for selected rows, whose text is a VARCHAR here.
-            if needle.is_null() || AS_STRING && !unsafe { is_string(text) } {
-                return Ok(nulls::INT);
-            }
-            if needle.is_empty() {
-                return Ok(1);
-            }
-            // SAFETY: `rows` asks for selected rows, whose operands the program
-            // converted to the encoding.
-            let (text, needle) = unsafe { (text.units::<E>(), needle.units::<E>()) };
-            Ok(find::<E>(text, needle).map_or(0, |at| E::position::<AS_STRING>(text, at) as i32))
+    let is_scalar = a.is_scalar() && b.is_scalar();
+    dispatch(
+        cx.tier,
+        PositionTask::<E, AS_STRING> {
+            texts,
+            needles,
+            sel: cx.sel,
+            rows: cx.rows,
+            is_scalar,
+            out,
+            encoding: PhantomData,
         },
     )
 }

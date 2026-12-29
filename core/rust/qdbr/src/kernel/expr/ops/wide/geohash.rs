@@ -434,13 +434,25 @@ fn parse<E: Units, T: Storage>(cx: &mut Cx, args: &Args, out: &mut Vector) -> Ke
         |_, text| {
             let hash = text.and_then(
                 #[inline(always)]
-                |text| hash_of::<E>(text, bits).filter(|_| !decodes || is_utf8::<E>(text)),
+                |text| {
+                    hash_of::<E>(text, bits).filter(
+                        #[inline(always)]
+                        |_| {
+                            if const { E::TYPE.tag() == tag::VARCHAR } {
+                                !decodes || is_utf8::<E>(text)
+                            } else {
+                                true
+                            }
+                        },
+                    )
+                },
             );
             Ok(T::of_long(hash.unwrap_or(NULL)))
         },
     )
 }
 
+#[inline(always)]
 fn is_utf8<E: Encoding>(text: &[E::Unit]) -> bool {
     E::is_ascii(text) || std::str::from_utf8(E::bytes(text)).is_ok()
 }

@@ -501,27 +501,26 @@ impl<V: Measure> Lttb<V> {
     fn prepare_in(&self, rows: &Rows, task: usize) -> KernelResult<()> {
         let mut points = Points::new(&self.allocator);
         let mut parts = locked(&self.parts[task]);
-        rows.partitions
-            .for_each_run(task_positions(task, rows.len()), |run| {
-                if !is_split(&run) {
-                    return Ok(());
-                }
-                // SAFETY: `new` asked for the room and the values. No other call of the step
-                // writes these flags.
-                unsafe {
-                    self.flags.fill(rows.output_order(), run.lo..run.hi, 0u8);
-                    points.load::<V>(self.series, rows.order, run.lo..run.hi)?;
-                }
-                let part = &mut parts[(run.start == run.lo) as usize];
-                let times = points.times();
-                part.is_there = true;
-                if let (Some(&first), Some(&last)) = (times.first(), times.last()) {
-                    (part.len, part.first, part.last) = (times.len(), first, last);
-                    part.is_falling = is_falling(times);
-                    self.find_starts(times, &mut part.starts)?;
-                }
-                Ok(())
-            })
+        for run in rows.partitions.runs(task_positions(task, rows.len())) {
+            if !is_split(&run) {
+                continue;
+            }
+            // SAFETY: `new` asked for the room and the values. No other call of the step
+            // writes these flags.
+            unsafe {
+                self.flags.fill(rows.output_order(), run.lo..run.hi, 0u8);
+                points.load::<V>(self.series, rows.order, run.lo..run.hi)?;
+            }
+            let part = &mut parts[(run.start == run.lo) as usize];
+            let times = points.times();
+            part.is_there = true;
+            if let (Some(&first), Some(&last)) = (times.first(), times.last()) {
+                (part.len, part.first, part.last) = (times.len(), first, last);
+                part.is_falling = is_falling(times);
+                self.find_starts(times, &mut part.starts)?;
+            }
+        }
+        Ok(())
     }
 
     /// Numbers the points of the partitions of several tasks, and decides which stay.
@@ -588,25 +587,22 @@ impl<V: Measure> Lttb<V> {
     #[inline(always)]
     fn evaluate_in<S: Simd>(&self, simd: S, rows: &Rows, task: usize) -> KernelResult<()> {
         let mut own = Own::new(&self.allocator);
-        rows.partitions.for_each_run(
-            task_positions(task, rows.len()),
-            #[inline(always)]
-            |run| {
-                // SAFETY: `new` asked for the values.
-                unsafe {
-                    own.points
-                        .load::<V>(self.series, rows.order, run.lo..run.hi)
-                }?;
-                if is_split(&run) {
-                    let parts = locked(&self.parts[task]);
-                    let part = &parts[(run.start == run.lo) as usize];
-                    self.look_at_part(simd, rows, part, &mut own)
-                } else {
-                    self.limit.check(&run)?;
-                    self.pick(simd, rows, &run, &mut own)
-                }
-            },
-        )
+        for run in rows.partitions.runs(task_positions(task, rows.len())) {
+            // SAFETY: `new` asked for the values.
+            unsafe {
+                own.points
+                    .load::<V>(self.series, rows.order, run.lo..run.hi)
+            }?;
+            if is_split(&run) {
+                let parts = locked(&self.parts[task]);
+                let part = &parts[(run.start == run.lo) as usize];
+                self.look_at_part(simd, rows, part, &mut own)?;
+            } else {
+                self.limit.check(&run)?;
+                self.pick(simd, rows, &run, &mut own)?;
+            }
+        }
+        Ok(())
     }
 
     /// Keeps the points of a partition that lies in one task.

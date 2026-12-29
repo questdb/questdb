@@ -640,6 +640,7 @@ unsafe fn encode_binary_simd_blocks<I: Isa>(
                     // SAFETY: `rows_written + fit_rows <= max_rows`.
                     unsafe {
                         out.record_fixed_row_ends(
+                            simd,
                             rows_written,
                             fit_rows,
                             block_out_start,
@@ -1269,7 +1270,7 @@ unsafe fn encode_col_text<I: Isa>(
                 return Ok(false);
             }
             let _ = out.push_be32(36);
-            Ok(write_uuid(lo, hi, out))
+            Ok(write_uuid(simd, lo, hi, out))
         }
         tag::IPV4 => {
             let Some(v) = (unsafe { col.read_fixed::<u32>(logical_row)? }) else {
