@@ -44,7 +44,7 @@ jobs:
     workspace:
       clean: all
     pool: ${{ parameters.pool }}
-    # A cold build with the release profile's LTO; a warm hosted Windows build takes about 7 minutes.
+    # A cold build with ThinLTO and 32 codegen units; release artifacts keep Fat LTO in Cargo.toml.
     timeoutInMinutes: 45
     steps:
       - template: checkout-source.yml
@@ -72,6 +72,16 @@ jobs:
           - template: install-sccache.yml
       - bash: |
           set -eux
+          if [ "$(uname -s)" = "Linux" ]; then
+            for ld in mold lld; do
+              if printf 'int main(void){return 0;}\n' | cc "-fuse-ld=${ld}" -x c - -o /dev/null 2>/dev/null \
+                && printf 'int f(void){return 0;}\n' | cc -shared -fPIC "-fuse-ld=${ld}" -x c - -o /dev/null 2>/dev/null; then
+                export RUSTFLAGS="${RUSTFLAGS:--D warnings} -C link-arg=-fuse-ld=${ld}"
+                echo "Using Linux linker: ${ld}"
+                break
+              fi
+            done
+          fi
           (cd core/rust/qdbr && cargo build --release --lib --target-dir ../../target/rust-maven-plugin/qdbr)
           rm -rf qdbr-native
           mkdir qdbr-native
@@ -81,6 +91,12 @@ jobs:
         displayName: "Build Rust library"
         env:
           CARGO_INCREMENTAL: 0
+          # Override Cargo.toml's Fat LTO + codegen-units=1 for PR and test CI builds;
+          # official release workflows (.github/workflows/github-binaries-release.yml)
+          # keep the full release profile untouched.
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "32"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
           ${{ if eq(parameters.isHosted, true) }}:
             RUSTC_WRAPPER: $(RUSTC_WRAPPER)
             SCCACHE_AZURE_BLOB_CONTAINER: $(SCCACHE_AZURE_BLOB_CONTAINER)
