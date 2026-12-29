@@ -751,7 +751,11 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
         long held = reservedPageBytes;
         reservedPageBytes = 0;
         try {
-            source.forgetPages();
+            if (failure == null && (memoryTracker == null || memoryTracker.getEffectiveLimit() == 0)) {
+                source.forgetMorselPages();
+            } else {
+                source.forgetPages();
+            }
         } catch (Throwable th) {
             failure = Misc.foldCleanupFailure(failure, th);
         }

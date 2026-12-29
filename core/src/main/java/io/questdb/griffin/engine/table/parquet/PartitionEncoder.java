@@ -84,7 +84,7 @@ public class PartitionEncoder {
                 true,
                 false,
                 0, // DEFAULT_ROW_GROUP_SIZE (512 * 512) rows
-                0, // DEFAULT_DATA_PAGE_SIZE (1024 * 1024) bytes
+                0, // 0 = adaptive default (256 KiB varlen / 1 MiB fixed)
                 ParquetVersion.PARQUET_VERSION_V1,
                 0.0
         );

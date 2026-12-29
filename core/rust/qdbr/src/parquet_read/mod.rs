@@ -94,11 +94,16 @@ pub struct DecodeContext {
     pub prefetch_lookahead_rgs: u8,
     /// Per-context deduplication state so windowed row-group decodes issue `MADV_WILLNEED` once
     /// per `(file, row_group, projected_columns)` rather than repeating on every window.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) prefetch_last_file_ptr: usize,
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) prefetch_last_file_size: u64,
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) prefetch_last_rg: u32,
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) prefetch_last_cols_hash: u64,
     /// Reusable scratch buffer holding coalesced `[start, end)` prefetch byte ranges.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) prefetch_ranges_scratch: Vec<(usize, usize)>,
     /// Previous planned `[start, end)` ranges for `(prefetch_last_file_ptr, prefetch_last_file_size,
     /// prefetch_last_cols_hash)` so consecutive row-group lookaheads only issue `MADV_WILLNEED`
@@ -136,10 +141,15 @@ impl DecodeContext {
             aux_only_columns_words: 0,
             zstd_dctx: None,
             prefetch_lookahead_rgs: Self::DEFAULT_PREFETCH_LOOKAHEAD_RGS,
+            #[cfg(any(target_os = "linux", test))]
             prefetch_last_file_ptr: 0,
+            #[cfg(any(target_os = "linux", test))]
             prefetch_last_file_size: 0,
+            #[cfg(any(target_os = "linux", test))]
             prefetch_last_rg: u32::MAX,
+            #[cfg(any(target_os = "linux", test))]
             prefetch_last_cols_hash: 0,
+            #[cfg(any(target_os = "linux", test))]
             prefetch_ranges_scratch: Vec::new(),
             #[cfg(any(target_os = "linux", test))]
             prefetch_prev_ranges: Vec::new(),
@@ -180,12 +190,14 @@ impl DecodeContext {
         } else {
             0
         };
-        self.prefetch_last_file_ptr = 0;
-        self.prefetch_last_file_size = 0;
-        self.prefetch_last_rg = u32::MAX;
-        self.prefetch_last_cols_hash = 0;
         #[cfg(any(target_os = "linux", test))]
-        self.prefetch_prev_ranges.clear();
+        {
+            self.prefetch_last_file_ptr = 0;
+            self.prefetch_last_file_size = 0;
+            self.prefetch_last_rg = u32::MAX;
+            self.prefetch_last_cols_hash = 0;
+            self.prefetch_prev_ranges.clear();
+        }
     }
 
     /// Returns `true` and records `(file_ptr, file_size, rg, cols_hash)` when this context has
@@ -206,7 +218,6 @@ impl DecodeContext {
         if same_stream && self.prefetch_last_rg == rg {
             return false;
         }
-        #[cfg(any(target_os = "linux", test))]
         if !same_stream {
             self.prefetch_prev_ranges.clear();
         }

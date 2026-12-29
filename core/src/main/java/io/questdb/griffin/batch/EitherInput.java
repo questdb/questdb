@@ -561,6 +561,11 @@ public abstract class EitherInput implements SegmentInput {
         }
 
         @Override
+        public void forgetMorselPages() {
+            source.forgetMorselPages();
+        }
+
+        @Override
         public void forgetPages() {
             source.forgetPages();
         }

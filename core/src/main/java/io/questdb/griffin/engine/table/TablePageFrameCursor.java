@@ -108,6 +108,10 @@ public interface TablePageFrameCursor extends PageFrameCursor {
         return Integer.MAX_VALUE;
     }
 
+    default int getSharedQueryWorkerCount() {
+        return 1;
+    }
+
     default @Nullable LongList getIntervals() {
         return null;
     }

@@ -96,6 +96,14 @@ public interface DriverSource extends BatchSource {
     }
 
     /**
+     * Lets go of the per-morsel decode progress state while retaining warm reusable page buffers across
+     * morsels when the query runs without a memory limit. Defaults to {@link #forgetPages()}.
+     */
+    default void forgetMorselPages() {
+        forgetPages();
+    }
+
+    /**
      * Lets go of the transient memory the source keeps for the next window of its morsel.
      */
     default void forgetPages() {

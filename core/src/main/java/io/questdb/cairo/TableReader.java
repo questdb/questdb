@@ -730,6 +730,16 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     /**
+     * Returns the already-initialized Parquet partition decoder for {@code partitionIndex}, or {@code null}
+     * if the partition has no open Parquet decoder. Performs no I/O.
+     */
+    public @Nullable ParquetPartitionDecoder getOpenParquetPartitionDecoder(int partitionIndex) {
+        return parquetMetaDecoders != null && partitionIndex >= 0 && partitionIndex < parquetMetaDecoders.size()
+                ? parquetMetaDecoders.getQuick(partitionIndex)
+                : null;
+    }
+
+    /**
      * Returns previously open Parquet partition's mmapped address or 0 in case of a native partition.
      */
     public long getParquetAddr(int partitionIndex) {

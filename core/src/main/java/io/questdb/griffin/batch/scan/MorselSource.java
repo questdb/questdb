@@ -282,12 +282,21 @@ public final class MorselSource extends MorselReaderBase {
     }
 
     /**
+     * Lets go of the per-morsel progress state while keeping warm spare page buffers reusable across
+     * row groups for unbounded queries.
+     */
+    @Override
+    public void forgetMorselPages() {
+        windows.forgetMorselPages();
+    }
+
+    /**
      * Lets go of the decompressed pages the progress of the morsel keeps: the next window of the morsel decompresses
      * the pages it reads again.
      */
     @Override
     public void forgetPages() {
-        windows.forgetMorselPages();
+        windows.forgetPages();
     }
 
     @Override
@@ -569,7 +578,7 @@ public final class MorselSource extends MorselReaderBase {
 
     @Override
     public boolean hasSpareMemory() {
-        return isStoragesOpen;
+        return isStoragesOpen || windows.hasProgress();
     }
 
     /**

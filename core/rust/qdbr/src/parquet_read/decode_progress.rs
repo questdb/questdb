@@ -1761,9 +1761,10 @@ impl SharedPagePool {
 
     #[inline]
     fn budget(allocator: &QdbAllocator) -> usize {
-        match allocator.query_limit() {
-            Some(limit) => (limit / 16).min(Self::DEFAULT_BUDGET_BYTES),
-            None => Self::DEFAULT_BUDGET_BYTES,
+        if allocator.query_limit().is_some() {
+            0
+        } else {
+            Self::DEFAULT_BUDGET_BYTES
         }
     }
 
@@ -1862,10 +1863,11 @@ impl SharedPagePool {
                 if best_fit.is_none_or(|(_, best_cap)| cap < best_cap) {
                     best_fit = Some((idx, cap));
                 }
-            } else if cap < min_size && cap >= min_grow_cap {
-                if best_grow.is_none_or(|(_, best_cap)| cap > best_cap) {
-                    best_grow = Some((idx, cap));
-                }
+            } else if cap < min_size
+                && cap >= min_grow_cap
+                && best_grow.is_none_or(|(_, best_cap)| cap > best_cap)
+            {
+                best_grow = Some((idx, cap));
             }
         }
         let (idx, cap) = best_fit.or(best_grow)?;
@@ -1926,20 +1928,13 @@ impl SharedPage {
         if size > charged {
             let extra = size - charged;
             if let Err(err) = allocator.charge_tracked(extra) {
-                if let Some(p) = pool.as_deref_mut() {
-                    if p.charged > 0 {
-                        p.release();
-                        if let Err(err2) = allocator.charge_tracked(extra) {
-                            drop(bytes);
-                            allocator.credit_tracked(charged);
-                            return Err(err2.into());
-                        }
-                    } else {
-                        drop(bytes);
-                        allocator.credit_tracked(charged);
-                        return Err(err.into());
-                    }
+                let retry_err = if let Some(p) = pool.as_deref_mut().filter(|p| p.charged > 0) {
+                    p.release();
+                    allocator.charge_tracked(extra).err()
                 } else {
+                    Some(err)
+                };
+                if let Some(err) = retry_err {
                     drop(bytes);
                     allocator.credit_tracked(charged);
                     return Err(err.into());
@@ -1967,10 +1962,19 @@ impl SharedPage {
             return Err(error);
         }
         if capacity > charged {
-            if let Err(error) = allocator.charge_tracked(capacity - charged) {
-                drop(bytes);
-                allocator.credit_tracked(charged);
-                return Err(error.into());
+            let extra = capacity - charged;
+            if let Err(error) = allocator.charge_tracked(extra) {
+                let retry_err = if let Some(p) = pool.filter(|p| p.charged > 0) {
+                    p.release();
+                    allocator.charge_tracked(extra).err()
+                } else {
+                    Some(error)
+                };
+                if let Some(err) = retry_err {
+                    drop(bytes);
+                    allocator.credit_tracked(charged);
+                    return Err(err.into());
+                }
             }
         } else if charged > capacity {
             allocator.credit_tracked(charged - capacity);
@@ -5249,16 +5253,28 @@ mod tests {
         assert_eq!(tas1.tracker_used(), 0);
         assert_eq!(tas2.tracker_used(), 0);
 
-        // OOM drain: under a tight limit, fill_reusing drains mismatched spares to succeed,
-        // and rolls back to exact 0 on true OOM.
+        // Bounded-query policy: when query_limit().is_some(), budget() is 0 so park_page refuses
+        // to hoard spares across drivers and immediately releases and credits the page.
         tas1.set_tracker_limit(100_000);
-        let p50 = SharedPage::fill_reusing(4_096, &a1, None, |b| {
+        let p4_bounded = SharedPage::fill_reusing(4_096, &a1, None, |b| {
             b.resize(4_096, 0x55);
             Ok(())
         })?;
-        pool.park_page(p50, &a1);
+        pool.park_page(p4_bounded, &a1);
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.charged_bytes(), 0);
+        assert_eq!(tas1.tracker_used(), 0);
+
+        // OOM drain on first charge_tracked (size > charged): park a spare while unbounded, then
+        // enforce a tight limit; fill_reusing drains the spare to succeed.
+        tas1.set_tracker_limit(0);
+        let p4_pre = SharedPage::fill_reusing(4_096, &a1, None, |b| {
+            b.resize(4_096, 0x56);
+            Ok(())
+        })?;
+        pool.park_page(p4_pre, &a1);
         assert_eq!(pool.len(), 1);
-        // Request 98_000 bytes (> 100_000 - 4_096): must drain the 4_096 spare to succeed!
+        tas1.set_tracker_limit(100_000);
         let p98 = SharedPage::fill_reusing(98_000, &a1, Some(&mut pool), |b| {
             b.resize(98_000, 0x66);
             Ok(())
@@ -5268,7 +5284,39 @@ mod tests {
         drop(p98);
         assert_eq!(tas1.tracker_used(), 0);
 
-        // True OOM (> limit) fails cleanly with 0 leaked bytes.
+        // OOM drain on second charge_tracked (capacity > charged after fill grows the buffer):
+        // park a 32 KiB spare while unbounded, set limit to 40 KiB, request 8 KiB, and grow to
+        // 36 KiB inside fill -> second charge_tracked must drain the 32 KiB spare to succeed!
+        tas1.set_tracker_limit(0);
+        let p32_pre = SharedPage::fill_reusing(32_768, &a1, None, |b| {
+            b.resize(32_768, 0x57);
+            Ok(())
+        })?;
+        pool.park_page(p32_pre, &a1);
+        assert_eq!(pool.len(), 1);
+        tas1.set_tracker_limit(40_960);
+        let p_grown_in_fill = SharedPage::fill_reusing(8_192, &a1, Some(&mut pool), |b| {
+            b.clear();
+            b.try_reserve_exact(36_864).unwrap();
+            b.resize(36_864, 0x67);
+            Ok(())
+        })?;
+        assert_eq!(pool.len(), 0);
+        assert_eq!(tas1.tracker_used(), p_grown_in_fill.capacity());
+        drop(p_grown_in_fill);
+        assert_eq!(tas1.tracker_used(), 0);
+
+        // True OOM on second charge_tracked rolls back cleanly to exact 0.
+        let err_second = SharedPage::fill_reusing(8_192, &a1, Some(&mut pool), |b| {
+            b.clear();
+            b.try_reserve_exact(65_536).unwrap();
+            b.resize(65_536, 0x68);
+            Ok(())
+        });
+        assert!(err_second.is_err());
+        assert_eq!(tas1.tracker_used(), 0);
+
+        // True OOM on first charge_tracked (> limit) fails cleanly with 0 leaked bytes.
         let err = SharedPage::fill_reusing(200_000, &a1, Some(&mut pool), |b| {
             b.resize(200_000, 0x77);
             Ok(())

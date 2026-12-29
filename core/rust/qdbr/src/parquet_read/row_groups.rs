@@ -233,12 +233,12 @@ impl RowGroupBuffers {
 
     /// Like [`Self::reset`], recycling unique decompressed page buffers from `window_pages` into
     /// `progress`'s warm buffer pool when `progress` is `Some`.
-    pub(super) fn reset_with_progress(&mut self, mut progress: Option<&mut DecodeProgress>) {
+    pub(super) fn reset_with_progress(&mut self, progress: Option<&mut DecodeProgress>) {
         self.mmap_referenced = false;
         for col in self.column_bufs.iter_mut() {
             col.reset();
         }
-        if let Some(progress) = progress.as_deref_mut() {
+        if let Some(progress) = progress {
             let allocator = self.column_bufs.allocator().clone();
             for pages in self.window_pages.iter_mut() {
                 progress.recycle_window_pages(pages, &allocator);

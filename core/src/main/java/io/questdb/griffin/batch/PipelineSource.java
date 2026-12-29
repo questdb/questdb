@@ -66,6 +66,11 @@ public abstract class PipelineSource implements DriverSource {
     }
 
     @Override
+    public void forgetMorselPages() {
+        pipeline.getSource().forgetMorselPages();
+    }
+
+    @Override
     public void forgetPages() {
         pipeline.getSource().forgetPages();
     }

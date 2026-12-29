@@ -71,6 +71,7 @@ import io.questdb.griffin.engine.lv.LiveViewPageFrameCursor;
 import io.questdb.griffin.engine.lv.LiveViewRouting;
 import io.questdb.griffin.engine.table.BwdTableReaderPageFrameCursor;
 import io.questdb.griffin.engine.table.FwdTableReaderPageFrameCursor;
+import io.questdb.griffin.engine.table.ParquetFilterState;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.engine.table.TablePageFrameCursor;
@@ -1643,7 +1644,19 @@ public final class TableScan extends AbstractTableScan {
             return false;
         }
         final TableReader reader = table.getTableReader();
-        return reader != null && reader.hasAllLocalPartitionsOpen();
+        if (reader == null || !reader.hasAllLocalPartitionsOpen()) {
+            return false;
+        }
+        if (reader.hasAllNativePartitionsAndActiveColumnsOpen()) {
+            return true;
+        }
+        // Keep Parquet claims outside synchronized(MorselScheduler) when interval filters can run
+        // ParquetTimestampFinder.decodeTimestamps() or when unfiltered intra-RG slicing can parse
+        // Thrift footers / PageIndex.
+        if (table.hasIntervalFilter()) {
+            return false;
+        }
+        return !ParquetFilterState.canActivateUnfilteredMmapSlicing(reader, table.getSharedQueryWorkerCount());
     }
 
     private boolean canClaimOpenNativeFrame() {

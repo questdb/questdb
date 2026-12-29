@@ -428,6 +428,10 @@ final class DecodeWindows {
         return progress;
     }
 
+    boolean hasProgress() {
+        return progress != null;
+    }
+
     void releaseSparePages() {
         if (progress != null) {
             progress.releaseSparePages();

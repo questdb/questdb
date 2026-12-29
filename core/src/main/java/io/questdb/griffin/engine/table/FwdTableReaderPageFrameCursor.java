@@ -176,6 +176,11 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     }
 
     @Override
+    public int getSharedQueryWorkerCount() {
+        return sharedQueryWorkerCount;
+    }
+
+    @Override
     public long getSkippedRowGroups() {
         return filterState.getSkippedRowGroups();
     }

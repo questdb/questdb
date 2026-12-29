@@ -721,6 +721,72 @@ public final class ParquetFilterState implements QuietCloseable {
     }
 
     /**
+     * Conservative zero-I/O check mirroring {@link #shouldSliceRowGroup} for an unfiltered scan on a
+     * reader whose local partitions and Parquet decoders are already open. Returns {@code false} only
+     * when every partition is guaranteed to see {@code totalRgs >= workerCount * 2} under
+     * {@link #shouldSliceRowGroup}, ensuring {@link #prepareMmapBatchSlices} cannot activate.
+     */
+    public static boolean canActivateUnfilteredMmapSlicing(TableReader reader, int workerCount) {
+        if (workerCount <= 1) {
+            return false;
+        }
+        final int threshold = workerCount * 2;
+        final int partitionCount = reader.getPartitionCount();
+        final TxReader txFile = reader.getTxFile();
+        if (!PartitionBy.isPartitioned(reader.getPartitionedBy()) || partitionCount <= 1) {
+            if (partitionCount <= 0 || txFile.getPartitionSize(0) <= 0 || !txFile.isPartitionParquet(0)) {
+                return false;
+            }
+            final ParquetPartitionDecoder decoder = reader.getOpenParquetPartitionDecoder(0);
+            return decoder == null || !decoder.metadata().isOpen() || decoder.metadata().getRowGroupCount() < threshold;
+        }
+        int nonEmptyPartitions = 0;
+        for (int p = 0; p < partitionCount; p++) {
+            if (txFile.getPartitionSize(p) > 0 && ++nonEmptyPartitions >= threshold) {
+                return false;
+            }
+        }
+        long conservativeRgSize = Math.max(1L, reader.getConfiguration().getPartitionEncoderParquetRowGroupSize());
+        for (int p = 0; p < partitionCount; p++) {
+            if (txFile.getPartitionSize(p) <= 0 || !txFile.isPartitionParquet(p)) {
+                continue;
+            }
+            final ParquetPartitionDecoder decoder = reader.getOpenParquetPartitionDecoder(p);
+            if (decoder == null || !decoder.metadata().isOpen()) {
+                return true;
+            }
+            final ParquetMetaFileReader meta = decoder.metadata();
+            for (int rg = 0, rgCount = meta.getRowGroupCount(); rg < rgCount; rg++) {
+                final long sz = meta.getRowGroupSize(rg);
+                if (sz > conservativeRgSize) {
+                    conservativeRgSize = sz;
+                }
+            }
+        }
+        int totalRgs = 0;
+        for (int p = 0; p < partitionCount; p++) {
+            if (txFile.getPartitionSize(p) <= 0) {
+                continue;
+            }
+            if (!txFile.isPartitionParquet(p)) {
+                totalRgs++;
+            } else {
+                final ParquetPartitionDecoder decoder = reader.getOpenParquetPartitionDecoder(p);
+                if (decoder == null || !decoder.metadata().isOpen()) {
+                    return true;
+                }
+                final int actual = decoder.metadata().getRowGroupCount();
+                final int est = estimatePartitionRowGroups(reader, p, conservativeRgSize, threshold - totalRgs);
+                totalRgs += Math.min(actual, est);
+            }
+            if (totalRgs >= threshold) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * Decides whether intra-row-group page slicing should split row groups for parallel workers.
      * Sums exact row groups in {@code currentPartitionIndex} and zero-I/O metadata estimates across
      * other active (or interval-covered) partitions up to {@code workerCount * 2}, disabling slicing

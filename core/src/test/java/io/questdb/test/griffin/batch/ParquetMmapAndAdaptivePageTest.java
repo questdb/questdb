@@ -29,6 +29,7 @@ import io.questdb.DefaultServerConfiguration;
 import io.questdb.Metrics;
 import io.questdb.PropServerConfiguration;
 import io.questdb.PropertyKey;
+import io.questdb.ServerConfigurationException;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoException;
@@ -114,6 +115,11 @@ public class ParquetMmapAndAdaptivePageTest extends AbstractBatchEngineTest {
             }
             drainWalQueue(engine);
 
+            final String likeSql = "SELECT count(), sum(v) FROM conc_pq WHERE url LIKE '%google%'";
+            final String groupSql = "SELECT k, count() c FROM conc_pq WHERE k IN (1, 3, 5) GROUP BY k ORDER BY k";
+            final String expectedLike = executeToString(compiler, context, likeSql, QueryEngine.LEGACY);
+            final String expectedGroup = executeToString(compiler, context, groupSql, QueryEngine.LEGACY);
+
             final int readerCount = 4;
             final CyclicBarrier barrier = new CyclicBarrier(readerCount);
             final AtomicReference<Throwable> failure = new AtomicReference<>();
@@ -122,22 +128,19 @@ public class ParquetMmapAndAdaptivePageTest extends AbstractBatchEngineTest {
             for (int t = 0; t < readerCount; t++) {
                 final int tid = t;
                 final Thread th = new Thread(() -> {
+                    final StringSink actual = new StringSink();
                     try (SqlExecutionContextImpl rCtx = TestUtils.createSqlExecutionCtx(engine, 2);
                          SqlCompiler rComp = engine.getSqlCompiler()) {
                         rCtx.setQueryEngine(QueryEngine.BATCH);
                         barrier.await();
                         for (int iter = 0; iter < 6; iter++) {
-                            final String sql = (tid + iter) % 2 == 0
-                                    ? "SELECT count(), sum(v) FROM conc_pq WHERE url LIKE '%google%'"
-                                    : "SELECT k, count() c FROM conc_pq WHERE k IN (1, 3, 5) GROUP BY k ORDER BY k";
-                            try (RecordCursorFactory f = rComp.compile(sql, rCtx).getRecordCursorFactory();
-                                 RecordCursor cur = f.getCursor(rCtx)) {
-                                int rows = 0;
-                                while (cur.hasNext()) {
-                                    rows++;
-                                }
-                                Assert.assertTrue(rows > 0);
+                            final boolean isLike = (tid + iter) % 2 == 0;
+                            final String sql = isLike ? likeSql : groupSql;
+                            final String expected = isLike ? expectedLike : expectedGroup;
+                            try (RecordCursorFactory f = rComp.compile(sql, rCtx).getRecordCursorFactory()) {
+                                printCursor(f, rCtx, actual);
                             }
+                            TestUtils.assertEquals(sql + " [tid=" + tid + ", iter=" + iter + ']', expected, actual);
                         }
                     } catch (Throwable e) {
                         failure.compareAndSet(null, e);
@@ -445,8 +448,21 @@ public class ParquetMmapAndAdaptivePageTest extends AbstractBatchEngineTest {
         final PropServerConfiguration explicitCfg = new PropServerConfiguration(confRoot.getAbsolutePath(), explicitProps, null, LOG, new BuildInformationHolder());
         Assert.assertEquals(65_536, explicitCfg.getCairoConfiguration().getPartitionEncoderParquetDataPageSize());
 
-        // 3. End-to-end FORMAT PARQUET WAL table: default (0) activates 256 KiB varlen pages while
-        // keeping fixed-width LONG at 1 MiB, whereas explicit 1 MiB produces ~4x fewer varlen pages.
+        // 2b. Verify negative values are rejected cleanly with ServerConfigurationException.
+        for (String negValue : new String[]{"-1", "-4096"}) {
+            final Properties negProps = new Properties();
+            negProps.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE.getPropertyPath(), negValue);
+            try {
+                new PropServerConfiguration(confRoot.getAbsolutePath(), negProps, null, LOG, new BuildInformationHolder());
+                Assert.fail("expected ServerConfigurationException for negative data page size: " + negValue);
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE.getPropertyPath());
+                TestUtils.assertContains(e.getMessage(), "data page size must be >= 0");
+            }
+        }
+
+        // 3. End-to-end FORMAT PARQUET WAL table: default (0) activates 256 KiB varlen & ARRAY pages
+        // while keeping fixed-width LONG at 1 MiB, whereas explicit 1 MiB produces ~4x fewer varlen/array pages.
         runParallelWal(2, (engine, compiler, context) -> {
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50_000);
@@ -458,7 +474,8 @@ public class ParquetMmapAndAdaptivePageTest extends AbstractBatchEngineTest {
                     CREATE TABLE auto_ps (
                         ts TIMESTAMP,
                         id LONG,
-                        url VARCHAR
+                        url VARCHAR,
+                        arr DOUBLE[]
                     ) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET
                     """, context);
             engine.execute("""
@@ -466,7 +483,8 @@ public class ParquetMmapAndAdaptivePageTest extends AbstractBatchEngineTest {
                     SELECT
                         ('2024-03-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP,
                         x,
-                        rpad('https://auto.example.com/item/' || x::VARCHAR || '/payload', 100, 'a')
+                        rpad('https://auto.example.com/item/' || x::VARCHAR || '/payload', 100, 'a'),
+                        ARRAY[x::DOUBLE, (x + 1)::DOUBLE, (x + 2)::DOUBLE, (x + 3)::DOUBLE]
                     FROM long_sequence(50_000)
                     """, context);
             drainWalQueue(engine);
@@ -477,7 +495,8 @@ public class ParquetMmapAndAdaptivePageTest extends AbstractBatchEngineTest {
                     CREATE TABLE explicit_1m_ps (
                         ts TIMESTAMP,
                         id LONG,
-                        url VARCHAR
+                        url VARCHAR,
+                        arr DOUBLE[]
                     ) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET
                     """, context);
             engine.execute("""
@@ -485,7 +504,8 @@ public class ParquetMmapAndAdaptivePageTest extends AbstractBatchEngineTest {
                     SELECT
                         ('2024-03-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP,
                         x,
-                        rpad('https://auto.example.com/item/' || x::VARCHAR || '/payload', 100, 'a')
+                        rpad('https://auto.example.com/item/' || x::VARCHAR || '/payload', 100, 'a'),
+                        ARRAY[x::DOUBLE, (x + 1)::DOUBLE, (x + 2)::DOUBLE, (x + 3)::DOUBLE]
                     FROM long_sequence(50_000)
                     """, context);
             drainWalQueue(engine);
@@ -502,6 +522,16 @@ public class ParquetMmapAndAdaptivePageTest extends AbstractBatchEngineTest {
                     autoUrlPages >= 16 && explicitUrlPages <= 8 && autoUrlPages >= explicitUrlPages * 2
             );
 
+            // ARRAY column (1D DOUBLE[], 50_000 rows): rows_per_group_page uses varlen_max_page_size / 8
+            // = 32_768 rows/page under adaptive default (0 -> 256 KiB -> ceil(50_000 / 32_768) = 2 pages)
+            // vs 131_072 rows/page under explicit 1 MiB (1 page).
+            final PlanAnalysis autoArr = assertMatchesLegacyWithMetrics(compiler, context,
+                    "SELECT count(), sum(array_sum(arr)) FROM auto_ps");
+            final PlanAnalysis explicitArr = assertMatchesLegacyWithMetrics(compiler, context,
+                    "SELECT count(), sum(array_sum(arr)) FROM explicit_1m_ps");
+            Assert.assertEquals(2L, autoArr.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
+            Assert.assertEquals(1L, explicitArr.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
+
             // Fixed-width LONG column (50K * 8B = 400 KiB < 1 MiB) stays a single page under default 0!
             final PlanAnalysis autoFixed = assertMatchesLegacyWithMetrics(compiler, context,
                     "SELECT sum(id) FROM auto_ps");
@@ -511,7 +541,9 @@ public class ParquetMmapAndAdaptivePageTest extends AbstractBatchEngineTest {
 
     @Test
     public void testSharedPagePoolUnderTightMemoryLimitRecoversCleanly() throws Exception {
-        runParallelWal(2, (engine, compiler, context) -> {
+        // Use 4 workers so multi-driver bounded execution exercises SharedPagePool's budget()==0
+        // policy under query_limit without cross-driver spare hoarding or spurious OOM.
+        runParallelWal(4, (engine, compiler, context) -> {
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 2_000);
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 16_384);
@@ -530,34 +562,131 @@ public class ParquetMmapAndAdaptivePageTest extends AbstractBatchEngineTest {
                         ('2024-07-01'::TIMESTAMP + (x / 2000) * 86_400_000_000L + (x % 2000) * 10_000L)::TIMESTAMP,
                         x::INT,
                         rpad('https://mem.example.com/google/' || x::VARCHAR || '/', 120, 'm')
-                    FROM long_sequence(8_000)
+                    FROM long_sequence(16_000)
                     """, context);
             drainWalQueue(engine);
 
-            // Run under a tight per-query memory limit (256 KiB) and a moderate limit (2 MiB):
-            // each run must either succeed cleanly or fail with a clean memory-limit CairoException,
-            // leaving zero leaked bytes and leaving the table usable afterward.
-            for (long limitBytes : new long[]{256 * 1024L, 2 * 1024 * 1024L}) {
-                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limitBytes);
-                try (RecordCursorFactory f = compiler.compile(
-                        "SELECT count(), sum(id) FROM mem_pool_pq WHERE url LIKE '%google%'", context
-                ).getRecordCursorFactory()) {
-                    try (RecordCursor cur = f.getCursor(context)) {
-                        while (cur.hasNext()) {
-                            // drain
-                        }
-                    } catch (CairoException e) {
-                        Assert.assertTrue("unexpected error under tight limit " + limitBytes + ": " + e.getMessage(),
-                                e.getMessage() != null && e.getMessage().contains("memory limit"));
-                    }
-                } finally {
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-                }
+            final String sql = "SELECT count(), sum(id) FROM mem_pool_pq WHERE url LIKE '%google%'";
+            final String expected = executeToString(compiler, context, sql, QueryEngine.LEGACY);
+
+            // 1. Multi-driver execution under a tight-but-viable per-query memory limit (2 MiB across 4 workers)
+            // MUST succeed with exact legacy output and zero spurious OOM or leaked bytes.
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2L * 1024 * 1024);
+            try {
+                final String actual = executeToString(compiler, context, sql, QueryEngine.BATCH);
+                TestUtils.assertEquals("4-worker bounded 2 MiB query must match legacy exactly", expected, actual);
+            } finally {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
             }
 
-            // Subsequent unbounded query must still succeed and match legacy bit-for-bit.
-            assertMatchesLegacy(compiler, context, "SELECT count(), sum(id) FROM mem_pool_pq WHERE url LIKE '%google%'");
+            // 2. Truly impossible per-query memory limit (4 KiB) MUST fail with a clean memory-limit
+            // CairoException, leaving zero leaked bytes and the table completely usable afterward.
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4 * 1024L);
+            final QueryEngine prev = context.getQueryEngine();
+            context.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory f = compiler.compile(sql, context).getRecordCursorFactory()) {
+                boolean threwOom = false;
+                try (RecordCursor cur = f.getCursor(context)) {
+                    while (cur.hasNext()) {
+                        // drain
+                    }
+                } catch (CairoException e) {
+                    Assert.assertTrue("expected memory limit error, got: " + e.getMessage(),
+                            e.isOutOfMemory() || (e.getMessage() != null && e.getMessage().contains("memory limit")));
+                    threwOom = true;
+                }
+                Assert.assertTrue("expected OOM under 4 KiB query memory limit", threwOom);
+            } finally {
+                context.setQueryEngine(prev);
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+            }
+
+            // 3. Subsequent unbounded query must still succeed and match legacy bit-for-bit.
+            assertMatchesLegacy(compiler, context, sql);
         });
+    }
+
+    @Test
+    public void testWarmMultiPartitionIntervalFiltersAndFewRgIntraRgSlicing() throws Exception {
+        runParallelWal(4, (engine, compiler, context) -> {
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 2_000);
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 8_192);
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "lz4_raw");
+
+            // 1. Multi-partition warm FORMAT PARQUET table (10 days) queried repeatedly with narrow and
+            // cross-partition timestamp interval filters (exercises TableScan.canClaimOpenLocalFrame interval guard).
+            engine.execute("""
+                    CREATE TABLE iv_pq (
+                        ts TIMESTAMP,
+                        k INT,
+                        url VARCHAR
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET
+                    """, context);
+            engine.execute("""
+                    INSERT INTO iv_pq
+                    SELECT
+                        ('2024-08-01'::TIMESTAMP + (x / 1000) * 86_400_000_000L + (x % 1000) * 60_000_000L)::TIMESTAMP,
+                        (x % 17)::INT,
+                        CASE WHEN x % 4 = 0 THEN 'https://google.com/iv/' || x::VARCHAR ELSE 'https://other.org/' || x::VARCHAR END
+                    FROM long_sequence(10_000)
+                    """, context);
+            drainWalQueue(engine);
+
+            // Warm all partitions first, then run warm interval-filtered queries twice each (fwd + bwd).
+            assertMatchesLegacy(compiler, context, "SELECT count(), sum(k) FROM iv_pq");
+            for (int pass = 0; pass < 2; pass++) {
+                assertMatchesLegacy(compiler, context,
+                        "SELECT count(), sum(k) FROM iv_pq WHERE ts BETWEEN '2024-08-02T02:00:00Z' AND '2024-08-05T04:00:00Z'");
+                assertMatchesLegacy(compiler, context,
+                        "SELECT count(), sum(k) FROM iv_pq WHERE ts BETWEEN '2024-08-03T01:00:00Z' AND '2024-08-03T05:00:00Z' AND url LIKE '%google%'");
+                assertMatchesLegacy(compiler, context,
+                        "SELECT ts, k, url FROM iv_pq WHERE ts >= '2024-08-04T00:00:00Z' AND ts < '2024-08-07T00:00:00Z' ORDER BY ts DESC LIMIT 20");
+            }
+
+            // 2. Single-partition few-RG table (2 RGs < 4 * 2 = 8) where unfiltered intra-RG slicing can activate;
+            // verify warm repeated scans produce exact legacy results without holding MorselScheduler lock.
+            engine.execute("""
+                    CREATE TABLE few_rg_pq (
+                        ts TIMESTAMP,
+                        id INT,
+                        url VARCHAR
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET
+                    """, context);
+            engine.execute("""
+                    INSERT INTO few_rg_pq
+                    SELECT
+                        ('2024-09-01'::TIMESTAMP + x * 10_000L)::TIMESTAMP,
+                        x::INT,
+                        rpad('https://slice.example.com/' || (CASE WHEN x % 5 = 0 THEN 'google/' ELSE 'other/' END) || x::VARCHAR, 96, 's')
+                    FROM long_sequence(4_000)
+                    """, context);
+            drainWalQueue(engine);
+
+            for (int pass = 0; pass < 2; pass++) {
+                assertMatchesLegacy(compiler, context, "SELECT count(), sum(id) FROM few_rg_pq WHERE url LIKE '%google%'");
+                assertMatchesLegacy(compiler, context, "SELECT id, url FROM few_rg_pq ORDER BY ts DESC LIMIT 15");
+            }
+        });
+    }
+
+    private static String executeToString(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            QueryEngine engineMode
+    ) throws Exception {
+        final StringSink out = new StringSink();
+        final QueryEngine prev = context.getQueryEngine();
+        try {
+            context.setQueryEngine(engineMode);
+            try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                printCursor(factory, context, out);
+            }
+            return out.toString();
+        } finally {
+            context.setQueryEngine(prev);
+        }
     }
 
     private static void assertMatchesLegacy(
