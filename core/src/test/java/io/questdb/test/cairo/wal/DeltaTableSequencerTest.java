@@ -27,9 +27,15 @@ package io.questdb.test.cairo.wal;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ErrorTag;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
+import io.questdb.cairo.wal.ApplyWal2TableJob;
+import io.questdb.cairo.wal.WalEventCursor;
+import io.questdb.cairo.wal.WalTxnTypeHandler;
+import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.TableSequencerCursorHolder;
 import io.questdb.cairo.wal.seq.TableTransactionLog;
 import io.questdb.cairo.wal.seq.TableTransactionLogFile;
@@ -39,19 +45,54 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+
 import static io.questdb.cairo.wal.WalUtils.*;
 
 public class DeltaTableSequencerTest extends AbstractCairoTest {
+    private static final AtomicInteger deltaRecoveryCalls = new AtomicInteger();
+    private static final AtomicReference<Consumer<TableToken>> onNotifyWalTxnCommitted = new AtomicReference<>();
+
     @BeforeClass
     public static void setUpStatic() throws Exception {
         engineFactory = configuration -> new CairoEngine(configuration) {
             @Override
+            public WalTxnTypeHandler getWalTxnTypeHandler() {
+                return new WalTxnTypeHandler() {
+                    @Override
+                    public int applyUnknownWalTxn(byte walTxnType, TableWriter writer, WalEventCursor cursor, long seqTxn) {
+                        return 0;
+                    }
+
+                    @Override
+                    public long recoverDeltaTable(CairoEngine engine, TableToken tableToken) {
+                        deltaRecoveryCalls.incrementAndGet();
+                        return DELTA_RECOVERY_SKIPPED;
+                    }
+                };
+            }
+
+            @Override
             public boolean isDeltaTableSupported() {
                 return true;
+            }
+
+            @Override
+            public boolean notifyWalTxnCommitted(@NotNull TableToken tableToken) {
+                final boolean isPublished = super.notifyWalTxnCommitted(tableToken);
+                final Consumer<TableToken> hook = onNotifyWalTxnCommitted.get();
+                if (hook != null) {
+                    hook.accept(tableToken);
+                }
+                return isPublished;
             }
         };
         AbstractCairoTest.setUpStatic();
@@ -85,6 +126,81 @@ public class DeltaTableSequencerTest extends AbstractCairoTest {
     @Test
     public void testReloadAndReopenKeepCallerCursorV2() throws Exception {
         assertReloadAndReopenKeepCallerCursor(16);
+    }
+
+    @Test
+    public void testResumeTableClearsSuspendedBeforeNotifying() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE d (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY DELTA");
+            final TableToken deltaToken = engine.verifyTableName("d");
+            final SeqTxnTracker deltaTracker = engine.getTableSequencerAPI().getTxnTracker(deltaToken);
+            deltaTracker.initTxns(0, 1, false);
+            execute("ALTER TABLE d SUSPEND WAL WITH 'DISK FULL', 'test suspension'");
+            Assert.assertTrue(deltaTracker.isSuspended());
+            Assert.assertTrue(engine.isWalApplySuspended(deltaToken));
+
+            final AtomicBoolean isDeltaNotified = new AtomicBoolean();
+            final AtomicBoolean isDeltaSuspendedAtNotify = new AtomicBoolean(true);
+            final AtomicBoolean isDeltaWalApplySuspendedAtNotify = new AtomicBoolean(true);
+            final AtomicReference<ErrorTag> deltaErrorTagAtNotify = new AtomicReference<>();
+            final AtomicReference<String> deltaErrorMessageAtNotify = new AtomicReference<>();
+            deltaRecoveryCalls.set(0);
+            onNotifyWalTxnCommitted.set(token -> {
+                if (token.equals(deltaToken) && isDeltaNotified.compareAndSet(false, true)) {
+                    isDeltaSuspendedAtNotify.set(deltaTracker.isSuspended());
+                    isDeltaWalApplySuspendedAtNotify.set(engine.isWalApplySuspended(deltaToken));
+                    deltaErrorTagAtNotify.set(deltaTracker.getErrorTag());
+                    deltaErrorMessageAtNotify.set(deltaTracker.getErrorMessage());
+                    // Simulate an apply worker winning the race immediately on the resume notification.
+                    try (ApplyWal2TableJob job = createWalApplyJob(engine)) {
+                        job.drain(0);
+                    }
+                }
+            });
+            try {
+                execute("ALTER TABLE d RESUME WAL");
+            } finally {
+                onNotifyWalTxnCommitted.set(null);
+            }
+            Assert.assertTrue("RESUME WAL must publish a WAL apply notification", isDeltaNotified.get());
+            Assert.assertFalse("tracker must be unsuspended before notifying", isDeltaSuspendedAtNotify.get());
+            Assert.assertFalse("hard suspension must be lifted before notifying", isDeltaWalApplySuspendedAtNotify.get());
+            Assert.assertEquals(ErrorTag.NONE, deltaErrorTagAtNotify.get());
+            Assert.assertEquals("", deltaErrorMessageAtNotify.get());
+            Assert.assertEquals("ApplyWal2TableJob must not drop the resume wake-up", 1, deltaRecoveryCalls.get());
+
+            // Regular WAL table with a pending idle save-point request must also see !isSuspended() at notify time.
+            execute("CREATE TABLE w (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO w VALUES ('2024-01-01', 1)");
+            drainWalQueue();
+            final TableToken walToken = engine.verifyTableName("w");
+            final SeqTxnTracker walTracker = engine.getTableSequencerAPI().getTxnTracker(walToken);
+            execute("ALTER TABLE w SUSPEND WAL WITH 'DISK FULL', 'wal suspension'");
+            execute("INSERT INTO w VALUES ('2024-01-02', 2)");
+            walTracker.requestIdleEpoch(1L);
+
+            final AtomicBoolean isWalNotified = new AtomicBoolean();
+            final AtomicBoolean isWalSuspendedAtNotify = new AtomicBoolean(true);
+            final AtomicBoolean isWalApplySuspendedAtNotify = new AtomicBoolean(true);
+            onNotifyWalTxnCommitted.set(token -> {
+                if (token.equals(walToken) && isWalNotified.compareAndSet(false, true)) {
+                    isWalSuspendedAtNotify.set(walTracker.isSuspended());
+                    isWalApplySuspendedAtNotify.set(engine.isWalApplySuspended(walToken));
+                }
+            });
+            try {
+                execute("ALTER TABLE w RESUME WAL");
+            } finally {
+                onNotifyWalTxnCommitted.set(null);
+            }
+            Assert.assertTrue("RESUME WAL must publish a WAL apply notification", isWalNotified.get());
+            Assert.assertFalse("tracker must be unsuspended before notifying", isWalSuspendedAtNotify.get());
+            Assert.assertFalse("hard suspension must be lifted before notifying", isWalApplySuspendedAtNotify.get());
+            try (ApplyWal2TableJob job = createWalApplyJob(engine)) {
+                job.drain(0);
+            }
+            assertQuery("SELECT x FROM w ORDER BY x").noLeakCheck().expectSize().returns("x\n1\n2\n");
+        });
     }
 
     @Test

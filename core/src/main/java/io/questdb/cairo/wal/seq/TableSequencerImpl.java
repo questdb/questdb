@@ -653,8 +653,10 @@ public class TableSequencerImpl implements TableSequencer {
 
     @Override
     public void resumeTable() {
-        notifyTxnCommitted(Long.MAX_VALUE);
+        // Clear the suspended state before publishing so an apply worker woken by the
+        // notification does not observe the table as still suspended and drop it.
         seqTxnTracker.setUnsuspended();
+        notifyTxnCommitted(Long.MAX_VALUE);
     }
 
     public void resyncWalIdGenerator() {
