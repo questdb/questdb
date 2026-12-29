@@ -635,7 +635,7 @@ impl DictionaryFilter {
                 Told::All(outcome) => {
                     let (count, is_proven, runs_hint) =
                         bits.apply_all(outcome, left, test.can_fail, entries.tier)?;
-                    if runs_hint.is_some() {
+                    if !matches!(outcome, Outcome::Holds) || runs_hint.is_some() {
                         cached_runs = runs_hint;
                     }
                     (count, is_proven, false)
@@ -811,7 +811,7 @@ impl DictionaryFilter {
                 Told::All(outcome) => {
                     let (count, is_proven, runs_hint) =
                         bits.apply_all(outcome, left, false, entries.tier)?;
-                    if runs_hint.is_some() {
+                    if !matches!(outcome, Outcome::Holds) || runs_hint.is_some() {
                         cached_runs = runs_hint;
                     }
                     (count, is_proven)

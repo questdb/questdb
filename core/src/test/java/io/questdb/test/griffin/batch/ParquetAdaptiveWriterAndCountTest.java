@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
@@ -35,7 +36,9 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.engine.table.parquet.ParquetEncoding;
+import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.tools.ParquetTestUtils;
 import io.questdb.test.tools.TestUtils;
@@ -319,6 +322,149 @@ public class ParquetAdaptiveWriterAndCountTest extends AbstractBatchEngineTest {
                         );
                     }
                 });
+            }
+        }
+    }
+
+    @Test
+    public void testDecidedCountIntervalClippedLimitProjectionAndMixedPlainDictRuntimeFilter() throws Exception {
+        for (String readMode : new String[]{"mmap", "io"}) {
+            for (int workers : new int[]{1, 4}) {
+                runParallel(workers, (engine, compiler, context) -> {
+                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, readMode);
+                    setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 10_000);
+                    setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 0);
+                    setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "lz4_raw");
+
+                    // 40,000 rows in 4 row groups of 10,000 rows (1s spacing = 40,000 seconds).
+                    final String tbl = "decided_edge_" + readMode + "_" + workers;
+                    engine.execute("CREATE TABLE " + tbl + " ("
+                            + "ts TIMESTAMP, "
+                            + "adv_engine_id BYTE, "
+                            + "is_refresh BYTE, "
+                            + "region_id INT"
+                            + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", context);
+                    engine.execute("INSERT INTO " + tbl + " "
+                            + "SELECT ('2024-05-01'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP, "
+                            + "  CASE WHEN x % 11 = 0 THEN 0::BYTE ELSE ((x % 14) + 1)::BYTE END, "
+                            + "  CASE WHEN x % 20 = 0 THEN 1::BYTE ELSE 0::BYTE END, "
+                            + "  (x % 200)::INT "
+                            + "FROM long_sequence(40_000)", context);
+                    engine.execute("INSERT INTO " + tbl + " VALUES ('2024-05-02T00:00:00.000000Z', 0, 0, 0)", context);
+                    engine.execute("ALTER TABLE " + tbl + " CONVERT PARTITION TO PARQUET LIST '2024-05-01'", context);
+
+                    // (a) Interval-clipped / sliced boundary row groups: starts mid-RG0 (row 3_456) and ends
+                    //     mid-RG3 (row 36_789), verifying isDecidedCount honors partial RG slices cleanly.
+                    final String clippedSql = "SELECT COUNT(*) FROM " + tbl
+                            + " WHERE ts BETWEEN '2024-05-01T00:57:36.000000Z' AND '2024-05-01T10:13:09.000000Z'"
+                            + " AND adv_engine_id <> 0";
+                    final PlanAnalysis clippedEv = assertMatchesLegacyWithMetrics(compiler, context, clippedSql);
+                    Assert.assertEquals("interval-clipped decided dict COUNT(*) must decompress 0 data pages",
+                            0, clippedEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
+                    Assert.assertTrue("expected dictionary-decided morsels > 0 on interval-clipped COUNT(*)",
+                            clippedEv.getMetric(PlanAnalysis.Metric.DICTIONARY_DECIDED_MORSELS) > 0);
+                    Assert.assertEquals("interval-clipped decided dict COUNT(*) must not build row lists",
+                            0, clippedEv.getMetric(PlanAnalysis.Metric.DICTIONARY_LISTED_MORSELS));
+
+                    // (b) Zero-column non-aggregate constant projection + LIMIT (narrowed batchRows):
+                    for (int limit : new int[]{10, 2_500}) {
+                        final String limitSql = "SELECT 1 FROM " + tbl
+                                + " WHERE ts IN '2024-05-01' AND adv_engine_id <> 0 LIMIT " + limit;
+                        final PlanAnalysis limitEv = assertMatchesLegacyWithMetrics(compiler, context, limitSql);
+                        Assert.assertEquals("decided dict SELECT 1 LIMIT " + limit + " must decompress 0 data pages",
+                                0, limitEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES));
+                        Assert.assertTrue("expected dictionary-decided morsels > 0 on SELECT 1 LIMIT " + limit,
+                                limitEv.getMetric(PlanAnalysis.Metric.DICTIONARY_DECIDED_MORSELS) > 0);
+                        Assert.assertEquals("decided dict SELECT 1 LIMIT " + limit + " must not build row lists",
+                                0, limitEv.getMetric(PlanAnalysis.Metric.DICTIONARY_LISTED_MORSELS));
+                    }
+
+                    // (c) Mixed RLE_DICTIONARY + PLAIN row groups with DynamicFilterOperator (hash join runtime
+                    //     filter) + COUNT(*): 16 row groups of 4,000 rows so even with 4 workers and async IO
+                    //     prefetch each driver claims multiple RGs after DynamicFilterOperator attaches dictionaries.
+                    //     Even RGs encode k as RLE_DICTIONARY; odd RGs encode k as PLAIN.
+                    setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4_000);
+                    final String probe = "mix_probe_" + readMode + "_" + workers;
+                    final String build = "mix_build_" + readMode + "_" + workers;
+                    engine.execute("CREATE TABLE " + probe + " ("
+                            + "ts TIMESTAMP, "
+                            + "k INT, "
+                            + "payload VARCHAR"
+                            + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", context);
+                    engine.execute("INSERT INTO " + probe + " "
+                            + "SELECT ('2024-06-01'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP, "
+                            + "  CASE WHEN (((x - 1) / 4_000) % 2) = 0 THEN (x % 64)::INT ELSE (100_000 + x)::INT END, "
+                            + "  rpad('p_' || x::VARCHAR, 64, 'x') "
+                            + "FROM long_sequence(64_000)", context);
+                    engine.execute("INSERT INTO " + probe + " VALUES ('2024-06-02T00:00:00.000000Z', -1, 'tail')", context);
+                    engine.execute("ALTER TABLE " + probe + " CONVERT PARTITION TO PARQUET LIST '2024-06-01'", context);
+
+                    engine.execute("CREATE TABLE " + build + " AS ("
+                            + "SELECT CASE WHEN x <= 8 THEN (x * 4)::INT ELSE (104_000 + x * 200)::INT END k "
+                            + "FROM long_sequence(24))", context);
+
+                    // Verify mixed encoding in the same partition: even RGs use RLE_DICTIONARY, odd RGs use PLAIN.
+                    final Path mixPq = findParquetFile(engine, probe);
+                    final FilesFacade mixFf = engine.getConfiguration().getFilesFacade();
+                    assertRowGroupDictEncoding(
+                            mixPq.toString(), mixFf, 1,
+                            true, false, true, false, true, false, true, false,
+                            true, false, true, false, true, false, true, false
+                    );
+
+                    // Runtime-filter hash join over mixed RLE_DICTIONARY + PLAIN row groups (both COUNT(*) and with payload).
+                    final String rfJoinCountSql = "SELECT /*+ leading(p b) runtime_filter */ COUNT(*) cnt "
+                            + "FROM " + probe + " p JOIN " + build + " b ON p.k = b.k "
+                            + "WHERE p.ts IN '2024-06-01'";
+                    assertMatchesLegacyWithMetrics(compiler, context, rfJoinCountSql);
+
+                    final String rfJoinPayloadSql = "SELECT /*+ leading(p b) runtime_filter */ COUNT(*) cnt, MAX(length(p.payload)) max_len "
+                            + "FROM " + probe + " p JOIN " + build + " b ON p.k = b.k "
+                            + "WHERE p.ts IN '2024-06-01'";
+                    final PlanAnalysis rfJoinPayloadEv = assertMatchesLegacyWithMetrics(compiler, context, rfJoinPayloadSql);
+                    Assert.assertTrue("expected dictionary-dropped rows > 0 on mixed PLAIN+DICT runtime-filter join",
+                            rfJoinPayloadEv.getMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS) > 0);
+                    Assert.assertTrue("expected dictionary-decided morsels > 0 on mixed PLAIN+DICT runtime-filter join",
+                            rfJoinPayloadEv.getMetric(PlanAnalysis.Metric.DICTIONARY_DECIDED_MORSELS) > 0);
+
+                    // Mixed RLE_DICTIONARY (even RGs) + PLAIN (odd RGs) with WHERE predicate + COUNT(*):
+                    // alternates between isDecidedCount (dict RGs) and PLAIN late-filter sampling (PLAIN RGs).
+                    final String mixedWhereSql = "SELECT COUNT(*) cnt FROM " + probe
+                            + " WHERE ts IN '2024-06-01' AND k IN (4, 8, 12, 105_000, 121_000, 137_000, 153_000)";
+                    final PlanAnalysis mixedWhereEv = assertMatchesLegacyWithMetrics(compiler, context, mixedWhereSql);
+                    Assert.assertTrue("expected dictionary-decided morsels > 0 on mixed PLAIN+DICT COUNT(*)",
+                            mixedWhereEv.getMetric(PlanAnalysis.Metric.DICTIONARY_DECIDED_MORSELS) > 0);
+                    Assert.assertEquals("mixed PLAIN+DICT COUNT(*) must not build row lists on dict RGs",
+                            0, mixedWhereEv.getMetric(PlanAnalysis.Metric.DICTIONARY_LISTED_MORSELS));
+                });
+            }
+        }
+    }
+
+    private static void assertRowGroupDictEncoding(String parquetFilePath, FilesFacade ff, int colIdx, boolean... expectedDict) {
+        long fd = -1;
+        long addr = 0;
+        long fileSize = 0;
+        try (io.questdb.std.str.Path path = new io.questdb.std.str.Path(); ParquetFileDecoder decoder = new ParquetFileDecoder()) {
+            path.of(parquetFilePath).$();
+            fd = TableUtils.openRO(ff, path.$(), LOG);
+            fileSize = ff.length(fd);
+            addr = TableUtils.mapRO(ff, fd, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
+            decoder.of(addr, fileSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            Assert.assertEquals("row group count", expectedDict.length, decoder.metadata().getRowGroupCount());
+            for (int rg = 0; rg < expectedDict.length; rg++) {
+                Assert.assertEquals(
+                        "RG " + rg + " col " + colIdx + " RLE_DICTIONARY",
+                        expectedDict[rg],
+                        decoder.rowGroupColumnHasEncoding(rg, colIdx, ParquetEncoding.ENCODING_RLE_DICTIONARY)
+                );
+            }
+        } finally {
+            if (addr != 0) {
+                ff.munmap(addr, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
+            }
+            if (fd != -1) {
+                ff.close(fd);
             }
         }
     }

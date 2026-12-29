@@ -204,6 +204,8 @@ final class RangeSelection extends RowSelection {
         testDictionaries();
         final LateFilterRows filter = source.lateFilter;
         if (isDecidedCount) {
+            filterExamined = filterMatched = 0;
+            isSamplingFilter = false;
             if (filter != null) {
                 filter.beginWindow(false, 0);
             }

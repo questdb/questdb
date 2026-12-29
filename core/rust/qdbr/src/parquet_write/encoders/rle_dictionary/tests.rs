@@ -1246,3 +1246,165 @@ fn dict_multipage_all_fixed_and_varlen_types_exact_per_page_stats() {
     assert_eq!(page_v2_header(uuid_datas[0]).num_nulls, 4);
     assert_eq!(page_v2_header(uuid_datas[1]).num_nulls, 0);
 }
+
+#[test]
+fn dict_large_dictionary_above_65k_seen_bitmap_fallback_exact_per_page_stats() {
+    // 70_000 distinct entries (> MAX_DICT_STATS_BITMAP_KEYS = 65_536) forces the `seen == None`
+    // fallback in per-page stats across primitive, decimal, and varlen multi-page RleDictionary.
+    const N: usize = 70_000;
+    const NULL_STRIDE: usize = 10_000;
+
+    // 1. Primitive i32: 70_000 rows across 4 default dict pages (20k, 20k, 20k, 10k) with periodic NULLs.
+    let ints: Vec<i32> = (0..N)
+        .map(|i| {
+            if i % NULL_STRIDE == 0 {
+                i32::MIN
+            } else {
+                i as i32
+            }
+        })
+        .collect();
+    let col_int = make_column_with_top("i", ColumnTypeTag::Int, &ints, 0, 0);
+    let pt_int = primitive_type_for(ColumnTypeTag::Int);
+    let pages_int =
+        encode_simd::<i32, true>(&[col_int], 0, N, &pt_int, write_options(), None).expect("int");
+    assert_eq!(dict_pages(&pages_int).len(), 1);
+    assert_eq!(
+        dict_pages(&pages_int)[0].num_values as usize,
+        N - N.div_ceil(NULL_STRIDE)
+    );
+    let int_datas = data_pages(&pages_int);
+    assert_eq!(int_datas.len(), 4);
+    let mut row_off = 0usize;
+    for page in &int_datas {
+        let hdr = page_v2_header(page);
+        let n = hdr.num_values as usize;
+        let expected_slice = &ints[row_off..row_off + n];
+        let expected_nulls = expected_slice.iter().filter(|&&v| v == i32::MIN).count();
+        let expected_min = expected_slice
+            .iter()
+            .copied()
+            .filter(|&v| v != i32::MIN)
+            .min()
+            .unwrap();
+        let expected_max = expected_slice
+            .iter()
+            .copied()
+            .filter(|&v| v != i32::MIN)
+            .max()
+            .unwrap();
+        assert_eq!(hdr.num_nulls as usize, expected_nulls);
+        assert_eq!(page_i32_min_max(page), (expected_min, expected_max));
+        row_off += n;
+    }
+    assert_eq!(row_off, N);
+
+    // 2. Decimal128 (fixed-len 16B): 70_000 distinct values + NULLs across 4 data pages.
+    let decs: Vec<Decimal128> = (0..N)
+        .map(|i| {
+            if i % NULL_STRIDE == 0 {
+                Decimal128(i64::MIN, 0)
+            } else {
+                Decimal128(0, i as u64)
+            }
+        })
+        .collect();
+    let (pt_dec, ct_dec) = decimal_primitive_type(30, 2);
+    let col_dec = build_decimal_column(&decs, ct_dec);
+    let pages_dec = encode_decimal::<Decimal128>(&[col_dec], 0, N, &pt_dec, write_options(), None)
+        .expect("dec128");
+    assert_eq!(dict_pages(&pages_dec).len(), 1);
+    assert_eq!(
+        dict_pages(&pages_dec)[0].num_values as usize,
+        N - N.div_ceil(NULL_STRIDE)
+    );
+    let dec_datas = data_pages(&pages_dec);
+    assert_eq!(dec_datas.len(), 4);
+    row_off = 0;
+    for page in &dec_datas {
+        let hdr = page_v2_header(page);
+        let n = hdr.num_values as usize;
+        let expected_nulls = decs[row_off..row_off + n]
+            .iter()
+            .filter(|v| **v == Decimal128(i64::MIN, 0))
+            .count();
+        let expected_min = (row_off..row_off + n)
+            .find(|&i| i % NULL_STRIDE != 0)
+            .unwrap() as u128;
+        let expected_max = (row_off..row_off + n)
+            .rev()
+            .find(|&i| i % NULL_STRIDE != 0)
+            .unwrap() as u128;
+        assert_eq!(hdr.num_nulls as usize, expected_nulls);
+        let stats_arc = page.statistics().expect("stats").expect("deser");
+        let stats = stats_arc
+            .as_any()
+            .downcast_ref::<FixedLenStatistics>()
+            .expect("FixedLenStatistics");
+        assert_eq!(
+            stats.min_value.as_deref(),
+            Some(expected_min.to_be_bytes().as_slice())
+        );
+        assert_eq!(
+            stats.max_value.as_deref(),
+            Some(expected_max.to_be_bytes().as_slice())
+        );
+        row_off += n;
+    }
+    assert_eq!(row_off, N);
+
+    // 3. Binary (varlen): 70_000 distinct 8-byte big-endian entries + NULLs across 4 data pages.
+    let mut bin_data = Vec::with_capacity(N * 16);
+    let mut bin_offsets = Vec::with_capacity(N + 1);
+    for i in 0..N {
+        bin_offsets.push(bin_data.len() as i64);
+        if i % NULL_STRIDE == 0 {
+            bin_data.extend_from_slice(&(-1i64).to_le_bytes());
+        } else {
+            bin_data.extend_from_slice(&8i64.to_le_bytes());
+            bin_data.extend_from_slice(&(i as u64).to_be_bytes());
+        }
+    }
+    bin_offsets.push(bin_data.len() as i64);
+    let col_bin = build_binary_column_raw(&bin_data, &bin_offsets);
+    let pt_bin = primitive_type_for(ColumnTypeTag::Binary);
+    let pages_bin = encode_binary(&[col_bin], 0, N, &pt_bin, write_options(), None).expect("bin");
+    assert_eq!(dict_pages(&pages_bin).len(), 1);
+    assert_eq!(
+        dict_pages(&pages_bin)[0].num_values as usize,
+        N - N.div_ceil(NULL_STRIDE)
+    );
+    let bin_datas = data_pages(&pages_bin);
+    assert_eq!(bin_datas.len(), 4);
+    row_off = 0;
+    for page in &bin_datas {
+        let hdr = page_v2_header(page);
+        let n = hdr.num_values as usize;
+        let expected_nulls = (row_off..row_off + n)
+            .filter(|&i| i % NULL_STRIDE == 0)
+            .count();
+        let expected_min = (row_off..row_off + n)
+            .find(|&i| i % NULL_STRIDE != 0)
+            .unwrap() as u64;
+        let expected_max = (row_off..row_off + n)
+            .rev()
+            .find(|&i| i % NULL_STRIDE != 0)
+            .unwrap() as u64;
+        assert_eq!(hdr.num_nulls as usize, expected_nulls);
+        let stats_arc = page.statistics().expect("stats").expect("deser");
+        let stats = stats_arc
+            .as_any()
+            .downcast_ref::<BinaryStatistics>()
+            .expect("BinaryStatistics");
+        assert_eq!(
+            stats.min_value.as_deref(),
+            Some(expected_min.to_be_bytes().as_slice())
+        );
+        assert_eq!(
+            stats.max_value.as_deref(),
+            Some(expected_max.to_be_bytes().as_slice())
+        );
+        row_off += n;
+    }
+    assert_eq!(row_off, N);
+}

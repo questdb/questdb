@@ -307,8 +307,8 @@ fn uniform_bit_run_len<T: Copy>(slice: &[T]) -> usize {
     if len <= 1 {
         return len;
     }
-    match std::mem::size_of::<T>() {
-        1 => {
+    match (std::mem::size_of::<T>(), std::mem::align_of::<T>()) {
+        (1, _) => {
             // SAFETY: `T` is `Copy` with size 1; reading initialized bytes as `u8` is sound.
             let raw = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, len) };
             let first = raw[0];
@@ -319,8 +319,8 @@ fn uniform_bit_run_len<T: Copy>(slice: &[T]) -> usize {
                 1
             }
         }
-        2 => {
-            // SAFETY: `T` has size 2 and alignment >= 2 (or page-aligned column data).
+        (2, a) if a >= std::mem::align_of::<u16>() => {
+            // SAFETY: `T` is `Copy` with size 2 and alignment >= align_of::<u16>().
             let raw = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u16, len) };
             let first = raw[0];
             if len >= MIN_SIMD_RUN_TRIGGER && raw[1] == first && raw[2] == first && raw[3] == first
@@ -330,8 +330,8 @@ fn uniform_bit_run_len<T: Copy>(slice: &[T]) -> usize {
                 1
             }
         }
-        4 => {
-            // SAFETY: `T` has size 4 and compatible alignment.
+        (4, a) if a >= std::mem::align_of::<u32>() => {
+            // SAFETY: `T` is `Copy` with size 4 and alignment >= align_of::<u32>().
             let raw = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u32, len) };
             let first = raw[0];
             if len >= MIN_SIMD_RUN_TRIGGER && raw[1] == first && raw[2] == first && raw[3] == first
@@ -341,8 +341,8 @@ fn uniform_bit_run_len<T: Copy>(slice: &[T]) -> usize {
                 1
             }
         }
-        8 => {
-            // SAFETY: `T` has size 8 and compatible alignment.
+        (8, a) if a >= std::mem::align_of::<u64>() => {
+            // SAFETY: `T` is `Copy` with size 8 and alignment >= align_of::<u64>().
             let raw = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u64, len) };
             let first = raw[0];
             if len >= MIN_SIMD_RUN_TRIGGER && raw[1] == first && raw[2] == first && raw[3] == first
