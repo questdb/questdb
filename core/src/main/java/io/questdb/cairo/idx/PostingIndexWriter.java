@@ -3049,8 +3049,9 @@ public class PostingIndexWriter implements IndexWriter {
                 return 0;
             }
             long dataOff = Unsafe.getLong(genOffsetsBase + (long) j * Long.BYTES);
+            long nextDataOff = Unsafe.getLong(genOffsetsBase + (long) (j + 1) * Long.BYTES);
             long encodedAddr = strideAddr + deltaHeaderSize + dataOff;
-            PostingIndexUtils.decodeKeyToNative(encodedAddr, dstAddr, decodeCtx, capacity);
+            PostingIndexUtils.decodeKeyToNative(encodedAddr, dstAddr, decodeCtx, capacity, nextDataOff - dataOff);
             return count;
         }
     }
@@ -3115,13 +3116,14 @@ public class PostingIndexWriter implements IndexWriter {
                 if (count == 0) continue;
 
                 long dataOff = Unsafe.getLong(genOffsetsBase + (long) j * Long.BYTES);
+                long nextDataOff = Unsafe.getLong(genOffsetsBase + (long) (j + 1) * Long.BYTES);
                 long encodedAddr = strideAddr + deltaHeaderSize + dataOff;
 
                 long destAddr = strideValsAddr + keyOffsets[j] * Long.BYTES;
-                // Bound the decode by the gen-dir count -- strideValsAddr is sized
+                // Bound the decode by the gen-dir count and key blob size -- strideValsAddr is sized
                 // from the same per-key counts, so a corrupt DELTA block whose
                 // internal value count exceeds count would otherwise overflow it.
-                PostingIndexUtils.decodeKeyToNative(encodedAddr, destAddr, decodeCtx, count);
+                PostingIndexUtils.decodeKeyToNative(encodedAddr, destAddr, decodeCtx, count, nextDataOff - dataOff);
                 keyOffsets[j] += count;
             }
         }
@@ -3158,7 +3160,8 @@ public class PostingIndexWriter implements IndexWriter {
                 }
                 long dataOffset = Unsafe.getLong(offsetsBase + (long) mid * Long.BYTES);
                 long encodedAddr = genBase + headerSize + dataOffset;
-                PostingIndexUtils.decodeKeyToNative(encodedAddr, dstAddr, decodeCtx, capacity);
+                long encodedSize = sparseKeyEncodedSize(offsetsBase, mid, activeKeyCount, encodedAddr, dataOffset);
+                PostingIndexUtils.decodeKeyToNative(encodedAddr, dstAddr, decodeCtx, capacity, encodedSize);
                 return count;
             }
         }
@@ -3201,13 +3204,14 @@ public class PostingIndexWriter implements IndexWriter {
 
             long dataOffset = Unsafe.getLong(offsetsBase + (long) i * Long.BYTES);
             long encodedAddr = genBase + headerSize + dataOffset;
+            long encodedSize = sparseKeyEncodedSize(offsetsBase, i, activeKeyCount, encodedAddr, dataOffset);
 
             int j = keyId - strideStart;
             long destAddr = strideValsAddr + keyOffsets[j] * Long.BYTES;
-            // Bound the decode by the gen-dir count -- strideValsAddr is sized from
+            // Bound the decode by the gen-dir count and key blob size -- strideValsAddr is sized from
             // the same per-key counts, so a corrupt block whose internal value count
             // exceeds count would otherwise overflow it.
-            PostingIndexUtils.decodeKeyToNative(encodedAddr, destAddr, decodeCtx, count);
+            PostingIndexUtils.decodeKeyToNative(encodedAddr, destAddr, decodeCtx, count, encodedSize);
             keyOffsets[j] += count;
         }
     }
@@ -4583,11 +4587,12 @@ public class PostingIndexWriter implements IndexWriter {
                     if (count > 0) {
                         long offsetsBase = countsAddr + (long) ks * Integer.BYTES;
                         long dataOffset = Unsafe.getLong(offsetsBase + (long) localKey * Long.BYTES);
+                        long nextDataOffset = Unsafe.getLong(offsetsBase + (long) (localKey + 1) * Long.BYTES);
                         int deltaHdrSize = PostingIndexUtils.strideDeltaHeaderSize(ks);
                         long encodedAddr = strideAddr + deltaHdrSize + dataOffset;
-                        // Bound the decode by the gen-dir count; see the sparse-gen
+                        // Bound the decode by the gen-dir count and blob size; see the sparse-gen
                         // decode below for the buffer-overflow rationale.
-                        PostingIndexUtils.decodeKeyToNative(encodedAddr, destAddr, decodeCtx, count);
+                        PostingIndexUtils.decodeKeyToNative(encodedAddr, destAddr, decodeCtx, count, nextDataOffset - dataOffset);
                         totalCount += count;
                     }
                 }
@@ -4613,14 +4618,15 @@ public class PostingIndexWriter implements IndexWriter {
 
             long dataOffset = Unsafe.getLong(offsetsBase + (long) idx * Long.BYTES);
             long encodedAddr = genAddr + headerSize + dataOffset;
-            // Bound the decode by the gen-dir count. destAddr is a slice of
+            long encodedSize = sparseKeyEncodedSize(offsetsBase, idx, activeKeyCount, encodedAddr, dataOffset);
+            // Bound the decode by the gen-dir count and blob size. destAddr is a slice of
             // mergedValuesAddr, which sealIncremental sizes from these same per-key
             // counts (totalCountsAddr); a corrupt block whose internal value count
             // exceeds count would otherwise overflow that exactly-sized buffer.
             // (The FLAT branches above read their counts from the prefix array --
             // the same source the sizing sweep folds in -- so they cannot exceed
             // the buffer and need no separate bound.)
-            PostingIndexUtils.decodeKeyToNative(encodedAddr, destAddr + (long) totalCount * Long.BYTES, decodeCtx, count);
+            PostingIndexUtils.decodeKeyToNative(encodedAddr, destAddr + (long) totalCount * Long.BYTES, decodeCtx, count, encodedSize);
             totalCount += count;
         }
 
@@ -7027,6 +7033,12 @@ public class PostingIndexWriter implements IndexWriter {
                 }
             }
         }
+    }
+
+    private long sparseKeyEncodedSize(long offsetsBase, int idx, int activeKeyCount, long encodedAddr, long dataOffset) {
+        return idx + 1 < activeKeyCount
+                ? Unsafe.getLong(offsetsBase + (long) (idx + 1) * Long.BYTES) - dataOffset
+                : valueMemSize - (encodedAddr - valueMem.addressOf(0));
     }
 
     private void spillKey(int key, int slot, int count) {

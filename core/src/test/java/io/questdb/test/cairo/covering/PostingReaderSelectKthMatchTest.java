@@ -73,6 +73,31 @@ public class PostingReaderSelectKthMatchTest extends AbstractCairoTest {
     private static final long CACHE_NOT_PRESENT = -1L;
 
     @Test
+    public void testDeltaSelectAcceptsWriterSizedPostingList() throws Exception {
+        assertMemoryLeak(() -> {
+            // The writer can encode more than one million blocks. O3 produced
+            // 1_009_993 blocks for s0 in the posting-index benchmark.
+            final int blockCount = 1_000_001;
+            final long bytes = Integer.BYTES + (long) blockCount * (1 + Long.BYTES + Long.BYTES + 1 + Long.BYTES);
+            final long blob = Unsafe.malloc(bytes, MemoryTag.NATIVE_DEFAULT);
+            try {
+                Unsafe.putInt(blob, blockCount);
+                final long counts = blob + Integer.BYTES;
+                final long firstValues = counts + blockCount;
+                final long bitWidths = firstValues + (long) blockCount * Long.BYTES * 2;
+                for (int i = 0; i < blockCount; i++) {
+                    Unsafe.putByte(counts + i, (byte) PostingIndexUtils.BLOCK_CAPACITY);
+                    Unsafe.putLong(firstValues + (long) i * Long.BYTES, 42L + (long) i * PostingIndexUtils.BLOCK_CAPACITY);
+                    Unsafe.putByte(bitWidths + i, (byte) 0);
+                }
+                assertEquals(42L, AbstractPostingIndexReader.selectFromDeltaBlobForTesting(0, blob, blockCount, 0));
+            } finally {
+                Unsafe.free(blob, bytes, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
     public void testDeltaLowerBoundWithVariableDeltas() throws Exception {
         assertMemoryLeak(() -> {
             try (Path path = new Path().of(configuration.getDbRoot())) {

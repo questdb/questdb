@@ -970,7 +970,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
             }
             isEFMode = false;
             isEFRanked = false;
-            if (firstWord < 0 || firstWord > (totalValueCount + PostingIndexUtils.BLOCK_CAPACITY - 1) / PostingIndexUtils.BLOCK_CAPACITY) {
+            if (firstWord < 0 || firstWord > PostingIndexUtils.deltaBlockCount(totalValueCount)) {
                 throw CairoException.critical(0).put("corrupt posting index: invalid block count [blockCount=")
                         .put(firstWord).put(", totalValues=").put(totalValueCount).put(']');
             }

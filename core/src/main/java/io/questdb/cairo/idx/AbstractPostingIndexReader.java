@@ -264,7 +264,7 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
      * forward cursor reaches at natural exhaustion over that clamped range, WITHOUT the
      * O(rows) traverse. It is the companion to {@link #selectKthMatch}: it walks gens in
      * forward (cursor) order applying the IDENTICAL per-gen EXACT coverage predicate
-     * (true first/last posting read directly via {@code select*KthValue}, not the slack
+     * (the exact per-gen ordinals {@code clippedOrdinals} resolves, not the slack
      * max bound {@code size()} uses), summing the per-gen counts of fully-covered gens
      * and skipping ALL_DIRTY gens.
      * <p>
@@ -512,8 +512,8 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             int minKey = genLookup.getGenMinKey(g);
             int start = Unsafe.getInt(prefixSumAddr + (long) (key - minKey) * Integer.BYTES);
             int end = Unsafe.getInt(prefixSumAddr + (long) (key - minKey + 1) * Integer.BYTES);
-            // EXACT traverse predicate: the cursor's loadSparseGenByPrefixSum (and
-            // selectSparseKeyCount) record an entry for the key iff start != end. counts[start] > 0
+            // EXACT traverse predicate: the cursor's loadSparseGenByPrefixSum records an entry
+            // for the key iff start != end (clippedOrdinals applies the same test). counts[start] > 0
             // is NOT equivalent: for a key in [minKey, maxKey] but ABSENT from this gen (an SBBF
             // false-positive that reaches here) start == end, yet counts[start] is the NEXT active
             // key's count (> 0) — caching a spurious entry that points at a different key's postings.
@@ -1655,7 +1655,7 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             final long dataEndOffset = Unsafe.getLong(offsetsAddr + (long) (localKey + 1) * Long.BYTES);
             final long encodedOffset = genFileOffset + strideIndexSize + strideOffset
                     + PostingIndexUtils.strideDeltaHeaderSize(keysInStride) + dataOffset;
-            return keyBlobOrdinals(encodedOffset, (int) (dataEndOffset - dataOffset), count, minValue, maxValue);
+            return keyBlobOrdinals(encodedOffset, dataEndOffset - dataOffset, count, minValue, maxValue);
         }
 
         final int activeKeyCount = -genKeyCount;
@@ -1683,14 +1683,17 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 : genLookup.getGenPrefixSumOffset(gen, valueMem) - genFileOffset - headerSize;
         return keyBlobOrdinals(
                 genFileOffset + headerSize + dataOffset,
-                (int) (dataEndOffset - dataOffset),
+                dataEndOffset - dataOffset,
                 count,
                 minValue,
                 maxValue
         );
     }
 
-    private long keyBlobOrdinals(long encodedOffset, int encodedSize, int count, long minValue, long maxValue) {
+    private long keyBlobOrdinals(long encodedOffset, long encodedSize, int count, long minValue, long maxValue) {
+        if (encodedSize < Integer.BYTES) {
+            return ORDINALS_UNRANKED;
+        }
         final long baseAddr = valueMem.addressOf(0);
         final int firstWord = Unsafe.getInt(baseAddr + encodedOffset);
         if (firstWord == PostingIndexUtils.EF_FORMAT_SENTINEL) {
@@ -1706,19 +1709,23 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             if (minValue >= universe) {
                 return packOrdinals(count, count);
             }
-            if (!PostingIndexUtils.hasEfRankTrailer(blobAddr, encodedSize)) {
+            if (encodedSize > Integer.MAX_VALUE || !PostingIndexUtils.hasEfRankTrailer(blobAddr, (int) encodedSize)) {
                 // Legacy EF remains fully decodable, but its prefix has no cardinality-independent
                 // rank operation. Never scan or allocate rank state for a genuinely clipped range.
                 return ORDINALS_UNRANKED;
             }
-            final int lo = PostingIndexUtils.efLowerBound(blobAddr, encodedSize, minValue);
+            final int lo = PostingIndexUtils.efLowerBound(blobAddr, (int) encodedSize, minValue);
             final int hi = maxValue == Long.MAX_VALUE
                     ? count
-                    : PostingIndexUtils.efLowerBound(blobAddr, encodedSize, maxValue + 1);
+                    : PostingIndexUtils.efLowerBound(blobAddr, (int) encodedSize, maxValue + 1);
             return lo < 0 || hi < lo ? ORDINALS_UNRANKED : packOrdinals(lo, hi);
         }
         if (firstWord <= 0) {
             return packOrdinals(0, 0);
+        }
+        if (firstWord > PostingIndexUtils.deltaBlockCount(count)
+                || PostingIndexUtils.deltaHeaderSize(firstWord) > encodedSize) {
+            return ORDINALS_UNRANKED;
         }
         final int lo = (int) estimateDeltaLowerBound(encodedOffset, firstWord, count, minValue);
         final int hi = maxValue == Long.MAX_VALUE
@@ -1764,12 +1771,13 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 );
             }
             final long countsAddr = strideAddr + PostingIndexUtils.STRIDE_MODE_PREFIX_SIZE;
+            final int count = Unsafe.getInt(countsAddr + (long) localKey * Integer.BYTES);
             final long offsetsAddr = countsAddr + (long) keysInStride * Integer.BYTES;
             final long dataOffset = Unsafe.getLong(offsetsAddr + (long) localKey * Long.BYTES);
             final long dataEndOffset = Unsafe.getLong(offsetsAddr + (long) (localKey + 1) * Long.BYTES);
             final long encodedOffset = genFileOffset + strideIndexSize + strideOffset
                     + PostingIndexUtils.strideDeltaHeaderSize(keysInStride) + dataOffset;
-            return selectKeyBlobOrdinal(encodedOffset, (int) (dataEndOffset - dataOffset), ordinal);
+            return selectKeyBlobOrdinal(encodedOffset, dataEndOffset - dataOffset, count, ordinal);
         }
 
         final int activeKeyCount = -genKeyCount;
@@ -1778,7 +1786,9 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         final long prefixSumAddr = valueMem.addressOf(genLookup.getGenPrefixSumOffset(gen, valueMem));
         final int start = Unsafe.getInt(prefixSumAddr + (long) (key - minKey) * Integer.BYTES);
         final long genAddr = valueMem.addressOf(genFileOffset);
-        final long offsetsAddr = genAddr + (long) activeKeyCount * 2 * Integer.BYTES;
+        final long countsAddr = genAddr + (long) activeKeyCount * Integer.BYTES;
+        final int count = Unsafe.getInt(countsAddr + (long) start * Integer.BYTES);
+        final long offsetsAddr = countsAddr + (long) activeKeyCount * Integer.BYTES;
         final long dataOffset = Unsafe.getLong(offsetsAddr + (long) start * Long.BYTES);
         final int headerSize = PostingIndexUtils.genHeaderSizeSparse(activeKeyCount);
         final long dataEndOffset = start + 1 < activeKeyCount
@@ -1786,20 +1796,26 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                 : genLookup.getGenPrefixSumOffset(gen, valueMem) - genFileOffset - headerSize;
         return selectKeyBlobOrdinal(
                 genFileOffset + headerSize + dataOffset,
-                (int) (dataEndOffset - dataOffset),
+                dataEndOffset - dataOffset,
+                count,
                 ordinal
         );
     }
 
-    private long selectKeyBlobOrdinal(long encodedOffset, int encodedSize, int ordinal) {
+    private long selectKeyBlobOrdinal(long encodedOffset, long encodedSize, int count, int ordinal) {
+        if (encodedSize < Integer.BYTES) {
+            return Numbers.LONG_NULL;
+        }
         final long baseAddr = valueMem.addressOf(0);
         final int firstWord = Unsafe.getInt(baseAddr + encodedOffset);
         if (firstWord == PostingIndexUtils.EF_FORMAT_SENTINEL) {
-            final long ranked = PostingIndexUtils.efSelectRanked(baseAddr + encodedOffset, encodedSize, ordinal);
+            final long ranked = encodedSize <= Integer.MAX_VALUE
+                    ? PostingIndexUtils.efSelectRanked(baseAddr + encodedOffset, (int) encodedSize, ordinal)
+                    : Numbers.LONG_NULL;
             return ranked != Numbers.LONG_NULL ? ranked : selectFromEFBlob(baseAddr, encodedOffset, ordinal);
         }
         return firstWord > 0
-                ? selectFromDeltaBlob(encodedOffset, baseAddr, firstWord, ordinal)
+                ? selectFromDeltaBlob(encodedOffset, baseAddr, firstWord, PostingIndexUtils.deltaBlockCount(count), encodedSize, ordinal)
                 : Numbers.LONG_NULL;
     }
 
@@ -1876,83 +1892,24 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         return lo - start;
     }
 
-    /**
-     * Count of {@code key}'s postings in dense gen {@code gen}. Mirrors the cursor's
-     * {@code getDenseGenKeyCount}: FLAT stride -> prefix {@code end - start}; DELTA stride ->
-     * {@code counts[localKey]}. Returns 0 when the stride is empty or the key absent.
-     */
-    private long selectDenseKeyCount(int key, int gen, int genKeyCount) {
-        if (key >= genKeyCount) {
-            return 0;
-        }
-        int stride = key / PostingIndexUtils.DENSE_STRIDE;
-        int localKey = key % PostingIndexUtils.DENSE_STRIDE;
-        long genAddr = valueMem.addressOf(genLookup.getGenFileOffset(gen));
-        long strideOff = Unsafe.getLong(genAddr + (long) stride * Long.BYTES);
-        long nextStrideOff = Unsafe.getLong(genAddr + (long) (stride + 1) * Long.BYTES);
-        if (nextStrideOff == strideOff) {
-            return 0;
-        }
-        long strideAddr = genAddr + PostingIndexUtils.strideIndexSize(genKeyCount) + strideOff;
-        byte mode = Unsafe.getByte(strideAddr);
-        if (mode == PostingIndexUtils.STRIDE_MODE_FLAT) {
-            long prefixAddr = strideAddr + PostingIndexUtils.STRIDE_FLAT_PREFIX_COUNTS_OFFSET;
-            int start = Unsafe.getInt(prefixAddr + (long) localKey * Integer.BYTES);
-            int end = Unsafe.getInt(prefixAddr + (long) (localKey + 1) * Integer.BYTES);
-            return end - start;
-        }
-        if (mode != PostingIndexUtils.STRIDE_MODE_DELTA) {
-            throw CairoException.critical(0).put(INDEX_CORRUPT).put(" [bad stride mode=").put(mode).put(']');
-        }
-        long countsAddr = strideAddr + PostingIndexUtils.STRIDE_MODE_PREFIX_SIZE;
-        return Unsafe.getInt(countsAddr + (long) localKey * Integer.BYTES);
-    }
-
-    /**
-     * Absolute row id of the 0-based {@code j}-th posting of {@code key} in dense gen {@code gen}.
-     * FLAT stride -> single {@code unpackValue} at {@code startCount + j}; DELTA stride -> resolve
-     * the per-key blob and delegate to {@link #selectFromKeyBlob}. Caller guarantees
-     * {@code 0 <= j < count}.
-     */
-    private long selectDenseKthValue(int key, int gen, int genKeyCount, int j) {
-        int stride = key / PostingIndexUtils.DENSE_STRIDE;
-        int localKey = key % PostingIndexUtils.DENSE_STRIDE;
-        long genFileOffset = genLookup.getGenFileOffset(gen);
-        long genAddr = valueMem.addressOf(genFileOffset);
-        long strideOff = Unsafe.getLong(genAddr + (long) stride * Long.BYTES);
-        int siSize = PostingIndexUtils.strideIndexSize(genKeyCount);
-        long strideAddr = genAddr + siSize + strideOff;
-        long strideFileOffset = genFileOffset + siSize + strideOff;
-        byte mode = Unsafe.getByte(strideAddr);
-        int ks = PostingIndexUtils.keysInStride(genKeyCount, stride);
-        if (mode == PostingIndexUtils.STRIDE_MODE_FLAT) {
-            int bitWidth = Unsafe.getByte(strideAddr + 1) & 0xFF;
-            long baseValue = Unsafe.getLong(strideAddr + PostingIndexUtils.STRIDE_FLAT_BASE_OFFSET);
-            long prefixAddr = strideAddr + PostingIndexUtils.STRIDE_FLAT_PREFIX_COUNTS_OFFSET;
-            int startCount = Unsafe.getInt(prefixAddr + (long) localKey * Integer.BYTES);
-            if (bitWidth == 0) {
-                // Stride-wide FoR with zero range: every value equals baseValue.
-                return baseValue;
-            }
-            long dataAddr = strideAddr + PostingIndexUtils.strideFlatHeaderSize(ks);
-            return BitpackUtils.unpackValue(dataAddr, startCount + j, bitWidth, baseValue);
-        }
-        if (mode != PostingIndexUtils.STRIDE_MODE_DELTA) {
-            throw CairoException.critical(0).put(INDEX_CORRUPT).put(" [bad stride mode=").put(mode).put(']');
-        }
-        long countsAddr = strideAddr + PostingIndexUtils.STRIDE_MODE_PREFIX_SIZE;
-        long offsetsBase = countsAddr + (long) ks * Integer.BYTES;
-        long dataOffset = Unsafe.getLong(offsetsBase + (long) localKey * Long.BYTES);
-        long encodedOffset = strideFileOffset + PostingIndexUtils.strideDeltaHeaderSize(ks) + dataOffset;
-        return selectFromKeyBlob(encodedOffset, j);
-    }
-
     // Exists so the delta-blob selector is testable against a raw encoded blob, without constructing
     // a file-backed reader. That only works while the impl below stays static; if the selector ever
     // needs instance state, this delegate and its test must be reworked consciously, at compile time.
     @TestOnly
     public static long selectFromDeltaBlobForTesting(long encodedOffset, long baseAddr, int blockCount, int j) {
-        return selectFromDeltaBlob(encodedOffset, baseAddr, blockCount, j);
+        return selectFromDeltaBlob(encodedOffset, baseAddr, blockCount, PostingIndexUtils.MAX_DELTA_BLOCK_COUNT, Long.MAX_VALUE, j);
+    }
+
+    @TestOnly
+    public static long selectFromDeltaBlobForTesting(
+            long encodedOffset,
+            long baseAddr,
+            int blockCount,
+            int maxBlockCount,
+            long encodedSize,
+            int j
+    ) {
+        return selectFromDeltaBlob(encodedOffset, baseAddr, blockCount, maxBlockCount, encodedSize, j);
     }
 
     /**
@@ -1963,18 +1920,30 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
      * then accumulates at most one block's deltas, in O(BLOCK_CAPACITY) time. Static because it
      * reads only the blob it is handed; the ForTesting delegate above relies on that.
      */
-    private static long selectFromDeltaBlob(long encodedOffset, long baseAddr, int blockCount, int j) {
-        if (blockCount <= 0 || blockCount > PostingIndexUtils.MAX_BLOCK_COUNT || j < 0) {
+    private static long selectFromDeltaBlob(
+            long encodedOffset,
+            long baseAddr,
+            int blockCount,
+            int maxBlockCount,
+            long encodedSize,
+            int j
+    ) {
+        if (blockCount <= 0
+                || blockCount > maxBlockCount
+                || blockCount > PostingIndexUtils.MAX_DELTA_BLOCK_COUNT
+                || j < 0) {
             return Numbers.LONG_NULL;
         }
-        long valueCountsOff = encodedOffset + 4;
+        final long headerSize = PostingIndexUtils.deltaHeaderSize(blockCount);
+        if (headerSize > encodedSize) {
+            return Numbers.LONG_NULL;
+        }
+        long valueCountsOff = encodedOffset + Integer.BYTES;
         long firstValuesOff = valueCountsOff + blockCount;
         long minDeltasOff = firstValuesOff + (long) blockCount * Long.BYTES;
         long bitWidthsOff = minDeltasOff + (long) blockCount * Long.BYTES;
         long packedOffsetsOff = bitWidthsOff + blockCount;
-        long packedDataStartOff = blockCount > 1
-                ? packedOffsetsOff + (long) blockCount * Long.BYTES
-                : bitWidthsOff + blockCount;
+        long packedDataStartOff = encodedOffset + headerSize;
 
         final int finalBlockCount = Unsafe.getByte(baseAddr + valueCountsOff + blockCount - 1) & 0xFF;
         if (finalBlockCount <= 0 || finalBlockCount > PostingIndexUtils.BLOCK_CAPACITY) {
@@ -1995,9 +1964,21 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             // Constant arithmetic progression block: value at in-block index r.
             return firstValue + (long) r * minD;
         }
+        if (bitWidth > 64) {
+            return Numbers.LONG_NULL;
+        }
         long packedOffset = b > 0
                 ? Unsafe.getLong(baseAddr + packedOffsetsOff + (long) b * Long.BYTES)
                 : 0;
+        if (packedOffset < 0) {
+            return Numbers.LONG_NULL;
+        }
+        final int blockValues = b == blockCount - 1 ? finalBlockCount : PostingIndexUtils.BLOCK_CAPACITY;
+        final long blockPackedBytes = BitpackUtils.packedDataSize(blockValues - 1, bitWidth);
+        final long maxPackedBytes = encodedSize - headerSize;
+        if (packedOffset > maxPackedBytes || blockPackedBytes > maxPackedBytes - packedOffset) {
+            return Numbers.LONG_NULL;
+        }
         long packedDataAddr = baseAddr + packedDataStartOff + packedOffset;
         // unpackValue(addr, i, bw, minD) == minD + residual_i == the delta the cursor adds at step i.
         long cum = firstValue;
@@ -2052,68 +2033,6 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             return (high << bitsL) | low;
         }
         return Numbers.LONG_NULL;
-    }
-
-    /**
-     * Dispatches a per-key encoded blob at {@code encodedOffset} to the matching select:
-     * EF (sentinel first word) or delta-FoR (positive block count). Returns {@link Numbers#LONG_NULL}
-     * for an empty/corrupt blob (the caller's count check makes this unreachable in practice).
-     */
-    private long selectFromKeyBlob(long encodedOffset, int j) {
-        long baseAddr = valueMem.addressOf(0);
-        int firstWord = Unsafe.getInt(baseAddr + encodedOffset);
-        if (firstWord == PostingIndexUtils.EF_FORMAT_SENTINEL) {
-            return selectFromEFBlob(baseAddr, encodedOffset, j);
-        }
-        if (firstWord <= 0) {
-            return Numbers.LONG_NULL;
-        }
-        return selectFromDeltaBlob(encodedOffset, baseAddr, firstWord, j);
-    }
-
-    /**
-     * Count of {@code key}'s postings in sparse gen {@code gen}. Mirrors the cursor's
-     * {@code getSparseGenKeyCount}: prefix-sum {@code start = prefixSum[key - minKey]}, then
-     * {@code counts[start]}. Returns 0 when the key is out of the gen's key range or absent.
-     */
-    private long selectSparseKeyCount(int key, int gen, int activeKeyCount) {
-        int minKey = genLookup.getGenMinKey(gen);
-        int maxKey = genLookup.getGenMaxKey(gen);
-        if (key < minKey || key > maxKey) {
-            return 0;
-        }
-        long genFileOffset = genLookup.getGenFileOffset(gen);
-        long prefixSumAddr = valueMem.addressOf(genLookup.getGenPrefixSumOffset(gen, valueMem));
-        int kk = key - minKey;
-        int start = Unsafe.getInt(prefixSumAddr + (long) kk * Integer.BYTES);
-        int end = Unsafe.getInt(prefixSumAddr + (long) (kk + 1) * Integer.BYTES);
-        // Equivalent to the cursor's start == end empty-key test (PostingIndexFwdReader's
-        // loadSparseGenByPrefixSum): prefix sums are monotonic non-decreasing so start > end
-        // cannot occur; >= is the same check, kept defensive against a corrupt prefix sum.
-        if (start >= end) {
-            return 0;
-        }
-        long countsBase = valueMem.addressOf(genFileOffset) + (long) activeKeyCount * Integer.BYTES;
-        return Unsafe.getInt(countsBase + (long) start * Integer.BYTES);
-    }
-
-    /**
-     * Absolute row id of the 0-based {@code j}-th posting of {@code key} in sparse gen {@code gen}.
-     * Resolves the per-key blob via the prefix-sum {@code start} index (mirroring
-     * {@code loadSparseGenByPrefixSum}) and delegates to {@link #selectFromKeyBlob}.
-     * Caller guarantees {@code 0 <= j < count}.
-     */
-    private long selectSparseKthValue(int key, int gen, int activeKeyCount, int j) {
-        int minKey = genLookup.getGenMinKey(gen);
-        long genFileOffset = genLookup.getGenFileOffset(gen);
-        long prefixSumAddr = valueMem.addressOf(genLookup.getGenPrefixSumOffset(gen, valueMem));
-        int start = Unsafe.getInt(prefixSumAddr + (long) (key - minKey) * Integer.BYTES);
-        long genAddr = valueMem.addressOf(genFileOffset);
-        long countsBase = genAddr + (long) activeKeyCount * Integer.BYTES;
-        long offsetsBase = countsBase + (long) activeKeyCount * Integer.BYTES;
-        long dataOffset = Unsafe.getLong(offsetsBase + (long) start * Long.BYTES);
-        long encodedOffset = genFileOffset + PostingIndexUtils.genHeaderSizeSparse(activeKeyCount) + dataOffset;
-        return selectFromKeyBlob(encodedOffset, j);
     }
 
     protected static long readVarBlockOffset(long offsetsAddr, int ordinal, boolean longOffsets) {
