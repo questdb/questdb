@@ -156,6 +156,7 @@ mod ffi;
 mod fused;
 mod hash;
 mod inputs;
+mod part_distinct;
 mod read;
 mod sample;
 mod spec;

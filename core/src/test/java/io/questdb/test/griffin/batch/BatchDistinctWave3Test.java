@@ -464,10 +464,15 @@ public class BatchDistinctWave3Test extends AbstractCairoTest {
                         ) TIMESTAMP(ts) PARTITION BY YEAR
                         """, context);
 
-                // Verify EXPLAIN shows two-stage rewrite in BATCH and leaves LEGACY / multi-distinct / mixed untouched
-                final String rewrittenPlan = explainBatch(compiler, context, "SELECT k, count_distinct(l) cd FROM g GROUP BY k");
+                // Verify EXPLAIN keeps fixed-width single-word grouped count_distinct single-stage (radix-partitioned kernel),
+                // rewrites variable-width distinct arguments to two-stage, and leaves LEGACY / multi-distinct / mixed untouched
+                final String singleStagePlan = explainBatch(compiler, context, "SELECT k, count_distinct(l) cd FROM g GROUP BY k");
+                TestUtils.assertContains(singleStagePlan, "count_distinct(l)");
+                Assert.assertFalse(singleStagePlan, singleStagePlan.contains("distinct_arg"));
+
+                final String rewrittenPlan = explainBatch(compiler, context, "SELECT k, count_distinct(vc) cd FROM g GROUP BY k");
                 TestUtils.assertContains(rewrittenPlan, "count(distinct_arg)");
-                TestUtils.assertContains(rewrittenPlan, "keys: [k, l AS distinct_arg]");
+                TestUtils.assertContains(rewrittenPlan, "keys: [k, vc AS distinct_arg]");
 
                 final String multiPlan = explainBatch(compiler, context, "SELECT k, count_distinct(i), count_distinct(l) FROM g GROUP BY k");
                 TestUtils.assertContains(multiPlan, "count_distinct(i)");

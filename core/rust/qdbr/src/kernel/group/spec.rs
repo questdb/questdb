@@ -275,6 +275,108 @@ impl ArgRowSpec {
     }
 }
 
+/// Value encoding of an eligible fixed-width `COUNT(DISTINCT d)` column for single-stage
+/// partitioned distinct execution.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum DistinctValueKind {
+    /// `i32` (`INT`, `SYMBOL`), NULL = `i32::MIN`.
+    I32,
+    /// `Ipv4` (`u32`), NULL = `0`.
+    Ipv4,
+    /// `Short` (`i16`), no NULL; stored via zigzag `(v << 1) ^ (v >> 31)` as `u32`.
+    Short,
+    /// `i64` (`LONG`, `DATE`, `TIMESTAMP`, `TIMESTAMP_NS`), NULL = `i64::MIN`.
+    I64,
+}
+
+impl DistinctValueKind {
+    #[inline(always)]
+    pub(super) const fn free_val(self) -> u64 {
+        match self {
+            Self::I32 | Self::Short => i32::MIN as u32 as u64,
+            Self::Ipv4 => 0,
+            Self::I64 => i64::MIN as u64,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn is_32bit(self) -> bool {
+        matches!(self, Self::I32 | Self::Ipv4 | Self::Short)
+    }
+}
+
+/// Compact pair layout for single-stage partitioned `GROUP BY + COUNT(DISTINCT d)` when
+/// grouping keys fit in a single word (`Word32` or `Word64`) and `d` is fixed-width.
+#[derive(Copy, Clone, Debug)]
+pub(super) struct PartDistinctSpec {
+    /// Index of the sole `COUNT(DISTINCT)` aggregation in [`GroupSpec::aggregations`].
+    pub agg_index: usize,
+    /// Index of the distinct argument column in [`GroupSpec::inputs`].
+    pub input_index: usize,
+    /// Optional index of the `FILTER (WHERE ...)` condition in [`GroupSpec::conditions`].
+    pub condition_index: Option<u32>,
+    /// Byte offset of this `Set<S>` state within each group's state row.
+    pub state_offset: u64,
+    /// Value encoding of the distinct column.
+    pub value_kind: DistinctValueKind,
+    /// Form of the grouping key (`Word32` or `Word64`).
+    pub key_form: KeyForm,
+    /// Packed scatter stride: 8 (`Word32`+32b), 12 (`Word32`+64b or `Word64`+32b), or 16 (`Word64`+64b).
+    pub pair_stride: usize,
+}
+
+impl PartDistinctSpec {
+    fn try_new(spec: &GroupSpec) -> Option<Self> {
+        let key = spec.keys.as_ref()?;
+        let key_form = key.shape.form();
+        if !matches!(key_form, KeyForm::Word32 | KeyForm::Word64) || spec.merges_in_order {
+            return None;
+        }
+        let mut found: Option<usize> = None;
+        for (idx, agg) in spec.aggregations.iter().enumerate() {
+            if agg.is_count_distinct {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(idx);
+            }
+        }
+        let agg_index = found?;
+        let agg = &spec.aggregations[agg_index];
+        // Skip BOOLEAN / BYTE which already use O(1) inline bitsets (`grows() == false`).
+        if !agg.aggregate.grows() || agg.args.len() != 1 {
+            return None;
+        }
+        let input_index = agg.args[0] as usize;
+        let input = spec.inputs.get(input_index)?;
+        if input.is_null_only {
+            return None;
+        }
+        let value_kind = match input.ty.tag() {
+            tag::INT | tag::SYMBOL => DistinctValueKind::I32,
+            tag::IPV4 => DistinctValueKind::Ipv4,
+            tag::SHORT => DistinctValueKind::Short,
+            tag::LONG | tag::DATE | tag::TIMESTAMP => DistinctValueKind::I64,
+            _ => return None,
+        };
+        let pair_stride = match (key_form, value_kind.is_32bit()) {
+            (KeyForm::Word32, true) => 8,
+            (KeyForm::Word32, false) | (KeyForm::Word64, true) => 12,
+            (KeyForm::Word64, false) => 16,
+            (KeyForm::Hash, _) => return None,
+        };
+        Some(Self {
+            agg_index,
+            input_index,
+            condition_index: agg.condition,
+            state_offset: agg.offset,
+            value_kind,
+            key_form,
+            pair_stride,
+        })
+    }
+}
+
 /// The keys and the aggregates of a GROUP BY. One per plan, for any number of executions.
 pub struct GroupSpec {
     /// None without a key: all rows are one group.
@@ -299,10 +401,14 @@ pub struct GroupSpec {
     pub(super) can_fail_update: bool,
     /// Compact argument-row layout for `Pass::Skip` when strictly smaller than `row_size()`.
     pub(super) arg_row: Option<ArgRowSpec>,
+    /// Single-stage partitioned `COUNT(DISTINCT)` plan when eligible.
+    pub(super) part_distinct: Option<PartDistinctSpec>,
     /// Whether any aggregate enforces a text-size limit (`string_agg` / `string_distinct_agg`).
     pub(super) has_text_limits: bool,
     /// Whether any aggregate allocates per-group heap state (`aggregate.grows()`).
     pub(super) has_growing_aggs: bool,
+    /// Whether any aggregate OTHER than [`GroupSpec::part_distinct`] allocates per-group heap state.
+    pub(super) has_other_growing_aggs: bool,
 }
 
 impl GroupSpec {
@@ -345,9 +451,12 @@ impl GroupSpec {
             merges_in_order: false,
             can_fail_update: false,
             arg_row: None,
+            part_distinct: None,
             has_text_limits: false,
             has_growing_aggs: false,
+            has_other_growing_aggs: false,
         };
+        let has_own = own.is_some();
         if let Some(aggregate) = own {
             spec.state_size = aggregate.state_size();
             spec.has_growing_aggs |= aggregate.grows();
@@ -401,6 +510,17 @@ impl GroupSpec {
         if is_arg_row_eligible {
             spec.arg_row = ArgRowSpec::try_new(&spec, allocator)?;
         }
+        if !has_own {
+            spec.part_distinct = PartDistinctSpec::try_new(&spec);
+        }
+        spec.has_other_growing_aggs = match spec.part_distinct {
+            Some(pd) => spec
+                .aggregations
+                .iter()
+                .enumerate()
+                .any(|(idx, agg)| idx != pd.agg_index && agg.aggregate.grows()),
+            None => spec.has_growing_aggs,
+        };
         Ok(spec)
     }
 

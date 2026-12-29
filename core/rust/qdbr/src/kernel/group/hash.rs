@@ -57,7 +57,11 @@ use crate::kernel::group::fused::{
     FusedTopN,
 };
 use crate::kernel::group::inputs::{GroupInput, Inputs, Target};
-use crate::kernel::group::spec::GroupSpec;
+use crate::kernel::group::part_distinct::{
+    self, ActiveDistinctTask, DirectDistinctMerge, DistinctStepOutcome, KeySource, L1PairFilter,
+    PartDistinctScratch, PartDistinctSource,
+};
+use crate::kernel::group::spec::{GroupSpec, PartDistinctSpec};
 use crate::kernel::group::table::{
     add_empty, arg_merge_chunk_rows, merge_states, GroupMergeState, GroupRun, Groups, Merging,
     StoredGroups,
@@ -265,11 +269,14 @@ struct Spilled {
     /// Compact `(key, deduplicated fixed-width args [+ conditions])` rows written during
     /// `Pass::Skip` when [`GroupSpec::arg_row`] is `Some`.
     arg_rows: Option<Spread>,
+    /// Radix-partitioned `(group_key, distinct_val)` pairs when single-stage partitioned distinct
+    /// activated on this driver.
+    part_distinct: Option<PartDistinctSource>,
 }
 
 impl Spilled {
     fn new() -> Self {
-        Self { rows: None, arg_rows: None }
+        Self { rows: None, arg_rows: None, part_distinct: None }
     }
 
     fn rows(&self) -> usize {
@@ -387,6 +394,53 @@ impl Source {
         Ok(Box::try_new_in(source, allocator.clone())?)
     }
 
+    fn part_distinct(&self) -> Option<&PartDistinctSource> {
+        self.collected
+            .spilled
+            .as_deref()
+            .and_then(|spilled| spilled.part_distinct.as_ref())
+    }
+
+    fn part_distinct_mut(&mut self) -> Option<&mut PartDistinctSource> {
+        self.collected
+            .spilled
+            .as_deref_mut()
+            .and_then(|spilled| spilled.part_distinct.as_mut())
+    }
+
+    /// Transitions this source into partitioned distinct mode, draining all existing `Set<S>`
+    /// states across `groups`, `collected.spilled`, and `collected.merged` into `part_distinct`
+    /// and releasing the per-driver distinct heap.
+    fn activate_part_distinct(
+        &mut self,
+        spec: &GroupSpec,
+        pd: PartDistinctSpec,
+        partitioning: Partitioning,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<()> {
+        debug_assert!(self.part_distinct().is_none());
+        let mut target = PartDistinctSource::new(partitioning, allocator)?;
+        if let Some(groups) = self.groups.as_ref() {
+            // SAFETY: this driver exclusively owns `groups` and all `Set<S>` states are valid.
+            unsafe { part_distinct::drain_run_sets(pd, groups.run(), &mut target) }?;
+        }
+        if let Some(spilled) = self.collected.spilled.as_deref_mut() {
+            if let Some(rows) = spilled.rows.as_mut() {
+                // SAFETY: `rows` holds valid packed `(key, state)` rows of `spec`.
+                unsafe {
+                    part_distinct::drain_spilled_sets(spec, pd, rows, &mut target, allocator)
+                }?;
+            }
+        }
+        for table in self.collected.merged.iter().flatten() {
+            // SAFETY: this driver exclusively owns `table` and all `Set<S>` states are valid.
+            unsafe { part_distinct::drain_run_sets(pd, table.run(), &mut target) }?;
+        }
+        part_distinct::clear_distinct_heap(&mut self.collected.heaps, pd);
+        self.collected.spilled_mut()?.part_distinct = Some(target);
+        Ok(())
+    }
+
     /// The fixed memory of a renewed source, which dropping it frees.
     fn base_bytes(&self) -> usize {
         size_of::<Self>() + self.collected.heaps.capacity() * size_of::<Heap>()
@@ -464,6 +518,10 @@ pub struct GroupDriver {
     failure: CellErrors,
     /// Lazily allocated scratch for Wave 5E capped probe-only admission.
     capped_scratch: Option<Box<capped::CappedScratch, QdbAllocator>>,
+    /// Lazily allocated L1 direct-mapped pre-filter for single-stage partitioned distinct.
+    distinct_filter: Option<Box<L1PairFilter, QdbAllocator>>,
+    /// Lazily allocated reusable dedup scratch for distinct-partition merge tasks.
+    distinct_scratch: Option<Box<PartDistinctScratch, QdbAllocator>>,
 }
 
 /// What a thread needs to merge groups by a key.
@@ -874,6 +932,8 @@ impl GroupDriver {
             is_ended: false,
             failure: CellErrors::new(allocator.clone()),
             capped_scratch: None,
+            distinct_filter: None,
+            distinct_scratch: None,
             spec,
         })
     }
@@ -909,6 +969,19 @@ impl GroupDriver {
             scratch.renew(excess);
             if excess.takes(size_of::<capped::CappedScratch>()) {
                 self.capped_scratch = None;
+            }
+        }
+        if let Some(filter) = &mut self.distinct_filter {
+            if excess.takes(size_of::<L1PairFilter>()) {
+                self.distinct_filter = None;
+            } else if let Some(pd) = self.spec.part_distinct {
+                filter.reset(pd.value_kind.free_val());
+            }
+        }
+        if let Some(scratch) = &mut self.distinct_scratch {
+            scratch.renew(excess);
+            if excess.takes(size_of::<PartDistinctScratch>()) {
+                self.distinct_scratch = None;
             }
         }
     }
@@ -1346,8 +1419,55 @@ impl GroupDriver {
         // SAFETY: `self.add` validated every read column's `index` pointer and length `input.rows`.
         unsafe { self.observe_filter_span(spec, grouping, input) };
         self.adapt(spec, grouping, input.rows)?;
+        self.maybe_activate_part_distinct(spec, grouping)?;
         self.is_ended = false;
         Ok(Progress::NeedsInput)
+    }
+
+    /// Transitions this driver from per-group `Set<S>` states to radix-partitioned distinct
+    /// scatter once its `COUNT(DISTINCT)` heap crosses [`part_distinct::SWITCH_HEAP_BYTES`].
+    fn maybe_activate_part_distinct(
+        &mut self,
+        spec: &GroupSpec,
+        grouping: &Grouping,
+    ) -> KernelResult<()> {
+        let Some(pd) = spec.part_distinct else {
+            return Ok(());
+        };
+        if self.is_skipping()
+            || grouping
+                .capped
+                .as_deref()
+                .is_some_and(|c| c.state() != capped::STATE_DISABLED)
+        {
+            return Ok(());
+        }
+        let allocator = self.counted.allocator().clone();
+        let Some(source) = self.source.as_deref_mut() else {
+            return Ok(());
+        };
+        if source.part_distinct().is_some() {
+            return Ok(());
+        }
+        let distinct_bytes = source
+            .collected
+            .heaps
+            .get(pd.agg_index)
+            .map_or(0, Heap::allocated);
+        if distinct_bytes < part_distinct::SWITCH_HEAP_BYTES {
+            return Ok(());
+        }
+        let dist_part = part_distinct::distinct_partitioning(allocator.query_limit());
+        if !allocator.has_room(part_distinct::min_switch_room(dist_part)) {
+            return Ok(());
+        }
+        source.activate_part_distinct(spec, pd, dist_part, &allocator)?;
+        let free_val = pd.value_kind.free_val();
+        match &mut self.distinct_filter {
+            Some(filter) => filter.reset(free_val),
+            none => *none = Some(L1PairFilter::new_boxed(free_val, &allocator)?),
+        }
+        Ok(())
     }
 
     /// Estimates pre-filter scanned rows for this batch when `grouping.is_expected_rows_filtered()`
@@ -1404,7 +1524,16 @@ impl GroupDriver {
             return Ok(failure);
         }
         let is_skipping = self.is_skipping();
-        let Self { keys, inputs, source, apart, counted, tier, .. } = self;
+        let Self {
+            keys,
+            inputs,
+            source,
+            apart,
+            counted,
+            tier,
+            distinct_filter,
+            ..
+        } = self;
         let allocator = counted.allocator();
         let source = &mut **source.as_mut().ok_or_else(ended)?;
         let Source { groups, collected, morsels, .. } = source;
@@ -1424,7 +1553,15 @@ impl GroupDriver {
         };
         let (columns, rows) = (input.columns, input.rows);
         keys.leave_texts(&key.columns, input.lasting)?;
-        if !is_skipping && unsafe { groups.find_known(spec, keys, columns, rows) }? {
+        let has_part_distinct = collected
+            .spilled
+            .as_deref()
+            .is_some_and(|s| s.part_distinct.is_some());
+        let pd_active = spec.part_distinct.filter(|_| has_part_distinct);
+        if pd_active.is_none()
+            && !is_skipping
+            && unsafe { groups.find_known(spec, keys, columns, rows) }?
+        {
             let (numbers, states) = (groups.numbers(rows), groups.states());
             let target = Target::Numbered { numbers, states };
             return unsafe { inputs.add(spec, input, target, &mut collected.heaps) };
@@ -1432,6 +1569,94 @@ impl GroupDriver {
         let failure = unsafe { keys.read_columns(&key.shape, columns, &key.columns, rows, *tier) }?;
         if failure.is_some() {
             return Ok(failure);
+        }
+        if let Some(pd) = pd_active {
+            let filter = match distinct_filter.as_deref_mut() {
+                Some(filter) => filter,
+                None => distinct_filter.insert(L1PairFilter::new_boxed(
+                    pd.value_kind.free_val(),
+                    allocator,
+                )?),
+            };
+            let (sibling_err, used_dict, used_apart) = if !is_skipping || !collected.has_rows() {
+                let had_pending_dict = keys.has_pending_dict();
+                let (numbers, states) = unsafe { groups.find(spec, keys, rows) }?;
+                let target = Target::Numbered { numbers, states };
+                let err = unsafe {
+                    inputs.add_skipping(
+                        spec,
+                        input,
+                        target,
+                        &mut collected.heaps,
+                        Some(pd.agg_index),
+                    )
+                }?;
+                (err, had_pending_dict, false)
+            } else {
+                let partitioning = grouping.partitioning;
+                let texts = groups.texts();
+                let spilled = collected.spilled_mut()?;
+                let partitions = match &mut spilled.rows {
+                    Some(partitions) => partitions,
+                    none => none.insert(Spread::of_partitions(partitioning, allocator)?),
+                };
+                let target =
+                    unsafe { apart.add(spec, partitioning, keys, rows, partitions, texts) }?;
+                let err = unsafe {
+                    inputs.add_skipping(
+                        spec,
+                        input,
+                        target,
+                        &mut collected.heaps,
+                        Some(pd.agg_index),
+                    )
+                }?;
+                (err, false, true)
+            };
+            unsafe { inputs.load_input(spec, pd.input_index, input) }?;
+            let sel = inputs.condition_sel(pd.condition_index, rows);
+            let distinct_err = if !inputs.is_intact() {
+                first_distinct_error(inputs.input_errors(pd.input_index), sel)
+            } else {
+                None
+            };
+            if sibling_err.is_some() || distinct_err.is_some() {
+                return Ok(earliest_cell_error(sibling_err, distinct_err, pd.agg_index));
+            }
+            let Some(distinct_vec) = inputs.arg_vector(spec, pd.input_index) else {
+                return Err(KernelError::invalid("missing distinct input vector"));
+            };
+            let Some(pd_source) = collected
+                .spilled
+                .as_deref_mut()
+                .and_then(|s| s.part_distinct.as_mut())
+            else {
+                return Err(KernelError::invalid("missing partitioned distinct source"));
+            };
+            let key_source = if used_apart {
+                KeySource::Words(keys.chunks())
+            } else if used_dict {
+                KeySource::Stored {
+                    numbers: groups.numbers(rows),
+                    run: groups.run(),
+                    key_form: pd.key_form,
+                }
+            } else if let Some(ints) = keys.integers().filter(|s| s.len() >= rows) {
+                KeySource::I32(ints)
+            } else {
+                KeySource::Words(keys.chunks())
+            };
+            part_distinct::push_batch(
+                pd,
+                key_source,
+                distinct_vec,
+                sel,
+                rows,
+                pd_source,
+                filter,
+                *tier,
+            )?;
+            return Ok(None);
         }
         if !is_skipping || !collected.has_rows() {
             let (numbers, states) = unsafe { groups.find(spec, keys, rows) }?;
@@ -2061,6 +2286,9 @@ struct Grouped {
     pub(super) partitioning: Partitioning,
     /// What the groups point at.
     sources: AcVec<Found>,
+    /// Synthetic `(key, Set::of_counted(delta))` spreads emitted by `Step::MergeDistinctToSpread`
+    /// when `partitioning.bits > 0`, consumed and cleared in `plan_merge`.
+    distinct_state_spreads: AcVec<Spread>,
 }
 
 /// What the tasks of the rounds do.
@@ -2082,6 +2310,8 @@ enum Task {
     },
     /// Resumable partition merge or fused-consumer stream that yielded `NotDone` mid-task.
     MergeActive(Box<ActiveMerge, QdbAllocator>),
+    /// Deduplicates one radix partition of `(group_key, distinct_val)` pairs (direct or to spread).
+    MergeDistinct(Box<ActiveDistinctTask, QdbAllocator>),
     /// The task `task` of a merge of two states that is too large for one thread.
     MergeStates { merge: Waiting, task: usize },
     /// Parallel finalization task of a fused consumer (`OrderBy` or outer `Grouping`).
@@ -2102,6 +2332,8 @@ enum Done {
     MergedMany(AcVec<Merged>),
     /// The number of merged groups in one partition consumed directly (count-only, Top-N, outer agg).
     Consumed(usize),
+    MergedDistinctDirect,
+    MergedDistinctSpread(Option<Spread>),
     MergedStates,
     FusedFinal,
 }
@@ -2111,6 +2343,8 @@ enum Done {
 enum Step {
     MergeCapped,
     MergeTables,
+    MergeDistinctDirect,
+    MergeDistinctToSpread,
     MergeMorsels,
     Spread,
     Merge,
@@ -2152,6 +2386,11 @@ struct Merge {
     /// Where the groups in the tables of the drivers go: to the partitions of the result, or with
     /// more bits to those that the drivers have.
     spread: Partitioning,
+    /// Distinct-pair partitioning when single-stage partitioned distinct activated on any driver.
+    distinct_part: Option<Partitioning>,
+    /// Shared direct-merge lookup and per-worker counts for `Step::MergeDistinctDirect` (`bits == 0`).
+    distinct_direct: Option<Box<DirectDistinctMerge, QdbAllocator>>,
+    drivers: usize,
     consumer_kind: ConsumerKind,
     tables_merge: Option<TablesMerge>,
     morsels_merge: Option<MorselsMerge>,
@@ -2621,6 +2860,7 @@ impl Grouping {
                 Merge::new(
                     &self.spec,
                     self.partitioning,
+                    self.drivers,
                     self.consumer_kind,
                     is_capped_frozen,
                     sources,
@@ -2813,9 +3053,10 @@ impl Merge {
     fn new(
         spec: &GroupSpec,
         partitioning: Partitioning,
+        drivers: usize,
         consumer_kind: ConsumerKind,
         is_capped_frozen: bool,
-        sources: AcVec<Found>,
+        mut sources: AcVec<Found>,
     ) -> KernelResult<Self> {
         let allocator = sources.allocator().clone();
         if is_capped_frozen {
@@ -2823,18 +3064,36 @@ impl Merge {
                 step: Step::MergeCapped,
                 round: StepRound::new(&allocator),
                 spread: Partitioning { bits: 0, ..partitioning },
+                distinct_part: None,
+                distinct_direct: None,
+                drivers,
                 consumer_kind,
                 tables_merge: None,
                 morsels_merge: None,
                 consume_whole: None,
                 result: Grouped {
                     whole: GroupRun::EMPTY,
-                    partitions: AcVec::new_in(allocator),
+                    partitions: AcVec::new_in(allocator.clone()),
                     group_count: 0,
                     partitioning: Partitioning { bits: 0, ..partitioning },
                     sources,
+                    distinct_state_spreads: AcVec::new_in(allocator),
                 },
             });
+        }
+        let distinct_part = spec.part_distinct.and_then(|_| {
+            sources
+                .iter()
+                .find_map(|s| s.part_distinct().map(|pd| pd.partitioning))
+        });
+        if let (Some(pd), Some(dist_part)) = (spec.part_distinct, distinct_part) {
+            // Drain any remaining drivers that stayed below the per-driver switch threshold so
+            // 100% of distinct pairs reside in `part_distinct` and 0 `Set<S>` states remain.
+            for source in sources.iter_mut() {
+                if source.part_distinct().is_none() {
+                    source.activate_part_distinct(spec, pd, dist_part, &allocator)?;
+                }
+            }
         }
         let groups: usize = sources.iter().map(|source| source.table_groups()).sum();
         let largest = sources
@@ -2853,6 +3112,11 @@ impl Merge {
         let has_rows = sources.iter().any(|source| source.collected.has_rows());
         let has_merged = sources.iter().any(|source| source.collected.merged() > 0);
         let state_bytes: usize = sources.iter().map(|source| source.state_bytes()).sum();
+        let has_growing = if distinct_part.is_some() {
+            spec.has_other_growing_aggs
+        } else {
+            spec.has_growing_aggs
+        };
         // groups that are all in one table are the result
         let is_shared = groups > largest;
         // When every driver stayed in a dense Array table with >= 2x per-driver reduction and no
@@ -2860,7 +3124,7 @@ impl Merge {
         // re-hashing while keeping high overlap inside the existing Array.
         let use_direct_array_merge = !has_rows
             && !has_merged
-            && !spec.has_growing_aggs
+            && !has_growing
             && state_bytes < PARALLEL_BYTES
             && largest_is_array
             && total_seen_rows >= groups.saturating_mul(2)
@@ -2877,30 +3141,39 @@ impl Merge {
         } else {
             0
         };
-        let merge = Self {
-            step: if bits > 0 {
-                Step::Spread
-            } else if spec.keys.is_some() {
-                Step::MergeTables
+        let initial_step = if bits > 0 {
+            if distinct_part.is_some() {
+                Step::MergeDistinctToSpread
             } else {
-                Step::MergeMorsels
-            },
+                Step::Spread
+            }
+        } else if spec.keys.is_some() {
+            Step::MergeTables
+        } else {
+            Step::MergeMorsels
+        };
+        let merge = Self {
+            step: initial_step,
             round: StepRound::new(&allocator),
             spread: if has_rows {
                 partitioning
             } else {
                 Partitioning { bits, ..partitioning }
             },
+            distinct_part,
+            distinct_direct: None,
+            drivers,
             consumer_kind,
             tables_merge: None,
             morsels_merge: None,
             consume_whole: None,
             result: Grouped {
                 whole: GroupRun::EMPTY,
-                partitions: AcVec::new_in(allocator),
+                partitions: AcVec::new_in(allocator.clone()),
                 group_count: 0,
                 partitioning: Partitioning { bits, ..partitioning },
                 sources,
+                distinct_state_spreads: AcVec::new_in(allocator),
             },
         };
         Ok(merge)
@@ -2920,6 +3193,9 @@ impl Merge {
         let Self {
             step,
             round,
+            distinct_part,
+            distinct_direct,
+            drivers,
             consumer_kind,
             tables_merge,
             morsels_merge,
@@ -2949,6 +3225,11 @@ impl Merge {
                 Done::Consumed(count) => {
                     result.group_count += count;
                 }
+                Done::MergedDistinctDirect => {}
+                Done::MergedDistinctSpread(Some(spread)) => {
+                    result.distinct_state_spreads.push(spread)?;
+                }
+                Done::MergedDistinctSpread(None) => {}
                 Done::MergedStates | Done::FusedFinal => {}
             }
             Ok(())
@@ -2972,6 +3253,22 @@ impl Merge {
                         if kind.is_count_only() {
                             result.whole = GroupRun::EMPTY;
                             Step::End
+                        } else if let (Some(pd), Some(dist_part)) =
+                            (spec.part_distinct, *distinct_part)
+                        {
+                            result.whole = whole;
+                            if whole.rows > 0 {
+                                let allocator = result.partitions.allocator().clone();
+                                // SAFETY: `whole` points into `result.sources[0]`, live for this round.
+                                let direct = unsafe {
+                                    DirectDistinctMerge::new(whole, pd, *drivers, &allocator)
+                                }?;
+                                *distinct_direct = Some(Box::try_new_in(direct, allocator)?);
+                                result.plan_distinct(pd, dist_part, None, round)?;
+                                Step::MergeDistinctDirect
+                            } else {
+                                Step::MergeStates
+                            }
                         } else {
                             result.whole = whole;
                             Step::MergeStates
@@ -2979,6 +3276,21 @@ impl Merge {
                     } else {
                         return Ok(Next::NotDone(self));
                     }
+                }
+                Step::MergeDistinctDirect => {
+                    if let (Some(pd), Some(mut direct)) =
+                        (spec.part_distinct, distinct_direct.take())
+                    {
+                        // SAFETY: all distinct tasks finished; `result.whole` states are exclusively owned.
+                        unsafe { direct.fold_into_whole(result.whole, pd) }?;
+                    }
+                    Step::MergeStates
+                }
+                Step::MergeDistinctToSpread => {
+                    if let (Some(pd), Some(dist_part)) = (spec.part_distinct, *distinct_part) {
+                        result.plan_distinct(pd, dist_part, Some(result.partitioning), round)?;
+                    }
+                    Step::Spread
                 }
                 Step::MergeMorsels => {
                     if let Some(whole) = result.merge_morsels_step(spec, morsels_merge)? {
@@ -3131,6 +3443,35 @@ impl Merge {
                 fused_failure,
                 allocator,
             ),
+            Task::MergeDistinct(mut active) => {
+                let pd = spec
+                    .part_distinct
+                    .ok_or_else(|| KernelError::invalid("missing part_distinct spec"))?;
+                let dist_part = self
+                    .distinct_part
+                    .ok_or_else(|| KernelError::invalid("missing distinct partitioning"))?;
+                match part_distinct::step_distinct_task(
+                    &mut active,
+                    spec,
+                    pd,
+                    dist_part,
+                    self.distinct_direct.as_deref(),
+                    &mut driver.distinct_scratch,
+                    worker_id,
+                    tier,
+                    allocator,
+                )? {
+                    DistinctStepOutcome::NotDone => {
+                        Ok(StepOutcome::NotDone(Task::MergeDistinct(active)))
+                    }
+                    DistinctStepOutcome::DoneDirect => {
+                        Ok(StepOutcome::Done(Done::MergedDistinctDirect))
+                    }
+                    DistinctStepOutcome::DoneSpread(spread) => {
+                        Ok(StepOutcome::Done(Done::MergedDistinctSpread(spread)))
+                    }
+                }
+            }
             Task::Merge { mut tables, mut buffers, mut arg_buffers } => {
                 // Take the merger out of the driver so any OOM/error drops it instead of leaving
                 // half a partition in `driver.merger`.
@@ -4110,6 +4451,38 @@ impl Grouped {
         Ok(())
     }
 
+    /// Plans one parallel dedup task per non-empty radix partition of `(group_key, distinct_val)`.
+    fn plan_distinct(
+        &mut self,
+        pd: PartDistinctSpec,
+        distinct_part: Partitioning,
+        group_part: Option<Partitioning>,
+        round: &mut StepRound<Task, Done>,
+    ) -> KernelResult<()> {
+        let allocator = self.partitions.allocator().clone();
+        for part in 0..distinct_part.count() {
+            let mut buffers = AcVec::new_in(allocator.clone());
+            for source in self.sources.iter_mut() {
+                if let Some(pd_src) = source.part_distinct_mut() {
+                    pd_src.take_partition(part, pd.pair_stride, &mut buffers)?;
+                }
+            }
+            if !buffers.is_empty() {
+                let active = Box::try_new_in(
+                    ActiveDistinctTask::new(buffers, group_part, &allocator),
+                    allocator.clone(),
+                )?;
+                round.push(Task::MergeDistinct(active))?;
+            }
+        }
+        for source in self.sources.iter_mut() {
+            if let Some(spilled) = source.collected.spilled.as_deref_mut() {
+                spilled.part_distinct = None;
+            }
+        }
+        Ok(())
+    }
+
     /// The groups in the tables of the drivers.
     fn plan_spread(&mut self, round: &mut StepRound<Task, Done>) -> KernelResult<()> {
         for (source, own) in self.sources.iter_mut().enumerate() {
@@ -4157,6 +4530,9 @@ impl Grouped {
                     tables.push(groups)?;
                 }
             }
+            for spread in self.distinct_state_spreads.iter_mut() {
+                spread.take(self.partitioning, partition, spec.row_size(), &mut buffers)?;
+            }
             if tables.len() > 1 {
                 // `Task::Merge` only probes the single largest compacted table and reads every
                 // smaller table sequentially via `table.run()`; drop smaller tables' hash indexes
@@ -4169,6 +4545,7 @@ impl Grouped {
             }
             round.push(Task::Merge { tables, buffers, arg_buffers })?;
         }
+        self.distinct_state_spreads.clear();
         for source in self.sources.iter_mut() {
             source.collected.spilled = None;
             source.collected.merged = AcVec::new_in(self.partitions.allocator().clone());
@@ -4225,6 +4602,34 @@ pub(super) fn monotonic_index_span(indices: &[u32]) -> Option<usize> {
     };
     let est = (raw_span as u128 * n as u128) / (n - 1) as u128;
     Some(est.min(usize::MAX as u128) as usize)
+}
+
+/// Finds the first failed cell in `errors` whose row is active in `sel`.
+fn first_distinct_error(
+    errors: &[CellError],
+    sel: crate::kernel::expr::vector::Sel<'_>,
+) -> Option<CellError> {
+    match sel {
+        crate::kernel::expr::vector::Sel::All(_) => errors.first().copied(),
+        crate::kernel::expr::vector::Sel::Rows(rows) => errors
+            .iter()
+            .find(|err| rows.binary_search(&err.row).is_ok())
+            .copied(),
+    }
+}
+
+/// Picks the earliest `CellError` between sibling aggregates and the partitioned distinct column.
+fn earliest_cell_error(
+    sibling: Option<CellError>,
+    distinct: Option<CellError>,
+    _distinct_agg_index: usize,
+) -> Option<CellError> {
+    match (sibling, distinct) {
+        (Some(a), Some(b)) => Some(if a.row <= b.row { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 #[cold]

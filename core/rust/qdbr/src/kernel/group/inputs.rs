@@ -437,6 +437,35 @@ impl Inputs {
         self.values.is_intact()
     }
 
+    /// Ensures input column `index` is loaded for the current batch.
+    ///
+    /// # Safety
+    /// As for [`Inputs::read`].
+    pub unsafe fn load_input(
+        &mut self,
+        spec: &GroupSpec,
+        index: usize,
+        input: &GroupInput,
+    ) -> KernelResult<()> {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.values.read_input(spec, input, index) }
+    }
+
+    /// Returns the failed cells of input column `index`, if already read.
+    pub fn input_errors(&self, index: usize) -> &[CellError] {
+        self.values.input_errors(index)
+    }
+
+    /// Returns the active selection for optional FILTER `condition_index` over `rows` rows.
+    pub fn condition_sel(&self, condition_index: Option<u32>, rows: usize) -> Sel<'_> {
+        let active = condition_index
+            .and_then(|c| self.kept.get(c as usize))
+            .filter(|k| k.count < rows);
+        active.map_or(Sel::All(rows), |k| {
+            Sel::Rows(k.rows.get(..k.count).unwrap_or_default())
+        })
+    }
+
     /// Ensures every deduplicated input column of `spec` is loaded for the current batch.
     ///
     /// # Safety
@@ -482,6 +511,22 @@ impl Inputs {
         target: Target,
         heaps: &mut [Heap],
     ) -> KernelResult<Option<CellError>> {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.add_skipping(spec, input, target, heaps, None) }
+    }
+
+    /// Like [`Inputs::add`], skipping `skip_agg` (an aggregation handled by partitioned distinct).
+    ///
+    /// # Safety
+    /// As for [`Inputs::add`].
+    pub unsafe fn add_skipping(
+        &mut self,
+        spec: &GroupSpec,
+        input: &GroupInput,
+        target: Target,
+        heaps: &mut [Heap],
+        skip_agg: Option<usize>,
+    ) -> KernelResult<Option<CellError>> {
         let Self { values, kept, calls, route, .. } = self;
         // the condition whose rows have the route, none for all rows, and the aggregates it is for:
         // others have a condition that all rows meet
@@ -490,6 +535,10 @@ impl Inputs {
         let mut pos = 0;
         while pos < spec.by_condition.len() {
             let at = spec.by_condition[pos];
+            if skip_agg == Some(at as usize) {
+                pos += 1;
+                continue;
+            }
             let Some(aggregation) = spec.aggregations.get(at as usize) else {
                 return Err(KernelError::invalid("an aggregate without a heap"));
             };
@@ -532,6 +581,9 @@ impl Inputs {
                     let mut end = pos + 1;
                     while end < spec.by_condition.len() {
                         let next_at = spec.by_condition[end];
+                        if skip_agg == Some(next_at as usize) {
+                            break;
+                        }
                         let Some(next_agg) = spec.aggregations.get(next_at as usize) else {
                             break;
                         };

@@ -181,7 +181,7 @@ impl<S: Slot> Union<S> {
     /// The merge of two sets when it is one for tasks, else `None`.
     #[inline]
     pub fn of(set: Set<S>, other: Set<S>, heap: &mut Heap) -> KernelResult<Option<Set<S>>> {
-        if heap.waiting.is_none() {
+        if heap.waiting.is_none() || set.is_counted() || other.is_counted() {
             return Ok(None);
         }
         let (into, from) = match other.union() {

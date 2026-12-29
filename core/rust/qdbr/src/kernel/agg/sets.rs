@@ -372,6 +372,7 @@ const MAX_BYTES: usize = 1 << 31;
 const BYTES: usize = 1 << 63;
 const UNCOUNTED: usize = usize::MAX;
 const UNION: usize = 1 << 62;
+const COUNTED: usize = 1 << 61;
 
 /// The bytes that a set counts in the time of a row, see [`add_run`].
 const COUNTED_BYTES: usize = 512;
@@ -449,6 +450,24 @@ impl SimdTask for OrFlags<'_> {
 impl<S: Slot> Set<S> {
     pub const EMPTY: Self = Self { count: 0, table: Block::NONE };
 
+    /// A set whose distinct elements were already counted by partitioned distinct merging.
+    #[inline(always)]
+    pub const fn of_counted(count: usize) -> Self {
+        Self { count: COUNTED | count, table: Block::NONE }
+    }
+
+    /// Whether this set stores a pre-counted distinct tally with no heap allocation.
+    #[inline(always)]
+    pub const fn is_counted(self) -> bool {
+        (self.count & (BYTES | UNION | COUNTED)) == COUNTED
+    }
+
+    /// The count stored in a [`Set::of_counted`] set.
+    #[inline(always)]
+    pub const fn counted_value(self) -> usize {
+        self.count & !COUNTED
+    }
+
     /// The set that stands for `union`.
     pub fn of_union(union: NonNull<Union<S>>) -> Self {
         Self {
@@ -468,6 +487,9 @@ impl<S: Slot> Set<S> {
 
     /// The number of elements of a set that is no union.
     pub fn elements(self) -> usize {
+        if self.is_counted() {
+            return self.counted_value();
+        }
         match self.has_bytes() {
             false => self.count,
             // the byte of no number is always set
@@ -492,11 +514,38 @@ impl<S: Slot> Set<S> {
 
     /// [`Set::elements`] compiled for `tier`.
     pub fn elements_with(self, tier: Tier) -> usize {
+        if self.is_counted() {
+            return self.counted_value();
+        }
         match self.has_bytes() {
             false => self.count,
             true if self.count == UNCOUNTED => dispatch(tier, CountFlags(self.flags())) - 1,
             true => self.count - BYTES,
         }
+    }
+
+    /// Visits every distinct element currently stored in a non-union, non-counted set.
+    pub fn for_each_element(
+        self,
+        mut visit: impl FnMut(S) -> KernelResult<()>,
+    ) -> KernelResult<()> {
+        debug_assert!(self.union().is_none() && !self.is_counted());
+        if self.count == 0 {
+            return Ok(());
+        }
+        if let Some(only) = self.single() {
+            return visit(only);
+        }
+        if self.has_bytes() {
+            for number in self.numbers() {
+                visit(number)?;
+            }
+            return Ok(());
+        }
+        for &slot in self.iter() {
+            visit(slot)?;
+        }
+        Ok(())
     }
 
     /// Whether the set has a byte for each number in place of a table.
@@ -930,6 +979,9 @@ impl<S: Slot> Set<S> {
         other: Self,
         heap: &mut Heap,
     ) -> KernelResult<Result<Self, SetMergeStep<S>>> {
+        if self.is_counted() || other.is_counted() {
+            return Ok(Ok(self.merge_counted(other)));
+        }
         if self.has_bytes() || other.has_bytes() {
             return Ok(Ok(self.merge_with(other, Tier::detect(), heap)?));
         }
@@ -982,8 +1034,27 @@ impl<S: Slot> Set<S> {
         Ok(end)
     }
 
+    #[inline(always)]
+    fn merge_counted(self, other: Self) -> Self {
+        match (self.is_counted(), other.is_counted()) {
+            (true, true) => Self::of_counted(self.counted_value() + other.counted_value()),
+            (true, false) => {
+                debug_assert_eq!(other.count, 0);
+                self
+            }
+            (false, true) => {
+                debug_assert_eq!(self.count, 0);
+                other
+            }
+            (false, false) => unreachable!(),
+        }
+    }
+
     /// Adds the elements of `other`, using `tier` for SIMD merges of byte arrays.
     pub fn merge_with(self, other: Self, tier: Tier, heap: &mut Heap) -> KernelResult<Self> {
+        if self.is_counted() || other.is_counted() {
+            return Ok(self.merge_counted(other));
+        }
         if self.has_bytes() || other.has_bytes() {
             return self.merge_numbers(other, tier, heap);
         }

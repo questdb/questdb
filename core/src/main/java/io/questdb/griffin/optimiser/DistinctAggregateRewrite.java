@@ -217,17 +217,43 @@ final class DistinctAggregateRewrite implements OptimiserPass {
         if (keyCount == 0) {
             return rewriteUngrouped(agg, child, childOut, distinctArg);
         }
+        int fixedKeyBytes = 0;
         for (int i = 0; i < keyCount; i++) {
             final BoundExpression key = keys.getQuick(i);
+            final int keyType = key.getDataType();
             // Skip variable-width grouping keys (VARCHAR/STRING): duplicating and re-hashing
             // wide text keys across two aggregation stages regresses queries like ClickBench Q14.
-            if (ColumnType.isVarSize(key.getDataType())
+            if (ColumnType.isVarSize(keyType)
                     || LogicalPlans.hasSubquery(key)
                     || LogicalPlans.isSameExpression(key, distinctArg)) {
                 return plan;
             }
+            final int keySize = ColumnType.sizeOf(keyType);
+            fixedKeyBytes = keySize > 0 && fixedKeyBytes >= 0 ? fixedKeyBytes + keySize : -1;
+        }
+        // Keep fixed-width single-word keys (<= 8 bytes) with a single fixed-width 32/64-bit
+        // distinct argument on the single-stage radix-partitioned GROUP BY + COUNT(DISTINCT) kernel.
+        if (aggCount == 1
+                && !agg.isInputOrderKept()
+                && fixedKeyBytes > 0
+                && fixedKeyBytes <= 8
+                && isSingleStageDistinctArg(distinctArg, childOut)) {
+            return plan;
         }
         return rewriteGrouped(agg, child, childOut, distinctArg);
+    }
+
+    private static boolean isSingleStageDistinctArg(BoundExpression arg, OutputSchema childOut) {
+        return switch (ColumnType.tagOf(arg.getDataType())) {
+            case ColumnType.SHORT,
+                 ColumnType.INT,
+                 ColumnType.IPv4,
+                 ColumnType.LONG,
+                 ColumnType.DATE,
+                 ColumnType.TIMESTAMP -> true;
+            case ColumnType.SYMBOL -> isStaticSymbolColumn(arg, childOut);
+            default -> false;
+        };
     }
 
     private LogicalPlan rewriteGrouped(

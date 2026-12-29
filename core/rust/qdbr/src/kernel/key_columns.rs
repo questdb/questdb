@@ -800,6 +800,12 @@ impl KeyReader {
 
     /// Takes any deferred single-key [`layout::DICT`] descriptor stashed by
     /// [`KeyReader::read_columns`].
+    pub(crate) fn has_pending_dict(&self) -> bool {
+        self.dict_state
+            .as_ref()
+            .is_some_and(|state| state.pending_dict.is_some())
+    }
+
     pub(crate) fn take_pending_dict(&mut self) -> Option<PendingDict> {
         self.dict_state
             .as_mut()

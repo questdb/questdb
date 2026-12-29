@@ -279,12 +279,34 @@ impl Values {
         Ok(())
     }
 
+    /// Reads input column `index` for the current batch if not already read.
+    ///
+    /// # Safety
+    /// As for [`Values::begin`].
+    pub unsafe fn read_input(
+        &mut self,
+        spec: &GroupSpec,
+        input: &GroupInput,
+        index: usize,
+    ) -> KernelResult<()> {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.read(spec, input, index) }
+    }
+
     /// Returns the loaded vector of input column `index`, if already read for the current batch.
     pub fn vector(&self, index: usize) -> Option<&Vector> {
         self.columns
             .get(index)
             .filter(|column| column.is_read)
             .map(|column| column.reader.vector())
+    }
+
+    /// Returns the failed cells of input column `index`, if already read.
+    pub fn input_errors(&self, index: usize) -> &[CellError] {
+        self.columns
+            .get(index)
+            .filter(|column| column.is_read)
+            .map_or(&[], |column| column.reader.errors())
     }
 
     /// The errors of the cells of the batch.

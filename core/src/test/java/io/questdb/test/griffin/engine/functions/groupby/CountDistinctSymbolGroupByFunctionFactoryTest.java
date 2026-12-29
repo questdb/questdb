@@ -79,7 +79,7 @@ public class CountDistinctSymbolGroupByFunctionFactoryTest extends AbstractCairo
                 .ddl("CREATE TABLE x AS (SELECT x % 2 d, (CASE x % 3 WHEN 0 THEN 'b' WHEN 1 THEN 'a' END)::SYMBOL s FROM long_sequence(9))")
                 .expectSize()
                 .withPlanContaining("count_distinct(s)")
-                .withBatchPlanContaining("s AS distinct_arg")
+                .withBatchPlanContaining("count_distinct(s)")
                 .returns("""
                         d\tc
                         0\t2

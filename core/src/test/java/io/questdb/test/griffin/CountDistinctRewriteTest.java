@@ -381,20 +381,17 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                                 Row forward scan
                                 Frame forward scan on: cd_a
                     """, """
-                    -------------------------------------------
-                    | Id | Operation        | Table | Workers |
-                    -------------------------------------------
-                    |  0 | Sort             |       |       1 |
-                    |  1 | └─Group By       |       |       1 |
-                    |  2 |   └─Group By     |       |       1 |
-                    |  3 |     └─Table Scan | cd_a  |       1 |
-                    -------------------------------------------
+                    -----------------------------------------
+                    | Id | Operation      | Table | Workers |
+                    -----------------------------------------
+                    |  0 | Sort           |       |       1 |
+                    |  1 | └─Group By     |       |       1 |
+                    |  2 |   └─Table Scan | cd_a  |       1 |
+                    -----------------------------------------
 
                       0 - keys: [s]
                       1 - keys: [s]
-                          values: [count(distinct_arg) AS c]
-                      2 - keys: [s, x AS distinct_arg]
-                          values: []
+                          values: [count_distinct(x) AS c]
                     """);
             assertCountDistinct("SELECT count_distinct(x) c FROM (SELECT x FROM cd_a LIMIT 2)", "c\n1\n", """
                     GroupBy vectorized: false
