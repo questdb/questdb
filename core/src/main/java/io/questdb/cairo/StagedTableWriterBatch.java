@@ -53,10 +53,21 @@ public final class StagedTableWriterBatch<T> {
         if (primary == null) {
             return secondary;
         }
-        if (secondary != null && secondary != primary) {
-            primary.addSuppressed(secondary);
+        if (secondary == null || secondary == primary) {
+            return primary;
         }
-        return primary;
+        final Throwable winner = secondary instanceof Error && !(primary instanceof Error) ? secondary : primary;
+        final Throwable loser = winner == primary ? secondary : primary;
+        if (findThrowable(winner, loser, 256) != -1) {
+            final int reverse = findThrowable(loser, winner, 256);
+            if (reverse == -1 && (!(winner instanceof Error) || loser instanceof Error)) {
+                return loser;
+            }
+            if (reverse >= 0) {
+                winner.addSuppressed(loser);
+            }
+        }
+        return winner;
     }
 
     public @Nullable Throwable abortPrepared(@Nullable Throwable failure) {
@@ -166,6 +177,20 @@ public final class StagedTableWriterBatch<T> {
 
     public int size() {
         return count;
+    }
+
+    private static int findThrowable(@Nullable Throwable node, Throwable target, int budget) {
+        if (node == null) return budget;
+        if (node == target) return -1;
+        if (budget <= 0) return -2;
+        int remaining = findThrowable(node.getCause(), target, budget - 1);
+        if (remaining >= 0) {
+            final Throwable[] suppressed = node.getSuppressed();
+            for (int i = 0, n = suppressed.length; remaining >= 0 && i < n; i++) {
+                remaining = findThrowable(suppressed[i], target, remaining);
+            }
+        }
+        return remaining;
     }
 
     private static <T> void recordDropped(@Nullable ObjList<T> droppedSink, T tag) {

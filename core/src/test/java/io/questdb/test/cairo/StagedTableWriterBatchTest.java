@@ -24,6 +24,7 @@
 
 package io.questdb.test.cairo;
 
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.StagedTableWriter;
 import io.questdb.cairo.StagedTableWriterBatch;
@@ -35,6 +36,10 @@ import io.questdb.test.AbstractCairoTest;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
 
 /**
  * Scripted staged writers record every step of the protocol, so its order needs no timing and no Delta tables.
@@ -76,6 +81,81 @@ public class StagedTableWriterBatchTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testChainThrowablePromotesErrorAndPreventsCycles() {
+        Assert.assertNull(StagedTableWriterBatch.chainThrowable(null, null));
+
+        final CairoException c1 = CairoException.nonCritical().put("c1");
+        Assert.assertSame(c1, StagedTableWriterBatch.chainThrowable(null, c1));
+        Assert.assertSame(c1, StagedTableWriterBatch.chainThrowable(c1, null));
+        Assert.assertSame(c1, StagedTableWriterBatch.chainThrowable(c1, c1));
+
+        // Secondary Error must be promoted over non-Error primary.
+        final OutOfMemoryError oom1 = new OutOfMemoryError("oom1");
+        final Throwable promoted = StagedTableWriterBatch.chainThrowable(c1, oom1);
+        Assert.assertSame(oom1, promoted);
+        Assert.assertEquals(1, promoted.getSuppressed().length);
+        Assert.assertSame(c1, promoted.getSuppressed()[0]);
+        assertNoThrowableCycle(promoted);
+
+        // Primary Error wins over non-Error secondary.
+        final OutOfMemoryError oom2 = new OutOfMemoryError("oom2");
+        final CairoException c2 = CairoException.nonCritical().put("c2");
+        final Throwable keptError = StagedTableWriterBatch.chainThrowable(oom2, c2);
+        Assert.assertSame(oom2, keptError);
+        Assert.assertEquals(1, keptError.getSuppressed().length);
+        Assert.assertSame(c2, keptError.getSuppressed()[0]);
+        assertNoThrowableCycle(keptError);
+
+        // E(cause = S1): chaining (S1, E) must promote E without creating S1 -> suppressed E -> cause S1 cycle or duplicate suppressed.
+        final CairoException rawSync = CairoException.dataSyncFailureCarry(5, "fsync").put("raw sync");
+        final CairoError fatal = new CairoError(rawSync);
+        final Throwable chainedCause = StagedTableWriterBatch.chainThrowable(rawSync, fatal);
+        Assert.assertSame(fatal, chainedCause);
+        Assert.assertSame(rawSync, chainedCause.getCause());
+        Assert.assertEquals(0, chainedCause.getSuppressed().length);
+        Assert.assertEquals(0, rawSync.getSuppressed().length);
+        assertNoThrowableCycle(chainedCause);
+
+        // Pre-suppressed OOM(suppressed = [primary]): chaining (primary, OOM) must not duplicate or cycle.
+        final CairoException primary = CairoException.nonCritical().put("primary");
+        final OutOfMemoryError preSuppressedOom = new OutOfMemoryError("pre-suppressed oom");
+        preSuppressedOom.addSuppressed(primary);
+        final Throwable chainedPreSuppressed = StagedTableWriterBatch.chainThrowable(primary, preSuppressedOom);
+        Assert.assertSame(preSuppressedOom, chainedPreSuppressed);
+        Assert.assertEquals(1, chainedPreSuppressed.getSuppressed().length);
+        Assert.assertSame(primary, chainedPreSuppressed.getSuppressed()[0]);
+        assertNoThrowableCycle(chainedPreSuppressed);
+
+        // Equal-severity Error where secondary already carries primary as suppressed must return secondary without cycling.
+        final OutOfMemoryError primaryOom = new OutOfMemoryError("primary oom");
+        final CairoError fatalWithOom = new CairoError(CairoException.dataSyncFailureCarry(5, "fsync").put("sync2"));
+        fatalWithOom.addSuppressed(primaryOom);
+        final Throwable chainedErrorContainment = StagedTableWriterBatch.chainThrowable(primaryOom, fatalWithOom);
+        Assert.assertSame(fatalWithOom, chainedErrorContainment);
+        Assert.assertEquals(1, chainedErrorContainment.getSuppressed().length);
+        Assert.assertSame(primaryOom, chainedErrorContainment.getSuppressed()[0]);
+        assertNoThrowableCycle(chainedErrorContainment);
+
+        // Non-Error wrapping primary Error must never demote Error or form a cycle.
+        final OutOfMemoryError rootOom = new OutOfMemoryError("root oom");
+        final RuntimeException wrappedOom = new RuntimeException(rootOom);
+        final Throwable nonDemoted = StagedTableWriterBatch.chainThrowable(rootOom, wrappedOom);
+        Assert.assertSame(rootOom, nonDemoted);
+        Assert.assertEquals(0, nonDemoted.getSuppressed().length);
+        assertNoThrowableCycle(nonDemoted);
+
+        // Transitive reachability via cause + suppressed must not duplicate or cycle.
+        final CairoException leaf = CairoException.nonCritical().put("leaf");
+        final RuntimeException mid = new RuntimeException("mid");
+        mid.addSuppressed(leaf);
+        final CairoError top = new CairoError(mid);
+        final Throwable chainedTransitive = StagedTableWriterBatch.chainThrowable(leaf, top);
+        Assert.assertSame(top, chainedTransitive);
+        Assert.assertEquals(0, top.getSuppressed().length);
+        assertNoThrowableCycle(chainedTransitive);
+    }
+
+    @Test
     public void testDropAbortsTheBatchUnlessIgnored() {
         add(1, Fail.NONE);
         add(2, Fail.STAGE);
@@ -114,6 +194,79 @@ public class StagedTableWriterBatchTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testExecuteAndAbortPreparedPromoteErrorCleanupAndPreventCycles() {
+        // 1. execute() with raw non-Error failure and finishStagedCommit throwing CairoError(cause = failure).
+        final CairoException rawSync1 = CairoException.dataSyncFailureCarry(5, "fsync").put("raw sync exec");
+        final TableToken tok1 = new TableToken("t1", "t1~1", null, 1, true, false, false);
+        batch.addPrepared(new Writer(1, Fail.NONE) {
+            @Override
+            public void finishStagedCommit(@Nullable Throwable failure) {
+                super.finishStagedCommit(failure);
+                throw new CairoError(failure);
+            }
+        }, tok1, "t1");
+        final Throwable execSyncThrown = Assert.assertThrows(Throwable.class, () -> batch.execute(engine, false, null, false, () -> {
+            throw rawSync1;
+        }));
+        Assert.assertTrue("expected CairoError to win over raw CairoException: " + execSyncThrown, execSyncThrown instanceof CairoError);
+        Assert.assertSame(rawSync1, execSyncThrown.getCause());
+        Assert.assertEquals(0, execSyncThrown.getSuppressed().length);
+        assertNoThrowableCycle(execSyncThrown);
+
+        // 2. execute() with non-Error primary failure and finishStagedCommit throwing OOM(suppressed = [primary]).
+        final CairoException primaryExec = CairoException.nonCritical().put("primary exec failure");
+        final OutOfMemoryError cleanupOomExec = new OutOfMemoryError("cleanup oom exec");
+        batch.addPrepared(new Writer(1, Fail.NONE) {
+            @Override
+            public void finishStagedCommit(@Nullable Throwable failure) {
+                super.finishStagedCommit(failure);
+                if (failure != null) {
+                    cleanupOomExec.addSuppressed(failure);
+                }
+                throw cleanupOomExec;
+            }
+        }, tok1, "t1");
+        final Throwable execOomThrown = Assert.assertThrows(Throwable.class, () -> batch.execute(engine, false, null, false, () -> {
+            throw primaryExec;
+        }));
+        Assert.assertSame(cleanupOomExec, execOomThrown);
+        Assert.assertEquals(1, execOomThrown.getSuppressed().length);
+        Assert.assertSame(primaryExec, execOomThrown.getSuppressed()[0]);
+        assertNoThrowableCycle(execOomThrown);
+
+        // 3. abortPrepared(rawSync) where finishStagedCommit throws CairoError(cause = rawSync).
+        final CairoException rawSync2 = CairoException.dataSyncFailureCarry(5, "fsync").put("raw sync abort");
+        batch.addPrepared(new Writer(1, Fail.NONE) {
+            @Override
+            public void finishStagedCommit(@Nullable Throwable failure) {
+                super.finishStagedCommit(failure);
+                throw new CairoError(failure);
+            }
+        }, tok1, "t1");
+        final Throwable abortSyncResult = batch.abortPrepared(rawSync2);
+        Assert.assertTrue("expected CairoError from abortPrepared: " + abortSyncResult, abortSyncResult instanceof CairoError);
+        Assert.assertSame(rawSync2, abortSyncResult.getCause());
+        Assert.assertEquals(0, abortSyncResult.getSuppressed().length);
+        assertNoThrowableCycle(abortSyncResult);
+
+        // 4. abortPrepared(primary) where finishStagedCommit throws bare OutOfMemoryError.
+        final CairoException primaryAbort = CairoException.nonCritical().put("primary abort failure");
+        final OutOfMemoryError cleanupOomAbort = new OutOfMemoryError("cleanup oom abort");
+        batch.addPrepared(new Writer(1, Fail.NONE) {
+            @Override
+            public void finishStagedCommit(@Nullable Throwable failure) {
+                super.finishStagedCommit(failure);
+                throw cleanupOomAbort;
+            }
+        }, tok1, "t1");
+        final Throwable abortOomResult = batch.abortPrepared(primaryAbort);
+        Assert.assertSame(cleanupOomAbort, abortOomResult);
+        Assert.assertEquals(1, abortOomResult.getSuppressed().length);
+        Assert.assertSame(primaryAbort, abortOomResult.getSuppressed()[0]);
+        assertNoThrowableCycle(abortOomResult);
+    }
+
+    @Test
     public void testFailureAfterAcceptanceStillMarksBatchAccepted() {
         add(1, Fail.AFTER_ACCEPT);
         add(2, Fail.NONE);
@@ -145,6 +298,23 @@ public class StagedTableWriterBatchTest extends AbstractCairoTest {
         add(2, Fail.NONE);
         Assert.assertThrows(TableReferenceOutOfDateException.class, () -> batch.execute(engine, true, dropped, false, callback));
         Assert.assertEquals("finish2(failed);finish2(failed);finish1(failed);", log.toString());
+    }
+
+    private static void assertNoThrowableCycle(Throwable root) {
+        final Set<Throwable> visiting = Collections.newSetFromMap(new IdentityHashMap<>());
+        assertNoThrowableCycle0(root, visiting);
+    }
+
+    private static void assertNoThrowableCycle0(Throwable node, Set<Throwable> visiting) {
+        Assert.assertTrue("detected circular Throwable cause/suppressed cycle at " + node, visiting.add(node));
+        final Throwable cause = node.getCause();
+        if (cause != null) {
+            assertNoThrowableCycle0(cause, visiting);
+        }
+        for (Throwable sup : node.getSuppressed()) {
+            assertNoThrowableCycle0(sup, visiting);
+        }
+        visiting.remove(node);
     }
 
     private void add(int tableId, Fail fail) {
