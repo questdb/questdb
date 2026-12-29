@@ -533,6 +533,20 @@ public final class ColumnWindow extends FileWindow {
             column.dataSize = rows == null ? (column.fileRowHi - column.fileRowLo) << column.slotShift : data.getUsed();
             return;
         }
+        if (column.isAuxOnly) {
+            if (rows == null) {
+                checkAux(column);
+                column.auxAddress = column.aux.payload();
+                column.auxSize = column.aux.getRequestedHi(0) - column.aux.getRequestedLo(0);
+            } else {
+                checkRead(column, column.aux);
+                column.auxAddress = column.aux.getAddress();
+                column.auxSize = column.aux.getUsed();
+            }
+            column.dataAddress = 0;
+            column.dataSize = 0;
+            return;
+        }
         if (rows == null) {
             checkAux(column);
             readRangeData(column);
@@ -569,8 +583,8 @@ public final class ColumnWindow extends FileWindow {
                     (column.fileRowHi - column.fileRowLo) << column.slotShift);
         } else {
             final long auxLo = driver.getAuxVectorOffset(column.fileRowLo);
-            // the window before rewrote the aux entries it serves
-            readRange(column, column.aux, previous != null ? previous.columns.getQuick(column.index).aux : null, true, fd, auxLo,
+            // non-aux-only windows rewrote the aux entries they served; aux-only windows leave aux untouched
+            readRange(column, column.aux, previous != null ? previous.columns.getQuick(column.index).aux : null, !column.isAuxOnly, fd, auxLo,
                     driver.getAuxVectorSize(column.fileRowHi) - auxLo);
         }
     }

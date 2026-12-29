@@ -51,6 +51,7 @@ abstract class AbstractTableScan implements MorselScan, MorselFrames, RowRetenti
     protected final ScanRuntimeFilters runtimeFilters = new ScanRuntimeFilters();
     protected @Nullable PlanAnalysis analysis;
     protected long analyzedSkippedPartitions;
+    protected @Nullable IntHashSet auxOnlyColumns;
     protected @Nullable IntHashSet dictColumns;
     protected boolean hasAnalyzedClaim;
     protected boolean hasAnalyzedNative;
@@ -67,6 +68,8 @@ abstract class AbstractTableScan implements MorselScan, MorselFrames, RowRetenti
         this.isBackward = isBackward;
         this.isFrameSplitFixed = isFrameSplitFixed;
     }
+
+    final @Nullable IntHashSet auxOnlyColumns() { return auxOnlyColumns; }
 
     @Override
     public final @Nullable IntHashSet dictColumns() { return dictColumns; }
@@ -85,6 +88,8 @@ abstract class AbstractTableScan implements MorselScan, MorselFrames, RowRetenti
 
     @Override
     public final void setRuntimeFilters(ObjList<ScanRuntimeFilter.Binding> bindings) { runtimeFilters.setBindings(bindings); }
+
+    final void setAuxOnlyColumns(@Nullable IntHashSet auxOnlyColumns) { this.auxOnlyColumns = auxOnlyColumns; }
 
     final void setDictColumns(@Nullable IntHashSet dictColumns) { this.dictColumns = dictColumns; }
 

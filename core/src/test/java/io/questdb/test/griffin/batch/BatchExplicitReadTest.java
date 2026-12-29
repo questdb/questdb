@@ -2522,7 +2522,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 "SELECT p.id, n.c, f.id, f.v FROM probe p JOIN next_build n ON p.j = n.j"
                         + " JOIN (SELECT c, id, v FROM first_build WHERE w <> 'w3') f ON n.c = f.c",
                 "SELECT p.id, n.c, f.id FROM probe p JOIN next_build n ON p.j = n.j"
-                        + " JOIN (SELECT c, id FROM first_build WHERE w <> 'w3') f ON n.c = f.c",
+                        + " JOIN (SELECT c, id FROM first_build WHERE w <> 'w3_exceeds_inline') f ON n.c = f.c",
                 "SELECT p.id, n.c, f.id, f.u FROM probe p JOIN next_build n ON p.j = n.j"
                         + " JOIN (SELECT c, id, v || 'u' u FROM first_build) f ON n.c = f.c"
         );

@@ -1,0 +1,498 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.griffin.batch;
+
+import io.questdb.Metrics;
+import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.Chars;
+import io.questdb.std.FilesFacade;
+import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
+import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
+
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * Verifies explicit-IO VARCHAR aux-only (.i) reads (skipping .d file open and reads) and fixed-width /
+ * variable-size residual conjunction splitting for two-phase late materialization.
+ */
+@RunWith(Parameterized.class)
+public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
+    private final boolean isDirect;
+
+    public BatchAuxOnlyExplicitIoTest(boolean isDirect) {
+        this.isDirect = isDirect;
+    }
+
+    @Parameterized.Parameters(name = "direct={0}")
+    public static Collection<Object[]> data() {
+        return Arrays.asList(new Object[][]{{false}, {true}});
+    }
+
+    @Before
+    @Override
+    public void setUp() {
+        super.setUp();
+        node1.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : "io");
+        node1.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED, true);
+    }
+
+    @Test
+    public void testAuxOnlyOperationsSkipDataFile() throws Exception {
+        final AtomicBoolean isTracking = new AtomicBoolean();
+        final AtomicInteger urlDataOpens = new AtomicInteger();
+        final AtomicInteger urlAuxOpens = new AtomicInteger();
+        final FilesFacade ff = trackingFilesFacade("aux_ops", "url", isTracking, urlDataOpens, urlAuxOpens);
+        assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
+            engine.execute(
+                    """
+                    CREATE TABLE aux_ops (
+                        ts TIMESTAMP,
+                        counter_id INT,
+                        url VARCHAR
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                    """,
+                    context
+            );
+            engine.execute(
+                    """
+                    INSERT INTO aux_ops
+                    SELECT
+                        ('2024-01-01'::TIMESTAMP + ((x - 1) / 3000) * 86_400_000_000L + ((x - 1) % 3000) * 1_000_000L)::TIMESTAMP,
+                        (x % 100)::INT,
+                        CASE (x % 12)::INT
+                            WHEN 0 THEN NULL
+                            WHEN 1 THEN ''
+                            WHEN 2 THEN 'abc'
+                            WHEN 3 THEN '123456789'
+                            WHEN 4 THEN '1234567890'
+                            WHEN 5 THEN 'ééé'
+                            WHEN 6 THEN 'ééééé'
+                            WHEN 7 THEN '😀😀'
+                            ELSE concat('https://example.com/long-path/', lpad(x::VARCHAR, 200, 'x'))
+                        END
+                    FROM long_sequence(9_000)
+                    """,
+                    context
+            );
+
+            final String[] auxOnlyQueries = {
+                    "SELECT sum(length_bytes(url)), count() FROM aux_ops",
+                    "SELECT counter_id, avg(length_bytes(url)), count() FROM aux_ops WHERE url <> '' GROUP BY counter_id ORDER BY counter_id",
+                    "SELECT count(url), count() FROM aux_ops",
+                    "SELECT counter_id, count(url) FROM aux_ops GROUP BY counter_id ORDER BY counter_id",
+                    "SELECT count() FROM aux_ops WHERE url IS NULL",
+                    "SELECT count() FROM aux_ops WHERE url IS NOT NULL",
+                    "SELECT count() FROM aux_ops WHERE url = ''",
+                    "SELECT count() FROM aux_ops WHERE url = 'abc'",
+                    "SELECT count() FROM aux_ops WHERE url = '123456789'",
+                    "SELECT count() FROM aux_ops WHERE url = 'ééé'",
+                    "SELECT count() FROM aux_ops WHERE url = '😀😀'",
+                    "SELECT count() FROM aux_ops WHERE url IN ('', 'abc', '123456789', NULL)",
+                    "SELECT count() FROM aux_ops WHERE counter_id = 7 AND url IS NOT NULL",
+                    "SELECT counter_id, length_bytes(url) AS len FROM aux_ops WHERE url <> '' ORDER BY ts DESC LIMIT 20"
+            };
+
+            for (String sql : auxOnlyQueries) {
+                urlDataOpens.set(0);
+                urlAuxOpens.set(0);
+                assertMatchesLegacy(engine, compiler, context, sql, isTracking);
+                Assert.assertEquals("expected url.d never opened for aux-only query: " + sql, 0, urlDataOpens.get());
+                Assert.assertTrue("expected url.i opened for aux-only query: " + sql, urlAuxOpens.get() > 0);
+            }
+
+            // Re-run with tight query memory limit to exercise memory-bounded ColumnWindow paths.
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2L << 20);
+            try {
+                urlDataOpens.set(0);
+                urlAuxOpens.set(0);
+                assertMatchesLegacy(
+                        engine,
+                        compiler,
+                        context,
+                        "SELECT counter_id, avg(length_bytes(url)), count() FROM aux_ops WHERE url <> '' GROUP BY counter_id ORDER BY counter_id",
+                        isTracking
+                );
+                Assert.assertEquals(0, urlDataOpens.get());
+                Assert.assertTrue(urlAuxOpens.get() > 0);
+            } finally {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testClickBenchQ28SkipsDataFileAndCutsReadBytes() throws Exception {
+        final AtomicBoolean isTracking = new AtomicBoolean();
+        final AtomicInteger urlDataOpens = new AtomicInteger();
+        final AtomicInteger urlAuxOpens = new AtomicInteger();
+        final FilesFacade ff = trackingFilesFacade("hits_q28", "url", isTracking, urlDataOpens, urlAuxOpens);
+        assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
+            engine.execute(
+                    """
+                    CREATE TABLE hits_q28 (
+                        ts TIMESTAMP,
+                        counter_id INT,
+                        url VARCHAR
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                    """,
+                    context
+            );
+            engine.execute(
+                    """
+                    INSERT INTO hits_q28
+                    SELECT
+                        ('2024-01-01'::TIMESTAMP + ((x - 1) / 5000) * 86_400_000_000L + ((x - 1) % 5000) * 1_000_000L)::TIMESTAMP,
+                        (x % 20)::INT,
+                        CASE WHEN x % 25 = 0 THEN '' WHEN x % 25 = 1 THEN NULL ELSE lpad(x::VARCHAR, 512, 'u') END
+                    FROM long_sequence(10_000)
+                    """,
+                    context
+            );
+            // Add a later partition after ALTER ADD COLUMN so column-top > 0 is exercised too.
+            engine.execute("ALTER TABLE hits_q28 ADD COLUMN extra VARCHAR", context);
+            engine.execute(
+                    """
+                    INSERT INTO hits_q28
+                    SELECT
+                        ('2024-01-03'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
+                        (x % 20)::INT,
+                        lpad(x::VARCHAR, 512, 'w'),
+                        lpad(x::VARCHAR, 256, 'e')
+                    FROM long_sequence(2_000)
+                    """,
+                    context
+            );
+
+            final String q28 = """
+                    SELECT counter_id, avg(length_bytes(url)) AS avg_len, count() AS c
+                    FROM hits_q28
+                    WHERE url <> ''
+                    GROUP BY counter_id
+                    HAVING count() > 100
+                    ORDER BY avg_len DESC, counter_id ASC
+                    LIMIT 10
+                    """;
+
+            urlDataOpens.set(0);
+            urlAuxOpens.set(0);
+            final PlanAnalysis evidence = assertMatchesLegacy(engine, compiler, context, q28, isTracking);
+            Assert.assertEquals("Q28 must never open url.d", 0, urlDataOpens.get());
+            Assert.assertTrue("Q28 must open url.i", urlAuxOpens.get() > 0);
+            // 12_000 rows x ~512 B = ~6 MB in url.d; aux-only reads only counter_id (48 KB) + url.i (192 KB) = ~240 KB.
+            final long readBytes = evidence.getMetric(PlanAnalysis.Metric.READ_BYTES);
+            Assert.assertTrue("expected readBytes > 0", readBytes > 0);
+            Assert.assertTrue("expected Q28 READ_BYTES (" + readBytes + ") to skip ~6 MB url.d", readBytes < 1_000_000L);
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testClickBenchQ37AndQ38SplitLateFilterSkipsUnmatchedData() throws Exception {
+        final AtomicBoolean isTracking = new AtomicBoolean();
+        final AtomicInteger urlDataOpens = new AtomicInteger();
+        final AtomicInteger urlAuxOpens = new AtomicInteger();
+        final FilesFacade ff = trackingFilesFacade("hits_q37", "url", isTracking, urlDataOpens, urlAuxOpens);
+        assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
+            engine.execute(
+                    """
+                    CREATE TABLE hits_q37 (
+                        ts TIMESTAMP,
+                        counter_id INT,
+                        event_date INT,
+                        is_refresh SHORT,
+                        is_link SHORT,
+                        is_download SHORT,
+                        url VARCHAR
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                    """,
+                    context
+            );
+            // 20_000 rows x 512 B = ~10 MB in url.d; only ~0.5% (100 rows) match counter_id = 62.
+            engine.execute(
+                    """
+                    INSERT INTO hits_q37
+                    SELECT
+                        ('2024-01-01'::TIMESTAMP + ((x - 1) / 10_000) * 86_400_000_000L + ((x - 1) % 10_000) * 1_000_000L)::TIMESTAMP,
+                        CASE WHEN x % 200 = 0 THEN 62 ELSE (x % 50)::INT END,
+                        15,
+                        0::SHORT,
+                        1::SHORT,
+                        0::SHORT,
+                        CASE WHEN x % 1000 = 0 THEN NULL ELSE concat('https://site.test/p/', (x % 5)::VARCHAR, '/', lpad(x::VARCHAR, 500, 'a')) END
+                    FROM long_sequence(20_000)
+                    """,
+                    context
+            );
+
+            final String q37 = """
+                    SELECT url, count() AS page_views
+                    FROM hits_q37
+                    WHERE counter_id = 62
+                      AND event_date >= 10
+                      AND event_date <= 20
+                      AND is_refresh = 0
+                      AND is_link <> 0
+                      AND is_download = 0
+                      AND url IS NOT NULL
+                    GROUP BY url
+                    ORDER BY page_views DESC, url ASC
+                    LIMIT 10
+                    """;
+
+            final PlanAnalysis ev37 = assertMatchesLegacy(engine, compiler, context, q37, isTracking);
+            Assert.assertTrue("expected two-phase late windows on Q37", ev37.getMetric(PlanAnalysis.Metric.LATE_WINDOWS) > 0);
+            final long readBytes37 = ev37.getMetric(PlanAnalysis.Metric.READ_BYTES);
+            // Full scan would read >10.5 MB (url.d alone is ~10.2 MB); split late filter skips >75% of url.d.
+            Assert.assertTrue("expected Q37 READ_BYTES (" + readBytes37 + ") << 10 MB full scan", readBytes37 < 3_000_000L);
+
+            // Reversed SQL predicate order (pure infallible conjuncts) must also split and skip unmatched data.
+            final String q37Reversed = """
+                    SELECT url, count() AS page_views
+                    FROM hits_q37
+                    WHERE url IS NOT NULL
+                      AND counter_id = 62
+                      AND event_date >= 10
+                      AND event_date <= 20
+                      AND is_refresh = 0
+                      AND is_link <> 0
+                      AND is_download = 0
+                    GROUP BY url
+                    ORDER BY page_views DESC, url ASC
+                    LIMIT 10
+                    """;
+
+            final PlanAnalysis evRev = assertMatchesLegacy(engine, compiler, context, q37Reversed, isTracking);
+            Assert.assertTrue("expected two-phase late windows on reversed Q37", evRev.getMetric(PlanAnalysis.Metric.LATE_WINDOWS) > 0);
+            Assert.assertTrue("expected reversed Q37 READ_BYTES << 10 MB", evRev.getMetric(PlanAnalysis.Metric.READ_BYTES) < 3_000_000L);
+
+            // Fixed-width + LIKE conjunction also benefits from late split.
+            final String qLike = """
+                    SELECT url, count() AS c
+                    FROM hits_q37
+                    WHERE counter_id = 62 AND url LIKE '%/p/0/%'
+                    GROUP BY url
+                    ORDER BY c DESC, url ASC
+                    """;
+            final PlanAnalysis evLike = assertMatchesLegacy(engine, compiler, context, qLike, isTracking);
+            Assert.assertTrue("expected two-phase late windows on fixed + LIKE", evLike.getMetric(PlanAnalysis.Metric.LATE_WINDOWS) > 0);
+            Assert.assertTrue("expected fixed + LIKE READ_BYTES << 10 MB", evLike.getMetric(PlanAnalysis.Metric.READ_BYTES) < 3_000_000L);
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testFallibleConjunctNotReorderedBeforeVarSizeFilter() throws Exception {
+        assertMemoryLeak(() -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
+            engine.execute(
+                    """
+                    CREATE TABLE fallible_t (
+                        ts TIMESTAMP,
+                        x INT,
+                        v VARCHAR
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                    """,
+                    context
+            );
+            // Row 1 has v = NULL and x = 0: evaluating `1 / x > 0` before `v IS NOT NULL` would throw!
+            engine.execute(
+                    """
+                    INSERT INTO fallible_t VALUES
+                        ('2024-01-01T00:00:00.000000Z', 0, NULL),
+                        ('2024-01-01T00:00:01.000000Z', 1, 'hello_world_long_value')
+                    """,
+                    context
+            );
+            final String sql = "SELECT v FROM fallible_t WHERE v IS NOT NULL AND (1 / x) > 0";
+            final AtomicBoolean ignored = new AtomicBoolean();
+            assertMatchesLegacy(engine, compiler, context, sql, ignored);
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testNonAuxOnlyOperationsStillOpenDataFile() throws Exception {
+        final AtomicBoolean isTracking = new AtomicBoolean();
+        final AtomicInteger urlDataOpens = new AtomicInteger();
+        final AtomicInteger urlAuxOpens = new AtomicInteger();
+        final FilesFacade ff = trackingFilesFacade("non_aux", "url", isTracking, urlDataOpens, urlAuxOpens);
+        assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
+            engine.execute(
+                    """
+                    CREATE TABLE non_aux (
+                        ts TIMESTAMP,
+                        counter_id INT,
+                        url VARCHAR
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                    """,
+                    context
+            );
+            engine.execute(
+                    """
+                    INSERT INTO non_aux
+                    SELECT
+                        ('2024-01-01'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
+                        (x % 10)::INT,
+                        CASE (x % 7)::INT
+                            WHEN 0 THEN NULL
+                            WHEN 1 THEN ''
+                            WHEN 2 THEN '1234567890'
+                            WHEN 3 THEN 'ééééé'
+                            WHEN 4 THEN 'a'
+                            WHEN 5 THEN '😀😀😀'
+                            ELSE concat('https://example.com/', lpad(x::VARCHAR, 64, 'z'))
+                        END
+                    FROM long_sequence(2_500)
+                    """,
+                    context
+            );
+
+            final String[] dataNeededQueries = {
+                    // 10-byte constant (exceeds 9-byte VARCHAR inline limit)
+                    "SELECT count() FROM non_aux WHERE url = '1234567890'",
+                    // 10 UTF-8 bytes multi-byte constant (5 chars, 10 bytes > 9)
+                    "SELECT count() FROM non_aux WHERE url = 'ééééé'",
+                    // 5-element IN list (exceeds Rust TextSet MAX_FEW = 4)
+                    "SELECT count() FROM non_aux WHERE url IN ('a', 'b', 'c', 'd', 'e')",
+                    // UTF-8 char length (non-ASCII rows need .d)
+                    "SELECT sum(length(url)) FROM non_aux",
+                    // Escapes segment as output column
+                    "SELECT url FROM non_aux WHERE url <> '' LIMIT 10",
+                    // Aggregate needing data bytes
+                    "SELECT min(url), count(DISTINCT url) FROM non_aux",
+                    // GROUP BY VARCHAR key
+                    "SELECT url, count() FROM non_aux GROUP BY url ORDER BY 2 DESC, 1 ASC LIMIT 5",
+                    // LIKE filter
+                    "SELECT count() FROM non_aux WHERE url LIKE '%example%'"
+            };
+
+            for (String sql : dataNeededQueries) {
+                urlDataOpens.set(0);
+                urlAuxOpens.set(0);
+                assertMatchesLegacy(engine, compiler, context, sql, isTracking);
+                Assert.assertTrue("expected url.d opened for query: " + sql, urlDataOpens.get() > 0);
+            }
+
+            // Bind variable must NOT be marked aux-only (value length is unknown at plan time).
+            urlDataOpens.set(0);
+            context.getBindVariableService().clear();
+            context.getBindVariableService().setVarchar(0, new Utf8String("1234567890"));
+            assertMatchesLegacy(engine, compiler, context, "SELECT count() FROM non_aux WHERE url = $1", isTracking);
+            Assert.assertTrue("expected url.d opened for bind variable equality", urlDataOpens.get() > 0);
+        }, configuration, LOG));
+    }
+
+    private static PlanAnalysis assertMatchesLegacy(
+            CairoEngine engine,
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            AtomicBoolean isTracking
+    ) throws Exception {
+        final StringSink expected = new StringSink();
+        final StringSink actual = new StringSink();
+        final QueryEngine prev = context.getQueryEngine();
+        try {
+            context.setQueryEngine(QueryEngine.LEGACY);
+            try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+                 RecordCursor cursor = factory.getCursor(context)) {
+                CursorPrinter.println(cursor, factory.getMetadata(), expected, false, false);
+            }
+
+            context.setQueryEngine(QueryEngine.BATCH);
+            isTracking.set(true);
+            try (BatchMetrics batchMetrics = BatchMetrics.open()) {
+                try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+                     RecordCursor cursor = factory.getCursor(context)) {
+                    CursorPrinter.println(cursor, factory.getMetadata(), actual, false, false);
+                } finally {
+                    isTracking.set(false);
+                }
+                TestUtils.assertEquals(sql, expected, actual);
+                return batchMetrics.metrics();
+            }
+        } finally {
+            context.setQueryEngine(prev);
+        }
+    }
+
+    private static TestWorkerPool newPool() {
+        return new TestWorkerPool("aux-only", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+    }
+
+    private static FilesFacade trackingFilesFacade(
+            String tableFragment,
+            String colName,
+            AtomicBoolean isTracking,
+            AtomicInteger dataOpens,
+            AtomicInteger auxOpens
+    ) {
+        final String dataSuffix = "/" + colName + ".d";
+        final String auxSuffix = "/" + colName + ".i";
+        return new TestFilesFacadeImpl() {
+            @Override
+            public long openRODirect(LPSZ name) {
+                return track(name, super.openRODirect(name));
+            }
+
+            @Override
+            public long openRONoCache(LPSZ name) {
+                return track(name, super.openRONoCache(name));
+            }
+
+            private long track(LPSZ name, long fd) {
+                if (fd >= 0 && isTracking.get()) {
+                    final CharSequence path = name.asAsciiCharSequence();
+                    if (Chars.contains(path, tableFragment)) {
+                        if (Chars.endsWith(path, dataSuffix)) {
+                            dataOpens.incrementAndGet();
+                        } else if (Chars.endsWith(path, auxSuffix)) {
+                            auxOpens.incrementAndGet();
+                        }
+                    }
+                }
+                return fd;
+            }
+        };
+    }
+}

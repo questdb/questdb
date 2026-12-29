@@ -76,6 +76,8 @@ public final class IoTableReader implements QuietCloseable {
     private final ObjList<IoPartition> partitions = new ObjList<>();
     // the paths the opens that run at once build, one each, which a closed reader frees as the opens return them
     private final ObjList<Path> sparePaths = new ObjList<>();
+    // the variable-size VARCHAR columns whose consumers read only aux (.i) headers, never .d data; null when none
+    private @Nullable IntHashSet auxOnlyColumns;
     private Object bindLock = this;
     private boolean isDirect;
     private boolean isPathsClosed;
@@ -143,6 +145,7 @@ public final class IoTableReader implements QuietCloseable {
                 reader = null;
                 queue = null;
                 readColumns = null;
+                auxOnlyColumns = null;
             }
         }
     }
@@ -299,6 +302,16 @@ public final class IoTableReader implements QuietCloseable {
     }
 
     /**
+     * Marks the VARCHAR columns in {@code auxOnlyColumns} as aux-only in native partitions this reader binds from now
+     * on: the partition opens only their aux (.i) file and leaves their data (.d) file closed.
+     */
+    public void setAuxOnlyColumns(@Nullable IntHashSet auxOnlyColumns) {
+        synchronized (bindLock) {
+            this.auxOnlyColumns = auxOnlyColumns;
+        }
+    }
+
+    /**
      * Leaves the files of the columns of the read that {@code readColumns} lacks closed in the partitions the reader
      * binds from now on, as no window reads them: their tops still bound the rows of a window. Every column's files
      * open when {@code readColumns} is null, as they do after {@link #of}.
@@ -441,10 +454,23 @@ public final class IoTableReader implements QuietCloseable {
         }
         final IntList boundIndexes = partition.getColumnIndexes();
         final IntHashSet readCols = this.readColumns;
+        final IntHashSet auxOnlyCols = this.auxOnlyColumns;
         for (int i = 0, n = boundIndexes.size(); i < n; i++) {
             final int columnIndex = boundIndexes.getQuick(i);
-            partition.addColumn(r.getColumnFileTop(timestamp, columnIndex, fileRowCount), metadata.getColumnName(columnIndex),
-                    metadata.getColumnType(columnIndex), r.getColumnFileTxn(timestamp, columnIndex), readCols == null || readCols.contains(i));
+            final int columnType = metadata.getColumnType(columnIndex);
+            final boolean isColRead = readCols == null || readCols.contains(i);
+            final boolean isAuxOnly = isColRead
+                    && auxOnlyCols != null
+                    && auxOnlyCols.contains(i)
+                    && ColumnType.tagOf(columnType) == ColumnType.VARCHAR;
+            partition.addColumn(
+                    r.getColumnFileTop(timestamp, columnIndex, fileRowCount),
+                    metadata.getColumnName(columnIndex),
+                    columnType,
+                    r.getColumnFileTxn(timestamp, columnIndex),
+                    isColRead,
+                    isAuxOnly
+            );
         }
     }
 
@@ -478,13 +504,16 @@ public final class IoTableReader implements QuietCloseable {
                 }
                 final String name = partition.getColumnName(i);
                 final long txn = partition.getColumnTxn(i);
-                final long dataFd = open(ff, TableUtils.dFile(path.trimTo(partitionPathLen), name, txn), partition.isDirect());
+                final boolean isAuxOnly = partition.isAuxOnly(i);
+                final long dataFd = isAuxOnly ? -1 : open(ff, TableUtils.dFile(path.trimTo(partitionPathLen), name, txn), partition.isDirect());
                 long auxFd = -1;
                 if (ColumnType.isVarSize(partition.getColumnType(i))) {
                     try {
                         auxFd = open(ff, TableUtils.iFile(path.trimTo(partitionPathLen), name, txn), partition.isDirect());
                     } catch (Throwable th) {
-                        ff.close(dataFd);
+                        if (dataFd != -1) {
+                            ff.close(dataFd);
+                        }
                         throw th;
                     }
                 }

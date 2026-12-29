@@ -235,6 +235,7 @@ public final class PhysicalScan extends PhysicalTableScan {
             ioScan = new IoTableScan(getReadPath(), configuration, metadata, (AbstractPartitionFrameCursorFactory) frames, columnIndexes, isBackward,
                     isFrameSplitFixed());
             ioScan.setDictColumns(getDictColumns());
+            ioScan.setAuxOnlyColumns(getAuxOnlyColumns());
             if (hasRuntimeFilters()) {
                 ioScan.setRuntimeFilters(ScanRuntimeFilter.instantiateAll(getRuntimeFilters(), scope, this));
             }

@@ -311,7 +311,11 @@ public final class ReadPathPolicy {
             return isDirectIo;
         }
 
-        boolean isExplicit() {
+        public boolean canReadLate() {
+            return path == Path.EXPLICIT && isLateMaterializationEnabled;
+        }
+
+        public boolean isExplicit() {
             return path == Path.EXPLICIT;
         }
 

@@ -54,6 +54,8 @@ import org.jetbrains.annotations.Nullable;
  */
 public final class IoPartition {
     private final LongList auxFds = new LongList();
+    // per column, whether the open opens only the aux (.i) file and leaves the data (.d) file closed
+    private final BoolList auxOnlyColumns = new BoolList();
     private final IntList columnIndexes;
     // the name, type and file txn of each column, which the open of its files reads
     private final ObjList<String> columnNames = new ObjList<>();
@@ -288,8 +290,16 @@ public final class IoPartition {
      * of its file, without opening it; the open of the partition opens its files when {@code isRead}.
      */
     void addColumn(long top, String name, int type, long txn, boolean isRead) {
+        addColumn(top, name, type, txn, isRead, false);
+    }
+
+    /**
+     * Adds the next column of the partition, opening only its aux (.i) file when {@code isAuxOnly} is true.
+     */
+    void addColumn(long top, String name, int type, long txn, boolean isRead, boolean isAuxOnly) {
         tops.add(top);
         readColumns.add(isRead);
+        auxOnlyColumns.add(isAuxOnly);
         columnNames.add(name);
         columnTypes.add(type);
         columnTxns.add(txn);
@@ -351,6 +361,13 @@ public final class IoPartition {
      */
     synchronized boolean isHeldByReadsAlone() {
         return references == readReferences;
+    }
+
+    /**
+     * Whether the open of the partition opens only the aux (.i) file of column {@code columnIndex}.
+     */
+    public boolean isAuxOnly(int columnIndex) {
+        return auxOnlyColumns.get(columnIndex);
     }
 
     /**
@@ -475,6 +492,7 @@ public final class IoPartition {
         columnTypes.clear();
         columnTxns.clear();
         readColumns.clear();
+        auxOnlyColumns.clear();
         deltaState = 0;
         isDeltaOnly = false;
         isPendingDelta = false;

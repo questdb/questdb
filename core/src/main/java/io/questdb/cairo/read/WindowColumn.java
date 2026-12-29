@@ -53,6 +53,7 @@ final class WindowColumn {
     long fileRowHi;
     long fileRowLo;
     boolean isAbsent;
+    boolean isAuxOnly;
     boolean isRead;
     // the bytes of the ranges of the files of the column the window needs
     long neededBytes;
@@ -124,7 +125,8 @@ final class WindowColumn {
             return rowCount << slotShift;
         }
         final long firstRow = isBackward ? fileRowHi - rowCount : fileRowLo;
-        return driver.getAuxVectorSize(firstRow + rowCount) - driver.getAuxVectorOffset(firstRow) + getDataBytes(rowCount, isBackward);
+        final long auxBytes = driver.getAuxVectorSize(firstRow + rowCount) - driver.getAuxVectorOffset(firstRow);
+        return isAuxOnly ? auxBytes : auxBytes + getDataBytes(rowCount, isBackward);
     }
 
     /**
@@ -139,7 +141,7 @@ final class WindowColumn {
      * Whether the window reads the data of a column of variable size, see {@link #isReading()}.
      */
     boolean isReadingData() {
-        return isReading() && driver != null;
+        return isReading() && driver != null && !isAuxOnly;
     }
 
     /**
@@ -151,6 +153,7 @@ final class WindowColumn {
         fileRowLo = rowLo + fileShift;
         fileRowHi = rowHi + fileShift;
         isAbsent = fileRowHi <= 0 || !partition.hasFile(index);
+        isAuxOnly = partition.isAuxOnly(index);
         assert !isRead || isAbsent || fileRowLo >= 0 : "window straddles the top of a column";
         this.isRead = isRead;
         if (!isRead) {

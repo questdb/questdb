@@ -47,6 +47,8 @@ import org.jetbrains.annotations.Nullable;
  */
 public abstract class PhysicalTableScan extends PhysicalNode<MorselScan> {
     private final ReadPathPolicy.ReadPath readPath;
+    // the VARCHAR query columns whose consumers only read aux (.i) headers, never .d data, or null
+    private @Nullable IntHashSet auxOnlyColumns;
     // the VARCHAR query columns that may decode directly into dictionary codes (LAYOUT_DICT), or null
     private @Nullable IntHashSet dictColumns;
     // the scans split a partition into frames as for one driver, see #fixFrames
@@ -96,6 +98,15 @@ public abstract class PhysicalTableScan extends PhysicalNode<MorselScan> {
     public final void fixFrames() {
         checkDescribing();
         isFrameSplitFixed = true;
+    }
+
+    final @Nullable IntHashSet getAuxOnlyColumns() {
+        return auxOnlyColumns;
+    }
+
+    public final void setAuxOnlyColumns(@Nullable IntHashSet auxOnlyColumns) {
+        checkDescribing();
+        this.auxOnlyColumns = auxOnlyColumns;
     }
 
     final @Nullable IntHashSet getDictColumns() {

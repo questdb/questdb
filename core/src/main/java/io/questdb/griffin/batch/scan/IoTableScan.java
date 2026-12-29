@@ -32,6 +32,7 @@ import io.questdb.griffin.batch.RowRetention;
 import io.questdb.cairo.AbstractPartitionFrameCursorFactory;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.IntervalPartitionFrameCursorFactory;
 import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.PartitionBy;
@@ -459,6 +460,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
             queue = acquireConfiguredQueue(pool);
             final boolean isSearching = intervals != null || (runtimeFilters.hasPartitionFilter() && reader.getMetadata().getTimestampIndex() > -1);
             ioReader.of(reader, columnIndexes, isSearching, isDirectIo, queue);
+            ioReader.setAuxOnlyColumns(auxOnlyColumns);
             TablePageFrameCursor.buildColumnMapping(columnMapping, columnIndexes, reader.getMetadata());
             tracker = executionContext.getMemoryTracker();
             pageWaitObserver = executionContext.getCairoEngine().getBatchTestHooks().getPageWaitObserver();
@@ -791,6 +793,10 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
 
     boolean isDirectIo() {
         return isDirectIo;
+    }
+
+    boolean isAuxOnly(int columnIndex) {
+        return auxOnlyColumns != null && auxOnlyColumns.contains(columnIndex);
     }
 
     boolean isLateRead() {
@@ -1511,7 +1517,11 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource {
             return;
         }
         final int targetAhead = Math.min(PREOPEN_MAX, (claimedPartitions - 1) * 2);
-        final int nativeColFds = Math.max(1, columnIndexes.size()) * 2;
+        int colFds = 0;
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            colFds += ColumnType.isVarSize(metadata.getColumnType(i)) && !isAuxOnly(i) ? 2 : 1;
+        }
+        final int nativeColFds = Math.max(1, colFds);
         final int nativeMaxAhead = Math.min(targetAhead, NATIVE_PREOPEN_FD_BUDGET / nativeColFds);
         if (preopened.size() >= targetAhead) {
             return;

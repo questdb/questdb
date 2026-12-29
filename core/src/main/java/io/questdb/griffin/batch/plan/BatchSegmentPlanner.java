@@ -64,8 +64,11 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableDescriptor;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.griffin.AggregateLowering;
+import io.questdb.griffin.FilteredAggregateFactory;
+import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.IntervalModelTemplate;
+import io.questdb.griffin.ScalarLowering;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
@@ -115,6 +118,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.griffin.batch.plan.BatchOperatorLowering.isScanResidual;
@@ -132,6 +136,8 @@ import static io.questdb.griffin.batch.plan.PlanRules.split;
  * Plans the scans and the driver segments that read them, and the table function sources, for {@link BatchPlanGenerator}.
  */
 final class BatchSegmentPlanner {
+    private static final int TEXT_SET_MAX_FEW = 4;
+    private static final int VARCHAR_MAX_INLINED_BYTES = 9;
     private final BatchPlanGenerator generator;
     // Active enclosing JoinPlan single-key VARCHAR probe inputs and their key column IDs.
     private final IntList joinProbeColumnIds = new IntList();
@@ -319,18 +325,31 @@ final class BatchSegmentPlanner {
                     ? PhysicalLatestPredicate.of(candidatePredicate, output, scanMetadata, state.scope()) : null;
             final BoundExpression firstPredicate = firstPredicate(scan, driverResidual, consumerTop);
             final boolean isFilterRead = firstPredicate != null && batchRows == BATCH_ROW_COUNT && !isIndexed && !isUpdate;
-            final IntHashSet filterColumns = isFilterRead ? lateFilterColumns(firstPredicate, output) : null;
+            final IntHashSet fullFilterColumns = isFilterRead ? lateFilterColumns(firstPredicate, output) : null;
+            final PlanRules.SplitPredicate lateFilterSplit = isFilterRead
+                    && ownedScan.getReadPath().canReadLate()
+                    && !ownedScan.isParquetRead()
+                    && scan != null
+                    && driverResidual != null
+                    && firstPredicate == driverResidual
+                    ? trySplitLateFilter(scan, driverResidual, output, fullFilterColumns, generator.expressionRewriter)
+                    : null;
+            final BoundExpression earlyDriverResidual = lateFilterSplit != null ? lateFilterSplit.parallel() : driverResidual;
+            final BoundExpression lateDriverResidual = lateFilterSplit != null ? lateFilterSplit.serial() : null;
+            final IntHashSet filterColumns = lateFilterSplit != null
+                    ? lateFilterColumns(earlyDriverResidual, output)
+                    : fullFilterColumns;
             final PhysicalFilter.DriverReads filterReads = isFilterRead ? filterReads(ownedScan, scan, output, filterColumns, consumerResidual, base) : PhysicalFilter.DriverReads.NONE;
             // Stage-0 DynamicFilterOperator runs BEFORE firstPredicate, so any column read by firstPredicate is also
             // consumed downstream of the runtime filter and must never be skipped when RLE dictionary filtering decides it.
             IntHashSet rfConsumedColumns = filterReads.consumedColumns();
             if (rfConsumedColumns != null && firstPredicate != null) {
-                if (filterColumns == null) {
+                if (fullFilterColumns == null) {
                     rfConsumedColumns = null;
                 } else {
-                    final IntHashSet union = new IntHashSet(rfConsumedColumns.size() + filterColumns.size());
+                    final IntHashSet union = new IntHashSet(rfConsumedColumns.size() + fullFilterColumns.size());
                     union.addAll(rfConsumedColumns);
-                    union.addAll(filterColumns);
+                    union.addAll(fullFilterColumns);
                     rfConsumedColumns = union.size() < output.getColumnCount() ? union : null;
                 }
             }
@@ -348,6 +367,17 @@ final class BatchSegmentPlanner {
                     : null;
             if (rfLeaf != null) {
                 ownedScan.setRuntimeFilters(rfLeaf.scanFilters());
+            } else if (ownedScan.getReadPath().isExplicit() && !isUpdate && !isIndexed && scan != null) {
+                ownedScan.setAuxOnlyColumns(computeAuxOnlyColumns(
+                        scan,
+                        output,
+                        gate,
+                        driverResidual,
+                        consumerResidual,
+                        candidatePredicate,
+                        base,
+                        consumerTop
+                ));
             }
             final boolean isCountFromScan = countFromScan && rfLeaf == null;
             final String effectiveSerialReason = countFromScan && !isCountFromScan
@@ -375,7 +405,16 @@ final class BatchSegmentPlanner {
             }
             rfLeaf = null;
             final PhysicalFilter.DriverReads stageFilterReads = hasEarlyLateRf ? PhysicalFilter.DriverReads.NONE : filterReads;
-            metadata = addScanStages(rows, scan, output, driverResidual, consumerTop, stageFilterReads, isNativeWhereBeforeRf ? lateRf : null);
+            metadata = addScanStages(
+                    rows,
+                    scan,
+                    output,
+                    hasEarlyLateRf ? driverResidual : earlyDriverResidual,
+                    hasEarlyLateRf ? null : lateDriverResidual,
+                    consumerTop,
+                    stageFilterReads,
+                    isNativeWhereBeforeRf ? lateRf : null
+            );
             rows.setRows(metadata, segmentOutput);
             rows.setPlan(boundary);
             if (consumerResidual == null && !fetchIndexRows) {
@@ -573,6 +612,412 @@ final class BatchSegmentPlanner {
     }
 
     /**
+     * Splits a native explicit-IO residual conjunction into leading fixed-width conjuncts (Phase 1 late filter) and
+     * trailing variable-size conjuncts (Phase 2 after payload read) when doing so strictly narrows the Phase-1 column
+     * set. Preserves evaluation order unless every conjunct is pure and infallible.
+     */
+    private static @Nullable PlanRules.SplitPredicate trySplitLateFilter(
+            ScanPlan scan,
+            BoundExpression predicate,
+            OutputSchema output,
+            @Nullable IntHashSet fullFilterColumns,
+            io.questdb.griffin.plan.logical.BoundExpressionRewriter rewriter
+    ) throws SqlException {
+        if (!isCheapNativeFilter(predicate)) {
+            return null;
+        }
+        final ObjList<BoundExpression> conjuncts = new ObjList<>();
+        LogicalPlans.collectConjuncts(predicate, conjuncts);
+        final int count = conjuncts.size();
+        if (count < 2) {
+            return null;
+        }
+        final ObjList<BoundExpression> fixed = new ObjList<>(count);
+        final ObjList<BoundExpression> variable = new ObjList<>(count);
+        boolean seenVariable = false;
+        boolean needsReorder = false;
+        for (int i = 0; i < count; i++) {
+            final BoundExpression conjunct = conjuncts.getQuick(i);
+            final boolean isVar = referencesVarSizeColumn(conjunct, output);
+            if (isVar) {
+                seenVariable = true;
+                variable.add(conjunct);
+            } else {
+                if (seenVariable) {
+                    needsReorder = true;
+                }
+                fixed.add(conjunct);
+            }
+        }
+        if (fixed.size() == 0 || variable.size() == 0) {
+            return null;
+        }
+        if (needsReorder) {
+            for (int i = 0; i < count; i++) {
+                final BoundExpression conjunct = conjuncts.getQuick(i);
+                if (conjunct.isVolatile()
+                        || SqlExecutionRequirements.isObserved(conjunct)
+                        || LogicalPlans.hasSubquery(conjunct)
+                        || BatchFallibility.canFail(scan, conjunct)) {
+                    return null;
+                }
+            }
+        }
+        final BoundExpression earlyPredicate = combineConjuncts(fixed, rewriter);
+        final IntHashSet earlyCols = lateFilterColumns(earlyPredicate, output);
+        if (earlyCols == null || (fullFilterColumns != null && earlyCols.size() >= fullFilterColumns.size())) {
+            return null;
+        }
+        final BoundExpression latePredicate = combineConjuncts(variable, rewriter);
+        return new PlanRules.SplitPredicate(earlyPredicate, latePredicate);
+    }
+
+    private static BoundExpression combineConjuncts(
+            ObjList<BoundExpression> conjuncts,
+            io.questdb.griffin.plan.logical.BoundExpressionRewriter rewriter
+    ) throws SqlException {
+        BoundExpression all = conjuncts.getQuick(0);
+        for (int i = 1, n = conjuncts.size(); i < n; i++) {
+            final BoundExpression next = conjuncts.getQuick(i);
+            all = rewriter.combineConjunction(all, next, next.getPosition());
+        }
+        return all;
+    }
+
+    private static boolean referencesVarSizeColumn(BoundExpression expression, OutputSchema output) {
+        final boolean[] found = new boolean[1];
+        expression.walk(node -> {
+            if (node instanceof ColumnExpression column) {
+                final int idx = output.getColumnIndexById(column.getColumnId());
+                if (idx >= 0 && ColumnType.isVarSize(output.getColumnType(idx))) {
+                    found[0] = true;
+                    return TreeWalk.STOP;
+                }
+            }
+            return TreeWalk.CONTINUE;
+        });
+        return found[0];
+    }
+
+    /**
+     * Collects VARCHAR scan columns whose consumers across this segment read only the 16-byte aux (.i) header
+     * (never .d data) and never pass the column out of the segment: {@code length_bytes(col)},
+     * {@code col IS [NOT] NULL}, {@code COUNT(col)}, and constant equality / small {@code IN} with inlined
+     * ({@code <= 9} UTF-8 byte) or NULL constants.
+     */
+    private @Nullable IntHashSet computeAuxOnlyColumns(
+            ScanPlan scan,
+            OutputSchema scanOutput,
+            @Nullable BoundExpression gate,
+            @Nullable BoundExpression driverResidual,
+            @Nullable BoundExpression consumerResidual,
+            @Nullable BoundExpression candidatePredicate,
+            int base,
+            int consumerTop
+    ) {
+        IntIntHashMap columnIdToScanCol = null;
+        IntList liveScanCols = null;
+        IntHashSet allVarcharCols = null;
+        for (int i = 0, n = scanOutput.getColumnCount(); i < n; i++) {
+            if (ColumnType.tagOf(scanOutput.getColumnType(i)) == ColumnType.VARCHAR) {
+                if (columnIdToScanCol == null) {
+                    columnIdToScanCol = new IntIntHashMap();
+                    liveScanCols = new IntList();
+                    allVarcharCols = new IntHashSet();
+                }
+                columnIdToScanCol.put(scanOutput.getColumnId(i), i);
+                liveScanCols.add(i);
+                allVarcharCols.add(i);
+            }
+        }
+        if (columnIdToScanCol == null) {
+            return null;
+        }
+        final IntHashSet needsData = new IntHashSet();
+        if (gate != null) {
+            markReferencedVarcharCols(gate, columnIdToScanCol, needsData);
+        }
+        if (consumerResidual != null) {
+            markReferencedVarcharCols(consumerResidual, columnIdToScanCol, needsData);
+        }
+        if (candidatePredicate != null) {
+            markReferencedVarcharCols(candidatePredicate, columnIdToScanCol, needsData);
+        }
+        if (driverResidual != null) {
+            if (PhysicalFilter.isByRow(driverResidual) || LogicalPlans.hasSubquery(driverResidual)) {
+                markReferencedVarcharCols(driverResidual, columnIdToScanCol, needsData);
+            } else {
+                checkAuxOnlyExpression(driverResidual, columnIdToScanCol, needsData);
+            }
+        }
+        IntIntHashMap nextMap = null;
+        IntList nextLive = null;
+        for (int idx = state.chain.size() - 1; idx >= base; idx--) {
+            final LogicalPlan stage = state.chain.getQuick(idx);
+            if (stage instanceof FilterPlan filter) {
+                if (isScanResidual(filter, scan)) {
+                    continue;
+                }
+                final BoundExpression pred = filter.getPredicate();
+                if (idx <= consumerTop
+                        || isGate(filter.getAlgorithm())
+                        || PhysicalFilter.isByRow(pred)
+                        || LogicalPlans.hasSubquery(pred)) {
+                    markReferencedVarcharCols(pred, columnIdToScanCol, needsData);
+                } else {
+                    checkAuxOnlyExpression(pred, columnIdToScanCol, needsData);
+                }
+                continue;
+            }
+            if (stage instanceof SortPlan sort && !sort.requiresSort()) {
+                continue;
+            }
+            if (stage instanceof ProjectPlan project) {
+                if (idx <= consumerTop || PlanRules.isByRow(project) || BatchOperatorLowering.isReferencing(project)) {
+                    markAllLiveCols(liveScanCols, needsData);
+                    break;
+                }
+                if (nextMap == null) {
+                    nextMap = new IntIntHashMap();
+                    nextLive = new IntList();
+                } else {
+                    nextMap.clear();
+                    nextLive.clear();
+                }
+                final OutputSchema projOut = project.getOutput();
+                final ObjList<BoundExpression> exprs = project.getExpressions();
+                for (int j = 0, m = exprs.size(); j < m; j++) {
+                    final BoundExpression expr = exprs.getQuick(j);
+                    if (expr instanceof ColumnExpression colExpr) {
+                        final int scanCol = columnIdToScanCol.get(colExpr.getColumnId());
+                        if (scanCol >= 0) {
+                            nextMap.put(projOut.getColumnId(j), scanCol);
+                            nextLive.add(scanCol);
+                        }
+                    } else if (LogicalPlans.hasSubquery(expr)) {
+                        markReferencedVarcharCols(expr, columnIdToScanCol, needsData);
+                    } else {
+                        checkAuxOnlyExpression(expr, columnIdToScanCol, needsData);
+                    }
+                }
+                final IntIntHashMap tmp = columnIdToScanCol;
+                columnIdToScanCol = nextMap;
+                nextMap = tmp;
+                final IntList tmpLive = liveScanCols;
+                liveScanCols = nextLive;
+                nextLive = tmpLive;
+                if (liveScanCols.size() == 0) {
+                    break;
+                }
+                continue;
+            }
+            if (idx == consumerTop && consumerResidual == null) {
+                if (stage instanceof AggregatePlan aggregate && BatchAggregatePlanner.canGroup(aggregate)) {
+                    checkGroupingAuxOnly(aggregate, columnIdToScanCol, needsData);
+                    liveScanCols.clear();
+                    break;
+                }
+                if (stage instanceof SampleByPlan sample && BatchAggregatePlanner.canSample(sample)) {
+                    checkGroupingAuxOnly(sample, columnIdToScanCol, needsData);
+                    liveScanCols.clear();
+                    break;
+                }
+            }
+            markAllLiveCols(liveScanCols, needsData);
+            break;
+        }
+        // Any VARCHAR scan column still live past `base` escapes to an enclosing operator or query output.
+        markAllLiveCols(liveScanCols, needsData);
+        if (needsData.size() >= allVarcharCols.size()) {
+            return null;
+        }
+        final IntHashSet result = new IntHashSet(allVarcharCols.size() - needsData.size());
+        for (int i = 0, n = allVarcharCols.size(); i < n; i++) {
+            final int scanCol = allVarcharCols.get(i);
+            if (!needsData.contains(scanCol)) {
+                result.add(scanCol);
+            }
+        }
+        return result.size() > 0 ? result : null;
+    }
+
+    private static void checkGroupingAuxOnly(
+            GroupingPlan grouping,
+            IntIntHashMap columnIdToScanCol,
+            IntHashSet needsData
+    ) {
+        final ObjList<BoundExpression> keys = grouping.getGroupingExpressions();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final BoundExpression key = keys.getQuick(i);
+            if (key instanceof ColumnExpression
+                    || SqlExecutionRequirements.isObserved(key)
+                    || LogicalPlans.hasSubquery(key)) {
+                markReferencedVarcharCols(key, columnIdToScanCol, needsData);
+            } else {
+                checkAuxOnlyExpression(key, columnIdToScanCol, needsData);
+            }
+        }
+        final ObjList<FunctionExpression> aggregates = grouping.getAggregates();
+        for (int i = 0, n = aggregates.size(); i < n; i++) {
+            final FunctionExpression agg = aggregates.getQuick(i);
+            FunctionFactoryDescriptor baseOverload = agg.getOverload();
+            int baseArgCount = agg.getArgumentCount();
+            while (baseOverload.getImplementation() instanceof FilteredAggregateFactory filtered) {
+                baseOverload = filtered.getBase();
+                baseArgCount--;
+            }
+            for (int f = baseArgCount, total = agg.getArgumentCount(); f < total; f++) {
+                final BoundExpression filterExpr = agg.argumentAt(f);
+                if (PhysicalFilter.isByRow(filterExpr) || LogicalPlans.hasSubquery(filterExpr)) {
+                    markReferencedVarcharCols(filterExpr, columnIdToScanCol, needsData);
+                } else {
+                    checkAuxOnlyExpression(filterExpr, columnIdToScanCol, needsData);
+                }
+            }
+            if (baseOverload.getAggregateLowering() == AggregateLowering.Family.COUNT
+                    && baseArgCount == 1
+                    && agg.argumentAt(0) instanceof ColumnExpression col
+                    && ColumnType.tagOf(col.getDataType()) == ColumnType.VARCHAR) {
+                continue;
+            }
+            for (int a = 0; a < baseArgCount; a++) {
+                final BoundExpression arg = agg.argumentAt(a);
+                if (arg instanceof ColumnExpression
+                        || SqlExecutionRequirements.isObserved(arg)
+                        || LogicalPlans.hasSubquery(arg)) {
+                    markReferencedVarcharCols(arg, columnIdToScanCol, needsData);
+                } else {
+                    checkAuxOnlyExpression(arg, columnIdToScanCol, needsData);
+                }
+            }
+        }
+    }
+
+    private static void checkAuxOnlyExpression(
+            BoundExpression expression,
+            IntIntHashMap columnIdToScanCol,
+            IntHashSet needsData
+    ) {
+        if (expression instanceof ColumnExpression column) {
+            final int scanCol = columnIdToScanCol.get(column.getColumnId());
+            if (scanCol >= 0) {
+                needsData.add(scanCol);
+            }
+            return;
+        }
+        if (!(expression instanceof FunctionExpression call)) {
+            return;
+        }
+        final ScalarLowering.Operation op = call.getOverload().getScalarLowering();
+        if (op == ScalarLowering.Operation.LENGTH_BYTES
+                && call.getArgumentCount() == 1
+                && (ColumnType.tagOf(call.getDataType()) == ColumnType.INT || ColumnType.tagOf(call.getDataType()) == ColumnType.LONG)
+                && isTrackedVarcharColumn(call.argumentAt(0), columnIdToScanCol)) {
+            return;
+        }
+        if ((op == ScalarLowering.Operation.EQ_VARCHAR || op == ScalarLowering.Operation.EQ_VARCHAR_STR)
+                && call.getArgumentCount() == 2) {
+            final BoundExpression a0 = call.argumentAt(0);
+            final BoundExpression a1 = call.argumentAt(1);
+            if (isTrackedVarcharColumn(a0, columnIdToScanCol) && a1 instanceof ConstantExpression c1 && isInlinedVarcharConstant(c1)) {
+                return;
+            }
+            if (isTrackedVarcharColumn(a1, columnIdToScanCol) && a0 instanceof ConstantExpression c0 && isInlinedVarcharConstant(c0)) {
+                return;
+            }
+        }
+        if (op == ScalarLowering.Operation.IN_VARCHAR
+                && !call.getOverload().isNegated()
+                && call.getArgumentCount() >= 1
+                && call.getArgumentCount() - 1 <= TEXT_SET_MAX_FEW
+                && isTrackedVarcharColumn(call.argumentAt(0), columnIdToScanCol)) {
+            boolean allInlined = true;
+            for (int i = 1, n = call.getArgumentCount(); i < n; i++) {
+                if (!(call.argumentAt(i) instanceof ConstantExpression c) || !isInlinedVarcharConstant(c)) {
+                    allInlined = false;
+                    break;
+                }
+            }
+            if (allInlined) {
+                return;
+            }
+        }
+        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+            checkAuxOnlyExpression(call.argumentAt(i), columnIdToScanCol, needsData);
+        }
+    }
+
+    private static boolean isTrackedVarcharColumn(BoundExpression expr, IntIntHashMap columnIdToScanCol) {
+        return expr instanceof ColumnExpression col
+                && ColumnType.tagOf(col.getDataType()) == ColumnType.VARCHAR
+                && columnIdToScanCol.get(col.getColumnId()) >= 0;
+    }
+
+    private static boolean isInlinedVarcharConstant(ConstantExpression constant) {
+        if (constant.isNull()) {
+            return true;
+        }
+        final int tag = ColumnType.tagOf(constant.getDataType());
+        if (tag == ColumnType.VARCHAR) {
+            final Utf8Sequence value = constant.getVarcharValue();
+            return value == null || value.size() <= VARCHAR_MAX_INLINED_BYTES;
+        }
+        if (tag == ColumnType.STRING) {
+            final CharSequence value = constant.getStrValue();
+            if (value == null) {
+                return true;
+            }
+            final int len = value.length();
+            if (len > VARCHAR_MAX_INLINED_BYTES) {
+                return false;
+            }
+            int utf8Bytes = 0;
+            for (int i = 0; i < len; i++) {
+                final char c = value.charAt(i);
+                if (c < 0x80) {
+                    utf8Bytes += 1;
+                } else if (c < 0x800) {
+                    utf8Bytes += 2;
+                } else if (Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(value.charAt(i + 1))) {
+                    utf8Bytes += 4;
+                    i++;
+                } else if (Character.isSurrogate(c)) {
+                    utf8Bytes += 1;
+                } else {
+                    utf8Bytes += 3;
+                }
+                if (utf8Bytes > VARCHAR_MAX_INLINED_BYTES) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static void markReferencedVarcharCols(
+            BoundExpression expression,
+            IntIntHashMap columnIdToScanCol,
+            IntHashSet needsData
+    ) {
+        expression.walk(node -> {
+            if (node instanceof ColumnExpression column) {
+                final int scanCol = columnIdToScanCol.get(column.getColumnId());
+                if (scanCol >= 0) {
+                    needsData.add(scanCol);
+                }
+            }
+            return TreeWalk.CONTINUE;
+        });
+    }
+
+    private static void markAllLiveCols(IntList liveScanCols, IntHashSet needsData) {
+        for (int i = 0, n = liveScanCols.size(); i < n; i++) {
+            needsData.add(liveScanCols.getQuick(i));
+        }
+    }
+
+    /**
      * Collects pass-through VARCHAR scan column indexes feeding a GROUP BY key, COUNT(DISTINCT col) argument,
      * DISTINCT key, or single-key relational hash-join probe column so Parquet decoding can emit dictionary codes
      * ({@link ColumnView#LAYOUT_DICT}) directly.
@@ -752,7 +1197,8 @@ final class BatchSegmentPlanner {
      * then the stages of the chain above {@code top}. {@code filterReads}: what a filter right over the scan asks of it.
      * Returns the metadata of the rows.
      */
-    private RecordMetadata addScanStages(DriverRows rows, @Nullable ScanPlan scan, OutputSchema output, @Nullable BoundExpression residual, int top,
+    private RecordMetadata addScanStages(DriverRows rows, @Nullable ScanPlan scan, OutputSchema output, @Nullable BoundExpression residual,
+                                         @Nullable BoundExpression lateResidual, int top,
                                          PhysicalFilter.DriverReads filterReads, @Nullable PhysicalOperator<?> deferredLateRf) throws SqlException {
         final ObjList<PhysicalOperator<?>> stages = rows.getStages();
         RecordMetadata metadata = rows.metadata();
@@ -760,6 +1206,9 @@ final class BatchSegmentPlanner {
         try {
             if (residual != null) {
                 addFilter(residual, null, output, metadata, stages, filterReads);
+                if (lateResidual != null) {
+                    addFilter(lateResidual, null, output, metadata, stages, PhysicalFilter.DriverReads.NONE);
+                }
             }
             for (int i = state.chain.size() - 1; i > top; i--) {
                 final LogicalPlan stage = state.chain.getQuick(i);

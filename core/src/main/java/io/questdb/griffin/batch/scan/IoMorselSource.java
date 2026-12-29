@@ -153,7 +153,14 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         int narrowest = Integer.MAX_VALUE;
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
             final int type = metadata.getColumnType(i);
-            final int size = ColumnType.isVarSize(type) ? 0 : ColumnType.sizeOf(type);
+            final int size;
+            if (!ColumnType.isVarSize(type)) {
+                size = ColumnType.sizeOf(type);
+            } else if (scan.isAuxOnly(i)) {
+                size = (int) ColumnType.getDriver(type).auxRowsToBytes(1);
+            } else {
+                size = 0;
+            }
             columnRowBytes.add(size);
             rowBytes += size;
             narrowest = Math.min(narrowest, size);
@@ -357,7 +364,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         windowRowLimit = 0;
         windowByteGrant = 0;
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
-            if (ColumnType.isVarSize(metadata.getColumnType(i))) {
+            if (isVariableWidth(i)) {
                 columnRowBytes.setQuick(i, 0);
             }
         }
@@ -745,7 +752,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
                 final boolean isAbsent = current.window.isAbsent(i);
                 final int columnType = metadata.getColumnType(i);
                 final long columnBytes = columnRowBytes.getQuick(i);
-                if (!ColumnType.isVarSize(columnType)) {
+                if (!isVariableWidth(i)) {
                     payloadWidths.add(isAbsent ? 0 : columnBytes);
                 } else {
                     final long auxBytes = ColumnType.getDriver(columnType).auxRowsToBytes(1);
@@ -775,6 +782,10 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
 
     private boolean isMemoryLimited() {
         return tracker != null && tracker.getEffectiveLimit() > 0;
+    }
+
+    private boolean isVariableWidth(int columnIndex) {
+        return ColumnType.isVarSize(metadata.getColumnType(columnIndex)) && !scan.isAuxOnly(columnIndex);
     }
 
     /**
@@ -855,7 +866,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
             if (window.isRead(i)) {
                 final long columnBytes = window.getDataSize(i) + window.getAuxSize(i);
                 bytes += columnBytes;
-                if (ColumnType.isVarSize(metadata.getColumnType(i))) {
+                if (isVariableWidth(i)) {
                     columnRowBytes.setQuick(i, Math.max(1, (columnBytes + rows - 1) / rows));
                 }
             } else if (!window.isAbsent(i)) {
@@ -873,7 +884,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
     private void measurePayload(ColumnWindow window) {
         final long rows = window.getRowCount();
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
-            if (payloadColumns.contains(i) && !window.isAbsent(i) && ColumnType.isVarSize(metadata.getColumnType(i))) {
+            if (payloadColumns.contains(i) && !window.isAbsent(i) && isVariableWidth(i)) {
                 columnRowBytes.setQuick(i, Math.max(1, (window.getNeededBytes(i) + rows - 1) / rows));
             }
         }
