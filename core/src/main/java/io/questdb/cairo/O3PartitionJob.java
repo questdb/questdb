@@ -6050,8 +6050,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         }
     }
 
-    // Decodes the listed columns of the row group, or of the run of row groups that a coalesced merge
-    // spans, into the buffers.
     // Whether a later action up to o3HiUpToPartitionMax can make isUpsertIdenticalUpToPartitionMax()
     // return false AND force the first identical MERGE action to be merged in the merge loop:
     // requires at least one later MERGE or COPY_O3 action up to o3HiUpToPartitionMax (otherwise the
@@ -6091,6 +6089,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         return false;
     }
 
+    // Decodes the listed columns of the row group, or of the run of row groups that a coalesced merge
+    // spans, into the buffers.
     private static void mergeRowGroupDecode(
             TableWriter tableWriter,
             ParquetPartitionDecoder decoder,

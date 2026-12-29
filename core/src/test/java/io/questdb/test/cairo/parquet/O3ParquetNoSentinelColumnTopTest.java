@@ -3627,27 +3627,6 @@ public class O3ParquetNoSentinelColumnTopTest extends AbstractCairoTest {
                 .returns("count\n" + notNullCount + "\n");
     }
 
-    // pt matches its native twin tw, with NULL and 0 or false as one value in NO_SENTINEL_COLUMNS
-    private void assertPtMatchesTw() throws Exception {
-        final String expected = normalizedRows("tw ORDER BY ts");
-        TestUtils.assertEquals(expected, normalizedRows("pt ORDER BY ts"));
-    }
-
-    // c2 lazily to the lazy target, read through the _pm decoder while the partition is parquet, then
-    // c1 to SYMBOL (converts the partition to native), then (pt) CONVERT TO NATIVE and c3 to SYMBOL;
-    // pt must match tw and the expected rows after each step
-    private void assertReaders(List<Row> expected) throws Exception {
-        assertReaders(expected, true);
-    }
-
-    private void assertReaders(List<Row> expected, boolean isAltering) throws Exception {
-        assertReaders(expected, isAltering, O3_DAY);
-    }
-
-    private void assertReaders(List<Row> expected, boolean isAltering, String... parquetDays) throws Exception {
-        assertReaders(isAltering, parquetDays, List.of(expected));
-    }
-
     // Verifies after assertReaders() (when pt is converted to native and c1/c3 are SYMBOL, c2 is lazyTarget)
     // that both pt and tw preserved exact columnTop == expectedTop on c1 and c3 and exact NULL counts on c1..c3.
     private void assertKeptTopNullCount(long expectedTop) throws Exception {
@@ -3687,6 +3666,27 @@ public class O3ParquetNoSentinelColumnTopTest extends AbstractCairoTest {
                 }
             }
         }
+    }
+
+    // pt matches its native twin tw, with NULL and 0 or false as one value in NO_SENTINEL_COLUMNS
+    private void assertPtMatchesTw() throws Exception {
+        final String expected = normalizedRows("tw ORDER BY ts");
+        TestUtils.assertEquals(expected, normalizedRows("pt ORDER BY ts"));
+    }
+
+    // c2 lazily to the lazy target, read through the _pm decoder while the partition is parquet, then
+    // c1 to SYMBOL (converts the partition to native), then (pt) CONVERT TO NATIVE and c3 to SYMBOL;
+    // pt must match tw and the expected rows after each step
+    private void assertReaders(List<Row> expected) throws Exception {
+        assertReaders(expected, true);
+    }
+
+    private void assertReaders(List<Row> expected, boolean isAltering) throws Exception {
+        assertReaders(expected, isAltering, O3_DAY);
+    }
+
+    private void assertReaders(List<Row> expected, boolean isAltering, String... parquetDays) throws Exception {
+        assertReaders(isAltering, parquetDays, List.of(expected));
     }
 
     // checks the rows of parquetDays[i] against expectedByDay[i], for the days that have expected rows

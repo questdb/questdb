@@ -143,36 +143,46 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
     @Test
     public void testFirstMergeMultiRowRunAndNoOpReplaySkipSort() throws Exception {
         assertMemoryLeak(() -> {
-            // 1. 4-row equal-timestamp run (00:00: k=1, k=10, k=5, k=2) in RG 0 with
-            //    isCopyMaterializing=true and non-identical UPSERT at 01:00: disorderRow=2,
-            //    so recordFirstMergeSortRowLimit walks runLo back to 0, runHi forward to 3,
-            //    advances firstMoved past row 0 (k=1 stays in place), and stops at row 1 (k=2
-            //    moves in). Column d (top=1) keeps top=1 while c/c_zero (top=2) end top=0.
+            // 1. Bounded 5-row equal-timestamp run (00:10: k=0, 5, 10, 8, 1) bracketed by earlier
+            //    (00:00) and later (00:20) prefix timestamps with isCopyMaterializing=true and
+            //    non-identical UPSERT at 01:00: disorderRow=4 (8 < 10), so recordFirstMergeSortRowLimit
+            //    walks runLo back to 1 (stopping at ts 00:00 != 00:10) and runHi forward to 5
+            //    (stopping at ts 00:20 != 00:10). Sorting [1..5] leaves row 1 (k=0) in place
+            //    (advancing firstMoved from 1 to 2) and moves k=1 (with real c_zero=0) into row 2:
+            //    if either runLo-- or runHi++ were skipped, row 2 (k=5) would not move in the probe
+            //    sort and c_zero (top=3) would turn k=1's real 0 into NULL. Column d (top=2) stays
+            //    NULL because rows 0..1 never move.
             final String t1 = "t_four_row_run";
             execute("CREATE TABLE " + t1 + " (ts TIMESTAMP, k INT, x BYTE) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
-            execute("INSERT INTO " + t1 + " VALUES ('2024-01-01T00:00:00.000000Z', 1, 1::BYTE)");
+            execute("""
+                    INSERT INTO t_four_row_run VALUES
+                    ('2024-01-01T00:00:00.000000Z', 0, 1::BYTE),
+                    ('2024-01-01T00:10:00.000000Z', 0, 2::BYTE)
+                    """);
             drainWalQueue();
             execute("ALTER TABLE " + t1 + " ADD COLUMN d BYTE");
-            execute("INSERT INTO " + t1 + " VALUES ('2024-01-01T00:00:00.000000Z', 10, 2::BYTE, 10::BYTE)");
+            execute("INSERT INTO " + t1 + " VALUES ('2024-01-01T00:10:00.000000Z', 5, 3::BYTE, 10::BYTE)");
             drainWalQueue();
             execute("ALTER TABLE " + t1 + " ADD COLUMN c BYTE");
             execute("ALTER TABLE " + t1 + " ADD COLUMN c_zero BYTE");
             execute("""
                     INSERT INTO t_four_row_run VALUES
-                    ('2024-01-01T00:00:00.000000Z', 5, 3::BYTE, 11::BYTE, 42::BYTE, 0::BYTE),
-                    ('2024-01-01T00:00:00.000000Z', 2, 4::BYTE, 12::BYTE, 24::BYTE, 0::BYTE),
-                    ('2024-01-01T01:00:00.000000Z', 20, 5::BYTE, 20::BYTE, 77::BYTE, 7::BYTE)
+                    ('2024-01-01T00:10:00.000000Z', 10, 4::BYTE, 11::BYTE, 42::BYTE, 4::BYTE),
+                    ('2024-01-01T00:10:00.000000Z', 8, 5::BYTE, 12::BYTE, 33::BYTE, 3::BYTE),
+                    ('2024-01-01T00:10:00.000000Z', 1, 6::BYTE, 13::BYTE, 24::BYTE, 0::BYTE),
+                    ('2024-01-01T00:20:00.000000Z', 9, 7::BYTE, 14::BYTE, 19::BYTE, 2::BYTE),
+                    ('2024-01-01T01:00:00.000000Z', 20, 8::BYTE, 20::BYTE, 77::BYTE, 7::BYTE)
                     """);
             drainWalQueue();
 
             execute("ALTER TABLE " + t1 + " ALTER COLUMN x TYPE INT");
             execute("ALTER TABLE " + t1 + " DEDUP ENABLE UPSERT KEYS(ts, k)");
-            execute("INSERT INTO " + t1 + " VALUES ('2024-01-01T01:00:00.000000Z', 20, 5, 20::BYTE, 99::BYTE, 9::BYTE)");
+            execute("INSERT INTO " + t1 + " VALUES ('2024-01-01T01:00:00.000000Z', 20, 8, 20::BYTE, 99::BYTE, 9::BYTE)");
             drainWalQueue();
 
             execute("ALTER TABLE " + t1 + " CONVERT PARTITION TO NATIVE LIST '2024-01-01'");
             drainWalQueue();
-            assertNativeColumnTop(t1, "d", 1);
+            assertNativeColumnTop(t1, "d", 2);
             assertNativeColumnTop(t1, "c", 0);
             assertNativeColumnTop(t1, "c_zero", 0);
             execute("ALTER TABLE " + t1 + " ALTER COLUMN d TYPE SYMBOL");
@@ -184,17 +194,21 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
                     .expectSize()
                     .returns("""
                             k\td\tc\tc_zero
-                            1\t\t0\t0
-                            2\t12\t24\t0
-                            5\t11\t42\t0
-                            10\t10\t0\t0
+                            0\t\t0\t0
+                            0\t\t0\t0
+                            1\t13\t24\t0
+                            5\t10\t0\t0
+                            8\t12\t33\t3
+                            10\t11\t42\t4
+                            9\t14\t19\t2
                             20\t20\t99\t9
                             """);
 
             // 2. Identical UPSERT replay on an unsorted RG with no later action (mayFirstMergeLaterBeMerged
             //    returns false), plus a 1-row prefix non-identical UPSERT with isCopyMaterializing=true
             //    (prefixLen < 2), plus a 3-RG replay with COPY_ROW_GROUP_SLICE in the middle and a
-            //    trailing COPY_O3 past partitionMax (break on next.o3Lo > o3HiUpToPartitionMax).
+            //    trailing COPY_O3 past partitionMax (break on next.o3Lo > o3HiUpToPartitionMax),
+            //    plus an in-gap COPY_O3 between RG 0 and RG 1 (next.type == ActionType.MERGE false).
             node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4);
             final String t2 = "t_noop_and_short_prefix";
             execute("CREATE TABLE " + t2 + " (ts TIMESTAMP, k INT, x BYTE) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -249,6 +263,43 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
                             5\t20
                             10\t99
                             20\t30
+                            """);
+
+            // 3. Identical unsorted RG 0 (no no-sentinel NULLs) followed by an in-gap COPY_O3
+            //    action between RG 0 and RG 1 (o3Lo <= o3HiUpToPartitionMax): exercises
+            //    next.type == ActionType.MERGE false in mayFirstMergeLaterBeMerged().
+            final String t3 = "t_gap_copy_o3";
+            execute("CREATE TABLE " + t3 + " (ts TIMESTAMP, k INT, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO t_gap_copy_o3 VALUES
+                    ('2024-01-01T00:00:00.000000Z', 10, 1),
+                    ('2024-01-01T00:00:00.000000Z', 5, 2),
+                    ('2024-01-01T00:10:00.000000Z', 20, 3),
+                    ('2024-01-01T00:20:00.000000Z', 21, 4),
+                    ('2024-01-01T02:00:00.000000Z', 30, 5),
+                    ('2024-01-01T02:10:00.000000Z', 31, 6),
+                    ('2024-01-01T02:20:00.000000Z', 32, 7),
+                    ('2024-01-01T02:30:00.000000Z', 33, 8)
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE " + t3 + " CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            drainWalQueue();
+            execute("ALTER TABLE " + t3 + " DEDUP ENABLE UPSERT KEYS(ts, k)");
+            execute("""
+                    INSERT INTO t_gap_copy_o3 VALUES
+                    ('2024-01-01T00:10:00.000000Z', 20, 3),
+                    ('2024-01-01T01:00:00.000000Z', 25, 99)
+                    """);
+            drainWalQueue();
+            assertQuery("SELECT k, v FROM " + t3 + " WHERE ts <= '2024-01-01T01:00:00.000000Z'")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tv
+                            10\t1
+                            5\t2
+                            20\t3
+                            21\t4
+                            25\t99
                             """);
         });
     }
@@ -796,6 +847,55 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
                             10\t10\t40
                             6\t6\t999
                             7\t7\t70
+                            """);
+
+            // 3. Disordered RG 0 with keptTopMergeAction that PASSES isKeptTopMergeUnchanged()
+            //    (c top = 1 <= columnTopRowLimit = 2, no higher-top column): the
+            //    !ctx.isUnchangedMergeAction(...) guard at O3PartitionJob:2816 must NOT clamp
+            //    columnTopRowLimit to 0, leaving RG 0 untouched with c top = 1.
+            final String t3 = "t_kept_top_unchanged";
+            execute("CREATE TABLE " + t3 + " (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO " + t3 + " VALUES ('2024-01-01T00:00:00.000000Z', 10)");
+            drainWalQueue();
+            execute("ALTER TABLE " + t3 + " ADD COLUMN c BYTE");
+            execute("""
+                    INSERT INTO t_kept_top_unchanged VALUES
+                    ('2024-01-01T00:00:00.000000Z', 5, 42::BYTE),
+                    ('2024-01-01T01:00:00.000000Z', 20, 77::BYTE),
+                    ('2024-01-01T01:10:00.000000Z', 21, 78::BYTE),
+                    ('2024-01-01T02:00:00.000000Z', 30, 80::BYTE),
+                    ('2024-01-01T02:10:00.000000Z', 31, 81::BYTE),
+                    ('2024-01-01T02:20:00.000000Z', 32, 82::BYTE),
+                    ('2024-01-01T02:30:00.000000Z', 33, 83::BYTE)
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE " + t3 + " CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            drainWalQueue();
+            execute("ALTER TABLE " + t3 + " DEDUP ENABLE UPSERT KEYS(ts, k)");
+            execute("""
+                    INSERT INTO t_kept_top_unchanged VALUES
+                    ('2024-01-01T01:00:00.000000Z', 20, 77::BYTE),
+                    ('2024-01-01T02:00:00.000000Z', 30, 99::BYTE)
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE " + t3 + " CONVERT PARTITION TO NATIVE LIST '2024-01-01'");
+            drainWalQueue();
+            assertNativeColumnTop(t3, "c", 1);
+            execute("ALTER TABLE " + t3 + " ALTER COLUMN c TYPE SYMBOL");
+            drainWalQueue();
+            assertQuery("SELECT k, c FROM " + t3)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            10\t
+                            5\t42
+                            20\t77
+                            21\t78
+                            30\t99
+                            31\t81
+                            32\t82
+                            33\t83
                             """);
         });
     }
