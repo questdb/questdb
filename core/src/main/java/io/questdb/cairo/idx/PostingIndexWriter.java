@@ -467,33 +467,7 @@ public class PostingIndexWriter implements IndexWriter {
     public void abandon() {
         // Unlike closeNoTruncate(), no seal here: the caller's files were already rewritten by a different writer
         // instance, so this writer's own pending/sealed state - however consistent it looks locally - describes bytes
-        try {
-            if (keyMem.isOpen()) {
-                keyMem.close(false);
-            }
-        } finally {
-            try {
-                Misc.free(sealValueMem);
-                Misc.free(stagingValueMem);
-                if (valueMem.isOpen()) {
-                    valueMem.close(false);
-                }
-            } finally {
-                closeSidecarMems();
-                freeNativeBuffers();
-                keyCount = 0;
-                valueMemSize = 0;
-                genCount = 0;
-                maxValue = 0;
-                hasPendingData = false;
-                activeKeyCount = 0;
-                coverCount = 0;
-                pendingTxnAtSeal = -1;
-                isSealCoveredBySavePoint = SEAL_NOT_COVERED;
-                releasePendingPurges();
-                chain.resetState();
-            }
-        }
+        closeResourcesNoTruncate(null, true);
     }
 
     @Override
@@ -770,6 +744,7 @@ public class PostingIndexWriter implements IndexWriter {
 
     @Override
     public void closeNoTruncate() {
+        Throwable failure = null;
         try {
             // Emergency-cleanup path: a SymbolMapWriter rebuild or open
             // failed and we are closing without a transaction context.
@@ -783,44 +758,20 @@ public class PostingIndexWriter implements IndexWriter {
             // legitimate prior committed state, not an abandoned commit.
             // Skip the seal when the writer is poisoned: seal() would throw
             // via checkNotPoisoned() out of this best-effort cleanup. The
-            // finally below still frees every resource either way.
+            // cleanup below still frees every resource either way.
             setNextTxnAtSeal(0L);
             if (!isPoisoned) {
                 seal();
             }
-        } finally {
-            try {
-                if (keyMem.isOpen()) {
-                    keyMem.close(false);
-                }
-            } finally {
-                try {
-                    Misc.free(sealValueMem);
-                    Misc.free(stagingValueMem);
-                    if (valueMem.isOpen()) {
-                        valueMem.close(false);
-                    }
-                } finally {
-                    closeSidecarMems();
-                    freeNativeBuffers();
-                    keyCount = 0;
-                    valueMemSize = 0;
-                    genCount = 0;
-                    maxValue = 0;
-                    hasPendingData = false;
-                    activeKeyCount = 0;
-                    coverCount = 0;
-                    pendingTxnAtSeal = -1;
-                    // Return the outbox entries to the pool, mirroring close(). A
-                    // poisoned-rollback emergency close can leave the staged
-                    // newSealTxn orphan here; releasePendingPurges does not publish
-                    // (the .pv/.pc still leak on disk for a distressed writer, same
-                    // as close()), it only recycles the pooled task objects.
-                    releasePendingPurges();
-                    chain.resetState();
-                }
-            }
+        } catch (Throwable th) {
+            failure = th;
         }
+        // Return the outbox entries to the pool, mirroring close(). A
+        // poisoned-rollback emergency close can leave the staged
+        // newSealTxn orphan here; releasePendingPurges does not publish
+        // (the .pv/.pc still leak on disk for a distressed writer, same
+        // as close()), it only recycles the pooled task objects.
+        closeResourcesNoTruncate(failure, false);
     }
 
     @Override
@@ -2467,6 +2418,17 @@ public class PostingIndexWriter implements IndexWriter {
         allocateNativeBuffers();
     }
 
+    private static @Nullable Throwable closeMemNoTruncateBestEffort(@Nullable Throwable primary, @Nullable MemoryMARW mem) {
+        if (mem != null && mem.isOpen()) {
+            try {
+                mem.close(false);
+            } catch (Throwable th) {
+                return Misc.foldCleanupFailurePreferringError(primary, th);
+            }
+        }
+        return primary;
+    }
+
     private static int compressSidecarBlock(long rawBuf, int valueCount, int shift, int colType,
                                             boolean isDesignatedTs,
                                             long destBuf, long longWorkspaceAddr, long exceptionWorkspaceAddr) {
@@ -2929,9 +2891,53 @@ public class PostingIndexWriter implements IndexWriter {
         maxSparseKey = -1;
     }
 
+    private void closeResourcesNoTruncate(@Nullable Throwable primary, boolean isResetSealCovered) {
+        Throwable failure = primary;
+        failure = closeMemNoTruncateBestEffort(failure, keyMem);
+        failure = closeMemNoTruncateBestEffort(failure, sealValueMem);
+        failure = closeMemNoTruncateBestEffort(failure, stagingValueMem);
+        failure = closeMemNoTruncateBestEffort(failure, valueMem);
+        failure = closeSidecarMemsNoTruncateBestEffort(failure);
+        try {
+            freeNativeBuffers();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+        } finally {
+            keyCount = 0;
+            valueMemSize = 0;
+            genCount = 0;
+            maxValue = 0;
+            hasPendingData = false;
+            activeKeyCount = 0;
+            coverCount = 0;
+            pendingTxnAtSeal = -1;
+            if (isResetSealCovered) {
+                isSealCoveredBySavePoint = SEAL_NOT_COVERED;
+            }
+            try {
+                releasePendingPurges();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
+            }
+            chain.resetState();
+        }
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
     private void closeSidecarMems() {
         Misc.freeObjListAndClear(sidecarMems);
         sidecarInfoMem = Misc.free(sidecarInfoMem);
+    }
+
+    private @Nullable Throwable closeSidecarMemsNoTruncateBestEffort(@Nullable Throwable primary) {
+        Throwable failure = primary;
+        for (int i = 0, n = sidecarMems.size(); i < n; i++) {
+            failure = closeMemNoTruncateBestEffort(failure, sidecarMems.getQuick(i));
+        }
+        sidecarMems.clear();
+        failure = closeMemNoTruncateBestEffort(failure, sidecarInfoMem);
+        sidecarInfoMem = null;
+        return failure;
     }
 
     private boolean compactIfOverBudget() {

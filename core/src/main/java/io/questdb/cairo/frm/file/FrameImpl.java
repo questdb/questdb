@@ -580,10 +580,10 @@ public class FrameImpl implements Frame {
      * Closes every kept column on this frame while leaving the frame open for lazy re-opening via {@link #openColumn}.
      */
     public void releaseKeptColumns() {
-        Throwable failure = Misc.freeObjListBestEffort(null, keptColumns);
+        Throwable failure = Misc.freeObjListBestEffortPreferringError(null, keptColumns);
         keptColumns.clear();
         if (keptCoveringIndexWriters != null) {
-            failure = Misc.freeObjListBestEffort(failure, keptCoveringIndexWriters);
+            failure = Misc.freeObjListBestEffortPreferringError(failure, keptCoveringIndexWriters);
             keptCoveringIndexWriters.clear();
         }
         hasKeptIndexedColumn = false;

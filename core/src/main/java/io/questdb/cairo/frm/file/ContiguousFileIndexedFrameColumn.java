@@ -25,6 +25,7 @@
 package io.questdb.cairo.frm.file;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.TableUtils;
@@ -82,21 +83,34 @@ public class ContiguousFileIndexedFrameColumn extends ContiguousFileFixFrameColu
 
     @Override
     public void close() {
-        if (indexWriter != null) {
-            // The column pool outlives the write, and the sink is usually its table writer
-            indexWriter.setPartitionContext(Long.MIN_VALUE, -1L, null);
-            indexWriter.setCurrentTableTxn(-1L);
-            if (isSkipIndexTruncateOnClose) {
-                indexWriter.abandon();
-            } else {
-                Misc.free(indexWriter);
+        Throwable failure = null;
+        try {
+            if (indexWriter != null) {
+                // The column pool outlives the write, and the sink is usually its table writer
+                indexWriter.setPartitionContext(Long.MIN_VALUE, -1L, null);
+                indexWriter.setCurrentTableTxn(-1L);
+                try {
+                    if (isSkipIndexTruncateOnClose) {
+                        indexWriter.abandon();
+                    } else {
+                        Misc.free(indexWriter);
+                    }
+                } catch (Throwable th) {
+                    failure = th;
+                }
+            }
+        } finally {
+            isSkipIndexTruncateOnClose = false;
+            postingSealPurgeSink = null;
+            isSealCoveredBySavePoint = null;
+            upcomingTableTxn = -1L;
+            try {
+                super.close();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
             }
         }
-        isSkipIndexTruncateOnClose = false;
-        postingSealPurgeSink = null;
-        isSealCoveredBySavePoint = null;
-        upcomingTableTxn = -1L;
-        super.close();
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override

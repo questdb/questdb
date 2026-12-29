@@ -48,6 +48,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -171,13 +172,16 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testReleaseAllAndCloseDrainRemainingWalAndViewWalWritersOnMsyncEio() throws Exception {
+    public void testReleasePoolsAndCloseDrainRemainingWalAndViewWalWritersOnMsyncEio() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
         final AtomicBoolean failFirstCloseMsync = new AtomicBoolean();
         final AtomicBoolean failViewWalDataSync = new AtomicBoolean();
         final AtomicBoolean failWalCloseNonFatal = new AtomicBoolean();
         final AtomicBoolean failViewWalCloseNonFatal = new AtomicBoolean();
+        final AtomicBoolean failWalCtorOpenSync = new AtomicBoolean();
+        final AtomicBoolean isTrackingPostPoisonTruncate = new AtomicBoolean();
         final ConcurrentHashMap<Long, String> openFds = new ConcurrentHashMap<>();
+        final CopyOnWriteArrayList<String> postPoisonTruncatedPaths = new CopyOnWriteArrayList<>();
         final FilesFacade ff = new TestFilesFacadeImpl() {
             @Override
             public boolean close(long fd) {
@@ -199,23 +203,37 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
             }
 
             @Override
-            public void msync(long addr, long len, boolean async) {
-                if (!async
-                        && (isCalledFrom("WalWriter.doClose") || isCalledFrom("ViewWalWriter.doClose"))
-                        && failFirstCloseMsync.compareAndSet(true, false)) {
-                    throw CairoException.dataSyncFailure(this, 5, "msync", "injected first wal tenant close msync EIO");
+            public void fsync(long fd) {
+                if (failWalCtorOpenSync.get() && isCalledFrom("WalWriter.openNewSegment")
+                        && failWalCtorOpenSync.compareAndSet(true, false)) {
+                    throw CairoException.dataSyncFailureOfFd(this, fd, 5, "fsync", "injected wal ctor open fsync EIO");
                 }
-                super.msync(addr, len, async);
+                super.fsync(fd);
             }
 
             @Override
-            public boolean truncate(long fd, long size) {
-                if ((failViewWalDataSync.get() || failFirstCloseMsync.get())
-                        && isCalledFrom("ViewWalWriter.doClose")
-                        && (failViewWalDataSync.compareAndSet(true, false) || failFirstCloseMsync.compareAndSet(true, false))) {
-                    throw CairoException.dataSyncFailure(this, 5, "ftruncate", "injected first view wal close data-sync EIO");
+            public void fsyncAndClose(long fd) {
+                if (failWalCtorOpenSync.get() && isCalledFrom("WalWriter.openNewSegment")
+                        && failWalCtorOpenSync.compareAndSet(true, false)) {
+                    super.close(fd);
+                    throw CairoException.dataSyncFailureOfFd(this, fd, 5, "fsync", "injected wal ctor open fsync EIO");
                 }
-                return super.truncate(fd, size);
+                super.fsyncAndClose(fd);
+            }
+
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (!async && failWalCtorOpenSync.get() && isCalledFrom("WalWriter.openNewSegment")
+                        && failWalCtorOpenSync.compareAndSet(true, false)) {
+                    throw CairoException.dataSyncFailure(this, 5, "msync", "injected wal ctor open fsync EIO");
+                }
+                if (!async
+                        && (isCalledFrom("WalWriter.doClose") || isCalledFrom("ViewWalWriter.doClose"))
+                        && failFirstCloseMsync.compareAndSet(true, false)) {
+                    isTrackingPostPoisonTruncate.set(true);
+                    throw CairoException.dataSyncFailure(this, 5, "msync", "injected first wal tenant close msync EIO");
+                }
+                super.msync(addr, len, async);
             }
 
             @Override
@@ -225,6 +243,21 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
                     openFds.put(fd, name.asAsciiCharSequence().toString());
                 }
                 return fd;
+            }
+
+            @Override
+            public boolean truncate(long fd, long size) {
+                if ((failViewWalDataSync.get() || failFirstCloseMsync.get())
+                        && isCalledFrom("ViewWalWriter.doClose")
+                        && (failViewWalDataSync.compareAndSet(true, false) || failFirstCloseMsync.compareAndSet(true, false))) {
+                    isTrackingPostPoisonTruncate.set(true);
+                    throw CairoException.dataSyncFailure(this, 5, "ftruncate", "injected first view wal close data-sync EIO");
+                }
+                if (isTrackingPostPoisonTruncate.get()) {
+                    final String path = openFds.get(fd);
+                    postPoisonTruncatedPaths.add(path != null ? path : "fd=" + fd);
+                }
+                return super.truncate(fd, size);
             }
         };
 
@@ -253,6 +286,7 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
             Assert.assertTrue(walLocker.isWalLocked(t1, t1Wal1));
             Assert.assertTrue(walLocker.isWalLocked(t2, t2Wal1));
 
+            postPoisonTruncatedPaths.clear();
             failFirstCloseMsync.set(true);
             try {
                 engine.releaseAllWalWriters();
@@ -263,8 +297,13 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
                 Assert.assertTrue(engine.isDurabilityFailed());
             } finally {
                 failFirstCloseMsync.set(false);
+                isTrackingPostPoisonTruncate.set(false);
                 engine.resetDurabilityFailure();
             }
+            Assert.assertTrue(
+                    "WalWriter.doClose must not truncate _meta/_event/columns after durability poison: " + postPoisonTruncatedPaths,
+                    postPoisonTruncatedPaths.isEmpty()
+            );
             Assert.assertFalse("first WalWriter WAL lock must be released", walLocker.isWalLocked(t1, t1Wal1));
             Assert.assertFalse("second WalWriter WAL lock must be released", walLocker.isWalLocked(t2, t2Wal1));
             assertNoOpenFdsFor(openFds, t1.getDirName(), "wal" + t1Wal1);
@@ -282,6 +321,7 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
             Assert.assertTrue(walLocker.isWalLocked(v1, v1Wal1));
             Assert.assertTrue(walLocker.isWalLocked(v2, v2Wal1));
 
+            postPoisonTruncatedPaths.clear();
             failFirstCloseMsync.set(true);
             try {
                 engine.releaseAllViewWalWriters();
@@ -291,8 +331,13 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
                 Assert.assertTrue(engine.isDurabilityFailed());
             } finally {
                 failFirstCloseMsync.set(false);
+                isTrackingPostPoisonTruncate.set(false);
                 engine.resetDurabilityFailure();
             }
+            Assert.assertTrue(
+                    "ViewWalWriter.doClose must not truncate _event/_event.i after durability poison: " + postPoisonTruncatedPaths,
+                    postPoisonTruncatedPaths.isEmpty()
+            );
             Assert.assertFalse("first ViewWalWriter WAL lock must be released", walLocker.isWalLocked(v1, v1Wal1));
             Assert.assertFalse("second ViewWalWriter WAL lock must be released", walLocker.isWalLocked(v2, v2Wal1));
             assertNoOpenFdsFor(openFds, v1.getDirName(), "wal" + v1Wal1);
@@ -548,6 +593,27 @@ public class WalWriterPoolReleaseIdleTest extends AbstractCairoTest {
             Assert.assertFalse(walLocker.isWalLocked(t1, orphanWalId));
             Assert.assertFalse(walLocker.isWalLocked(v1, orphanViewWalId));
             Assert.assertEquals(0, engine.releaseCrashOrphanedWalWriters());
+
+            // 7. WalWriter.<init> hitting a fatal data-sync failure when doClose(false) also throws a non-Error
+            // CairoException must preserve the constructor's CairoError and suppress doClose()'s CairoException.
+            execute("CREATE TABLE t_wal_ctor (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken walCtorToken = engine.verifyTableName("t_wal_ctor");
+            failWalCtorOpenSync.set(true);
+            failWalCloseNonFatal.set(true);
+            try {
+                try (WalWriter ignored = engine.getWalWriter(walCtorToken)) {
+                    Assert.fail("expected CairoError from WalWriter constructor");
+                }
+            } catch (CairoError expected) {
+                Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected wal ctor open fsync EIO");
+                Assert.assertEquals("doClose(false) non-Error must be suppressed under ctor CairoError", 1, expected.getSuppressed().length);
+                TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected wal close non-error exception");
+            } finally {
+                failWalCtorOpenSync.set(false);
+                failWalCloseNonFatal.set(false);
+                engine.resetDurabilityFailure();
+            }
         });
     }
 

@@ -35,6 +35,7 @@ import io.questdb.log.LogFactory;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Misc;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import io.questdb.std.str.Path;
@@ -305,34 +306,54 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
     @Override
     public void close() {
         if (!closed) {
+            Throwable failure = null;
             // A flush still owed here is either the frame's to do - FrameImpl#releaseColumn noted it before this
             // close - or belongs to a write being abandoned.
             isSyncPending = false;
             dirtyMapHi = 0;
-            if (mapAddr != 0) {
-                ff.munmap(mapAddr, mapSize, MEMORY_TAG);
-                mapAddr = 0;
-                mapSize = 0;
-            }
-            if (fd > -1) {
-                if (isTrimOnClose) {
-                    // After the munmap above: Windows refuses to shorten a file while a view of it is mapped.
-                    trimUnused(ff, fd, allocatedBytes, usedBytes, isPartialTrimPending, columnIndex);
+            try {
+                if (mapAddr != 0) {
+                    final long addr = mapAddr;
+                    final long size = mapSize;
+                    mapAddr = 0;
+                    mapSize = 0;
+                    try {
+                        ff.munmap(addr, size, MEMORY_TAG);
+                    } catch (Throwable th) {
+                        failure = th;
+                    }
                 }
-                ff.close(fd);
-                fd = -1;
+                if (fd > -1) {
+                    final long colFd = fd;
+                    fd = -1;
+                    if (isTrimOnClose && failure == null) {
+                        // After the munmap above: Windows refuses to shorten a file while a view of it is mapped.
+                        try {
+                            trimUnused(ff, colFd, allocatedBytes, usedBytes, isPartialTrimPending, columnIndex);
+                        } catch (Throwable th) {
+                            failure = th;
+                        }
+                    }
+                    try {
+                        ff.close(colFd);
+                    } catch (Throwable th) {
+                        failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                    }
+                }
+            } finally {
+                isPartialTrimPending = false;
+                isTrimOnClose = false;
+                committedRowCount = -1;
+                maxPreallocSize = 0;
+                preallocStep = 0;
+                writeBuffer.close();
+                closed = true;
             }
-            isPartialTrimPending = false;
-            isTrimOnClose = false;
-            committedRowCount = -1;
-            maxPreallocSize = 0;
-            preallocStep = 0;
-            writeBuffer.close();
-            closed = true;
 
             if (recycleBin != null && !recycleBin.isClosed()) {
                 recycleBin.put(this);
             }
+            CairoException.rethrowCleanupFailure(failure);
         }
     }
 

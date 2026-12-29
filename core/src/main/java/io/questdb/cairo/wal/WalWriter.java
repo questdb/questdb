@@ -250,18 +250,25 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             openNewSegment();
             configureSymbolTable();
         } catch (Throwable e) {
-            CairoError fatal = null;
+            Throwable primary = e;
             if (sequencer.isDataSyncFailureFatal(e)) {
                 distressed = true;
                 dropPendingDurable();
                 // Poison now, throw after doClose(): fail-stop must not strand the WAL lock, fds and memory.
-                fatal = sequencer.poisonOnDataSyncFailure(e);
+                final CairoError fatal = sequencer.poisonOnDataSyncFailure(e);
+                if (fatal != null) {
+                    primary = fatal;
+                }
             }
-            doClose(false);
-            if (fatal != null) {
-                throw fatal;
+            try {
+                doClose(false);
+            } catch (Throwable closeEx) {
+                primary = Misc.foldCleanupFailurePreferringError(primary, closeEx);
             }
-            throw e;
+            if (primary instanceof Error err) {
+                throw err;
+            }
+            throw (RuntimeException) primary;
         }
     }
 
@@ -415,11 +422,18 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     @Override
     public void close() {
         if (isOpen()) {
+            Throwable failure = null;
             try {
                 cleanupBeforeClose();
-            } finally {
-                doClose(isTruncateFilesOnClose());
+            } catch (Throwable th) {
+                failure = th;
             }
+            try {
+                doClose(isTruncateFilesOnClose());
+            } catch (Throwable closeEx) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, closeEx);
+            }
+            CairoException.rethrowCleanupFailure(failure);
         }
     }
 
@@ -2271,8 +2285,16 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             } catch (Throwable th) {
                 closeError = recordCloseFailure(closeError, th);
             }
-            columnVersionReader = Misc.free(columnVersionReader);
-            txReader = Misc.free(txReader);
+            try {
+                columnVersionReader = Misc.free(columnVersionReader);
+            } catch (Throwable th) {
+                closeError = recordCloseFailure(closeError, th);
+            }
+            try {
+                txReader = Misc.free(txReader);
+            } catch (Throwable th) {
+                closeError = recordCloseFailure(closeError, th);
+            }
 
             // All native resources are now released; surface the folded close-time fault (if any) to the caller.
             CairoException.rethrowCleanupFailure(closeError);

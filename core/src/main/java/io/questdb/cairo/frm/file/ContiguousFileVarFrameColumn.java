@@ -36,6 +36,7 @@ import io.questdb.log.LogFactory;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Misc;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import io.questdb.std.str.Path;
@@ -260,42 +261,72 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
     @Override
     public void close() {
         if (!closed) {
+            Throwable failure = null;
             // See ContiguousFileFixFrameColumn#close.
             isAuxSyncPending = false;
             isDataSyncPending = false;
             dirtyAuxMapHi = 0;
             dirtyDataMapHi = 0;
-            if (auxMapAddr != 0) {
-                ff.munmap(auxMapAddr, auxMapSize, MEMORY_TAG);
-                auxMapAddr = 0;
-                auxMapSize = 0;
-            }
-
-            if (dataMapAddr != 0) {
-                ff.munmap(dataMapAddr, dataMapSize, MEMORY_TAG);
-                dataMapAddr = 0;
-                dataMapSize = 0;
-            }
-
             try {
-                final boolean isDataTrimSafe = isTrimOnClose && dataFd != -1 && isAllocatedDataBytesKnown
-                        && ensureCommittedDataBytesKnown();
-                if (isTrimOnClose && auxFd != -1) {
-                    // After the munmaps above; see ContiguousFileFixFrameColumn#close.
-                    ContiguousFileFixFrameColumn.trimUnused(ff, auxFd, allocatedAuxBytes, usedAuxBytes, isAuxPartialTrimPending, columnIndex);
+                if (auxMapAddr != 0) {
+                    final long addr = auxMapAddr;
+                    final long size = auxMapSize;
+                    auxMapAddr = 0;
+                    auxMapSize = 0;
+                    try {
+                        ff.munmap(addr, size, MEMORY_TAG);
+                    } catch (Throwable th) {
+                        failure = th;
+                    }
                 }
-                if (isDataTrimSafe) {
-                    ContiguousFileFixFrameColumn.trimUnused(ff, dataFd, allocatedDataBytes, usedDataBytes, isDataPartialTrimPending, columnIndex);
+
+                if (dataMapAddr != 0) {
+                    final long addr = dataMapAddr;
+                    final long size = dataMapSize;
+                    dataMapAddr = 0;
+                    dataMapSize = 0;
+                    try {
+                        ff.munmap(addr, size, MEMORY_TAG);
+                    } catch (Throwable th) {
+                        failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                    }
                 }
-            } finally {
+
+                if (isTrimOnClose && failure == null) {
+                    try {
+                        final boolean isDataTrimSafe = dataFd != -1 && isAllocatedDataBytesKnown
+                                && ensureCommittedDataBytesKnown();
+                        if (auxFd != -1) {
+                            // After the munmaps above; see ContiguousFileFixFrameColumn#close.
+                            ContiguousFileFixFrameColumn.trimUnused(ff, auxFd, allocatedAuxBytes, usedAuxBytes, isAuxPartialTrimPending, columnIndex);
+                        }
+                        if (isDataTrimSafe) {
+                            ContiguousFileFixFrameColumn.trimUnused(ff, dataFd, allocatedDataBytes, usedDataBytes, isDataPartialTrimPending, columnIndex);
+                        }
+                    } catch (Throwable th) {
+                        failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                    }
+                }
+
                 if (auxFd != -1) {
-                    ff.close(auxFd);
+                    final long fd = auxFd;
                     auxFd = -1;
+                    try {
+                        ff.close(fd);
+                    } catch (Throwable th) {
+                        failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                    }
                 }
                 if (dataFd != -1) {
-                    ff.close(dataFd);
+                    final long fd = dataFd;
                     dataFd = -1;
+                    try {
+                        ff.close(fd);
+                    } catch (Throwable th) {
+                        failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                    }
                 }
+            } finally {
                 isAuxPartialTrimPending = false;
                 isDataPartialTrimPending = false;
                 isTrimOnClose = false;
@@ -313,6 +344,7 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
                 dataAppendOffsetBytes = 0;
                 recycleBin.put(this);
             }
+            CairoException.rethrowCleanupFailure(failure);
         }
     }
 

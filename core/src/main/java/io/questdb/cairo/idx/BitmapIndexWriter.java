@@ -186,22 +186,42 @@ public class BitmapIndexWriter implements IndexWriter {
     public void close() {
         Throwable closeError = null;
         if (keyMem.isOpen()) {
+            boolean isSized = false;
             try {
                 if (keyCount > -1) {
                     keyMem.setSize(keyMemSize());
                 }
-                Misc.free(keyMem);
+                isSized = true;
             } catch (Throwable th) {
                 closeError = th;
+            }
+            try {
+                if (isSized) {
+                    Misc.free(keyMem);
+                } else {
+                    keyMem.close(false);
+                }
+            } catch (Throwable th) {
+                closeError = Misc.foldCleanupFailurePreferringError(closeError, th);
             }
         }
 
         if (valueMem.isOpen()) {
+            boolean isSized = false;
             try {
                 if (valueMemSize > -1) {
                     valueMem.setSize(valueMemSize);
                 }
-                Misc.free(valueMem);
+                isSized = true;
+            } catch (Throwable th) {
+                closeError = Misc.foldCleanupFailurePreferringError(closeError, th);
+            }
+            try {
+                if (isSized) {
+                    Misc.free(valueMem);
+                } else {
+                    valueMem.close(false);
+                }
             } catch (Throwable th) {
                 closeError = Misc.foldCleanupFailurePreferringError(closeError, th);
             }

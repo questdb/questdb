@@ -27,6 +27,7 @@ package io.questdb.cairo.pool;
 import io.questdb.Telemetry;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.DdlListener;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.mv.MatViewBackfillValidator;
@@ -34,6 +35,7 @@ import io.questdb.cairo.wal.WalDirectoryPolicy;
 import io.questdb.cairo.wal.WalLocker;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
+import io.questdb.std.Misc;
 import io.questdb.std.str.CharSink;
 import io.questdb.tasks.TelemetryWalTask;
 import org.jetbrains.annotations.NotNull;
@@ -130,38 +132,51 @@ public class WalWriterPool extends AbstractMultiTenantPool<WalWriterPool.WalWrit
         public void close() {
             if (isOpen()) {
                 boolean isCleanedUp = false;
+                Throwable failure = null;
                 try {
                     cleanupBeforeClose();
                     isCleanedUp = true;
-                } finally {
-                    // Route to the pool only when cleanup fully completed and the
-                    // writer isn't distressed -- anything else (cleanup threw, or
-                    // rollback0() marked it distressed before rethrowing) lands in
-                    // the expel branch below: full close, entry released, exception
-                    // still propagates. cleanupBeforeClose() now latches distressed
-                    // on any throw, extending rollback0()'s own guarantee to the
-                    // columnar-write cancel path, so isDistressed() alone would
-                    // route correctly today. isCleanedUp still gates routing
-                    // directly on whether cleanup completed, independent of that
-                    // guarantee, so this stays correct if a future cleanup failure
-                    // mode is ever added without latching distressed.
-                    final AbstractMultiTenantPool<WalWriterTenant> pool = this.pool;
-                    if (pool != null && entry != null) {
-                        if (isCleanedUp && !isDistressed()) {
-                            if (!pool.returnToPool(this)) {
-                                super.close();
-                            }
-                        } else {
+                } catch (Throwable th) {
+                    failure = th;
+                }
+                // Route to the pool only when cleanup fully completed and the
+                // writer isn't distressed -- anything else (cleanup threw, or
+                // rollback0() marked it distressed before rethrowing) lands in
+                // the expel branch below: full close, entry released, exception
+                // still propagates. cleanupBeforeClose() now latches distressed
+                // on any throw, extending rollback0()'s own guarantee to the
+                // columnar-write cancel path, so isDistressed() alone would
+                // route correctly today. isCleanedUp still gates routing
+                // directly on whether cleanup completed, independent of that
+                // guarantee, so this stays correct if a future cleanup failure
+                // mode is ever added without latching distressed.
+                final AbstractMultiTenantPool<WalWriterTenant> pool = this.pool;
+                if (pool != null && entry != null) {
+                    if (isCleanedUp && !isDistressed()) {
+                        if (!pool.returnToPool(this)) {
                             try {
                                 super.close();
-                            } finally {
-                                pool.expelFromPool(this);
+                            } catch (Throwable closeEx) {
+                                failure = Misc.foldCleanupFailurePreferringError(failure, closeEx);
                             }
                         }
                     } else {
+                        try {
+                            super.close();
+                        } catch (Throwable closeEx) {
+                            failure = Misc.foldCleanupFailurePreferringError(failure, closeEx);
+                        } finally {
+                            pool.expelFromPool(this);
+                        }
+                    }
+                } else {
+                    try {
                         super.close();
+                    } catch (Throwable closeEx) {
+                        failure = Misc.foldCleanupFailurePreferringError(failure, closeEx);
                     }
                 }
+                CairoException.rethrowCleanupFailure(failure);
             }
         }
 

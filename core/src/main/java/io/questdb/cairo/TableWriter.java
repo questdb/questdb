@@ -8675,11 +8675,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         } else {
             for (int i = 0; i < columnCount; i++) {
                 boolean isPositioned = false;
-                try {
-                    setColumnAppendPosition(i, size, false);
-                    isPositioned = true;
-                } catch (Throwable th) {
-                    closeError = recordCloseFailure(closeError, th);
+                if (!engine.isDurabilityFailed()) {
+                    try {
+                        setColumnAppendPosition(i, size, false);
+                        isPositioned = true;
+                    } catch (Throwable th) {
+                        closeError = recordCloseFailure(closeError, th);
+                    }
                 }
                 // Check !engine.isDurabilityFailed() inside closeColumnBestEffort() per MemoryMA so a primary
                 // column msync EIO that poisons durability prevents truncating its paired secondary column.
@@ -11167,7 +11169,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             try {
                 closeDeferredPostingSealPurges();
             } catch (Throwable th) {
-                if (engine.isDataSyncFailureFatal(th)) {
+                if (engine.isDataSyncFailureFatal(th) || th instanceof Error) {
                     // Poison at once, throw after the frees below, as the epoch block above does.
                     closeError = recordCloseFailure(closeError, th);
                 }

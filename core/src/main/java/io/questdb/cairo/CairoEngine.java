@@ -1500,11 +1500,11 @@ public class CairoEngine implements Closeable, WriterSource {
         liveViewRegistry.clear();
         liveViewCheckpointPurgeState.clear();
         liveViewStateStore.clear();
-        boolean allReleased = true;
+        boolean isAllReleased = true;
         Throwable failure = null;
         for (int i = 0, n = allReleasers.size(); i < n; i++) {
             try {
-                allReleased &= allReleasers.getQuick(i).getAsBoolean();
+                isAllReleased &= allReleasers.getQuick(i).getAsBoolean();
             } catch (Throwable th) {
                 failure = Misc.foldCleanupFailurePreferringError(failure, th);
             }
@@ -1520,7 +1520,7 @@ public class CairoEngine implements Closeable, WriterSource {
         // trip the test infrastructure's leak checker.
         Misc.clear(memoryTrackerProvider);
         CairoException.rethrowCleanupFailure(failure);
-        return allReleased;
+        return isAllReleased;
     }
 
     @SuppressWarnings("unused")
@@ -1569,41 +1569,41 @@ public class CairoEngine implements Closeable, WriterSource {
             // hand-maintained pre-release calls above. clear() already sequences it this way; adding
             // one pooled handle to LiveViewInstance would otherwise turn the old order into a
             // use-after-free that no test catches.
-            failure = freeBestEffortPreferringError(failure, liveViewRegistry);
+            failure = Misc.freeBestEffortPreferringError(failure, liveViewRegistry);
             try {
                 liveViewCheckpointPurgeState.clear();
             } catch (Throwable th) {
                 failure = Misc.foldCleanupFailurePreferringError(failure, th);
             }
-            failure = freeBestEffortPreferringError(failure, liveViewStateStore);
-            failure = freeBestEffortPreferringError(failure, sqlCompilerPool);
+            failure = Misc.freeBestEffortPreferringError(failure, liveViewStateStore);
+            failure = Misc.freeBestEffortPreferringError(failure, sqlCompilerPool);
             // after the compilers, which return the legacy compilers they lease
-            failure = freeBestEffortPreferringError(failure, legacyPlanner);
-            failure = freeBestEffortPreferringError(failure, writerPool);
-            failure = freeBestEffortPreferringError(failure, symbolMapCachePool);
-            failure = freeBestEffortPreferringError(failure, readerPool);
-            failure = freeBestEffortPreferringError(failure, sequencerMetadataPool);
-            failure = freeBestEffortPreferringError(failure, tableMetadataPool);
-            failure = freeBestEffortPreferringError(failure, walWriterPool);
-            failure = freeBestEffortPreferringError(failure, viewWalWriterPool);
-            failure = freeBestEffortPreferringError(failure, tableIdGenerator);
-            failure = freeBestEffortPreferringError(failure, messageBus);
-            failure = freeBestEffortPreferringError(failure, tableSequencerAPI);
+            failure = Misc.freeBestEffortPreferringError(failure, legacyPlanner);
+            failure = Misc.freeBestEffortPreferringError(failure, writerPool);
+            failure = Misc.freeBestEffortPreferringError(failure, symbolMapCachePool);
+            failure = Misc.freeBestEffortPreferringError(failure, readerPool);
+            failure = Misc.freeBestEffortPreferringError(failure, sequencerMetadataPool);
+            failure = Misc.freeBestEffortPreferringError(failure, tableMetadataPool);
+            failure = Misc.freeBestEffortPreferringError(failure, walWriterPool);
+            failure = Misc.freeBestEffortPreferringError(failure, viewWalWriterPool);
+            failure = Misc.freeBestEffortPreferringError(failure, tableIdGenerator);
+            failure = Misc.freeBestEffortPreferringError(failure, messageBus);
+            failure = Misc.freeBestEffortPreferringError(failure, tableSequencerAPI);
             if (telemetries != null) {
                 for (int i = 0, n = telemetries.size(); i < n; i++) {
-                    failure = freeBestEffortPreferringError(failure, telemetries.getQuick(i));
+                    failure = Misc.freeBestEffortPreferringError(failure, telemetries.getQuick(i));
                 }
                 telemetries.clear();
             }
-            failure = freeBestEffortPreferringError(failure, tableNameRegistry);
-            failure = freeBestEffortPreferringError(failure, checkpointAgent);
-            failure = freeBestEffortPreferringError(failure, metadataCache);
-            failure = freeBestEffortPreferringError(failure, scoreboardPool);
-            failure = freeBestEffortPreferringError(failure, matViewStateStore);
-            failure = freeBestEffortPreferringError(failure, settingsStore);
-            failure = freeBestEffortPreferringError(failure, frameFactory);
-            failure = freeBestEffortPreferringError(failure, walLocker);
-            failure = freeBestEffortPreferringError(failure, memoryTrackerProvider);
+            failure = Misc.freeBestEffortPreferringError(failure, tableNameRegistry);
+            failure = Misc.freeBestEffortPreferringError(failure, checkpointAgent);
+            failure = Misc.freeBestEffortPreferringError(failure, metadataCache);
+            failure = Misc.freeBestEffortPreferringError(failure, scoreboardPool);
+            failure = Misc.freeBestEffortPreferringError(failure, matViewStateStore);
+            failure = Misc.freeBestEffortPreferringError(failure, settingsStore);
+            failure = Misc.freeBestEffortPreferringError(failure, frameFactory);
+            failure = Misc.freeBestEffortPreferringError(failure, walLocker);
+            failure = Misc.freeBestEffortPreferringError(failure, memoryTrackerProvider);
         } finally {
             // also when a free above throws, so a closed engine never hears a failure
             LIVE_ENGINES.remove(this);
@@ -4314,17 +4314,17 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     public boolean releaseInactive() {
-        boolean useful = false;
+        boolean isUseful = false;
         Throwable failure = null;
         for (int i = 0, n = inactiveReleasers.size(); i < n; i++) {
             try {
-                useful |= inactiveReleasers.getQuick(i).getAsBoolean();
+                isUseful |= inactiveReleasers.getQuick(i).getAsBoolean();
             } catch (Throwable th) {
                 failure = Misc.foldCleanupFailurePreferringError(failure, th);
             }
         }
         CairoException.rethrowCleanupFailure(failure);
-        return useful;
+        return isUseful;
     }
 
     public boolean releaseInactiveCompilers() {
@@ -4995,15 +4995,6 @@ public class CairoEngine implements Closeable, WriterSource {
             throw ex;
         }
         return reader;
-    }
-
-    private static @Nullable Throwable freeBestEffortPreferringError(@Nullable Throwable primary, @Nullable Closeable object) {
-        try {
-            Misc.free(object);
-            return primary;
-        } catch (Throwable th) {
-            return Misc.foldCleanupFailurePreferringError(primary, th);
-        }
     }
 
     private static void freeCompiledQuery(CompiledQuery cq) {

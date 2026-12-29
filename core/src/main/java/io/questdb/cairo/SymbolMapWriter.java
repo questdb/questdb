@@ -305,13 +305,13 @@ public class SymbolMapWriter implements Closeable, MapWriter {
         // truncate failure that escaped mid-sequence would strand whatever the writer
         // had not released yet. The first failure still reaches the caller, once the
         // writer owns nothing.
-        Throwable failure = Misc.freeBestEffort(null, cache);
+        Throwable failure = Misc.freeBestEffortPreferringError(null, cache);
         cache = null;
-        failure = Misc.freeBestEffort(failure, indexWriter);
-        failure = Misc.freeBestEffort(failure, charMem);
+        failure = Misc.freeBestEffortPreferringError(failure, indexWriter);
+        failure = Misc.freeBestEffortPreferringError(failure, charMem);
         if (offsetMem != null) {
             final long fd = offsetMem.getFd();
-            failure = Misc.freeBestEffort(failure, offsetMem);
+            failure = Misc.freeBestEffortPreferringError(failure, offsetMem);
             offsetMem = null;
             LOG.debug().$("closed [fd=").$(fd).$(']').$();
         }
