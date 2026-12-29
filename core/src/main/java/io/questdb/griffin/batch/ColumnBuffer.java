@@ -82,6 +82,8 @@ public final class ColumnBuffer implements QuietCloseable {
     // the bytes of a value in data
     private final int valueSize;
     private @Nullable CellErrors errors;
+    // true when this buffer holds copied raw 16-byte aux entries of an aux-only VARCHAR column without data
+    private boolean isAuxOnly;
     // the dictionary of the keys an owned copy holds while they all come from it, which keptSymbolsPin retains
     private @Nullable SymbolTable keptSymbols;
     private @Nullable QuietCloseable keptSymbolsPin;
@@ -250,8 +252,15 @@ public final class ColumnBuffer implements QuietCloseable {
         } else if (layout == ColumnView.LAYOUT_FIXED) {
             appendFixed(source, lo, hi);
         } else {
-            if ((source.getLayout() == ColumnView.LAYOUT_VARCHAR_SLICE || source.getLayout() == ColumnView.LAYOUT_DICT) && varcharSlice == null) {
-                varcharSlice = new Utf8SplitString();
+            if (source.isAuxOnlyVarchar()) {
+                if (data.getAppendOffset() == 0) {
+                    isAuxOnly = true;
+                }
+            } else {
+                isAuxOnly = false;
+                if ((source.getLayout() == ColumnView.LAYOUT_VARCHAR_SLICE || source.getLayout() == ColumnView.LAYOUT_DICT) && varcharSlice == null) {
+                    varcharSlice = new Utf8SplitString();
+                }
             }
             BatchVariableColumnCopy.append(source, lo, hi, type, aux, data, varcharSlice);
         }
@@ -589,6 +598,7 @@ public final class ColumnBuffer implements QuietCloseable {
      * {@code isBackward}.
      */
     public void appendTexts(CoveredValues texts, boolean isBackward) {
+        isAuxOnly = false;
         final int kind = switch (layout) {
             case ColumnView.LAYOUT_VARCHAR -> NativeCovering.TEXT_VARCHAR;
             case ColumnView.LAYOUT_STRING -> NativeCovering.TEXT_STRING;
@@ -605,6 +615,7 @@ public final class ColumnBuffer implements QuietCloseable {
     }
 
     public void appendVarchar(@Nullable Utf8Sequence value) {
+        isAuxOnly = false;
         VarcharTypeDriver.appendValue(aux, data, value);
     }
 
@@ -624,6 +635,7 @@ public final class ColumnBuffer implements QuietCloseable {
     }
 
     public void clear() {
+        isAuxOnly = false;
         ownedSymbols = Misc.free(ownedSymbols);
         releaseKeptSymbols();
         if (errors != null) {
@@ -666,6 +678,8 @@ public final class ColumnBuffer implements QuietCloseable {
         } else if (aux == null) {
             view.of(layout, data.getPageAddress(0), data.getAppendOffset(), 0, 0,
                     ownedSymbols != null ? ownedSymbols : keptSymbols != null ? keptSymbols : symbolTable);
+        } else if (isAuxOnly) {
+            view.of(layout, 0, 0, aux.getPageAddress(0), aux.getAppendOffset(), symbolTable);
         } else {
             view.of(layout, data.getPageAddress(0), data.getAppendOffset(), aux.getPageAddress(0), aux.getAppendOffset(), symbolTable);
             view.setHasRowArrayTypes(hasWeakArrayDims);
@@ -745,9 +759,14 @@ public final class ColumnBuffer implements QuietCloseable {
             errors.clear(rows);
         }
         if (aux != null) {
-            final ColumnTypeDriver driver = tag == ColumnType.ARRAY_STRING ? StringTypeDriver.INSTANCE : ColumnType.getDriver(type);
-            data.jumpTo(rows == 0 ? 0 : driver.getDataVectorSizeAt(aux.getPageAddress(0), rows - 1));
-            aux.jumpTo(Math.min(aux.getAppendOffset(), driver.getAuxVectorSize(rows)));
+            if (isAuxOnly) {
+                data.jumpTo(0);
+                aux.jumpTo(Math.min(aux.getAppendOffset(), (long) rows << 4));
+            } else {
+                final ColumnTypeDriver driver = tag == ColumnType.ARRAY_STRING ? StringTypeDriver.INSTANCE : ColumnType.getDriver(type);
+                data.jumpTo(rows == 0 ? 0 : driver.getDataVectorSizeAt(aux.getPageAddress(0), rows - 1));
+                aux.jumpTo(Math.min(aux.getAppendOffset(), driver.getAuxVectorSize(rows)));
+            }
         } else if (tag == ColumnType.RECORD) {
             data.jumpTo((long) rows * Integer.BYTES);
             if (recordFields != null) {

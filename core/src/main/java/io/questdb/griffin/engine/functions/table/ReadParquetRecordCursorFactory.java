@@ -135,6 +135,9 @@ public class ReadParquetRecordCursorFactory extends ProjectableRecordCursorFacto
     public void toPlan(PlanSink sink) {
         sink.type("parquet file sequential scan");
         sink.attr("columns").val(getMetadata());
+        if (isBinaryAsString) {
+            sink.attr("binaryAsString").val(true);
+        }
     }
 
     @Override

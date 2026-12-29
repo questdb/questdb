@@ -64,6 +64,9 @@ public final class Os {
     // Read when this class loads, which happens before any thread can restrict itself through
     // setCurrentThreadCpus() or setCurrentThreadAffinity().
     private static final int PROCESS_CPU_COUNT = Runtime.getRuntime().availableProcessors();
+    private static final MethodHandle BLOCK_POOL_CACHED_BYTES;
+    private static final MethodHandle BLOCK_POOL_DRAIN;
+    private static final MethodHandle BLOCK_POOL_RELEASE_TLS;
     /**
      * Downcall to {@code qdb_sleep_millis} in libquestdbr, resolved eagerly in the
      * static initializer so a native library that lacks the symbol fails class load
@@ -73,9 +76,6 @@ public final class Os {
      * and therefore every GC -- would wait out the sleep. The plain binding
      * transitions to {@code _thread_in_native}, which the VM can safepoint over.
      */
-    private static final MethodHandle BLOCK_POOL_CACHED_BYTES;
-    private static final MethodHandle BLOCK_POOL_DRAIN;
-    private static final MethodHandle BLOCK_POOL_RELEASE_TLS;
     private static final MethodHandle SLEEP_MILLIS;
 
     private Os() {

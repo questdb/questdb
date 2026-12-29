@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnTypeDriver;
 import io.questdb.cairo.StringTypeDriver;
 import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.vm.api.MemoryCARW;
+import io.questdb.std.Vect;
 import io.questdb.std.str.Utf8SplitString;
 import org.jetbrains.annotations.Nullable;
 
@@ -42,6 +43,18 @@ final class BatchVariableColumnCopy {
             assert varchar != null;
             for (int row = lo; row < hi; row++) {
                 VarcharTypeDriver.appendValue(aux, data, source.varchar(row, varchar));
+            }
+            return;
+        }
+        if (source.isAuxOnlyVarchar()) {
+            final long sourceAux = source.getAuxAddress();
+            for (int row = lo; row < hi; ) {
+                final long first = source.physicalRow(row);
+                final int count = source.physicalRunLength(row, hi, first);
+                final long bytes = (long) count << 4;
+                final long target = aux.appendAddressFor(bytes);
+                Vect.memcpy(target, sourceAux + (first << 4), bytes);
+                row += count;
             }
             return;
         }
@@ -74,6 +87,7 @@ final class BatchVariableColumnCopy {
         final long size = driver.getDataVectorSizeAt(sourceAux, last) - start;
         final long shift = start - data.getAppendOffset();
         if (size > 0) {
+            assert source.getDataAddress() != 0 : "cannot copy variable column data from null address";
             data.putBlockOfBytes(source.getDataAddress() + start, size);
         }
         final long target = aux.appendAddressFor(driver.auxRowsToBytes(count)) - driver.getAuxVectorSize(0);

@@ -175,6 +175,9 @@ public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCu
     public void toPlan(PlanSink sink) {
         sink.type("parquet page frame scan");
         sink.attr("columns").val(getMetadata());
+        if (isBinaryAsString) {
+            sink.attr("binaryAsString").val(true);
+        }
     }
 
     @Override

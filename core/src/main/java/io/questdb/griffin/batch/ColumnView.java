@@ -184,6 +184,13 @@ public final class ColumnView {
     }
 
     /**
+     * Whether this view carries an aux-only VARCHAR column whose 16-byte aux entries are present without a data buffer.
+     */
+    public boolean isAuxOnlyVarchar() {
+        return layout == LAYOUT_VARCHAR && dataAddress == 0 && dataSize == 0;
+    }
+
+    /**
      * The owner of the row-index mapping buffer, or null when there is no mapping or it outlives the execution's batches.
      */
     public @Nullable BufferOwner getMappingOwner() {

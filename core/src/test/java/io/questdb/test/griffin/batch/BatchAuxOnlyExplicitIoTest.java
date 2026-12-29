@@ -34,6 +34,7 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.Chars;
 import io.questdb.std.FilesFacade;
@@ -419,6 +420,220 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
             context.getBindVariableService().setVarchar(0, new Utf8String("1234567890"));
             assertMatchesLegacy(engine, compiler, context, "SELECT count() FROM non_aux WHERE url = $1", isTracking);
             Assert.assertTrue("expected url.d opened for bind variable equality", urlDataOpens.get() > 0);
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testSparseTwoPhaseLateReadWithAuxOnlyFilterColumn() throws Exception {
+        final AtomicBoolean isTracking = new AtomicBoolean();
+        final AtomicInteger urlDataOpens = new AtomicInteger();
+        final AtomicInteger urlAuxOpens = new AtomicInteger();
+        final FilesFacade ff = trackingFilesFacade("aux_sparse", "url", isTracking, urlDataOpens, urlAuxOpens);
+        assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
+            engine.execute(
+                    """
+                    CREATE TABLE aux_sparse (
+                        ts TIMESTAMP,
+                        counter_id INT,
+                        p1 LONG,
+                        p2 LONG,
+                        p3 LONG,
+                        payload VARCHAR,
+                        url VARCHAR
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                    """,
+                    context
+            );
+            // 5% of rows (<= 25% sparse threshold) survive with >9-byte non-inlined url values and wide payload (>= 16 B/row).
+            engine.execute(
+                    """
+                    INSERT INTO aux_sparse
+                    SELECT
+                        ('2024-01-01'::TIMESTAMP + ((x - 1) / 5000) * 86_400_000_000L + ((x - 1) % 5000) * 1_000_000L)::TIMESTAMP,
+                        (x % 20)::INT,
+                        x * 3,
+                        x * 7,
+                        x * 11,
+                        lpad(x::VARCHAR, 256, 'p'),
+                        CASE WHEN x % 20 = 0 THEN lpad(x::VARCHAR, 55, 'u') ELSE lpad(x::VARCHAR, 200, 'v') END
+                    FROM long_sequence(10_000)
+                    """,
+                    context
+            );
+
+            // Filter is strictly on aux-only `url` with wide payload so LateFilterRows.mapFilterColumns(..., isSparse=true)
+            // copies the aux-only VARCHAR filter column without dereferencing null dataAddress.
+            final String sparseAggSql = """
+                    SELECT sum(p1 + p2 + p3), sum(length_bytes(payload)), sum(length_bytes(url)), count(url)
+                    FROM aux_sparse
+                    WHERE length_bytes(url) = 55
+                    """;
+            urlDataOpens.set(0);
+            urlAuxOpens.set(0);
+            final PlanAnalysis evAgg = assertMatchesLegacy(engine, compiler, context, sparseAggSql, isTracking);
+            Assert.assertEquals("sparse late filter must never open url.d", 0, urlDataOpens.get());
+            Assert.assertTrue("sparse late filter must open url.i", urlAuxOpens.get() > 0);
+            Assert.assertTrue("expected two-phase late windows", evAgg.getMetric(PlanAnalysis.Metric.LATE_WINDOWS) > 0);
+            Assert.assertTrue("expected sparse filter column copy", evAgg.getMetric(PlanAnalysis.Metric.PACKED_COPIED_BYTES) > 0);
+
+            // Also verify backward scan with sparse aux-only filter column and wide payload.
+            final String sparseDescSql = """
+                    SELECT counter_id, p1, p2, p3, length_bytes(url) AS ulen
+                    FROM aux_sparse
+                    WHERE length_bytes(url) = 55
+                    ORDER BY ts DESC
+                    LIMIT 30
+                    """;
+            urlDataOpens.set(0);
+            urlAuxOpens.set(0);
+            assertMatchesLegacy(engine, compiler, context, sparseDescSql, isTracking);
+            Assert.assertEquals("backward sparse late filter must never open url.d", 0, urlDataOpens.get());
+            Assert.assertTrue("backward sparse late filter must open url.i", urlAuxOpens.get() > 0);
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testSingleDriverMorselOrderedSampleByAndGroupLimitSafety() throws Exception {
+        for (int workers : new int[]{1, 4}) {
+            final boolean prevParFilter = configuration.isSqlParallelFilterEnabled();
+            final boolean prevParGroupBy = configuration.isSqlParallelGroupByEnabled();
+            if (workers == 1) {
+                node1.setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_ENABLED, false);
+                node1.setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_ENABLED, false);
+            }
+            try {
+                assertMemoryLeak(() -> TestUtils.execute(
+                        new TestWorkerPool("aux-c2-" + workers, workers, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
+                        (engine, compiler, context) -> {
+                            final String tbl = "aux_c2_" + workers;
+                            engine.execute(
+                                    "CREATE TABLE " + tbl + " ("
+                                            + "ts TIMESTAMP, counter_id INT, d DOUBLE, url VARCHAR"
+                                            + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                                    context
+                            );
+                            engine.execute(
+                                    "INSERT INTO " + tbl + " "
+                                            + "SELECT "
+                                            + "('2024-01-01'::TIMESTAMP + ((x - 1) / 3000) * 86_400_000_000L + ((x - 1) % 3000) * 1_000_000L)::TIMESTAMP, "
+                                            + "(x % 50)::INT, "
+                                            + "(x % 97) * 0.125, "
+                                            + "CASE (x % 4)::INT WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN 'abc' ELSE lpad(x::VARCHAR, 200, 'z') END "
+                                            + "FROM long_sequence(6_000)",
+                                    context
+                            );
+
+                            final AtomicBoolean ignored = new AtomicBoolean();
+                            final String[] queries = {
+                                    "SELECT count(url), sum(length_bytes(url)) FROM " + tbl,
+                                    "SELECT count(url), sum(length_bytes(url)) FROM " + tbl + " WHERE counter_id = 7",
+                                    "SELECT ksum(d), count(url), sum(length_bytes(url)) FROM " + tbl,
+                                    "SELECT ksum(d), count(url), sum(length_bytes(url)) FROM " + tbl + " WHERE counter_id = 7",
+                                    "SELECT ts, count(url), sum(length_bytes(url)) FROM " + tbl + " SAMPLE BY 1h ORDER BY ts",
+                                    "SELECT ts, count(url), sum(length_bytes(url)) FROM " + tbl + " WHERE counter_id = 7 SAMPLE BY 1h FILL(0) ORDER BY ts",
+                                    "SELECT length_bytes(url) AS lb FROM " + tbl + " GROUP BY length_bytes(url) ORDER BY lb LIMIT 5",
+                                    "SELECT lb FROM (SELECT length_bytes(url) AS lb FROM " + tbl + " GROUP BY length_bytes(url) LIMIT 10) ORDER BY lb",
+                                    "SELECT lb FROM (SELECT DISTINCT length_bytes(url) AS lb FROM " + tbl + " LIMIT 10) ORDER BY lb"
+                            };
+                            for (String sql : queries) {
+                                assertMatchesLegacy(engine, compiler, context, sql, ignored);
+                            }
+                        },
+                        configuration,
+                        LOG
+                ));
+            } finally {
+                node1.setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_ENABLED, prevParFilter);
+                node1.setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_ENABLED, prevParGroupBy);
+            }
+        }
+    }
+
+    @Test
+    public void testGroupingWithObservedSiblingAndCastColumns() throws Exception {
+        final AtomicBoolean isTracking = new AtomicBoolean();
+        final AtomicInteger urlDataOpens = new AtomicInteger();
+        final AtomicInteger urlAuxOpens = new AtomicInteger();
+        final FilesFacade ff = trackingFilesFacade("aux_h1m1", "url", isTracking, urlDataOpens, urlAuxOpens);
+        assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
+            engine.execute(
+                    """
+                    CREATE TABLE aux_h1m1 (
+                        ts TIMESTAMP,
+                        counter_id INT,
+                        num_str VARCHAR,
+                        url VARCHAR
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                    """,
+                    context
+            );
+            engine.execute(
+                    """
+                    INSERT INTO aux_h1m1
+                    SELECT
+                        ('2024-01-01'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
+                        (x % 10)::INT,
+                        (x % 50)::VARCHAR,
+                        CASE (x % 5)::INT
+                            WHEN 0 THEN NULL
+                            WHEN 1 THEN ''
+                            WHEN 2 THEN 'abc'
+                            ELSE lpad(x::VARCHAR, 128, 'm')
+                        END
+                    FROM long_sequence(1_500)
+                    """,
+                    context
+            );
+
+            // H1: A sibling observed expression switches InputProjection to Java PreEvaluation;
+            // computed aux-only VARCHAR aggregates/keys/filters must open url.d while bare COUNT(url) stays aux-only.
+            TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+            });
+            try {
+                final String[] observedNeedsData = {
+                        "SELECT sum(CASE WHEN test_latched_counter() THEN 1 ELSE 0 END), sum(length_bytes(url)), count(url) FROM aux_h1m1",
+                        "SELECT counter_id, sum(CASE WHEN test_latched_counter() THEN 1 ELSE 0 END), sum(length_bytes(url)) FROM aux_h1m1 GROUP BY counter_id ORDER BY counter_id",
+                        "SELECT sum(length_bytes(url)) FILTER (WHERE test_latched_counter()), count(url) FROM aux_h1m1"
+                };
+                for (String sql : observedNeedsData) {
+                    urlDataOpens.set(0);
+                    assertMatchesLegacy(engine, compiler, context, sql, isTracking);
+                    Assert.assertTrue("observed sibling must open url.d for computed VARCHAR arg: " + sql, urlDataOpens.get() > 0);
+                }
+
+                // Bare COUNT(url) bypasses InputProjection and stays aux-only even with an observed sibling.
+                urlDataOpens.set(0);
+                urlAuxOpens.set(0);
+                assertMatchesLegacy(
+                        engine,
+                        compiler,
+                        context,
+                        "SELECT sum(CASE WHEN test_latched_counter() THEN 1 ELSE 0 END), count(url) FROM aux_h1m1",
+                        isTracking
+                );
+                Assert.assertEquals("bare count(url) with observed sibling must skip url.d", 0, urlDataOpens.get());
+                Assert.assertTrue("bare count(url) must open url.i", urlAuxOpens.get() > 0);
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+
+            // M1: Casting ColumnExpressions over VARCHAR must never be treated as aux-only pass-throughs.
+            // Specifically, COUNT(url::INT) on non-numeric VARCHAR evaluates to 0 (not 1200 non-null aux entries) and opens url.d.
+            final String[] castQueries = {
+                    "SELECT count(url::INT) FROM aux_h1m1",
+                    "SELECT count() FROM aux_h1m1 WHERE url::STRING = 'abc'",
+                    "SELECT sum(length_bytes(url::STRING)) FROM aux_h1m1",
+                    "SELECT u FROM (SELECT url::STRING AS u FROM aux_h1m1) WHERE u IS NOT NULL ORDER BY u LIMIT 10"
+            };
+            for (String sql : castQueries) {
+                urlDataOpens.set(0);
+                assertMatchesLegacy(engine, compiler, context, sql, isTracking);
+                Assert.assertTrue("casting VARCHAR ColumnExpression must open url.d: " + sql, urlDataOpens.get() > 0);
+            }
+
+            // Valid cast COUNT(num_str::INT) must match LEGACY.
+            final AtomicBoolean ignored = new AtomicBoolean();
+            assertMatchesLegacy(engine, compiler, context, "SELECT count(num_str::INT) FROM aux_h1m1", ignored);
         }, configuration, LOG));
     }
 

@@ -365,6 +365,56 @@ final class BatchSegmentPlanner {
                             rfConsumedColumns
                     )
                     : null;
+            final boolean isCountFromScan = countFromScan && rfLeaf == null;
+            final String effectiveSerialReason = countFromScan && !isCountFromScan
+                    ? (parallelism.getWalReason() != null ? parallelism.getWalReason()
+                            : candidatePredicate != null && isSerial(candidatePredicate) ? "evaluates the latest by predicate in scan order" : null)
+                    : serialReason;
+            final StageChoice effectiveChoice = effectiveSerialReason != null ? parallelism.serial(effectiveSerialReason) : parallelism.parallel(null);
+            final int effectiveDriverCount = effectiveChoice.workers();
+            int latestTop = consumerTop;
+            while (latestTop >= base && state.chain.getQuick(latestTop) instanceof SortPlan sort && !sort.requiresSort()) {
+                // the scan has the order
+                latestTop--;
+            }
+            final LogicalPlan consuming = latestTop >= base && effectiveSerialReason == null ? state.chain.getQuick(latestTop) : null;
+            final boolean isLatestBy = consuming instanceof LatestByPlan;
+            int windowTop = latestTop;
+            while (windowTop >= base && state.chain.getQuick(windowTop) instanceof ProjectPlan project && PlanRules.runsInDrivers(project)) {
+                windowTop--;
+            }
+            final boolean isWindowAfterOrder = latestTop < consumerTop && windowTop >= base && effectiveSerialReason == null
+                    && state.chain.getQuick(windowTop) instanceof WindowPlan window
+                    && effectiveDriverCount > 1 && WindowSteps.isParallel(window);
+            // a read of the index in key order has the order already, and no tail that a LIMIT could start from
+            final boolean isKeyOrderNoOpSort = latestTop < consumerTop && effectiveSerialReason == null && isKeyOrder;
+            // the drivers put the rows out for the stage above theirs to go on in drivers
+            final boolean isDriven = (effectiveDriverCount > 1 && isLatestBy) || isWindowAfterOrder || isKeyOrderNoOpSort || switch (consuming) {
+                case null -> latestTop < base;
+                case AggregatePlan aggregate -> (effectiveDriverCount > 1 || generator.sharedResults.isProducer(aggregate))
+                        && BatchAggregatePlanner.canGroup(aggregate);
+                case DistinctPlan distinct -> effectiveDriverCount > 1 && distinct.getAlgorithm() == DistinctPlan.Algorithm.TIME_SERIES;
+                case SampleByPlan sample -> effectiveDriverCount > 1 && BatchAggregatePlanner.canSample(sample);
+                case SortPlan sort -> effectiveDriverCount > 1 && batchRows == BATCH_ROW_COUNT && generator.lowering.sortsInDrivers(sort);
+                case WindowPlan window -> effectiveDriverCount > 1 && WindowSteps.isParallel(window);
+                default -> false;
+            };
+            // Aux-only VARCHAR columns may only feed a consumer grouping when the grouping runs directly inside the
+            // scan drivers without gathering raw scan rows across PhysicalSegment / WindowCopier.
+            final boolean canConsumeGroupingInDrivers = isDriven
+                    && consumerResidual == null
+                    && !fetchIndexRows
+                    && effectiveSerialReason == null
+                    && (consuming instanceof SampleByPlan sample
+                            && effectiveDriverCount > 1
+                            && BatchAggregatePlanner.canSample(sample)
+                    || consuming instanceof AggregatePlan aggregate
+                            && BatchAggregatePlanner.canGroup(aggregate)
+                            && !(LogicalPlans.isCount(aggregate) && isCountFromScan)
+                            && (effectiveDriverCount > 1
+                                    || generator.sharedResults.isProducer(aggregate)
+                                            && generator.lowering.groupLimit(aggregate) == null
+                                            && !GroupSpec.isMorselOrdered(aggregate)));
             if (rfLeaf != null) {
                 ownedScan.setRuntimeFilters(rfLeaf.scanFilters());
             } else if (ownedScan.getReadPath().isExplicit() && !isUpdate && !isIndexed && scan != null) {
@@ -376,16 +426,11 @@ final class BatchSegmentPlanner {
                         consumerResidual,
                         candidatePredicate,
                         base,
-                        consumerTop
+                        consumerTop,
+                        latestTop,
+                        canConsumeGroupingInDrivers
                 ));
             }
-            final boolean isCountFromScan = countFromScan && rfLeaf == null;
-            final String effectiveSerialReason = countFromScan && !isCountFromScan
-                    ? (parallelism.getWalReason() != null ? parallelism.getWalReason()
-                            : candidatePredicate != null && isSerial(candidatePredicate) ? "evaluates the latest by predicate in scan order" : null)
-                    : serialReason;
-            final StageChoice effectiveChoice = effectiveSerialReason != null ? parallelism.serial(effectiveSerialReason) : parallelism.parallel(null);
-            final int effectiveDriverCount = effectiveChoice.workers();
             final ExplainNode scanNode = ownedScan.show(scan == null ? sourceNode : generator.explainer.explainScan(scan,
                     candidatePredicate != null ? candidatePredicate : driverResidual, state.context().isOverriddenIntrinsics(scan.getTableToken())));
             if (rfLeaf != null) {
@@ -424,37 +469,10 @@ final class BatchSegmentPlanner {
             if (scan != null && !state.context().isOverriddenIntrinsics(scan.getTableToken()) && canSampleIndex(scan)) {
                 state.adaptiveIndexes.add(input.sampleIndex());
             }
-            int latestTop = consumerTop;
-            while (latestTop >= base && state.chain.getQuick(latestTop) instanceof SortPlan sort && !sort.requiresSort()) {
-                // the scan has the order
-                latestTop--;
-            }
-            final LogicalPlan consuming = latestTop >= base && effectiveSerialReason == null ? state.chain.getQuick(latestTop) : null;
-            final boolean isLatestBy = consuming instanceof LatestByPlan;
             if (isLatestBy && scan != null && isIndexedLatestBy(scan) && ChainTraits.ofPhysical(rows.getStages()).isStream()) {
                 // indexed LATEST ON relies on scan frame row ids for tie order
                 input.trackFrameRows(ReadPathPolicy.Reason.SCAN_FRAMES);
             }
-            int windowTop = latestTop;
-            while (windowTop >= base && state.chain.getQuick(windowTop) instanceof ProjectPlan project && PlanRules.runsInDrivers(project)) {
-                windowTop--;
-            }
-            final boolean isWindowAfterOrder = latestTop < consumerTop && windowTop >= base && effectiveSerialReason == null
-                    && state.chain.getQuick(windowTop) instanceof WindowPlan window
-                    && effectiveDriverCount > 1 && WindowSteps.isParallel(window);
-            // a read of the index in key order has the order already, and no tail that a LIMIT could start from
-            final boolean isKeyOrderNoOpSort = latestTop < consumerTop && effectiveSerialReason == null && isKeyOrder;
-            // the drivers put the rows out for the stage above theirs to go on in drivers
-            final boolean isDriven = (effectiveDriverCount > 1 && isLatestBy) || isWindowAfterOrder || isKeyOrderNoOpSort || switch (consuming) {
-                case null -> latestTop < base;
-                case AggregatePlan aggregate -> (effectiveDriverCount > 1 || generator.sharedResults.isProducer(aggregate))
-                        && BatchAggregatePlanner.canGroup(aggregate);
-                case DistinctPlan distinct -> effectiveDriverCount > 1 && distinct.getAlgorithm() == DistinctPlan.Algorithm.TIME_SERIES;
-                case SampleByPlan sample -> effectiveDriverCount > 1 && BatchAggregatePlanner.canSample(sample);
-                case SortPlan sort -> effectiveDriverCount > 1 && batchRows == BATCH_ROW_COUNT && generator.lowering.sortsInDrivers(sort);
-                case WindowPlan window -> effectiveDriverCount > 1 && WindowSteps.isParallel(window);
-                default -> false;
-            };
             if (isDriven && consumerResidual == null && !fetchIndexRows) {
                 isTaken = true;
                 return generator.driven(rows, base, isLatestBy ? latestTop : consumerTop);
@@ -713,7 +731,9 @@ final class BatchSegmentPlanner {
             @Nullable BoundExpression consumerResidual,
             @Nullable BoundExpression candidatePredicate,
             int base,
-            int consumerTop
+            int consumerTop,
+            int latestTop,
+            boolean canConsumeGroupingInDrivers
     ) {
         IntIntHashMap columnIdToScanCol = null;
         IntList liveScanCols = null;
@@ -788,7 +808,7 @@ final class BatchSegmentPlanner {
                 final ObjList<BoundExpression> exprs = project.getExpressions();
                 for (int j = 0, m = exprs.size(); j < m; j++) {
                     final BoundExpression expr = exprs.getQuick(j);
-                    if (expr instanceof ColumnExpression colExpr) {
+                    if (expr instanceof ColumnExpression colExpr && !colExpr.isCast()) {
                         final int scanCol = columnIdToScanCol.get(colExpr.getColumnId());
                         if (scanCol >= 0) {
                             nextMap.put(projOut.getColumnId(j), scanCol);
@@ -811,7 +831,7 @@ final class BatchSegmentPlanner {
                 }
                 continue;
             }
-            if (idx == consumerTop && consumerResidual == null) {
+            if (idx == latestTop && canConsumeGroupingInDrivers) {
                 if (stage instanceof AggregatePlan aggregate && BatchAggregatePlanner.canGroup(aggregate)) {
                     checkGroupingAuxOnly(aggregate, columnIdToScanCol, needsData);
                     liveScanCols.clear();
@@ -846,18 +866,35 @@ final class BatchSegmentPlanner {
             IntIntHashMap columnIdToScanCol,
             IntHashSet needsData
     ) {
+        // InputProjection.isByRow() switches the entire projection to Java PreEvaluation if any sibling expression
+        // is observed; pre-scan all grouping keys, aggregate arguments, and FILTER clauses first.
+        boolean isObserved = false;
         final ObjList<BoundExpression> keys = grouping.getGroupingExpressions();
+        for (int i = 0, n = keys.size(); i < n && !isObserved; i++) {
+            if (SqlExecutionRequirements.isObserved(keys.getQuick(i))) {
+                isObserved = true;
+            }
+        }
+        final ObjList<FunctionExpression> aggregates = grouping.getAggregates();
+        for (int i = 0, n = aggregates.size(); i < n && !isObserved; i++) {
+            final FunctionExpression agg = aggregates.getQuick(i);
+            for (int a = 0, m = agg.getArgumentCount(); a < m; a++) {
+                if (SqlExecutionRequirements.isObserved(agg.argumentAt(a))) {
+                    isObserved = true;
+                    break;
+                }
+            }
+        }
         for (int i = 0, n = keys.size(); i < n; i++) {
             final BoundExpression key = keys.getQuick(i);
-            if (key instanceof ColumnExpression
-                    || SqlExecutionRequirements.isObserved(key)
+            if (isObserved
+                    || key instanceof ColumnExpression
                     || LogicalPlans.hasSubquery(key)) {
                 markReferencedVarcharCols(key, columnIdToScanCol, needsData);
             } else {
                 checkAuxOnlyExpression(key, columnIdToScanCol, needsData);
             }
         }
-        final ObjList<FunctionExpression> aggregates = grouping.getAggregates();
         for (int i = 0, n = aggregates.size(); i < n; i++) {
             final FunctionExpression agg = aggregates.getQuick(i);
             FunctionFactoryDescriptor baseOverload = agg.getOverload();
@@ -868,22 +905,24 @@ final class BatchSegmentPlanner {
             }
             for (int f = baseArgCount, total = agg.getArgumentCount(); f < total; f++) {
                 final BoundExpression filterExpr = agg.argumentAt(f);
-                if (PhysicalFilter.isByRow(filterExpr) || LogicalPlans.hasSubquery(filterExpr)) {
+                if (isObserved || PhysicalFilter.isByRow(filterExpr) || LogicalPlans.hasSubquery(filterExpr)) {
                     markReferencedVarcharCols(filterExpr, columnIdToScanCol, needsData);
                 } else {
                     checkAuxOnlyExpression(filterExpr, columnIdToScanCol, needsData);
                 }
             }
+            // Direct bare non-cast COUNT(col) bypasses InputProjection and reads only the aux null bit.
             if (baseOverload.getAggregateLowering() == AggregateLowering.Family.COUNT
                     && baseArgCount == 1
                     && agg.argumentAt(0) instanceof ColumnExpression col
+                    && !col.isCast()
                     && ColumnType.tagOf(col.getDataType()) == ColumnType.VARCHAR) {
                 continue;
             }
             for (int a = 0; a < baseArgCount; a++) {
                 final BoundExpression arg = agg.argumentAt(a);
-                if (arg instanceof ColumnExpression
-                        || SqlExecutionRequirements.isObserved(arg)
+                if (isObserved
+                        || arg instanceof ColumnExpression
                         || LogicalPlans.hasSubquery(arg)) {
                     markReferencedVarcharCols(arg, columnIdToScanCol, needsData);
                 } else {
@@ -949,6 +988,7 @@ final class BatchSegmentPlanner {
 
     private static boolean isTrackedVarcharColumn(BoundExpression expr, IntIntHashMap columnIdToScanCol) {
         return expr instanceof ColumnExpression col
+                && !col.isCast()
                 && ColumnType.tagOf(col.getDataType()) == ColumnType.VARCHAR
                 && columnIdToScanCol.get(col.getColumnId()) >= 0;
     }

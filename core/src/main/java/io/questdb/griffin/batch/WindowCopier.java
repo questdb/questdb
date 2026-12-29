@@ -289,7 +289,7 @@ final class WindowCopier implements QuietCloseable {
                 if (col.getLayout() == ColumnView.LAYOUT_ABSENT) {
                     continue;
                 }
-                if (col.getRecordFields() != null || col.hasRowErrors()) {
+                if (col.getRecordFields() != null || col.hasRowErrors() || col.isAuxOnlyVarchar()) {
                     stopCopying(w, pages);
                     return;
                 }
@@ -517,7 +517,8 @@ final class WindowCopier implements QuietCloseable {
             }
             final int layout = col.getLayout();
             if (layout == ColumnView.LAYOUT_ABSENT || layout == ColumnView.LAYOUT_DICT
-                    || col.isConstant() || col.getRecordFields() != null || col.hasRowErrors()) {
+                    || col.isConstant() || col.getRecordFields() != null || col.hasRowErrors()
+                    || col.isAuxOnlyVarchar()) {
                 continue;
             }
             final long idxAddr = col.getIndexAddress();

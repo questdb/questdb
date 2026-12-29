@@ -2586,12 +2586,6 @@ impl ParquetDecoder {
         Ok(decoded)
     }
 
-    /// Decode only specific rows from a row group.
-    /// The `rows_filter` contains the row indices (relative to the row group) to decode.
-    /// For example, if rows_filter = [2, 3, 4, 5, 6, 9], only those rows will be decoded.
-    /// With a progress in `ctx`, the rows are a window of the row group, see `decode_window`; a
-    /// decode that fills the rows the filter skips reads each chunk without it.
-    #[allow(clippy::too_many_arguments)]
     #[cfg(target_os = "linux")]
     fn prefetch_row_group_chunks(
         file_data: &[u8],
@@ -2619,7 +2613,9 @@ impl ParquetDecoder {
         let file_start = file_data.as_ptr() as usize;
         let file_end = file_start.saturating_add(file_data.len());
         for &(column, _) in columns {
-            let col_idx = column as usize;
+            let Ok(col_idx) = usize::try_from(column) else {
+                continue;
+            };
             if col_idx >= rg_columns.len() {
                 continue;
             }
@@ -2667,6 +2663,12 @@ impl ParquetDecoder {
     ) {
     }
 
+    /// Decode only specific rows from a row group.
+    /// The `rows_filter` contains the row indices (relative to the row group) to decode.
+    /// For example, if rows_filter = [2, 3, 4, 5, 6, 9], only those rows will be decoded.
+    /// With a progress in `ctx`, the rows are a window of the row group, see `decode_window`; a
+    /// decode that fills the rows the filter skips reads each chunk without it.
+    #[allow(clippy::too_many_arguments)]
     pub fn decode_row_group_filtered<const FILL_NULLS: bool>(
         &self,
         ctx: &mut DecodeContext,
@@ -8425,6 +8427,182 @@ mod range_bounds_tests {
             assert_eq!(read_arr(&bufs, 1), Some([1.0, 10.0]));
             assert_eq!(read_arr(&bufs, 2), None);
             assert_eq!(read_arr(&bufs, row_count - 1), None);
+        }
+    }
+
+    #[test]
+    fn decode_rle_dictionary_binary_as_varchar_slice_layout_dict_and_filter() {
+        use crate::allocator::TestAllocatorState;
+        use crate::kernel::expr::tests::{state, Writer};
+        use crate::kernel::expr::types::SqlType;
+        use crate::parquet::tests::ColumnTypeTagExt;
+        use crate::parquet_read::dictionary_filter::{Chunks, Claim, DictionaryFilter};
+        use crate::parquet_read::{DecodeContext, DecodeProgress, ParquetDecoder, RowGroupBuffers};
+        use crate::parquet_write::file::ParquetWriter;
+        use crate::parquet_write::schema::{Column, Partition};
+        use parquet2::write::Version;
+        use qdb_core::col_type::ColumnTypeTag;
+        use std::io::Cursor;
+
+        let tas = TestAllocatorState::new();
+        let row_count = 32usize;
+        let dict_vals: [Option<&[u8]>; 4] = [
+            None,
+            Some(b""),
+            Some(b"https://example.org/rle_binary"),
+            Some(&[0xFF, 0xFE, 0x00, 0x80]),
+        ];
+        // Build QuestDB native BINARY data + aux buffers (8-byte length prefix + payload in data, 8-byte offsets in aux).
+        let mut bin_data: Vec<u8> = Vec::new();
+        let mut bin_aux: Vec<u8> = Vec::new();
+        for i in 0..row_count {
+            bin_aux.extend_from_slice(&(bin_data.len() as u64).to_le_bytes());
+            match dict_vals[i % dict_vals.len()] {
+                None => bin_data.extend_from_slice(&(-1i64).to_le_bytes()),
+                Some(b) => {
+                    bin_data.extend_from_slice(&(b.len() as i64).to_le_bytes());
+                    bin_data.extend_from_slice(b);
+                }
+            }
+        }
+        bin_aux.extend_from_slice(&(bin_data.len() as u64).to_le_bytes());
+
+        // Encoding id 2 = RleDictionary with explicit user override flag (bit 24).
+        let rle_dict_encoding = 2 | (1 << 24);
+        let partition = Partition {
+            table: "t".to_string(),
+            columns: vec![Column::from_raw_data(
+                0,
+                "bin_col",
+                ColumnTypeTag::Binary.into_type().code(),
+                0,
+                row_count,
+                bin_data.as_ptr(),
+                bin_data.len(),
+                bin_aux.as_ptr(),
+                bin_aux.len(),
+                std::ptr::null(),
+                0,
+                false,
+                false,
+                rle_dict_encoding,
+            )
+            .unwrap()],
+        };
+
+        let mut bytes = Vec::new();
+        ParquetWriter::new(Cursor::new(&mut bytes))
+            .with_version(Version::V1)
+            .with_statistics(true)
+            .finish(partition)
+            .unwrap();
+
+        let mut cursor = Cursor::new(bytes.as_slice());
+        let decoder =
+            ParquetDecoder::read(tas.allocator(), &mut cursor, bytes.len() as u64).unwrap();
+        assert_eq!(
+            decoder.columns[0].column_type,
+            Some(ColumnTypeTag::Binary.into_type())
+        );
+        // 8 == Encoding::RleDictionary
+        assert!(decoder.row_group_column_has_encoding(0, 0, 8).unwrap());
+
+        let vs_type = ColumnTypeTag::VarcharSlice.into_type();
+        let read_slice = |aux: &[u8], idx: usize| -> Option<&[u8]> {
+            let base = idx * 16;
+            let header = u32::from_le_bytes(aux[base..base + 4].try_into().unwrap());
+            if (header & 4) != 0 {
+                return None;
+            }
+            let len = (header >> 4) as usize;
+            let ptr = u64::from_le_bytes(aux[base + 8..base + 16].try_into().unwrap()) as *const u8;
+            if len == 0 {
+                return Some(&[]);
+            }
+            Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+        };
+
+        // 1. Standard VarcharSlice decode over RLE_DICTIONARY Binary column.
+        {
+            let mut ctx = DecodeContext::new(bytes.as_ptr(), bytes.len() as u64);
+            let mut bufs = RowGroupBuffers::new(tas.allocator());
+            let decoded = decoder
+                .decode_row_group(&mut ctx, &mut bufs, &[(0, vs_type)], 0, 0, row_count as u32)
+                .unwrap();
+            assert_eq!(decoded, row_count);
+            for i in 0..row_count {
+                assert_eq!(
+                    read_slice(&bufs.column_bufs[0].aux_vec, i),
+                    dict_vals[i % dict_vals.len()]
+                );
+            }
+        }
+
+        // 2. LAYOUT_DICT passthrough decode over RLE_DICTIONARY Binary -> VarcharSlice column.
+        {
+            let mut ctx = DecodeContext::new(bytes.as_ptr(), bytes.len() as u64);
+            let dict_mask = [1u64];
+            ctx.dict_columns_ptr = dict_mask.as_ptr();
+            ctx.dict_columns_words = dict_mask.len();
+            let mut bufs = RowGroupBuffers::new(tas.allocator());
+            let decoded = decoder
+                .decode_row_group(&mut ctx, &mut bufs, &[(0, vs_type)], 0, 0, row_count as u32)
+                .unwrap();
+            assert_eq!(decoded, row_count);
+            let col_buf = &bufs.column_bufs[0];
+            assert_ne!(
+                col_buf.dict_id, 0,
+                "expected LAYOUT_DICT output for RLE_DICTIONARY Binary->VarcharSlice"
+            );
+            let codes: &[i32] = unsafe {
+                std::slice::from_raw_parts(col_buf.data_vec.as_ptr() as *const i32, row_count)
+            };
+            let dict_aux = unsafe { std::slice::from_raw_parts(col_buf.aux_ptr, col_buf.aux_size) };
+            for i in 0..row_count {
+                let expected = dict_vals[i % dict_vals.len()];
+                if expected.is_none() {
+                    assert!(codes[i] < 0, "expected NULL code at row {i}");
+                } else {
+                    assert!(codes[i] >= 0, "expected non-NULL code at row {i}");
+                    assert_eq!(read_slice(dict_aux, codes[i] as usize), expected);
+                }
+            }
+        }
+
+        // 3. DictionaryFilter over RLE_DICTIONARY Binary column requested as VarcharSlice.
+        {
+            let mut w = Writer::default();
+            let col_node = w.column(0, SqlType::VARCHAR);
+            let lit_node = w.constant(SqlType::VARCHAR, b"https://example.org/rle_binary");
+            let eq_node = w.call("EQ_VARCHAR", SqlType::BOOLEAN, &[col_node, lit_node]);
+            w.root(eq_node);
+            let mut eval_state = state(&w, &tas);
+
+            let mut filter = DictionaryFilter::new(&tas.allocator());
+            let mut progress = DecodeProgress::default();
+            let mut missing = Vec::new();
+            let mut claim = Claim {
+                state: &mut eval_state,
+                row_group: 0,
+                rows: 0..row_count,
+                share: 1 << 20,
+            };
+            let mut chunks = Chunks {
+                progress: &mut progress,
+                gap_bytes: 0,
+                missing: &mut missing,
+            };
+            filter
+                .apply(&mut claim, &mut chunks, 1, |_| {
+                    decoder.filter_chunk(&bytes, 0, vs_type, 0, row_count as u32)
+                })
+                .unwrap();
+            assert_eq!(filter.applied().is_decided, 1);
+            let expected_rows: Vec<u32> = (0..row_count as u32).filter(|i| i % 4 == 2).collect();
+            assert_eq!(filter.applied().count as usize, expected_rows.len());
+            let mut listed = vec![0u32; expected_rows.len()];
+            filter.list_rows(0, false, &mut listed);
+            assert_eq!(listed, expected_rows);
         }
     }
 }
