@@ -25,6 +25,7 @@
 package io.questdb.cairo.frm.file;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
@@ -269,7 +270,12 @@ public class CompositeFrameCache implements QuietCloseable {
                 try {
                     evictEntry(e, isTrimUnused && e.target != null);
                 } catch (Throwable th) {
-                    failure = Misc.foldCleanupFailure(failure, th);
+                    if (engine != null && engine.isDataSyncFailureFatal(th)) {
+                        final CairoError fatal = engine.poisonOnDataSyncFailure(th);
+                        failure = Misc.foldCleanupFailurePreferringError(failure, fatal != null ? fatal : th);
+                    } else {
+                        failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                    }
                 }
             }
         }
@@ -395,14 +401,14 @@ public class CompositeFrameCache implements QuietCloseable {
                 }
             }
             // Close the read-only source BEFORE trimming target so its read-only mappings do not block ftruncate on Windows.
-            failure = Misc.freeBestEffort(failure, source);
+            failure = Misc.freeBestEffortPreferringError(failure, source);
             if (target != null) {
                 try {
                     target.resetReservation(isTrim && failure == null);
                 } catch (Throwable th) {
-                    failure = Misc.foldCleanupFailure(failure, th);
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
                 }
-                failure = Misc.freeBestEffort(failure, target);
+                failure = Misc.freeBestEffortPreferringError(failure, target);
             }
         } finally {
             if (hasUnused) {

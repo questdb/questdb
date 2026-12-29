@@ -83,8 +83,14 @@ public class TableReaderMetadata extends AbstractRecordMetadata implements Table
             this.metaMem = Vm.getCMRInstance();
             this.metaCopyMem = Vm.getCARWInstance(ff.getPageSize(), Integer.MAX_VALUE, MemoryTag.NATIVE_METADATA_READER);
         } catch (Throwable th) {
-            close();
-            throw th;
+            Throwable failure = th;
+            try {
+                close();
+            } catch (Throwable closeEx) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, closeEx);
+            }
+            CairoException.rethrowCleanupFailure(failure);
+            throw new AssertionError("unreachable");
         }
     }
 
@@ -141,11 +147,29 @@ public class TableReaderMetadata extends AbstractRecordMetadata implements Table
 
     @Override
     public void close() {
-        metaMem = Misc.free(metaMem);
-        metaCopyMem = Misc.free(metaCopyMem);
-        transitionMeta = Misc.free(transitionMeta);
-        path = Misc.free(path);
+        Throwable failure = null;
+        try {
+            metaMem = Misc.free(metaMem);
+        } catch (Throwable th) {
+            failure = th;
+        }
+        try {
+            metaCopyMem = Misc.free(metaCopyMem);
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+        }
+        try {
+            transitionMeta = Misc.free(transitionMeta);
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+        }
+        try {
+            path = Misc.free(path);
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+        }
         isCopy = false;
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     /**

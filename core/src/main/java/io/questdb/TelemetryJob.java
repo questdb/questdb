@@ -71,7 +71,15 @@ public class TelemetryJob extends SynchronizedJob implements Closeable {
                 telemetryConfigLogger.init(engine, compiler, sqlExecutionContext);
             }
         } catch (Throwable th) {
-            close();
+            try {
+                close();
+            } catch (Throwable closeEx) {
+                if (closeEx instanceof Error err && !(th instanceof Error)) {
+                    err.addSuppressed(th);
+                    throw err;
+                }
+                Misc.foldCleanupFailure(th, closeEx);
+            }
             throw th;
         }
     }
@@ -79,14 +87,16 @@ public class TelemetryJob extends SynchronizedJob implements Closeable {
     @Override
     public void close() {
         Throwable failure = null;
-        for (int i = 0, n = telemetries.size(); i < n; i++) {
-            try {
-                telemetries.getQuick(i).clear();
-            } catch (Throwable th) {
-                failure = Misc.foldCleanupFailurePreferringError(failure, th);
+        if (telemetries != null) {
+            for (int i = 0, n = telemetries.size(); i < n; i++) {
+                try {
+                    telemetries.getQuick(i).clear();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                }
             }
         }
-        failure = Misc.freeBestEffort(failure, telemetryConfigLogger);
+        failure = Misc.freeBestEffortPreferringError(failure, telemetryConfigLogger);
         CairoException.rethrowCleanupFailure(failure);
     }
 

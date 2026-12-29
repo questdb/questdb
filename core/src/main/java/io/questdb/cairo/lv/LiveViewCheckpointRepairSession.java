@@ -208,29 +208,29 @@ public final class LiveViewCheckpointRepairSession implements QuietCloseable {
         // nothing in the process still holds it and only a restart reclaims what it kept.
         // discard() is in the chain for the same reason: a descriptor left on disk reads
         // as a crashed repair to the next startup sweep.
-        Throwable failure = Misc.freeBestEffort(null, keyedReplay);
+        Throwable failure = Misc.freeBestEffortPreferringError(null, keyedReplay);
         keyedReplay = null;
-        failure = Misc.freeBestEffort(failure, capture);
+        failure = Misc.freeBestEffortPreferringError(failure, capture);
         capture = null;
-        failure = Misc.freeBestEffort(failure, walWriter);
+        failure = Misc.freeBestEffortPreferringError(failure, walWriter);
         walWriter = null;
-        failure = Misc.freeBestEffort(failure, baseReader);
+        failure = Misc.freeBestEffortPreferringError(failure, baseReader);
         baseReader = null;
         try {
             descriptor.discard();
         } catch (Throwable t) {
-            failure = Misc.foldCleanupFailure(failure, t);
+            failure = Misc.foldCleanupFailurePreferringError(failure, t);
         }
-        failure = Misc.freeBestEffort(failure, descriptor);
-        failure = Misc.freeBestEffort(failure, overlay);
+        failure = Misc.freeBestEffortPreferringError(failure, descriptor);
+        failure = Misc.freeBestEffortPreferringError(failure, overlay);
         // Abandoned rather than settled, so nothing published a generation the parked
         // baselines could name. Dropping them leaves every target on the complete freeze
         // the wipe left it owing, which is the safe direction.
-        failure = Misc.freeBestEffort(failure, sealCarryover);
+        failure = Misc.freeBestEffortPreferringError(failure, sealCarryover);
         // The plan copy of() took carries no output key domain - the repair's copy of Q is
         // the capture's - so this frees nothing today. It stays because the plan is
         // Closeable, and a copy that ever holds native memory again must not leak.
-        failure = Misc.freeBestEffort(failure, plan);
+        failure = Misc.freeBestEffortPreferringError(failure, plan);
         boundaries.clear();
         chainPrice.clear();
         keyedBoundaryPositions.clear();

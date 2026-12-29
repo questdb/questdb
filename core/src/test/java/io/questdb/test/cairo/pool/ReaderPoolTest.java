@@ -25,12 +25,14 @@
 package io.questdb.test.cairo.pool;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
@@ -46,11 +48,13 @@ import io.questdb.std.Chars;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
+import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
@@ -364,6 +368,381 @@ public class ReaderPoolTest extends AbstractCairoTest {
             @Override
             public int getInactiveReaderMaxOpenPartitions() {
                 return 1;
+            }
+        });
+    }
+
+    @Test
+    public void testCloseAndExpelPromotesTeardownErrorOverGoPassiveAndConstructorFoldsCloseFailure() throws Exception {
+        execute("CREATE TABLE fp_expel (s SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("INSERT INTO fp_expel VALUES ('a', 1, '2024-01-01T00:00:00.000000Z'), ('b', 2, '2024-01-02T00:00:00.000000Z')");
+        final TableToken tableToken = engine.verifyTableName("fp_expel");
+        final AtomicBoolean isGoPassiveFailing = new AtomicBoolean();
+        final AtomicBoolean isMetaErrorFailing = new AtomicBoolean();
+        final AtomicBoolean isTxnOpenFailing = new AtomicBoolean();
+        final AtomicBoolean isCtorCloseErrorFailing = new AtomicBoolean();
+        final AtomicBoolean isCtorCloseNonErrorFailing = new AtomicBoolean();
+        final ConcurrentHashMap<Long, String> openFds = new ConcurrentHashMap<>();
+        final ConcurrentHashMap<Long, String> mappedAddrs = new ConcurrentHashMap<>();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                final String path = openFds.remove(fd);
+                final boolean isClosed = super.close(fd);
+                if (isCtorCloseErrorFailing.get() && path != null && path.endsWith(TableUtils.META_FILE_NAME)
+                        && isCalledFrom("TableReader.closeAndFold")
+                        && isCtorCloseErrorFailing.compareAndSet(true, false)) {
+                    throw new CairoError("injected constructor rollback Error");
+                }
+                if (isCtorCloseNonErrorFailing.get() && path != null && path.endsWith(TableUtils.COLUMN_VERSION_FILE_NAME)
+                        && isCalledFrom("TableReader.closeAndFold")
+                        && isCtorCloseNonErrorFailing.compareAndSet(true, false)) {
+                    throw CairoException.critical(0).put("injected copy constructor rollback non-error");
+                }
+                return isClosed;
+            }
+
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+                final String path = openFds.get(fd);
+                if (addr != -1 && path != null) {
+                    mappedAddrs.put(addr, path);
+                }
+                return addr;
+            }
+
+            @Override
+            public void munmap(long address, long size, int memoryTag) {
+                final String path = mappedAddrs.get(address);
+                if (isGoPassiveFailing.get() && isCalledFrom("TableReader.goPassive")
+                        && isGoPassiveFailing.compareAndSet(true, false)) {
+                    throw CairoException.critical(0).put("injected closeAndExpel goPassive failure");
+                }
+                if (isMetaErrorFailing.get() && path != null && path.endsWith(TableUtils.META_FILE_NAME)
+                        && isCalledFrom("TableReaderMetadata.close")
+                        && isMetaErrorFailing.compareAndSet(true, false)) {
+                    throw new CairoError("injected closeAndExpel teardown Error");
+                }
+                mappedAddrs.remove(address);
+                super.munmap(address, size, memoryTag);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                if (isTxnOpenFailing.get() && Utf8s.endsWithAscii(name, TableUtils.TXN_FILE_NAME)
+                        && isTxnOpenFailing.compareAndSet(true, false)) {
+                    return -1;
+                }
+                final long fd = super.openRO(name);
+                if (fd > -1) {
+                    openFds.put(fd, name.asAsciiCharSequence().toString());
+                }
+                return fd;
+            }
+        };
+
+        final CairoConfiguration customConfig = new DefaultTestCairoConfiguration(root) {
+            @Override
+            public @NotNull FilesFacade getFilesFacade() {
+                return ff;
+            }
+
+            @Override
+            public int getInactiveReaderMaxOpenPartitions() {
+                return 1;
+            }
+        };
+
+        assertWithPool(pool -> {
+            // Case 1: closeAndExpel() -> TableReader.close0(true) promotes teardown CairoError over
+            // goPassive()'s non-Error CairoException and retains failed _meta for retry close.
+            final ReaderPool.R reader = pool.get(tableToken);
+            reader.openPartition(0);
+            reader.openPartition(1);
+            isGoPassiveFailing.set(true);
+            isMetaErrorFailing.set(true);
+            try {
+                reader.closeAndExpel();
+                Assert.fail("expected CairoError promoted from TableReader.close0(true)");
+            } catch (CairoError expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected closeAndExpel teardown Error");
+                Assert.assertEquals(1, expected.getSuppressed().length);
+                TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(),
+                        "injected closeAndExpel goPassive failure");
+            } finally {
+                isGoPassiveFailing.set(false);
+                isMetaErrorFailing.set(false);
+            }
+            Assert.assertTrue(reader.isOpen());
+            reader.close();
+            Assert.assertFalse(reader.isOpen());
+            Assert.assertTrue("all fds must be closed after retry: " + openFds.values(), openFds.isEmpty());
+
+            // Case 2: Standard TableReader.<init> failing while rollback close() throws Error must
+            // promote the rollback Error, suppress the primary open failure, and free tempMem8b.
+            final long readerMemBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TABLE_READER);
+            isTxnOpenFailing.set(true);
+            isCtorCloseErrorFailing.set(true);
+            try {
+                //noinspection resource
+                new TableReader(0, customConfig, tableToken, engine.getTxnScoreboardPool(), null, messageBus, null);
+                Assert.fail("expected CairoError from TableReader.<init> rollback");
+            } catch (CairoError expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected constructor rollback Error");
+                Assert.assertEquals(1, expected.getSuppressed().length);
+                Assert.assertTrue(expected.getSuppressed()[0] instanceof CairoException);
+                Assert.assertFalse(isTxnOpenFailing.get());
+                Assert.assertFalse(isCtorCloseErrorFailing.get());
+            } finally {
+                isTxnOpenFailing.set(false);
+                isCtorCloseErrorFailing.set(false);
+            }
+            Assert.assertEquals("failed constructor must free tempMem8b even when rollback close throws",
+                    readerMemBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TABLE_READER));
+
+            // Case 3: Copy TableReader.<init> failing while rollback close() throws non-Error must
+            // preserve the primary open failure, suppress rollback failure, and free tempMem8b.
+            try (TableReader srcReader = new TableReader(0, customConfig, tableToken, engine.getTxnScoreboardPool(), null, messageBus, null)) {
+                final long copyMemBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TABLE_READER);
+                isTxnOpenFailing.set(true);
+                isCtorCloseNonErrorFailing.set(true);
+                try {
+                    //noinspection resource
+                    new TableReader(1, customConfig, srcReader, engine.getTxnScoreboardPool(), null, messageBus, null);
+                    Assert.fail("expected CairoException from copy TableReader.<init>");
+                } catch (CairoException expected) {
+                    Assert.assertEquals(1, expected.getSuppressed().length);
+                    TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(),
+                            "injected copy constructor rollback non-error");
+                    Assert.assertFalse(isTxnOpenFailing.get());
+                    Assert.assertFalse(isCtorCloseNonErrorFailing.get());
+                } finally {
+                    isTxnOpenFailing.set(false);
+                    isCtorCloseNonErrorFailing.set(false);
+                }
+                Assert.assertEquals("failed copy constructor must free tempMem8b even when rollback close throws",
+                        copyMemBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TABLE_READER));
+            }
+            Assert.assertTrue("all fds must be closed after constructor rollback tests: " + openFds.values(), openFds.isEmpty());
+        }, customConfig);
+    }
+
+    @Test
+    public void testCloseIsolatesMetadataFailureAndPromotesError() throws Exception {
+        execute("CREATE TABLE fp_iso (s SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("INSERT INTO fp_iso VALUES ('a', 1, '2024-01-01T00:00:00.000000Z'), ('b', 2, '2024-01-02T00:00:00.000000Z')");
+        final TableToken tableToken = engine.verifyTableName("fp_iso");
+        final AtomicBoolean isMetaMunmapFailing = new AtomicBoolean();
+        final AtomicBoolean isGoPassiveMunmapFailing = new AtomicBoolean();
+        final AtomicBoolean isMetaMunmapErrorFailing = new AtomicBoolean();
+        final ConcurrentHashMap<Long, String> openFds = new ConcurrentHashMap<>();
+        final ConcurrentHashMap<Long, String> mappedAddrs = new ConcurrentHashMap<>();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                openFds.remove(fd);
+                return super.close(fd);
+            }
+
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+                final String path = openFds.get(fd);
+                if (addr != -1 && path != null) {
+                    mappedAddrs.put(addr, path);
+                }
+                return addr;
+            }
+
+            @Override
+            public void munmap(long address, long size, int memoryTag) {
+                final String path = mappedAddrs.get(address);
+                if (isMetaMunmapFailing.get() && path != null && path.endsWith(TableUtils.META_FILE_NAME)
+                        && isCalledFrom("TableReaderMetadata.close")
+                        && isMetaMunmapFailing.compareAndSet(true, false)) {
+                    throw CairoException.critical(0).put("injected reader metadata munmap failure");
+                }
+                if (isGoPassiveMunmapFailing.get() && isCalledFrom("TableReader.goPassive")
+                        && isGoPassiveMunmapFailing.compareAndSet(true, false)) {
+                    throw CairoException.critical(0).put("injected goPassive non-error failure");
+                }
+                if (isMetaMunmapErrorFailing.get() && path != null && path.endsWith(TableUtils.META_FILE_NAME)
+                        && isCalledFrom("TableReaderMetadata.close")
+                        && isMetaMunmapErrorFailing.compareAndSet(true, false)) {
+                    throw new CairoError("injected closeWithoutGoPassive metadata Error");
+                }
+                mappedAddrs.remove(address);
+                super.munmap(address, size, memoryTag);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                final long fd = super.openRO(name);
+                if (fd > -1) {
+                    openFds.put(fd, name.asAsciiCharSequence().toString());
+                }
+                return fd;
+            }
+        };
+
+        assertWithPool(pool -> {
+            // Case 1: TableReader.close0() when metadata.close() throws on munmap must still close txFile,
+            // columns, symbolMapReaders, txnScoreboard, path, and columnVersionReader immediately, while keeping
+            // isOpen() == true so retry finishes metadata and tempMem8b without double-closing txnScoreboard.
+            final ReaderPool.R reader = pool.get(tableToken);
+            reader.openPartition(0);
+            reader.openPartition(1);
+            reader.getSymbolMapReader(0).valueOf(0);
+            isMetaMunmapFailing.set(true);
+            try {
+                reader.closeAndExpel();
+                Assert.fail("expected CairoException from TableReaderMetadata.close()");
+            } catch (CairoException expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected reader metadata munmap failure");
+                Assert.assertFalse("metadata munmap fault must have fired", isMetaMunmapFailing.get());
+            } finally {
+                isMetaMunmapFailing.set(false);
+            }
+            Assert.assertTrue("reader must remain open for retry while metadata is still mapped", reader.isOpen());
+            Assert.assertFalse("reader must no longer hold active txn", reader.isActive());
+            Assert.assertEquals(0, pool.getBusyCount());
+            // All non-metadata fds (txFile, columns, _cv, symbol map) must already be closed.
+            for (String openPath : openFds.values()) {
+                Assert.assertTrue(
+                        "only _meta fd may remain open after metadata close failure, found: " + openPath,
+                        openPath.endsWith(TableUtils.META_FILE_NAME)
+                );
+            }
+            // Retry finishes metadata and tempMem8b without double-decrementing txnScoreboard.
+            reader.close();
+            Assert.assertFalse(reader.isOpen());
+            Assert.assertTrue("all fds must be closed after retry: " + openFds.values(), openFds.isEmpty());
+
+            // Case 2: ReaderPool.R.close() where goPassive() throws non-Error CairoException and
+            // closeWithoutGoPassive() throws CairoError must promote CairoError with goPassive()'s exception
+            // suppressed, expel the reader, and allow retry close to release remaining resources cleanly.
+            final ReaderPool.R reader2 = pool.get(tableToken);
+            reader2.openPartition(0);
+            reader2.openPartition(1);
+            isGoPassiveMunmapFailing.set(true);
+            isMetaMunmapErrorFailing.set(true);
+            try {
+                reader2.close();
+                Assert.fail("expected CairoError promoted from ReaderPool.R.close()");
+            } catch (CairoError expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected closeWithoutGoPassive metadata Error");
+                Assert.assertEquals("goPassive failure must be suppressed under Error", 1, expected.getSuppressed().length);
+                TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(), "injected goPassive non-error failure");
+                Assert.assertFalse("goPassive fault must have fired", isGoPassiveMunmapFailing.get());
+                Assert.assertFalse("metadata Error fault must have fired", isMetaMunmapErrorFailing.get());
+            } finally {
+                isGoPassiveMunmapFailing.set(false);
+                isMetaMunmapErrorFailing.set(false);
+            }
+            Assert.assertEquals(0, pool.getBusyCount());
+            reader2.close();
+            Assert.assertFalse(reader2.isOpen());
+            Assert.assertTrue("all fds must be closed after Case 2 retry: " + openFds.values(), openFds.isEmpty());
+
+            // Verify scoreboard and pool remain healthy for subsequent readers.
+            try (ReaderPool.R fresh = pool.get(tableToken)) {
+                Assert.assertEquals(2, fresh.size());
+            }
+        }, new DefaultTestCairoConfiguration(root) {
+            @Override
+            public @NotNull FilesFacade getFilesFacade() {
+                return ff;
+            }
+
+            @Override
+            public int getInactiveReaderMaxOpenPartitions() {
+                return 1;
+            }
+        });
+    }
+
+    @Test
+    public void testCloseRetriesColumnVersionReaderAfterTempMemFreed() throws Exception {
+        execute("CREATE TABLE fp_cv (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("INSERT INTO fp_cv VALUES (1, '2024-01-01T00:00:00.000000Z')");
+        final TableToken tableToken = engine.verifyTableName("fp_cv");
+        final AtomicBoolean isCvMunmapFailing = new AtomicBoolean();
+        final AtomicBoolean isOpenDuringCvMunmap = new AtomicBoolean(true);
+        final AtomicReference<TableReader> targetReader = new AtomicReference<>();
+        final ConcurrentHashMap<Long, String> openFds = new ConcurrentHashMap<>();
+        final ConcurrentHashMap<Long, String> mappedAddrs = new ConcurrentHashMap<>();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                openFds.remove(fd);
+                return super.close(fd);
+            }
+
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+                final String path = openFds.get(fd);
+                if (addr != -1 && path != null) {
+                    mappedAddrs.put(addr, path);
+                }
+                return addr;
+            }
+
+            @Override
+            public void munmap(long address, long size, int memoryTag) {
+                final String path = mappedAddrs.get(address);
+                if (isCvMunmapFailing.get() && path != null && path.endsWith(TableUtils.COLUMN_VERSION_FILE_NAME)
+                        && isCvMunmapFailing.compareAndSet(true, false)) {
+                    final TableReader r = targetReader.get();
+                    isOpenDuringCvMunmap.set(r != null && r.isOpen());
+                    throw CairoException.critical(0).put("injected _cv munmap failure after freeTempMem");
+                }
+                mappedAddrs.remove(address);
+                super.munmap(address, size, memoryTag);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                final long fd = super.openRO(name);
+                if (fd > -1) {
+                    openFds.put(fd, name.asAsciiCharSequence().toString());
+                }
+                return fd;
+            }
+        };
+
+        assertWithPool(pool -> {
+            final ReaderPool.R reader = pool.get(tableToken);
+            targetReader.set(reader);
+            reader.openPartition(0);
+            isCvMunmapFailing.set(true);
+            try {
+                reader.closeAndExpel();
+                Assert.fail("expected CairoException from columnVersionReader.close()");
+            } catch (CairoException expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected _cv munmap failure after freeTempMem");
+                Assert.assertFalse("cv munmap fault must have fired", isCvMunmapFailing.get());
+            } finally {
+                isCvMunmapFailing.set(false);
+            }
+            // Concurrent refresh-disposal contract: isOpen() was false when _cv munmap began.
+            Assert.assertFalse("isOpen() must be false while _cv munmap starts", isOpenDuringCvMunmap.get());
+            // Retry contract: once _cv close fails, reader remains retry-open until _cv closes cleanly.
+            Assert.assertTrue("reader must report isOpen() == true while _cv teardown is pending", reader.isOpen());
+            Assert.assertTrue("columnVersionReader must still be open for retry", reader.getColumnVersionReader().isOpen());
+            for (String openPath : openFds.values()) {
+                Assert.assertTrue("only _cv fd may remain open, found: " + openPath,
+                        openPath.endsWith(TableUtils.COLUMN_VERSION_FILE_NAME));
+            }
+            reader.close();
+            Assert.assertFalse(reader.isOpen());
+            Assert.assertFalse(reader.getColumnVersionReader().isOpen());
+            Assert.assertTrue("all fds must be closed after retry: " + openFds.values(), openFds.isEmpty());
+        }, new DefaultTestCairoConfiguration(root) {
+            @Override
+            public @NotNull FilesFacade getFilesFacade() {
+                return ff;
             }
         });
     }
@@ -1826,6 +2205,192 @@ public class ReaderPoolTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGoActiveAtTxnDowngradeIsolatesSymbolMapFailureAndMetadataCloseIsolatesTransitionMeta() throws Exception {
+        execute("CREATE TABLE fp_meta_sym (s1 SYMBOL, s2 SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("INSERT INTO fp_meta_sym VALUES ('a', 'x', 1, '2024-01-01T00:00:00.000000Z')");
+        final TableToken tableToken = engine.verifyTableName("fp_meta_sym");
+        final AtomicBoolean isMetaMunmapNonError = new AtomicBoolean();
+        final AtomicBoolean isTransitionMetaMunmapError = new AtomicBoolean();
+        final AtomicBoolean isCopyTransitionMunmapError = new AtomicBoolean();
+        final AtomicBoolean isPageSizeFailing = new AtomicBoolean();
+        final AtomicBoolean isSym1MunmapFailing = new AtomicBoolean();
+        final AtomicBoolean isSym2Munmapped = new AtomicBoolean();
+        final AtomicInteger metaMunmapCount = new AtomicInteger();
+        final ConcurrentHashMap<Long, String> openFds = new ConcurrentHashMap<>();
+        final ConcurrentHashMap<Long, String> mappedAddrs = new ConcurrentHashMap<>();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                openFds.remove(fd);
+                return super.close(fd);
+            }
+
+            @Override
+            public long getPageSize() {
+                if (isPageSizeFailing.compareAndSet(true, false)) {
+                    throw CairoException.critical(0).put("injected TableReaderMetadata ctor pageSize failure");
+                }
+                return super.getPageSize();
+            }
+
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+                final String path = openFds.get(fd);
+                if (addr != -1 && path != null) {
+                    mappedAddrs.put(addr, path);
+                }
+                return addr;
+            }
+
+            @Override
+            public void munmap(long address, long size, int memoryTag) {
+                final String path = mappedAddrs.get(address);
+                if (path != null && path.endsWith(TableUtils.META_FILE_NAME)
+                        && isCalledFrom("TableReaderMetadata.close")) {
+                    if (isCopyTransitionMunmapError.compareAndSet(true, false)) {
+                        throw new CairoError("injected copy transitionMeta close Error");
+                    }
+                    final int n = metaMunmapCount.incrementAndGet();
+                    if (n == 1 && isMetaMunmapNonError.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected metaMem non-error close failure");
+                    }
+                    if (n == 2 && isTransitionMetaMunmapError.compareAndSet(true, false)) {
+                        throw new CairoError("injected transitionMeta close Error");
+                    }
+                }
+                if (path != null && path.contains("s1.")
+                        && isCalledFrom("TableReader.freeSymbolMapReaders")
+                        && isSym1MunmapFailing.compareAndSet(true, false)) {
+                    throw CairoException.critical(0).put("injected s1 symbol map close failure");
+                }
+                if (path != null && path.contains("s2.")
+                        && isCalledFrom("TableReader.freeSymbolMapReaders")) {
+                    isSym2Munmapped.set(true);
+                }
+                mappedAddrs.remove(address);
+                super.munmap(address, size, memoryTag);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                final long fd = super.openRO(name);
+                if (fd > -1) {
+                    openFds.put(fd, name.asAsciiCharSequence().toString());
+                }
+                return fd;
+            }
+        };
+
+        final CairoConfiguration customConfig = new DefaultTestCairoConfiguration(root) {
+            @Override
+            public @NotNull FilesFacade getFilesFacade() {
+                return ff;
+            }
+        };
+
+        assertWithPool(pool -> {
+            // Case 1: TableReaderMetadata.<init> failure folds cleanup and leaks neither path nor metaMem.
+            isPageSizeFailing.set(true);
+            try {
+                //noinspection resource
+                new TableReaderMetadata(customConfig, tableToken);
+                Assert.fail("expected CairoException from TableReaderMetadata.<init>");
+            } catch (CairoException expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "injected TableReaderMetadata ctor pageSize failure");
+            } finally {
+                isPageSizeFailing.set(false);
+            }
+
+            // Case 2a: TableReaderMetadata.close() with metaMem and transitionMeta both open must still
+            // attempt transitionMeta after metaMem throws, promote transitionMeta's CairoError over
+            // metaMem's non-Error CairoException, and allow retry close to release both mappings cleanly.
+            final TableReaderMetadata srcMeta = new TableReaderMetadata(customConfig, tableToken);
+            final TableReaderMetadata targetMeta = new TableReaderMetadata(customConfig, tableToken);
+            final TableReaderMetadata copyMeta = new TableReaderMetadata(customConfig, tableToken);
+            try {
+                srcMeta.loadMetadata();
+                targetMeta.loadMetadata();
+                final long v0 = targetMeta.getMetadataVersion();
+                execute("ALTER TABLE fp_meta_sym ADD COLUMN extra INT");
+                Assert.assertTrue(targetMeta.prepareTransition(v0 + 1));
+
+                isMetaMunmapNonError.set(true);
+                isTransitionMetaMunmapError.set(true);
+                metaMunmapCount.set(0);
+                try {
+                    targetMeta.close();
+                    Assert.fail("expected CairoError from transitionMeta.close()");
+                } catch (CairoError expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "injected transitionMeta close Error");
+                    Assert.assertEquals(1, expected.getSuppressed().length);
+                    TestUtils.assertContains(((CairoException) expected.getSuppressed()[0]).getFlyweightMessage(),
+                            "injected metaMem non-error close failure");
+                } finally {
+                    isMetaMunmapNonError.set(false);
+                    isTransitionMetaMunmapError.set(false);
+                }
+                targetMeta.close();
+
+                // Case 2b: Copy metadata with allocated metaCopyMem and open transitionMeta frees
+                // metaCopyMem immediately even when transitionMeta throws.
+                final long metaMemBaseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_METADATA_READER);
+                copyMeta.loadFrom(srcMeta);
+                Assert.assertTrue("loadFrom must allocate metaCopyMem",
+                        Unsafe.getMemUsedByTag(MemoryTag.NATIVE_METADATA_READER) > metaMemBaseline);
+                Assert.assertTrue(copyMeta.prepareTransition(v0 + 1));
+                isCopyTransitionMunmapError.set(true);
+                try {
+                    copyMeta.close();
+                    Assert.fail("expected CairoError from copy transitionMeta.close()");
+                } catch (CairoError expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "injected copy transitionMeta close Error");
+                } finally {
+                    isCopyTransitionMunmapError.set(false);
+                }
+                Assert.assertEquals("metaCopyMem must be freed before retry",
+                        metaMemBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_METADATA_READER));
+                copyMeta.close();
+            } finally {
+                Misc.free(srcMeta);
+                Misc.free(targetMeta);
+                Misc.free(copyMeta);
+            }
+            Assert.assertTrue("all metadata fds must be closed: " + openFds.values(), openFds.isEmpty());
+
+            // Case 3: TableReader.goActiveAtTxn() downgrade isolates symbol map reader failures,
+            // still closes remaining symbol map readers (s2) and columns, and allows retry close to clean s1.
+            try (TableReader ogReader = new TableReader(0, customConfig, tableToken, engine.getTxnScoreboardPool(), null, messageBus, null)) {
+                ogReader.openPartition(0);
+                execute("INSERT INTO fp_meta_sym VALUES ('b', 'y', 2, '2024-01-02T00:00:00.000000Z', 42)");
+                final TableReader newerReader = new TableReader(1, customConfig, tableToken, engine.getTxnScoreboardPool(), null, messageBus, null);
+                try {
+                    newerReader.openPartition(0);
+                    newerReader.openPartition(1);
+                    newerReader.getSymbolMapReader(0).valueOf(0);
+                    newerReader.getSymbolMapReader(1).valueOf(0);
+                    isSym1MunmapFailing.set(true);
+                    isSym2Munmapped.set(false);
+                    try {
+                        newerReader.goActiveAtTxn(ogReader);
+                        Assert.fail("expected CairoException from s1 symbol map close during downgrade");
+                    } catch (CairoException expected) {
+                        TestUtils.assertContains(expected.getFlyweightMessage(), "injected s1 symbol map close failure");
+                        Assert.assertFalse("s1 munmap fault must have fired", isSym1MunmapFailing.get());
+                        Assert.assertTrue("s2 symbol map must still be unmapped despite s1 throwing", isSym2Munmapped.get());
+                    } finally {
+                        isSym1MunmapFailing.set(false);
+                    }
+                } finally {
+                    // Retry close finishes retained s1 symbol map reader without NPE or leaks.
+                    newerReader.close();
+                }
+            }
+            Assert.assertTrue("all fds must be closed after downgrade failure test: " + openFds.values(), openFds.isEmpty());
+        }, customConfig);
+    }
+
+    @Test
     public void testLockBusyReader() throws Exception {
         assertWithPool(new PoolAwareCode() {
 
@@ -2167,6 +2732,19 @@ public class ReaderPoolTest extends AbstractCairoTest {
             pool.unlock(tableToken);
             Assert.assertEquals(1, counter.get());
         });
+    }
+
+    private static boolean isCalledFrom(String classAndMethod) {
+        final int dotIdx = classAndMethod.indexOf('.');
+        final String classSuffix = dotIdx > 0 ? "." + classAndMethod.substring(0, dotIdx) : null;
+        final String methodName = dotIdx > 0 ? classAndMethod.substring(dotIdx + 1) : classAndMethod;
+        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+            if (methodName.equals(frame.getMethodName())
+                    && (classSuffix == null || frame.getClassName().endsWith(classSuffix))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Locks the entry of the table on another thread, and unlocks it there when locked: the thread that locks must

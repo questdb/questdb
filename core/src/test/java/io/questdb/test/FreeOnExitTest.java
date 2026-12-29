@@ -50,4 +50,28 @@ public class FreeOnExitTest {
         Assert.assertTrue(isClosed.get());
         freeOnExit.close();
     }
+
+    @Test
+    public void testClosePromotesErrorOverEarlierException() {
+        final AtomicBoolean isClosed = new AtomicBoolean();
+        final RuntimeException firstFailure = new RuntimeException("earlier non-error");
+        final Error laterError = new AssertionError("later error");
+        final FreeOnExit freeOnExit = new FreeOnExit();
+        // LIFO close order: firstFailure runs first, laterError second, isClosed last.
+        freeOnExit.register(() -> isClosed.set(true));
+        freeOnExit.register(() -> {
+            throw laterError;
+        });
+        freeOnExit.register(() -> {
+            throw firstFailure;
+        });
+        try {
+            freeOnExit.close();
+            Assert.fail();
+        } catch (Error e) {
+            Assert.assertSame(laterError, e);
+            Assert.assertArrayEquals(new Throwable[]{firstFailure}, e.getSuppressed());
+        }
+        Assert.assertTrue(isClosed.get());
+    }
 }

@@ -184,24 +184,66 @@ public class BitmapIndexWriter implements IndexWriter {
 
     @Override
     public void close() {
+        Throwable closeError = null;
         if (keyMem.isOpen()) {
-            if (keyCount > -1) {
-                keyMem.setSize(keyMemSize());
+            boolean isSized = false;
+            try {
+                if (keyCount > -1) {
+                    keyMem.setSize(keyMemSize());
+                }
+                isSized = true;
+            } catch (Throwable th) {
+                closeError = th;
             }
-            Misc.free(keyMem);
+            try {
+                if (isSized) {
+                    Misc.free(keyMem);
+                } else {
+                    keyMem.close(false);
+                }
+            } catch (Throwable th) {
+                closeError = Misc.foldCleanupFailurePreferringError(closeError, th);
+            }
         }
 
         if (valueMem.isOpen()) {
-            if (valueMemSize > -1) {
-                valueMem.setSize(valueMemSize);
+            boolean isSized = false;
+            if (closeError == null) {
+                try {
+                    if (valueMemSize > -1) {
+                        valueMem.setSize(valueMemSize);
+                    }
+                    isSized = true;
+                } catch (Throwable th) {
+                    closeError = Misc.foldCleanupFailurePreferringError(closeError, th);
+                }
             }
-            Misc.free(valueMem);
+            try {
+                if (isSized) {
+                    Misc.free(valueMem);
+                } else {
+                    valueMem.close(false);
+                }
+            } catch (Throwable th) {
+                closeError = Misc.foldCleanupFailurePreferringError(closeError, th);
+            }
         }
+        CairoException.rethrowCleanupFailure(closeError);
     }
 
     public void closeNoTruncate() {
-        keyMem.close(false);
-        valueMem.close(false);
+        Throwable closeError = null;
+        try {
+            keyMem.close(false);
+        } catch (Throwable th) {
+            closeError = th;
+        }
+        try {
+            valueMem.close(false);
+        } catch (Throwable th) {
+            closeError = Misc.foldCleanupFailurePreferringError(closeError, th);
+        }
+        CairoException.rethrowCleanupFailure(closeError);
     }
 
     public void commit() {

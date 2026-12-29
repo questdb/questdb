@@ -89,6 +89,10 @@ public class ViewWalWriter extends WalWriterBase {
                     Misc.foldCleanupFailure(fatal, closeEx);
                     throw fatal;
                 }
+                if (e instanceof Error) {
+                    Misc.foldCleanupFailure(e, closeEx);
+                    throw e;
+                }
                 throw closeEx;
             }
             if (fatal != null) {
@@ -200,9 +204,9 @@ public class ViewWalWriter extends WalWriterBase {
             Throwable closeError = null;
             if (events != null) {
                 try {
-                    events.close(truncate, Vm.TRUNCATE_TO_POINTER);
+                    events.close(truncate && !sequencer.isDurabilityFailed(), Vm.TRUNCATE_TO_POINTER);
                 } catch (Throwable th) {
-                    closeError = th;
+                    closeError = recordCloseFailure(closeError, th);
                 }
             }
 
@@ -210,24 +214,29 @@ public class ViewWalWriter extends WalWriterBase {
                 try {
                     notifySegmentClosure(lastSegmentTxn, minSegmentLocked);
                 } catch (Throwable th) {
-                    closeError = closeError != null ? closeError : th;
+                    closeError = recordCloseFailure(closeError, th);
                 }
                 minSegmentLocked = -1;
             }
 
+            boolean isWalLockReleased = false;
             try {
                 releaseWalLock();
+                isWalLockReleased = true;
+            } catch (Throwable th) {
+                closeError = recordCloseFailure(closeError, th);
             } finally {
                 Misc.free(path);
                 LOG.info().$("closed [view=").$(tableToken).I$();
             }
             // must happen after the WAL lock is released
-            try {
-                notifyWalClosure();
-            } catch (Throwable th) {
-                closeError = closeError != null ? closeError : th;
+            if (isWalLockReleased) {
+                try {
+                    notifyWalClosure();
+                } catch (Throwable th) {
+                    closeError = recordCloseFailure(closeError, th);
+                }
             }
-            sequencer.handleDataSyncFailure(closeError);
             CairoException.rethrowCleanupFailure(closeError);
         }
     }

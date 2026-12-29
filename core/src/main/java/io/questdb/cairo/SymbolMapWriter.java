@@ -213,8 +213,11 @@ public class SymbolMapWriter implements Closeable, MapWriter {
         } catch (Throwable e) {
             // if .o file is corrupt, for example because of a disk unmount
             // we should not truncate .c files and other files, it will result to a data loss.
-            closeNoTruncate();
-            throw e;
+            final Throwable primary = closeNoTruncateAndFold(e);
+            if (primary instanceof Error err) {
+                throw err;
+            }
+            throw (RuntimeException) primary;
         } finally {
             path.trimTo(plen);
         }
@@ -305,14 +308,78 @@ public class SymbolMapWriter implements Closeable, MapWriter {
         // truncate failure that escaped mid-sequence would strand whatever the writer
         // had not released yet. The first failure still reaches the caller, once the
         // writer owns nothing.
-        Throwable failure = Misc.freeBestEffort(null, cache);
+        Throwable failure = Misc.freeBestEffortPreferringError(null, cache);
         cache = null;
-        failure = Misc.freeBestEffort(failure, indexWriter);
-        failure = Misc.freeBestEffort(failure, charMem);
+        if (indexWriter != null) {
+            if (failure == null) {
+                failure = Misc.freeBestEffortPreferringError(null, indexWriter);
+            } else {
+                try {
+                    indexWriter.closeNoTruncate();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                }
+            }
+        }
+        if (charMem != null) {
+            if (failure == null) {
+                failure = Misc.freeBestEffortPreferringError(null, charMem);
+            } else {
+                try {
+                    charMem.close(false);
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                }
+            }
+        }
         if (offsetMem != null) {
             final long fd = offsetMem.getFd();
-            failure = Misc.freeBestEffort(failure, offsetMem);
-            offsetMem = null;
+            if (failure == null) {
+                failure = Misc.freeBestEffortPreferringError(null, offsetMem);
+                offsetMem = null;
+            } else {
+                try {
+                    offsetMem.close(false);
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                } finally {
+                    offsetMem = null;
+                }
+            }
+            LOG.debug().$("closed [fd=").$(fd).$(']').$();
+        }
+        nullValue = false;
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
+    public void closeNoTruncate() {
+        // Close every backing file without truncating (used on failed open/rebuild, distressed teardown,
+        // and post-poison close), still releasing native cache memory and every file descriptor best-effort.
+        Throwable failure = Misc.freeBestEffort(null, cache);
+        cache = null;
+        if (indexWriter != null) {
+            try {
+                indexWriter.closeNoTruncate();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
+            }
+        }
+        if (charMem != null) {
+            try {
+                charMem.close(false);
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
+            }
+        }
+        if (offsetMem != null) {
+            final long fd = offsetMem.getFd();
+            try {
+                offsetMem.close(false);
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
+            } finally {
+                offsetMem = null;
+            }
             LOG.debug().$("closed [fd=").$(fd).$(']').$();
         }
         nullValue = false;
@@ -503,8 +570,7 @@ public class SymbolMapWriter implements Closeable, MapWriter {
                 indexWriter.add(hash, offset);
             }
         } catch (Throwable th) {
-            closeNoTruncate();
-            throw th;
+            CairoException.rethrowCleanupFailure(closeNoTruncateAndFold(th));
         }
     }
 
@@ -519,8 +585,7 @@ public class SymbolMapWriter implements Closeable, MapWriter {
             // run it last
             jumpCharMemToSymbolCount(symbolCount);
         } catch (Throwable th) {
-            closeNoTruncate();
-            throw th;
+            CairoException.rethrowCleanupFailure(closeNoTruncateAndFold(th));
         }
     }
 
@@ -658,20 +723,13 @@ public class SymbolMapWriter implements Closeable, MapWriter {
         return Math.max(Numbers.ceilPow2(symbolCapacity / 2) - 1, 1);
     }
 
-    private void closeNoTruncate() {
-        // If we fail to rebuild or open the files, we need to close them without truncate.
-        // Truncating them can lead to full symbol map data loss when truncate offsets are not set correctly.
-        // The cache owns native memory either way, so it is freed on this path too.
-        cache = Misc.free(cache);
-        if (charMem != null) {
-            charMem.close(false);
+    private @NotNull Throwable closeNoTruncateAndFold(@NotNull Throwable primary) {
+        try {
+            closeNoTruncate();
+        } catch (Throwable closeEx) {
+            return Misc.foldCleanupFailurePreferringError(primary, closeEx);
         }
-        if (offsetMem != null) {
-            offsetMem.close(false);
-        }
-        if (indexWriter != null) {
-            indexWriter.closeNoTruncate();
-        }
+        return primary;
     }
 
     private void jumpCharMemToSymbolCount(int symbolCount) {
@@ -779,8 +837,13 @@ public class SymbolMapWriter implements Closeable, MapWriter {
             jumpCharMemToSymbolCount(symbolCount);
         } catch (Throwable takeBackFailure) {
             failure.addSuppressed(takeBackFailure);
-            closeNoTruncate();
-            throw new CairoError(failure);
+            final CairoError err = new CairoError(failure);
+            try {
+                closeNoTruncate();
+            } catch (Throwable closeEx) {
+                Misc.foldCleanupFailure(err, closeEx);
+            }
+            throw err;
         }
     }
 

@@ -668,16 +668,6 @@ public class WorkerPool implements Closeable {
         }
     }
 
-    private static Throwable addCleanupFailure(@Nullable Throwable primary, Throwable failure) {
-        if (primary == null) {
-            return failure;
-        }
-        if (primary != failure) {
-            primary.addSuppressed(failure);
-        }
-        return primary;
-    }
-
     private static void closeInstances(ObjList<Job> jobs) {
         for (int i = 0, n = jobs.size(); i < n; i++) {
             try {
@@ -947,7 +937,7 @@ public class WorkerPool implements Closeable {
             try {
                 dynamicFiberConfiguration.setFiberConfigurationListener(null);
             } catch (Throwable th) {
-                cleanupFailure = addCleanupFailure(cleanupFailure, th);
+                cleanupFailure = Misc.foldCleanupFailurePreferringError(cleanupFailure, th);
             }
         }
         for (int g = 0, n = fiberRuntimes.size(); g < n; g++) {
@@ -955,12 +945,12 @@ public class WorkerPool implements Closeable {
             try {
                 runtime.closeAfterDrained();
             } catch (Throwable th) {
-                cleanupFailure = addCleanupFailure(cleanupFailure, th);
+                cleanupFailure = Misc.foldCleanupFailurePreferringError(cleanupFailure, th);
             }
             try {
                 metrics.fiberMetrics().unregister(runtime);
             } catch (Throwable th) {
-                cleanupFailure = addCleanupFailure(cleanupFailure, th);
+                cleanupFailure = Misc.foldCleanupFailurePreferringError(cleanupFailure, th);
             }
         }
         closeInstances(assignedJobs);
@@ -968,7 +958,7 @@ public class WorkerPool implements Closeable {
             workers.clear(); // Worker is not closable
         }
         // the pool close()s only what freeOnExit() handed over; its own jobs released via closeInstance() above
-        return Misc.freeObjListIfCloseableBestEffort(cleanupFailure, freeOnExit);
+        return Misc.freeObjListIfCloseableBestEffortPreferringError(cleanupFailure, freeOnExit);
     }
 
     // Undoes construction for the runtimes created before the failure, which can be fewer than

@@ -134,8 +134,8 @@ public class TableSequencerImpl implements TableSequencer {
             LOG.critical().$("could not create sequencer [name=").$(tableToken)
                     .$(", error=").$safe(th.getMessage())
                     .I$();
-            closeLocked();
-            throw th;
+            CairoException.rethrowCleanupFailure(closeLockedAndFold(th));
+            throw new AssertionError("unreachable");
         }
         try {
             walIdGenerator.open(path);
@@ -147,32 +147,34 @@ public class TableSequencerImpl implements TableSequencer {
             // For a newly created table and an existing one alike.
             seqTxnTracker.setStructureVersion(metadata.getMetadataVersion());
         } catch (CairoException ex) {
-            closeLocked();
+            final CairoException primary;
             if (ex.isTableDropped()) {
-                throw ex;
+                primary = ex;
+            } else {
+                final boolean isDroppedTableMetadataMissing = (ex.isFileCannotRead() || ex.isSequencerMetadataOpenFailed())
+                        && engine.getTableTokenByDirName(tableToken.getDirName()) == null;
+                if (isDroppedTableMetadataMissing) {
+                    LOG.info().$("could not open sequencer, table is dropped [table=").$(tableToken)
+                            .$(", path=").$(path)
+                            .$(", error=").$safe(ex.getMessage())
+                            .I$();
+                    primary = CairoException.tableDropped(tableToken);
+                } else {
+                    LOG.critical().$("could not open sequencer [table=").$(tableToken)
+                            .$(", path=").$(path)
+                            .$(", errno=").$(ex.getErrno())
+                            .$(", error=").$safe(ex.getMessage())
+                            .I$();
+                    primary = ex;
+                }
             }
-            final boolean droppedTableMetadataMissing = (ex.isFileCannotRead() || ex.isSequencerMetadataOpenFailed())
-                    && engine.getTableTokenByDirName(tableToken.getDirName()) == null;
-            if (droppedTableMetadataMissing) {
-                LOG.info().$("could not open sequencer, table is dropped [table=").$(tableToken)
-                        .$(", path=").$(path)
-                        .$(", error=").$safe(ex.getMessage())
-                        .I$();
-                throw CairoException.tableDropped(tableToken);
-            }
-            LOG.critical().$("could not open sequencer [table=").$(tableToken)
-                    .$(", path=").$(path)
-                    .$(", errno=").$(ex.getErrno())
-                    .$(", error=").$safe(ex.getMessage())
-                    .I$();
-            throw ex;
+            CairoException.rethrowCleanupFailure(closeLockedAndFold(primary));
         } catch (Throwable th) {
             LOG.critical().$("could not open sequencer [table=").$(tableToken)
                     .$(", path=").$(path)
                     .$(", error=").$safe(th.getMessage())
                     .I$();
-            closeLocked();
-            throw th;
+            CairoException.rethrowCleanupFailure(closeLockedAndFold(th));
         }
     }
 
@@ -237,17 +239,33 @@ public class TableSequencerImpl implements TableSequencer {
     @Override
     public void close() {
         if (pool.closed) {
-            checkClose();
+            boolean isClosedNow = false;
+            try {
+                isClosedNow = checkClose();
+            } finally {
+                if (isClosedNow || isClosed()) {
+                    pool.seqRegistry.remove(getTableToken().getDirName(), this);
+                }
+            }
         } else if (!isDistressed() && !isDropped()) {
             releaseTime = pool.configuration.getMicrosecondClock().getTicks();
-        } else if (checkClose()) {
-            LOG.info()
-                    .$("closed table sequencer [table=").$(getTableToken())
-                    .$(", distressed=").$(isDistressed())
-                    .$(", dropped=").$(isDropped())
-                    .I$();
-            // Remove from registry only if this thread closed the instance.
-            pool.seqRegistry.remove(getTableToken().getDirName(), this);
+        } else {
+            boolean isClosedNow = false;
+            try {
+                isClosedNow = checkClose();
+            } finally {
+                // Remove from registry even if checkClose() threw after marking closed = true.
+                if (isClosedNow || isClosed()) {
+                    pool.seqRegistry.remove(getTableToken().getDirName(), this);
+                }
+            }
+            if (isClosedNow) {
+                LOG.info()
+                        .$("closed table sequencer [table=").$(getTableToken())
+                        .$(", distressed=").$(isDistressed())
+                        .$(", dropped=").$(isDropped())
+                        .I$();
+            }
         }
     }
 
@@ -716,6 +734,7 @@ public class TableSequencerImpl implements TableSequencer {
         if (closed) {
             return false;
         }
+        Throwable failure = null;
         try {
             // Distress and the fence are what a failed append or log flush leaves behind; the flush is skipped then.
             if (tableTransactionLog != null && !distressed && !seqTxnTracker.isDurableFrontierFenced()) {
@@ -728,6 +747,12 @@ public class TableSequencerImpl implements TableSequencer {
                             .$(", errno=").$(e.getErrno())
                             .$(", error=").$safe(e.getFlyweightMessage())
                             .I$();
+                } catch (Throwable th) {
+                    seqTxnTracker.fenceDurableFrontier(th);
+                    LOG.error().$("could not flush sequencer txnlog on close [table=").$(tableToken)
+                            .$(", error=").$(th)
+                            .I$();
+                    failure = th;
                 }
             }
         } finally {
@@ -736,12 +761,22 @@ public class TableSequencerImpl implements TableSequencer {
             // reading it meanwhile: a closed entry that is still registered makes that lookup spin until the close
             // returns.
             closed = true;
-            Misc.free(metadata);
-            Misc.free(tableTransactionLog);
-            Misc.free(walIdGenerator);
-            Misc.free(path);
+            failure = Misc.freeBestEffortPreferringError(failure, metadata);
+            failure = Misc.freeBestEffortPreferringError(failure, tableTransactionLog);
+            failure = Misc.freeBestEffortPreferringError(failure, walIdGenerator);
+            failure = Misc.freeBestEffortPreferringError(failure, path);
         }
+        CairoException.rethrowCleanupFailure(failure);
         return true;
+    }
+
+    private Throwable closeLockedAndFold(Throwable primary) {
+        try {
+            closeLocked();
+        } catch (Throwable closeEx) {
+            return Misc.foldCleanupFailurePreferringError(primary, closeEx);
+        }
+        return primary;
     }
 
     private long nextTxn(

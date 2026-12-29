@@ -113,9 +113,11 @@ public class TableReader implements Closeable, SymbolTableSource {
     private ObjList<MemoryCMR> columns;
     private boolean hasActiveColumns;
     private boolean hasParquetPartitions;
+    private boolean hasPendingTeardown;
     private ObjList<IndexReader> indexes;
     // Lets a resolved count open a partition without opening its projected columns.
     private boolean isSkippingPartitionColumns;
+    private boolean isTxnScoreboardClosed;
     private @Nullable MemoryTracker memoryTracker;
     private int openPartitionCount;
     private LongList openPartitionInfo;
@@ -212,8 +214,8 @@ public class TableReader implements Closeable, SymbolTableSource {
                 partitionOverwriteControl.acquirePartitions(this);
             }
         } catch (Throwable e) {
-            close();
-            throw e;
+            CairoException.rethrowCleanupFailure(closeAndFold(e));
+            throw new AssertionError("unreachable");
         }
     }
 
@@ -281,8 +283,8 @@ public class TableReader implements Closeable, SymbolTableSource {
                 partitionOverwriteControl.acquirePartitions(this);
             }
         } catch (Throwable e) {
-            close();
-            throw e;
+            CairoException.rethrowCleanupFailure(closeAndFold(e));
+            throw new AssertionError("unreachable");
         }
     }
 
@@ -879,10 +881,11 @@ public class TableReader implements Closeable, SymbolTableSource {
                     }
                 }
             }
-            freeSymbolMapReaders();
-            freeIndexCache();
-            freeColumns();
-            freeParquetPartitions();
+            Throwable freeFailure = freeSymbolMapReaders(null);
+            freeFailure = freeIndexCache(freeFailure);
+            freeFailure = freeColumns(freeFailure);
+            freeFailure = freeParquetPartitions(freeFailure);
+            CairoException.rethrowCleanupFailure(freeFailure);
             // Remember to copy source metadata upfront - we don't need to deal with metadata transition index.
             metadata.loadFrom(srcReader.metadata);
         }
@@ -997,7 +1000,7 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     public boolean isOpen() {
-        return tempMem8b != 0;
+        return tempMem8b != 0 || hasPendingTeardown;
     }
 
     @TestOnly
@@ -1173,6 +1176,26 @@ public class TableReader implements Closeable, SymbolTableSource {
     public void updateTableToken(TableToken tableToken) {
         this.tableToken = tableToken;
         this.metadata.updateTableToken(tableToken);
+    }
+
+    private static <T extends Closeable> @Nullable Throwable freeObjListRetainingFailed(
+            @Nullable Throwable failure,
+            @Nullable ObjList<T> list
+    ) {
+        if (list != null) {
+            for (int i = 0, n = list.size(); i < n; i++) {
+                final T item = list.getQuick(i);
+                if (item != null) {
+                    try {
+                        Misc.free(item);
+                        list.setQuick(i, null);
+                    } catch (Throwable th) {
+                        failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                    }
+                }
+            }
+        }
+        return failure;
     }
 
     private static int getColumnBits(int columnCount) {
@@ -1363,28 +1386,61 @@ public class TableReader implements Closeable, SymbolTableSource {
                     }
                     releaseTxn();
                 } catch (Throwable releaseFailure) {
-                    failure = Misc.foldCleanupFailure(failure, releaseFailure);
+                    failure = Misc.foldCleanupFailurePreferringError(failure, releaseFailure);
                 }
             }
+            Throwable teardownFailure = freeSymbolMapReaders(null);
+            teardownFailure = freeIndexCache(teardownFailure);
+            teardownFailure = Misc.freeBestEffortPreferringError(teardownFailure, metadata);
+            teardownFailure = Misc.freeBestEffortPreferringError(teardownFailure, txFile);
+            teardownFailure = freeColumns(teardownFailure);
+            teardownFailure = freeParquetPartitions(teardownFailure);
             try {
-                freeSymbolMapReaders();
-                freeIndexCache();
-                Misc.free(metadata);
-                Misc.free(txFile);
-                freeColumns();
-                freeParquetPartitions();
                 parquetMetaReader.clear();
+            } catch (Throwable th) {
+                teardownFailure = Misc.foldCleanupFailurePreferringError(teardownFailure, th);
+            }
+            if (teardownFailure == null) {
                 freeTempMem();
-                Misc.free(txnScoreboard);
-                Misc.free(path);
-                Misc.free(columnVersionReader);
-                partitionGeometry = Misc.free(partitionGeometry);
+            }
+            if (!isTxnScoreboardClosed && txnScoreboard != null) {
+                try {
+                    Misc.free(txnScoreboard);
+                    isTxnScoreboardClosed = true;
+                } catch (Throwable th) {
+                    teardownFailure = Misc.foldCleanupFailurePreferringError(teardownFailure, th);
+                }
+            }
+            teardownFailure = Misc.freeBestEffortPreferringError(teardownFailure, path);
+            teardownFailure = Misc.freeBestEffortPreferringError(teardownFailure, columnVersionReader);
+            if (partitionGeometry != null) {
+                try {
+                    partitionGeometry = Misc.free(partitionGeometry);
+                } catch (Throwable th) {
+                    teardownFailure = Misc.foldCleanupFailurePreferringError(teardownFailure, th);
+                }
+            }
+            hasPendingTeardown = teardownFailure != null;
+            if (teardownFailure == null) {
                 LOG.debug().$("closed [table=").$(tableToken).I$();
-            } catch (Throwable closeFailure) {
-                failure = Misc.foldCleanupFailure(failure, closeFailure);
+            } else {
+                failure = Misc.foldCleanupFailurePreferringError(failure, teardownFailure);
             }
             CairoException.rethrowCleanupFailure(failure);
         }
+    }
+
+    private Throwable closeAndFold(Throwable primary) {
+        Throwable failure = primary;
+        try {
+            close();
+        } catch (Throwable closeEx) {
+            failure = Misc.foldCleanupFailurePreferringError(failure, closeEx);
+        } finally {
+            freeTempMem();
+            hasPendingTeardown = false;
+        }
+        return failure;
     }
 
     private void closeDeletedPartition(int partitionIndex) {
@@ -1424,12 +1480,19 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     private void closeHistoricalColumns(int partitionIndex) {
+        Throwable failure = null;
         for (int i = historicalColumns.size() - 1; i >= 0; i--) {
-            if (historicalColumns.getQuick(i).partitionIndex() == partitionIndex) {
-                Misc.free(historicalColumns.getQuick(i));
-                historicalColumns.remove(i);
+            final HistoricalColumn column = historicalColumns.getQuick(i);
+            if (column.partitionIndex() == partitionIndex) {
+                try {
+                    Misc.free(column);
+                    historicalColumns.remove(i);
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                }
             }
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     private void closeIndexReader(int base, int columnIndex) {
@@ -1716,27 +1779,73 @@ public class TableReader implements Closeable, SymbolTableSource {
         if (partitionFrameStateFactory == null || partitionFrameStates == null) {
             return;
         }
+        Throwable failure = null;
+        int firstRemaining = Integer.MAX_VALUE;
         for (int i = partitionFrameStatesLo, n = partitionCount; i < n; i++) {
             // Stores only to the slots that hold a state, so the walk reads the other slots only.
             if (getOpenPartitionState(i) != 0) {
-                if (getPartitionRowCount(i) >= 0) {
-                    if (getPartitionFormat(i) == PartitionFormat.PARQUET) {
-                        // The partition's shared base mapping outlives this snapshot. The decoder's
-                        // native reader must not, so it rebinds from the next snapshot's header.
-                        final ParquetPartitionDecoder decoder = parquetMetaDecoders.getQuick(i);
-                        if (decoder != null) {
-                            decoder.close();
+                try {
+                    if (getPartitionRowCount(i) >= 0) {
+                        if (getPartitionFormat(i) == PartitionFormat.PARQUET) {
+                            // The partition's shared base mapping outlives this snapshot. The decoder's
+                            // native reader must not, so it rebinds from the next snapshot's header.
+                            final ParquetPartitionDecoder decoder = parquetMetaDecoders.getQuick(i);
+                            if (decoder != null) {
+                                decoder.close();
+                            }
+                        } else {
+                            // Native base columns are mapped by this reader, so they close with the pin.
+                            closePartitionResources(i, i * PARTITIONS_SLOT_SIZE);
+                            openPartitionCount--;
                         }
-                    } else {
-                        // Native base columns are mapped by this reader, so they close with the pin.
-                        closePartitionResources(i, i * PARTITIONS_SLOT_SIZE);
-                        openPartitionCount--;
+                    }
+                    destroyPartitionFrameState(i);
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                    if (firstRemaining == Integer.MAX_VALUE) {
+                        firstRemaining = i;
                     }
                 }
-                destroyPartitionFrameState(i);
             }
         }
-        partitionFrameStatesLo = Integer.MAX_VALUE;
+        partitionFrameStatesLo = firstRemaining;
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
+    private @Nullable Throwable destroyPartitionFrameStatesAfterTeardown(@Nullable Throwable failure) {
+        if (partitionFrameStateFactory == null || partitionFrameStates == null) {
+            return failure;
+        }
+        int firstRemaining = Integer.MAX_VALUE;
+        for (int i = partitionFrameStatesLo, n = partitionCount; i < n; i++) {
+            if (getOpenPartitionState(i) != 0) {
+                if (hasOpenPartitionResources(i)) {
+                    if (firstRemaining == Integer.MAX_VALUE) {
+                        firstRemaining = i;
+                    }
+                    continue;
+                }
+                final int offset = i * PARTITIONS_SLOT_SIZE;
+                if (openPartitionInfo != null && offset + PARTITIONS_SLOT_OFFSET_ACTIVE_COLUMNS_OPEN < openPartitionInfo.size()) {
+                    if (openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_SIZE) >= 0) {
+                        openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_SIZE, -1);
+                        openPartitionCount--;
+                    }
+                    openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_ACTIVE_COLUMNS_OPEN, 0);
+                }
+                setPartitionBaseId(i, 0);
+                try {
+                    destroyPartitionFrameState(i);
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                    if (getOpenPartitionState(i) != 0 && firstRemaining == Integer.MAX_VALUE) {
+                        firstRemaining = i;
+                    }
+                }
+            }
+        }
+        partitionFrameStatesLo = firstRemaining;
+        return failure;
     }
 
     private void formatErrorPartitionDirName(int partitionIndex, Utf16Sink sink) {
@@ -1769,28 +1878,61 @@ public class TableReader implements Closeable, SymbolTableSource {
         );
     }
 
-    private void freeColumns() {
-        Misc.freeObjListAndClear(historicalColumns);
-        Misc.freeObjList(columns);
+    private @Nullable Throwable freeColumns(@Nullable Throwable failure) {
+        failure = freeHistoricalColumns(failure);
+        return freeObjListRetainingFailed(failure, columns);
     }
 
-    private void freeIndexCache() {
-        Misc.freeObjList(indexes);
-    }
-
-    private void freeParquetPartitions() {
-        Misc.freeObjList(parquetMetaDecoders);
-        destroyPartitionFrameStates();
-        partitionFrameStateFactory = Misc.free(partitionFrameStateFactory);
-        Misc.freeObjList(parquetMetadataPartitions);
-        Misc.freeObjList(parquetPartitions);
-    }
-
-    private void freeSymbolMapReaders() {
-        for (int i = 0, n = symbolMapReaders.size(); i < n; i++) {
-            Misc.freeIfCloseable(symbolMapReaders.getQuick(i));
+    private @Nullable Throwable freeHistoricalColumns(@Nullable Throwable failure) {
+        for (int i = historicalColumns.size() - 1; i >= 0; i--) {
+            final HistoricalColumn column = historicalColumns.getQuick(i);
+            try {
+                Misc.free(column);
+                historicalColumns.remove(i);
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
+            }
         }
-        symbolMapReaders.clear();
+        return failure;
+    }
+
+    private @Nullable Throwable freeIndexCache(@Nullable Throwable failure) {
+        return freeObjListRetainingFailed(failure, indexes);
+    }
+
+    private @Nullable Throwable freeParquetPartitions(@Nullable Throwable failure) {
+        failure = freeObjListRetainingFailed(failure, parquetMetaDecoders);
+        failure = freeObjListRetainingFailed(failure, parquetMetadataPartitions);
+        failure = freeObjListRetainingFailed(failure, parquetPartitions);
+        failure = destroyPartitionFrameStatesAfterTeardown(failure);
+        if (partitionFrameStatesLo == Integer.MAX_VALUE && partitionFrameStateFactory != null) {
+            try {
+                partitionFrameStateFactory = Misc.free(partitionFrameStateFactory);
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailurePreferringError(failure, th);
+            }
+        }
+        return failure;
+    }
+
+    private @Nullable Throwable freeSymbolMapReaders(@Nullable Throwable failure) {
+        Throwable symFailure = null;
+        for (int i = 0, n = symbolMapReaders.size(); i < n; i++) {
+            final SymbolMapReader reader = symbolMapReaders.getQuick(i);
+            if (reader != null) {
+                try {
+                    Misc.freeIfCloseable(reader);
+                    symbolMapReaders.setQuick(i, null);
+                } catch (Throwable th) {
+                    symFailure = Misc.foldCleanupFailurePreferringError(symFailure, th);
+                }
+            }
+        }
+        if (symFailure == null) {
+            symbolMapReaders.clear();
+            return failure;
+        }
+        return Misc.foldCleanupFailurePreferringError(failure, symFailure);
     }
 
     private void freeTempMem() {
@@ -1932,6 +2074,35 @@ public class TableReader implements Closeable, SymbolTableSource {
     private boolean hasDelta(long partitionTimestamp) {
         final int partitionIndex = txFile.getPartitionIndex(partitionTimestamp);
         return partitionIndex > -1 && txFile.getPartitionHasDelta(partitionIndex);
+    }
+
+    private boolean hasOpenPartitionResources(int partitionIndex) {
+        for (int i = historicalColumns.size() - 1; i >= 0; i--) {
+            final HistoricalColumn column = historicalColumns.getQuick(i);
+            if (column != null && column.partitionIndex() == partitionIndex) {
+                return true;
+            }
+        }
+        if (parquetMetaDecoders != null && partitionIndex < parquetMetaDecoders.size() && parquetMetaDecoders.getQuick(partitionIndex) != null) {
+            return true;
+        }
+        if (parquetMetadataPartitions != null && partitionIndex < parquetMetadataPartitions.size() && parquetMetadataPartitions.getQuick(partitionIndex) != null) {
+            return true;
+        }
+        if (parquetPartitions != null && partitionIndex < parquetPartitions.size() && parquetPartitions.getQuick(partitionIndex) != null) {
+            return true;
+        }
+        final int base = getColumnBase(partitionIndex);
+        for (int c = 0; c < columnCount; c++) {
+            final int idx = getPrimaryColumnIndex(base, c);
+            if (columns != null && idx + 1 < columns.size() && (columns.getQuick(idx) != null || columns.getQuick(idx + 1) != null)) {
+                return true;
+            }
+            if (indexes != null && idx + 1 < indexes.size() && (indexes.getQuick(idx) != null || indexes.getQuick(idx + 1) != null)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -3096,8 +3267,9 @@ public class TableReader implements Closeable, SymbolTableSource {
                                    long top) implements Closeable {
         @Override
         public void close() {
-            Misc.free(data);
-            Misc.free(aux);
+            Throwable failure = Misc.freeBestEffortPreferringError(null, data);
+            failure = Misc.freeBestEffortPreferringError(failure, aux);
+            CairoException.rethrowCleanupFailure(failure);
         }
     }
 }

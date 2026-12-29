@@ -237,6 +237,22 @@ public final class Misc {
         }
     }
 
+    /**
+     * Like {@link #freeBestEffort(Throwable, Closeable)}, but promotes a later {@link Error}
+     * over an earlier non-{@link Error} {@link Throwable}.
+     */
+    public static <T extends Closeable> @Nullable Throwable freeBestEffortPreferringError(
+            @Nullable Throwable primary,
+            @Nullable T object
+    ) {
+        try {
+            free(object);
+            return primary;
+        } catch (Throwable th) {
+            return foldCleanupFailurePreferringError(primary, th);
+        }
+    }
+
     // same as free() but can be used when input object type is not guaranteed to be Closeable
     public static <T> T freeIfCloseable(T object) {
         if (object instanceof Closeable) {
@@ -255,6 +271,20 @@ public final class Misc {
     public static <T> @Nullable Throwable freeIfCloseableBestEffort(@Nullable Throwable primary, @Nullable T object) {
         if (object instanceof Closeable closeable) {
             return freeBestEffort(primary, closeable);
+        }
+        return primary;
+    }
+
+    /**
+     * Like {@link #freeIfCloseableBestEffort(Throwable, Object)}, but promotes a later {@link Error}
+     * over an earlier non-{@link Error} {@link Throwable}.
+     */
+    public static <T> @Nullable Throwable freeIfCloseableBestEffortPreferringError(
+            @Nullable Throwable primary,
+            @Nullable T object
+    ) {
+        if (object instanceof Closeable closeable) {
+            return freeBestEffortPreferringError(primary, closeable);
         }
         return primary;
     }
@@ -365,6 +395,24 @@ public final class Misc {
                 final T object = list.getQuick(i);
                 list.setQuick(i, null);
                 primary = freeIfCloseableBestEffort(primary, object);
+            }
+        }
+        return primary;
+    }
+
+    /**
+     * Like {@link #freeObjListIfCloseableBestEffort(Throwable, ObjList)}, but promotes a later
+     * {@link Error} over an earlier non-{@link Error} {@link Throwable}.
+     */
+    public static <T> @Nullable Throwable freeObjListIfCloseableBestEffortPreferringError(
+            @Nullable Throwable primary,
+            @Nullable ObjList<T> list
+    ) {
+        if (list != null) {
+            for (int i = 0, n = list.size(); i < n; i++) {
+                final T object = list.getQuick(i);
+                list.setQuick(i, null);
+                primary = freeIfCloseableBestEffortPreferringError(primary, object);
             }
         }
         return primary;

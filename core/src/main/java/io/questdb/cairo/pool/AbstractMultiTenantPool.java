@@ -143,14 +143,20 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
     public int releaseCrashOrphanedTenants() {
         final long thread = Thread.currentThread().threadId();
         int reclaimed = 0;
+        Throwable failure = null;
         for (Entry<T> e : entries.values()) {
             Entry<T> entry = e;
             do {
                 for (int i = 0; i < segmentSize; i++) {
                     if (Unsafe.arrayGetVolatile(entry.allocations, i) == thread && entry.getTenant(i) != null) {
-                        closeTenant(thread, entry, i, PoolListener.EV_EXPIRE, PoolConstants.CR_POOL_CLOSE);
-                        Unsafe.arrayPutOrdered(entry.allocations, i, UNALLOCATED);
-                        reclaimed++;
+                        try {
+                            closeTenant(thread, entry, i, PoolListener.EV_EXPIRE, PoolConstants.CR_POOL_CLOSE);
+                        } catch (Throwable th) {
+                            failure = Misc.foldCleanupFailurePreferringError(failure, th);
+                        } finally {
+                            Unsafe.arrayPutOrdered(entry.allocations, i, UNALLOCATED);
+                            reclaimed++;
+                        }
                     }
                 }
                 entry = entry.next;
@@ -163,6 +169,7 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                 entries.remove(me.getKey(), me.getValue());
             }
         }
+        CairoException.rethrowCleanupFailure(failure);
         return reclaimed;
     }
 
@@ -469,11 +476,17 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                                 tenant.refresh(supervisor);
                             }
                         } catch (Throwable th) {
+                            Throwable failure = th;
                             tenant.goodbye();
-                            tenant.close();
-                            e.assignTenant(i, null);
-                            Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
-                            throw th;
+                            try {
+                                tenant.close();
+                            } catch (Throwable closeEx) {
+                                failure = Misc.foldCleanupFailurePreferringError(failure, closeEx);
+                            } finally {
+                                e.assignTenant(i, null);
+                                Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
+                            }
+                            CairoException.rethrowCleanupFailure(failure);
                         }
                         notifyListener(thread, tableToken, PoolListener.EV_GET, e.index, i);
                     }
@@ -648,6 +661,7 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
         boolean removed = false;
         int casFailures = 0;
         int closeReason = deadline < Long.MAX_VALUE ? PoolConstants.CR_IDLE : PoolConstants.CR_POOL_CLOSE;
+        Throwable failure = null;
 
         TableToken leftBehind = null;
         for (Entry<T> e : entries.values()) {
@@ -656,22 +670,28 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                     T r;
                     if (deadline > Unsafe.arrayGetVolatile(e.releaseOrAcquireTimes, i) && (r = e.getTenant(i)) != null) {
                         if (Unsafe.cas(e.allocations, i, UNALLOCATED, thread)) {
-                            // check if deadline violation still holds
-                            if (deadline > e.releaseOrAcquireTimes[i]) {
-                                try {
-                                    if (closeReason == PoolConstants.CR_IDLE) {
-                                        removed |= releaseIdleTenant(thread, e, i);
-                                    } else {
-                                        removed = true;
-                                        closeTenant(thread, e, i, PoolListener.EV_EXPIRE, closeReason);
+                            // Always free the slot even if releasing the tenant throws, and keep visiting
+                            // the remaining entries so a failing tenant never leaks other idle tenants.
+                            try {
+                                final T current = e.getTenant(i);
+                                if (current != null && deadline > e.releaseOrAcquireTimes[i]) {
+                                    final TableToken token = current.getTableToken();
+                                    try {
+                                        if (closeReason == PoolConstants.CR_IDLE) {
+                                            removed |= releaseIdleTenant(thread, e, i);
+                                        } else {
+                                            removed = true;
+                                            closeTenant(thread, e, i, PoolListener.EV_EXPIRE, closeReason);
+                                        }
+                                    } catch (Throwable th) {
+                                        LOG.critical().$("error on closing pool item [table=").$(token)
+                                                .$(", error=").$(th).I$();
+                                        failure = Misc.foldCleanupFailurePreferringError(failure, th);
                                     }
-                                } catch (Throwable th) {
-                                    // the close left the slot empty, see closeTenant(): free it as well
-                                    Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
-                                    throw th;
                                 }
+                            } finally {
+                                Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
                             }
-                            Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
                         } else {
                             casFailures++;
                             if (deadline == Long.MAX_VALUE) {
@@ -696,20 +716,14 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
             } while (e != null);
         }
 
-        if (leftBehind != null) {
-            // This code branch should be in tests only.
-            // Release the item, to not block the pool, but throw an exception to fail the test
-            throw CairoException.nonCritical()
-                    .put("table is left behind on pool shutdown [table=").put(leftBehind).put(']');
-        }
-
-        // On a full release (pool close / @TestOnly engine.clear()) every tenant above is now closed,
-        // so also drop the now-empty per-dir-name entries. Otherwise a dropped or ALTER TABLE ... REBASE
-        // WAL'd table leaves its entry behind flagged dropped -- cleared only once WalPurgeJob fully
-        // deletes the dir and calls removeTableToken -- and a later reuse of the same dir name (tests
-        // reset the table-id generator and recreate e.g. base_price~1) inherits that stale flag and
-        // disposes every writer on return. Gated to Long.MAX_VALUE: releaseInactive() runs concurrently
-        // with get() in production, where removing an entry out from under a live borrow is unsafe.
+        // On a full release (pool close / @TestOnly engine.clear()) every idle tenant above is now closed,
+        // so also drop the now-empty per-dir-name entries before propagating any close/left-behind failure.
+        // Otherwise a dropped or ALTER TABLE ... REBASE WAL'd table leaves its entry behind flagged dropped
+        // -- cleared only once WalPurgeJob fully deletes the dir and calls removeTableToken -- and a later
+        // reuse of the same dir name (tests reset the table-id generator and recreate e.g. base_price~1)
+        // inherits that stale flag and disposes every writer on return. Gated to Long.MAX_VALUE:
+        // releaseInactive() runs concurrently with get() in production, where removing an entry out from
+        // under a live borrow is unsafe.
         if (deadline == Long.MAX_VALUE) {
             for (Map.Entry<CharSequence, Entry<T>> me : entries.entrySet()) {
                 final Entry<T> e = me.getValue();
@@ -718,6 +732,16 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                 }
             }
         }
+
+        if (leftBehind != null) {
+            // This code branch should be in tests only.
+            // Release the item, to not block the pool, but throw an exception to fail the test
+            final CairoException leftBehindEx = CairoException.nonCritical()
+                    .put("table is left behind on pool shutdown [table=").put(leftBehind).put(']');
+            failure = Misc.foldCleanupFailurePreferringError(failure, leftBehindEx);
+        }
+
+        CairoException.rethrowCleanupFailure(failure);
 
         // when we are timing out entries the result is "true" if there was any work done
         // when we're closing pool, the result is true when pool is empty

@@ -37,6 +37,7 @@ import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.wal.DefaultWalDirectoryPolicy;
 import io.questdb.cairo.wal.DefaultWalListener;
 import io.questdb.cairo.wal.LocalDurabilityPolicy;
+import io.questdb.cairo.wal.QdbrWalLocker;
 import io.questdb.cairo.wal.ViewWalWriter;
 import io.questdb.cairo.wal.WalDirectoryPolicy;
 import io.questdb.cairo.wal.WalEventCursor;
@@ -287,6 +288,7 @@ public class ViewWalWriterTest extends AbstractCairoTest {
     public void testConstructorDataSyncFailurePreservesCairoErrorWhenDoCloseAlsoThrows() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
         final AtomicBoolean failMsync = new AtomicBoolean();
+        final AtomicBoolean failCloseDataSync = new AtomicBoolean();
         final AtomicBoolean failRollback = new AtomicBoolean();
         final FilesFacade ff = new TestFilesFacadeImpl() {
             @Override
@@ -295,6 +297,14 @@ public class ViewWalWriterTest extends AbstractCairoTest {
                     throw CairoException.dataSyncFailure(this, 5, "msync", "injected ctor msync EIO");
                 }
                 super.msync(addr, len, async);
+            }
+
+            @Override
+            public boolean truncate(long fd, long size) {
+                if (isCalledFrom("doClose") && failCloseDataSync.compareAndSet(true, false)) {
+                    throw CairoException.dataSyncFailure(this, 5, "ftruncate", "injected view wal close EIO");
+                }
+                return super.truncate(fd, size);
             }
         };
         final WalDirectoryPolicy policy = new DefaultWalDirectoryPolicy() {
@@ -361,6 +371,88 @@ public class ViewWalWriterTest extends AbstractCairoTest {
             } catch (CairoException e) {
                 TestUtils.assertContains(e.getFlyweightMessage(), "injected non-sync rollback failure");
                 assertFalse(engine.isDurabilityFailed());
+            }
+
+            // Case 3: non-data-sync Error in constructor + non-Error doClose failure => Error wins with suppressed cleanup error.
+            final AtomicBoolean failInitError = new AtomicBoolean(true);
+            final WalDirectoryPolicy failingErrorInitAndRollback = new DefaultWalDirectoryPolicy() {
+                @Override
+                public void initDirectory(Path path, TableToken tableToken) {
+                    if (failInitError.compareAndSet(true, false)) {
+                        throw new CairoError("injected non-sync init Error");
+                    }
+                }
+
+                @Override
+                public void rollbackDirectory(Path path) {
+                    throw CairoException.critical(0).put("injected non-sync rollback failure");
+                }
+            };
+            try {
+                new ViewWalWriter(
+                        configuration,
+                        viewToken,
+                        engine.getTableSequencerAPI(),
+                        failingErrorInitAndRollback,
+                        engine.getWalLocker()
+                );
+                fail("expected CairoError");
+            } catch (CairoError e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "injected non-sync init Error");
+                assertEquals(1, e.getSuppressed().length);
+                TestUtils.assertContains(e.getSuppressed()[0].getMessage(), "injected non-sync rollback failure");
+                assertFalse(engine.isDurabilityFailed());
+            }
+
+            // Case 4: ViewWalWriter.doClose() when events.close throws fatal data-sync CairoError AND
+            // releaseWalLock() throws a non-Error CairoException must preserve CairoError, suppress the unlock
+            // failure, free path, and skip notifyWalClosure() while the lock remains held.
+            final AtomicBoolean failUnlock = new AtomicBoolean();
+            final AtomicInteger walClosedNotifications = new AtomicInteger();
+            final WalListener prevListener = engine.getWalListener();
+            engine.setWalListener(new DefaultWalListener() {
+                @Override
+                public void walClosed(TableToken tableToken, long txn, int walId) {
+                    walClosedNotifications.incrementAndGet();
+                }
+            });
+            try (QdbrWalLocker throwingLocker = new QdbrWalLocker() {
+                @Override
+                public void unlockWriter(TableToken token, int walId) {
+                    if (failUnlock.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected view wal unlock failure");
+                    }
+                    super.unlockWriter(token, walId);
+                }
+            }) {
+                final ViewWalWriter writer = new ViewWalWriter(
+                        configuration,
+                        viewToken,
+                        engine.getTableSequencerAPI(),
+                        DefaultWalDirectoryPolicy.INSTANCE,
+                        throwingLocker
+                );
+                final int walId = writer.getWalId();
+                writer.replaceViewDefinition("select id from base_table", new LowerCaseCharSequenceObjHashMap<>(), ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
+                failCloseDataSync.set(true);
+                failUnlock.set(true);
+                try {
+                    writer.close();
+                    fail("expected CairoError");
+                } catch (CairoError e) {
+                    assertTrue(CairoException.isDataSyncFailure(e));
+                    assertTrue(engine.isDurabilityFailed());
+                    assertEquals(1, e.getSuppressed().length);
+                    TestUtils.assertContains(e.getSuppressed()[0].getMessage(), "injected view wal unlock failure");
+                    assertEquals("notifyWalClosure must be skipped when releaseWalLock throws", 0, walClosedNotifications.get());
+                } finally {
+                    failCloseDataSync.set(false);
+                    failUnlock.set(false);
+                    throwingLocker.unlockWriter(viewToken, walId);
+                    engine.resetDurabilityFailure();
+                }
+            } finally {
+                engine.setWalListener(prevListener);
             }
         });
     }

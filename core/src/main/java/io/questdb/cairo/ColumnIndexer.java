@@ -43,6 +43,13 @@ public interface ColumnIndexer extends QuietCloseable {
     }
 
     /**
+     * Releases the underlying index writer without truncating its files and frees the indexer's native buffer.
+     */
+    default void closeNoTruncate() {
+        close();
+    }
+
+    /**
      * Configure covering with column names so the writer can open its own
      * read-only mmaps. Used for both active and historic partitions.
      */
