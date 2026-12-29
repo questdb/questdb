@@ -36,10 +36,10 @@ use crate::parquet_read::decoders::ascii::is_ascii_bytes_inline;
 
 use super::parsers::{
     is_valid_designated_ts, parse_bool, parse_bool_copy, parse_char, parse_char_copy, parse_date,
-    parse_date_copy, parse_f32, parse_f64, parse_i16, parse_i16_copy, parse_i32, parse_i32_copy,
-    parse_i64, parse_i64_copy, parse_i8, parse_i8_copy, parse_ipv4, parse_ipv4_copy,
-    parse_timestamp_ns, parse_timestamp_ns_copy, parse_timestamp_us, parse_timestamp_us_copy,
-    parse_uuid, parse_uuid_copy, TS_FMT_ISO_FLEXIBLE,
+    parse_date_copy, parse_f32_copy, parse_f64_copy, parse_i16, parse_i16_copy, parse_i32,
+    parse_i32_copy, parse_i64, parse_i64_copy, parse_i8, parse_i8_copy, parse_ipv4,
+    parse_ipv4_copy, parse_timestamp_ns, parse_timestamp_ns_copy, parse_timestamp_us,
+    parse_timestamp_us_copy, parse_uuid, parse_uuid_copy, TS_FMT_ISO_FLEXIBLE,
 };
 use super::simd_scan::{scan_structural, ScanConfig, NL_BIT, POS_MASK};
 use super::{CsvError, CsvResult, VARCHAR_LENGTH_LIMIT_BYTES};
@@ -79,6 +79,10 @@ pub struct CsvCopyOptions<'a> {
     pub col_ts_modes: &'a [u8],
     /// Starting 0-based data line number (for accurate `ABORT` error reporting).
     pub start_line_num: u64,
+    /// True when the target table has columns omitted from the CSV header/projection;
+    /// rows containing extra trailing fields (`col_count > num_file_cols`) trigger a
+    /// clean fallback to legacy COPY so positional binding matches `ParallelCsvFileImporter`.
+    pub has_omitted_cols: bool,
 }
 
 /// Summary of one [`CsvBatchBuffers::parse_batch_copy`] invocation.
@@ -98,11 +102,15 @@ pub struct CopyBatchOutcome {
 #[derive(Clone, Debug)]
 pub struct CopyBatchError {
     pub is_oom: bool,
+    pub is_fallback: bool,
     pub is_ts_error: bool,
     pub is_ts_oob: bool,
     pub line_num: u64,
     pub byte_offset: usize,
     pub file_col_idx: usize,
+    /// Next 0-based data line number right after the failing tile (used by `copy_ingest`
+    /// to continue scanning remaining designated timestamps in `ABORT` mode).
+    pub next_line_num: u64,
     pub message: String,
 }
 
@@ -110,11 +118,13 @@ impl CopyBatchError {
     fn from_csv_err(err: CsvError, line_num: u64, byte_offset: usize, file_col_idx: usize) -> Self {
         Self {
             is_oom: err.is_oom,
+            is_fallback: err.is_fallback,
             is_ts_error: false,
             is_ts_oob: false,
             line_num,
             byte_offset,
             file_col_idx,
+            next_line_num: line_num,
             message: err.message,
         }
     }
@@ -747,6 +757,12 @@ impl CsvBatchBuffers {
                                 found_nl = true;
                                 break;
                             }
+                            if col_count > num_file_cols && opts.has_omitted_cols {
+                                return Err(CsvError::fallback(
+                                    "extra trailing CSV fields with omitted target columns",
+                                )
+                                .into());
+                            }
                             if col_count != num_file_cols {
                                 tile_has_irregular_cols = true;
                             }
@@ -827,11 +843,13 @@ impl CsvBatchBuffers {
                         if !opts.skip_bad_rows {
                             return Err(CopyBatchError {
                                 is_oom: false,
+                                is_fallback: false,
                                 is_ts_error: false,
                                 is_ts_oob: false,
                                 line_num: cur_line,
                                 byte_offset: abs_off,
                                 file_col_idx: 0,
+                                next_line_num: cur_line,
                                 message: format!(
                                     "unterminated quoted field at EOF [byteOffset={abs_off}]"
                                 ),
@@ -854,6 +872,12 @@ impl CsvBatchBuffers {
                             row_start = window_len;
                             tok_cur = tok_len;
                             break;
+                        }
+                        if col_count > num_file_cols && opts.has_omitted_cols {
+                            return Err(CsvError::fallback(
+                                "extra trailing CSV fields with omitted target columns",
+                            )
+                            .into());
                         }
                         if col_count != num_file_cols {
                             tile_has_irregular_cols = true;
@@ -881,10 +905,7 @@ impl CsvBatchBuffers {
 
             let tile_n = self.row_starts.len();
             if tile_n == 0 {
-                if row_start >= window_len && scan_pos >= window_len {
-                    break;
-                }
-                if !window_is_eof && scan_pos >= window_len && tok_cur >= tok_len {
+                if scan_pos >= window_len {
                     break;
                 }
                 continue;
@@ -935,7 +956,7 @@ impl CsvBatchBuffers {
                                 }
                             }
                         }
-                        Err(e) if e.is_oom => return Err(e.into()),
+                        Err(e) if e.is_oom || e.is_fallback => return Err(e.into()),
                         Err(_) => {
                             tile_failed = true;
                         }
@@ -965,7 +986,7 @@ impl CsvBatchBuffers {
                         window_is_ascii,
                     ) {
                         Ok(()) => {}
-                        Err(e) if e.is_oom => return Err(e.into()),
+                        Err(e) if e.is_oom || e.is_fallback => return Err(e.into()),
                         Err(_) => {
                             tile_failed = true;
                             break;
@@ -987,7 +1008,7 @@ impl CsvBatchBuffers {
                 self.unescape_arena.truncate(saved_arena_len);
                 self.has_spilled_varchar = saved_spilled;
 
-                self.recover_tile_copy(
+                if let Err(mut err) = self.recover_tile_copy(
                     window,
                     window_base,
                     tile_n,
@@ -996,14 +1017,22 @@ impl CsvBatchBuffers {
                     opts,
                     tile_start_line,
                     &mut outcome,
-                )?;
+                ) {
+                    if !err.is_oom && !err.is_fallback && !err.is_ts_error {
+                        // Advance cursor past this tile (whose designated timestamps were all
+                        // validated) so parallel COPY can continue checking remaining timestamps.
+                        *cursor = window_base + row_start;
+                        err.next_line_num = tile_start_line + tile_n as u64;
+                    }
+                    return Err(err);
+                }
                 cur_line += tile_n as u64;
             }
 
             if row_start >= window_len && scan_pos >= window_len {
                 break;
             }
-            if !window_is_eof && scan_pos >= window_len && tok_cur >= tok_len {
+            if !window_is_eof && scan_pos >= window_len {
                 break;
             }
         }
@@ -1086,11 +1115,13 @@ impl CsvBatchBuffers {
                             Err(err) => {
                                 return Err(CopyBatchError {
                                     is_oom: err.is_oom,
+                                    is_fallback: err.is_fallback,
                                     is_ts_error: true,
                                     is_ts_oob: false,
                                     line_num: tile_start_line + r as u64,
                                     byte_offset: window_base + row_start_rel as usize,
                                     file_col_idx: ts_spec.file_col_idx,
+                                    next_line_num: tile_start_line + tile_n as u64,
                                     message: err.message,
                                 });
                             }
@@ -1107,22 +1138,26 @@ impl CsvBatchBuffers {
                         Ok(ts) if ts == i64::MIN => {
                             return Err(CopyBatchError {
                                 is_oom: false,
+                                is_fallback: false,
                                 is_ts_error: true,
                                 is_ts_oob: false,
                                 line_num: tile_start_line + r as u64,
                                 byte_offset: window_base + row_start_rel as usize,
                                 file_col_idx: ts_spec.file_col_idx,
+                                next_line_num: tile_start_line + tile_n as u64,
                                 message: "null designated timestamp".to_string(),
                             });
                         }
                         Ok(ts) if !is_valid_designated_ts(ts, opts.designated_ts_is_nano) => {
                             return Err(CopyBatchError {
                                 is_oom: false,
+                                is_fallback: false,
                                 is_ts_error: true,
                                 is_ts_oob: true,
                                 line_num: tile_start_line + r as u64,
                                 byte_offset: window_base + row_start_rel as usize,
                                 file_col_idx: ts_spec.file_col_idx,
+                                next_line_num: tile_start_line + tile_n as u64,
                                 message: "designated timestamp out of bounds".to_string(),
                             });
                         }
@@ -1130,11 +1165,13 @@ impl CsvBatchBuffers {
                         Err(err) => {
                             return Err(CopyBatchError {
                                 is_oom: err.is_oom,
+                                is_fallback: err.is_fallback,
                                 is_ts_error: true,
                                 is_ts_oob: false,
                                 line_num: tile_start_line + r as u64,
                                 byte_offset: window_base + row_start_rel as usize,
                                 file_col_idx: ts_spec.file_col_idx,
+                                next_line_num: tile_start_line + tile_n as u64,
                                 message: err.message,
                             });
                         }
@@ -1228,14 +1265,16 @@ impl CsvBatchBuffers {
                 ) {
                     Ok(()) => {}
                     Err(err) => {
-                        if err.is_oom || !opts.skip_bad_rows {
+                        if err.is_oom || err.is_fallback || !opts.skip_bad_rows {
                             return Err(CopyBatchError {
                                 is_oom: err.is_oom,
+                                is_fallback: err.is_fallback,
                                 is_ts_error: false,
                                 is_ts_oob: false,
                                 line_num: tile_start_line + r as u64,
                                 byte_offset: window_base + row_start_rel as usize,
                                 file_col_idx: spec.file_col_idx,
+                                next_line_num: tile_start_line + tile_n as u64,
                                 message: err.message,
                             });
                         }
@@ -1329,11 +1368,11 @@ impl CsvBatchBuffers {
                         col.data_vec.extend_from_slice(&v.to_ne_bytes())?;
                     }
                     ColumnTypeTag::Double => {
-                        let v = parse_f64(field)?;
+                        let v = parse_f64_copy(field)?;
                         col.data_vec.extend_from_slice(&v.to_ne_bytes())?;
                     }
                     ColumnTypeTag::Float => {
-                        let v = parse_f32(field)?;
+                        let v = parse_f32_copy(field)?;
                         col.data_vec.extend_from_slice(&v.to_ne_bytes())?;
                     }
                     ColumnTypeTag::Boolean => {
@@ -1627,7 +1666,7 @@ impl CsvBatchBuffers {
                 is_last_col,
                 tile_n,
                 had_quotes,
-                parse_f64,
+                parse_f64_copy,
             ),
             ColumnTypeTag::Float => self.parse_fixed_tile::<f32, _>(
                 window,
@@ -1636,7 +1675,7 @@ impl CsvBatchBuffers {
                 is_last_col,
                 tile_n,
                 had_quotes,
-                parse_f32,
+                parse_f32_copy,
             ),
             ColumnTypeTag::Boolean => self.parse_fixed_tile::<u8, _>(
                 window,
@@ -1792,7 +1831,7 @@ impl CsvBatchBuffers {
                 is_last_col,
                 tile_n,
                 had_quotes,
-                parse_f64,
+                parse_f64_copy,
             ),
             ColumnTypeTag::Float => self.parse_fixed_tile::<f32, _>(
                 window,
@@ -1801,7 +1840,7 @@ impl CsvBatchBuffers {
                 is_last_col,
                 tile_n,
                 had_quotes,
-                parse_f32,
+                parse_f32_copy,
             ),
             ColumnTypeTag::Boolean => self.parse_fixed_tile::<u8, _>(
                 window,

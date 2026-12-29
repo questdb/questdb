@@ -876,13 +876,488 @@ pub fn parse_bool_copy(s: &[u8]) -> CsvResult<u8> {
 }
 
 /// Parses a QuestDB `CHAR` matching `CharAdapter`: empty or `"null"` -> `0`,
-/// otherwise first byte zero-extended to `u16` (never errors).
+/// otherwise first byte sign-extended to `char` (`(char) value.byteAt(0)` in Java).
 #[inline(always)]
 pub fn parse_char_copy(s: &[u8]) -> CsvResult<u16> {
     if s.is_empty() || is_null_keyword(s) {
         return Ok(0);
     }
-    Ok(s[0] as u16)
+    Ok((s[0] as i8) as i16 as u16)
+}
+
+/// Parses a QuestDB `DOUBLE` matching `DoubleAdapter` (`Numbers.parseDouble` ->
+/// `FastDoubleParser.parseDouble(..., rejectOverflow = true)`).
+#[inline(always)]
+pub fn parse_f64_copy(s: &[u8]) -> CsvResult<f64> {
+    if s.is_empty() || is_null_keyword(s) {
+        return Ok(f64::NAN);
+    }
+    let len = s.len();
+    let ptr = s.as_ptr();
+    let mut i = 0usize;
+    let neg = match s[0] {
+        b'-' => {
+            i = 1;
+            true
+        }
+        b'+' => {
+            i = 1;
+            false
+        }
+        _ => false,
+    };
+    if i < len && s[i].is_ascii_digit() {
+        let mut mantissa: u64 = 0;
+        let mut sig_digits: usize = 0;
+        let mut frac_digits: usize = 0;
+        let mut has_dot = false;
+        let mut fast_ok = true;
+
+        while i < len {
+            // SAFETY: `i < len`.
+            let b = unsafe { *ptr.add(i) };
+            let d = b.wrapping_sub(b'0');
+            if d <= 9 {
+                if mantissa != 0 || d != 0 {
+                    sig_digits += 1;
+                    if sig_digits > 15 {
+                        fast_ok = false;
+                        break;
+                    }
+                }
+                mantissa = mantissa * 10 + d as u64;
+                if has_dot {
+                    frac_digits += 1;
+                }
+                i += 1;
+            } else if b == b'.' && !has_dot {
+                has_dot = true;
+                i += 1;
+            } else {
+                fast_ok = false;
+                break;
+            }
+        }
+
+        if fast_ok && frac_digits <= 22 {
+            let v = if frac_digits == 0 {
+                mantissa as f64
+            } else {
+                (mantissa as f64) / POW10_F64[frac_digits]
+            };
+            return Ok(if neg { -v } else { v });
+        }
+    }
+    parse_f64_copy_slow(s)
+}
+
+/// Parses a QuestDB `FLOAT` matching `FloatAdapter` (`Numbers.parseFloat` ->
+/// `FastFloatParser.parseFloat(..., rejectOverflow = true)`).
+#[inline(always)]
+pub fn parse_f32_copy(s: &[u8]) -> CsvResult<f32> {
+    if s.is_empty() || is_null_keyword(s) {
+        return Ok(f32::NAN);
+    }
+    let len = s.len();
+    let ptr = s.as_ptr();
+    let mut i = 0usize;
+    let neg = match s[0] {
+        b'-' => {
+            i = 1;
+            true
+        }
+        b'+' => {
+            i = 1;
+            false
+        }
+        _ => false,
+    };
+    if i < len && s[i].is_ascii_digit() {
+        let mut mantissa: u32 = 0;
+        let mut sig_digits: usize = 0;
+        let mut frac_digits: usize = 0;
+        let mut has_dot = false;
+        let mut fast_ok = true;
+
+        while i < len {
+            // SAFETY: `i < len`.
+            let b = unsafe { *ptr.add(i) };
+            let d = b.wrapping_sub(b'0');
+            if d <= 9 {
+                if mantissa != 0 || d != 0 {
+                    sig_digits += 1;
+                    if sig_digits > 7 {
+                        fast_ok = false;
+                        break;
+                    }
+                }
+                mantissa = mantissa * 10 + d as u32;
+                if has_dot {
+                    frac_digits += 1;
+                }
+                i += 1;
+            } else if b == b'.' && !has_dot {
+                has_dot = true;
+                i += 1;
+            } else {
+                fast_ok = false;
+                break;
+            }
+        }
+
+        if fast_ok && frac_digits <= 10 {
+            const POW10_F32: [f32; 11] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
+            let v = if frac_digits == 0 {
+                mantissa as f32
+            } else {
+                (mantissa as f32) / POW10_F32[frac_digits]
+            };
+            return Ok(if neg { -v } else { v });
+        }
+    }
+    parse_f32_copy_slow(s)
+}
+
+#[inline]
+fn trim_java_ws(s: &[u8]) -> &[u8] {
+    let mut lo = 0usize;
+    let mut hi = s.len();
+    while lo < hi && s[lo] <= b' ' {
+        lo += 1;
+    }
+    while hi > lo && s[hi - 1] <= b' ' {
+        hi -= 1;
+    }
+    &s[lo..hi]
+}
+
+/// Parses a Java hexadecimal floating-point literal (`[+-]?0[xX]<hex>[.<hex>][pP][+-]?<digits>[fFdD]?`).
+/// Returns `Ok((f64, has_nonzero))` on valid syntax or `Err(())` on invalid syntax/overflow.
+#[cold]
+#[inline(never)]
+fn parse_java_hex_float(trimmed: &[u8], is_f32: bool) -> Result<f64, ()> {
+    let mut pos = 0usize;
+    let neg = match trimmed.first().copied() {
+        Some(b'-') => {
+            pos = 1;
+            true
+        }
+        Some(b'+') => {
+            pos = 1;
+            false
+        }
+        Some(_) => false,
+        None => return Err(()),
+    };
+    if pos + 2 > trimmed.len() || trimmed[pos] != b'0' || (trimmed[pos + 1] | 0x20) != b'x' {
+        return Err(());
+    }
+    pos += 2;
+    let mut end = trimmed.len();
+    if end > pos && matches!(trimmed[end - 1], b'f' | b'F' | b'd' | b'D') {
+        // Only strip type suffix if it appears AFTER the binary exponent marker 'p'/'P'.
+        let has_p_before_last = trimmed[pos..end - 1]
+            .iter()
+            .any(|&b| b == b'p' || b == b'P');
+        if has_p_before_last {
+            end -= 1;
+        }
+    }
+    let body = &trimmed[pos..end];
+    let p_idx = body
+        .iter()
+        .position(|&b| b == b'p' || b == b'P')
+        .ok_or(())?;
+    let sig_part = &body[..p_idx];
+    let exp_part = &body[p_idx + 1..];
+    if sig_part.is_empty() || exp_part.is_empty() {
+        return Err(());
+    }
+
+    // Parse binary exponent
+    let mut epos = 0usize;
+    let exp_neg = match exp_part[0] {
+        b'-' => {
+            epos = 1;
+            true
+        }
+        b'+' => {
+            epos = 1;
+            false
+        }
+        _ => false,
+    };
+    if epos >= exp_part.len() {
+        return Err(());
+    }
+    let mut exp_val: i64 = 0;
+    for &b in &exp_part[epos..] {
+        if !b.is_ascii_digit() {
+            return Err(());
+        }
+        exp_val = exp_val.saturating_mul(10).saturating_add((b - b'0') as i64);
+        if exp_val > 1_000_000 {
+            exp_val = 1_000_000;
+        }
+    }
+    if exp_neg {
+        exp_val = -exp_val;
+    }
+
+    // Parse hex significand into up to 128-bit accumulator + sticky bit.
+    let mut mant: u128 = 0;
+    let mut digits = 0usize;
+    let mut seen_dot = false;
+    let mut frac_hex_digits: i64 = 0;
+    let mut nonzero = false;
+    let mut mant_bits_used = 0u32;
+    let mut dropped_bits_shift: i64 = 0;
+    let mut sticky = false;
+
+    for &b in sig_part {
+        if b == b'.' {
+            if seen_dot {
+                return Err(());
+            }
+            seen_dot = true;
+            continue;
+        }
+        let nib = match b {
+            b'0'..=b'9' => (b - b'0') as u128,
+            b'a'..=b'f' => (b - b'a' + 10) as u128,
+            b'A'..=b'F' => (b - b'A' + 10) as u128,
+            _ => return Err(()),
+        };
+        digits += 1;
+        if seen_dot {
+            frac_hex_digits += 1;
+        }
+        if !nonzero {
+            if nib == 0 {
+                continue;
+            }
+            nonzero = true;
+            mant = nib;
+            mant_bits_used = 128 - nib.leading_zeros();
+        } else if mant_bits_used + 4 <= 120 {
+            mant = (mant << 4) | nib;
+            mant_bits_used += 4;
+        } else {
+            if nib != 0 {
+                sticky = true;
+            }
+            dropped_bits_shift += 4;
+        }
+    }
+    if digits == 0 {
+        return Err(());
+    }
+    if !nonzero {
+        return Ok(if neg { -0.0 } else { 0.0 });
+    }
+
+    // Value = (mant + sticky_eps) * 2^(exp_val - 4 * frac_hex_digits + dropped_bits_shift)
+    let total_exp = exp_val
+        .saturating_sub(frac_hex_digits.saturating_mul(4))
+        .saturating_add(dropped_bits_shift);
+    let msb = 127 - mant.leading_zeros() as i64; // position of highest 1-bit in mant
+    let unbiased_exp = total_exp.saturating_add(msb);
+
+    let (prec, exp_min, exp_max, exp_bias): (i64, i64, i64, i64) = if is_f32 {
+        (24, -126, 127, 127)
+    } else {
+        (53, -1022, 1023, 1023)
+    };
+
+    if unbiased_exp > exp_max {
+        return Err(());
+    }
+    if unbiased_exp < exp_min - prec {
+        // Strictly underflows to zero with rejectOverflow = true
+        return Err(());
+    }
+
+    // Align `mant` so the LSB of the target significand sits at bit 0, tracking round + sticky.
+    let target_lsb_pos: i64 = if unbiased_exp >= exp_min {
+        msb - (prec - 1)
+    } else {
+        // Subnormal: LSB is at `exp_min - (prec - 1) - total_exp`
+        exp_min - (prec - 1) - total_exp
+    };
+
+    let mut sig: u64 = if target_lsb_pos <= 0 {
+        let sh = (-target_lsb_pos) as u32;
+        (mant << sh) as u64
+    } else if target_lsb_pos >= 128 {
+        0
+    } else {
+        let sh = target_lsb_pos as u32;
+        let round_bit = ((mant >> (sh - 1)) & 1) != 0;
+        let below_mask = (1u128 << (sh - 1)) - 1;
+        if (mant & below_mask) != 0 {
+            sticky = true;
+        }
+        let mut q = (mant >> sh) as u64;
+        if round_bit && (sticky || (q & 1) != 0) {
+            q += 1;
+        }
+        q
+    };
+
+    if sig == 0 {
+        return Err(());
+    }
+
+    if is_f32 {
+        let mut bexp: i64 = if unbiased_exp >= exp_min {
+            unbiased_exp + exp_bias
+        } else if sig >= (1u64 << (prec - 1)) {
+            1
+        } else {
+            0
+        };
+        if sig >= (1u64 << prec) {
+            sig >>= 1;
+            bexp += 1;
+        }
+        if bexp >= 255 {
+            return Err(());
+        }
+        let bits = (u32::from(neg) << 31) | ((bexp as u32) << 23) | ((sig as u32) & 0x007F_FFFF);
+        Ok(f32::from_bits(bits) as f64)
+    } else {
+        let mut bexp: i64 = if unbiased_exp >= exp_min {
+            unbiased_exp + exp_bias
+        } else if sig >= (1u64 << (prec - 1)) {
+            1
+        } else {
+            0
+        };
+        if sig >= (1u64 << prec) {
+            sig >>= 1;
+            bexp += 1;
+        }
+        if bexp >= 2047 {
+            return Err(());
+        }
+        let bits = (u64::from(neg) << 63) | ((bexp as u64) << 52) | (sig & 0x000F_FFFF_FFFF_FFFF);
+        Ok(f64::from_bits(bits))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn parse_f64_copy_slow(s: &[u8]) -> CsvResult<f64> {
+    let trimmed = trim_java_ws(s);
+    if trimmed.is_empty() {
+        return Err(bad_value("DOUBLE", s));
+    }
+    match trimmed {
+        b"NaN" | b"+NaN" | b"-NaN" => return Ok(f64::NAN),
+        b"Infinity" | b"+Infinity" => return Ok(f64::INFINITY),
+        b"-Infinity" => return Ok(f64::NEG_INFINITY),
+        _ => {}
+    }
+    let unsigned = match trimmed[0] {
+        b'+' | b'-' => &trimmed[1..],
+        _ => trimmed,
+    };
+    if unsigned.is_empty() {
+        return Err(bad_value("DOUBLE", s));
+    }
+    if unsigned.len() >= 2 && unsigned[0] == b'0' && (unsigned[1] | 0x20) == b'x' {
+        return parse_java_hex_float(trimmed, false).map_err(|()| bad_value("DOUBLE", s));
+    }
+    // Reject non-numeric literals such as "inf", "nan", "NAN", "+inf", etc.
+    if !(unsigned[0].is_ascii_digit() || unsigned[0] == b'.') {
+        return Err(bad_value("DOUBLE", s));
+    }
+    // Optional trailing Java float type suffix: f, F, d, D.
+    let core = if matches!(trimmed[trimmed.len() - 1], b'f' | b'F' | b'd' | b'D') {
+        &trimmed[..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    let core_unsigned = match core.first().copied() {
+        Some(b'+' | b'-') => &core[1..],
+        _ => core,
+    };
+    // Must contain at least one ASCII digit before any exponent and no stray non-ASCII/letters.
+    let mut has_nonzero = false;
+    for &b in core_unsigned {
+        if b == b'e' || b == b'E' {
+            break;
+        }
+        if (b'1'..=b'9').contains(&b) {
+            has_nonzero = true;
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(core) {
+        if let Ok(v) = text.parse::<f64>() {
+            if v.is_infinite() || (v == 0.0 && has_nonzero) {
+                return Err(bad_value("DOUBLE", s));
+            }
+            return Ok(v);
+        }
+    }
+    Err(bad_value("DOUBLE", s))
+}
+
+#[cold]
+#[inline(never)]
+fn parse_f32_copy_slow(s: &[u8]) -> CsvResult<f32> {
+    let trimmed = trim_java_ws(s);
+    if trimmed.is_empty() {
+        return Err(bad_value("FLOAT", s));
+    }
+    match trimmed {
+        b"NaN" | b"+NaN" | b"-NaN" => return Ok(f32::NAN),
+        b"Infinity" | b"+Infinity" => return Ok(f32::INFINITY),
+        b"-Infinity" => return Ok(f32::NEG_INFINITY),
+        _ => {}
+    }
+    let unsigned = match trimmed[0] {
+        b'+' | b'-' => &trimmed[1..],
+        _ => trimmed,
+    };
+    if unsigned.is_empty() {
+        return Err(bad_value("FLOAT", s));
+    }
+    if unsigned.len() >= 2 && unsigned[0] == b'0' && (unsigned[1] | 0x20) == b'x' {
+        return parse_java_hex_float(trimmed, true)
+            .map(|v| v as f32)
+            .map_err(|()| bad_value("FLOAT", s));
+    }
+    if !(unsigned[0].is_ascii_digit() || unsigned[0] == b'.') {
+        return Err(bad_value("FLOAT", s));
+    }
+    let core = if matches!(trimmed[trimmed.len() - 1], b'f' | b'F' | b'd' | b'D') {
+        &trimmed[..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    let core_unsigned = match core.first().copied() {
+        Some(b'+' | b'-') => &core[1..],
+        _ => core,
+    };
+    let mut has_nonzero = false;
+    for &b in core_unsigned {
+        if b == b'e' || b == b'E' {
+            break;
+        }
+        if (b'1'..=b'9').contains(&b) {
+            has_nonzero = true;
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(core) {
+        if let Ok(v) = text.parse::<f32>() {
+            if v.is_infinite() || (v == 0.0 && has_nonzero) {
+                return Err(bad_value("FLOAT", s));
+            }
+            return Ok(v);
+        }
+    }
+    Err(bad_value("FLOAT", s))
 }
 
 /// Parses a QuestDB `INT` matching `IntAdapter` / `Numbers.parseInt0`:
@@ -1041,8 +1516,10 @@ fn parse_i64_copy_slow(s: &[u8]) -> CsvResult<i64> {
     Ok(if neg { val } else { -val })
 }
 
-/// Parses a QuestDB `IPv4` matching `IPv4Adapter`: empty or `"null"` -> `0`,
-/// dotted-quad or `Numbers.parseInt` fallback.
+/// Parses a QuestDB `IPv4` matching `IPv4Adapter` / `Numbers.parseIPv4_0`:
+/// empty or `"null"` -> `0`; if any `.` is present, parses dotted-quad (allowing
+/// leading/trailing dots and multi-digit leading-zero octets via `parse_i32_copy`);
+/// otherwise falls back to `Numbers.parseInt`.
 #[inline(always)]
 pub fn parse_ipv4_copy(s: &[u8]) -> CsvResult<i32> {
     if s.is_empty() || is_null_keyword(s) {
@@ -1051,7 +1528,73 @@ pub fn parse_ipv4_copy(s: &[u8]) -> CsvResult<i32> {
     if let Some(ip) = parse_ipv4_dotted(s) {
         return Ok(ip);
     }
+    if s.contains(&b'.') {
+        return parse_ipv4_dotted_copy_slow(s).ok_or_else(|| bad_value("IPv4", s));
+    }
     parse_i32_copy(s).map_err(|_| bad_value("IPv4", s))
+}
+
+/// Slow dotted-quad parser matching `Numbers.parseIPv4_0` (leading/trailing dots,
+/// arbitrary leading-zero octets, and underscore separators).
+#[cold]
+#[inline(never)]
+fn parse_ipv4_dotted_copy_slow(s: &[u8]) -> Option<i32> {
+    let lim = s.len();
+    let mut lo = 0usize;
+    if s[lo] == b'.' {
+        while lo < lim && s[lo] == b'.' {
+            lo += 1;
+        }
+    } else if !s[lo].is_ascii_digit() {
+        return None;
+    }
+
+    let mut ipv4: i32 = 0;
+    let mut count = 0usize;
+    while count < 3 && lo < lim {
+        let rel = s[lo..lim].iter().position(|&b| b == b'.')?;
+        let hi = lo + rel;
+        let octet = &s[lo..hi];
+        if octet.is_empty() || is_null_keyword(octet) {
+            return None;
+        }
+        let num = parse_i32_copy(octet).ok()?;
+        if !(0..=255).contains(&num) {
+            return None;
+        }
+        ipv4 = (ipv4 << 8) | num;
+        count += 1;
+        lo = hi + 1;
+    }
+    if count != 3 || lo >= lim {
+        return None;
+    }
+
+    let num = if let Some(rel) = s[lo..lim].iter().position(|&b| b == b'.') {
+        let hi = lo + rel;
+        let octet = &s[lo..hi];
+        if octet.is_empty() || is_null_keyword(octet) {
+            return None;
+        }
+        let n = parse_i32_copy(octet).ok()?;
+        for &b in &s[hi + 1..lim] {
+            if b != b'.' {
+                return None;
+            }
+        }
+        n
+    } else {
+        let octet = &s[lo..lim];
+        if is_null_keyword(octet) {
+            return None;
+        }
+        parse_i32_copy(octet).ok()?
+    };
+
+    if !(0..=255).contains(&num) {
+        return None;
+    }
+    Some((ipv4 << 8) | num)
 }
 
 /// Parses a QuestDB `UUID` matching `UuidAdapter`: empty -> NULL sentinel,
@@ -1078,79 +1621,112 @@ pub fn parse_uuid_copy(s: &[u8]) -> CsvResult<[i64; 2]> {
     Ok([lo, hi])
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IsoTzResult {
+    Ok(i64),
+    Invalid,
+    FallbackNamedTz,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IsoModeResult {
+    Ok(i64, u32),
+    Invalid,
+    FallbackNamedTz,
+}
+
 /// Parses timezone suffix at `s[pos..]`: `Z`/`z`, `UTC`/`GMT` (optionally followed by
-/// `±HH[:MM]`/`±HHMM`), or `±HH[:MM]` / `±HHMM`.
-/// Returns updated `epoch_secs` on exact end-of-slice match.
+/// `+/-HH[:MM]`/`+/-HHMM`), or `+/-HH[:MM]` / `+/-HHMM`.
+/// Returns `FallbackNamedTz` when a named timezone token (e.g. `EST`, `America/New_York`)
+/// appears so COPY cleanly delegates to QuestDB's Java `DateFormat`.
 #[inline(always)]
-fn parse_iso_tz_suffix(s: &[u8], mut pos: usize, mut epoch_secs: i64) -> Option<i64> {
+fn parse_iso_tz_suffix(s: &[u8], mut pos: usize, mut epoch_secs: i64) -> IsoTzResult {
     let len = s.len();
     if pos >= len {
-        return None;
+        return IsoTzResult::Invalid;
     }
     let ptr = s.as_ptr();
     match s[pos] {
         b'Z' | b'z' => {
             pos += 1;
-            return (pos == len).then_some(epoch_secs);
+            if pos == len {
+                return IsoTzResult::Ok(epoch_secs);
+            }
+            return IsoTzResult::FallbackNamedTz;
         }
         b'U' | b'u' if pos + 3 <= len => {
             if (s[pos + 1] | 0x20) == b't' && (s[pos + 2] | 0x20) == b'c' {
                 pos += 3;
                 if pos == len {
-                    return Some(epoch_secs);
+                    return IsoTzResult::Ok(epoch_secs);
                 }
             } else {
-                return None;
+                return IsoTzResult::FallbackNamedTz;
             }
         }
         b'G' | b'g' if pos + 3 <= len => {
             if (s[pos + 1] | 0x20) == b'm' && (s[pos + 2] | 0x20) == b't' {
                 pos += 3;
                 if pos == len {
-                    return Some(epoch_secs);
+                    return IsoTzResult::Ok(epoch_secs);
                 }
             } else {
-                return None;
+                return IsoTzResult::FallbackNamedTz;
             }
         }
         b'+' | b'-' => {}
-        _ => return None,
+        b' ' if pos + 1 < len && s[pos + 1].is_ascii_alphabetic() => {
+            return IsoTzResult::FallbackNamedTz;
+        }
+        b if b.is_ascii_alphabetic() => return IsoTzResult::FallbackNamedTz,
+        _ => return IsoTzResult::Invalid,
     }
     let tz_sign: i64 = match s[pos] {
         b'+' => 1,
         b'-' => -1,
-        _ => return None,
+        _ => return IsoTzResult::Invalid,
     };
     pos += 1;
     if pos + 2 > len {
-        return None;
+        return IsoTzResult::Invalid;
     }
     // SAFETY: `pos + 2 <= len`.
-    let tz_h = unsafe { parse_2_digits(ptr.add(pos))? };
+    let Some(tz_h) = (unsafe { parse_2_digits(ptr.add(pos)) }) else {
+        return IsoTzResult::Invalid;
+    };
     pos += 2;
     let tz_m = if pos < len && s[pos] == b':' {
         pos += 1;
         if pos + 2 > len {
-            return None;
+            return IsoTzResult::Invalid;
         }
         // SAFETY: `pos + 2 <= len`.
-        let m = unsafe { parse_2_digits(ptr.add(pos))? };
+        let Some(m) = (unsafe { parse_2_digits(ptr.add(pos)) }) else {
+            return IsoTzResult::Invalid;
+        };
         pos += 2;
         m
     } else if pos + 2 <= len && s[pos].is_ascii_digit() {
         // SAFETY: `pos + 2 <= len`.
-        let m = unsafe { parse_2_digits(ptr.add(pos))? };
+        let Some(m) = (unsafe { parse_2_digits(ptr.add(pos)) }) else {
+            return IsoTzResult::Invalid;
+        };
         pos += 2;
         m
     } else {
         0
     };
     if tz_h > 23 || tz_m > 59 || pos != len {
-        return None;
+        return IsoTzResult::Invalid;
     }
     let tz_offset = tz_sign * (tz_h as i64 * 3600 + tz_m as i64 * 60);
-    epoch_secs = epoch_secs.checked_sub(tz_offset)?;
-    Some(epoch_secs)
+    match epoch_secs.checked_sub(tz_offset) {
+        Some(v) => {
+            epoch_secs = v;
+            IsoTzResult::Ok(epoch_secs)
+        }
+        None => IsoTzResult::Invalid,
+    }
 }
 
 /// Parses `YYYY-MM-DD<sep>HH:MM:SS` at `s[0..19]` returning `epoch_secs`.
@@ -1260,149 +1836,240 @@ fn parse_iso_opt_var_frac(s: &[u8], max_digits: usize) -> Option<(u32, usize)> {
     Some((nanos, pos))
 }
 
+/// Helper converting `(Option<(i64, u32)>)` into `IsoModeResult`.
+#[inline(always)]
+fn opt_to_iso_mode(v: Option<(i64, u32)>) -> IsoModeResult {
+    match v {
+        Some((secs, nanos)) => IsoModeResult::Ok(secs, nanos),
+        None => IsoModeResult::Invalid,
+    }
+}
+
+/// Helper applying `parse_iso_tz_suffix` after valid `(secs, nanos, pos)`.
+#[inline(always)]
+fn apply_tz_suffix(s: &[u8], pos: usize, secs: i64, nanos: u32) -> IsoModeResult {
+    match parse_iso_tz_suffix(s, pos, secs) {
+        IsoTzResult::Ok(adj) => IsoModeResult::Ok(adj, nanos),
+        IsoTzResult::Invalid => IsoModeResult::Invalid,
+        IsoTzResult::FallbackNamedTz => IsoModeResult::FallbackNamedTz,
+    }
+}
+
 /// Parses strict ISO-8601 date/time according to `TS_FMT_*` into `(epoch_secs, nanos)`.
 #[inline(always)]
-fn parse_iso8601_mode(s: &[u8], mode: u8) -> Option<(i64, u32)> {
+fn parse_iso8601_mode(s: &[u8], mode: u8) -> IsoModeResult {
     match mode {
         TS_FMT_ISO_T_MICROS_Z => {
-            let secs = parse_iso_ymd_hms(s, b'T')?;
-            let (nanos, pos) = parse_iso_exact_frac(s, 6)?;
-            let secs = parse_iso_tz_suffix(s, pos, secs)?;
-            Some((secs, nanos))
+            let Some(secs) = parse_iso_ymd_hms(s, b'T') else {
+                return IsoModeResult::Invalid;
+            };
+            let Some((nanos, pos)) = parse_iso_exact_frac(s, 6) else {
+                return IsoModeResult::Invalid;
+            };
+            apply_tz_suffix(s, pos, secs, nanos)
         }
         TS_FMT_ISO_T_NANOS_Z => {
-            let secs = parse_iso_ymd_hms(s, b'T')?;
-            let (nanos, pos) = parse_iso_exact_frac(s, 9)?;
-            let secs = parse_iso_tz_suffix(s, pos, secs)?;
-            Some((secs, nanos))
+            let Some(secs) = parse_iso_ymd_hms(s, b'T') else {
+                return IsoModeResult::Invalid;
+            };
+            let Some((nanos, pos)) = parse_iso_exact_frac(s, 9) else {
+                return IsoModeResult::Invalid;
+            };
+            apply_tz_suffix(s, pos, secs, nanos)
         }
         TS_FMT_ISO_T_MILLIS_Z => {
-            let secs = parse_iso_ymd_hms(s, b'T')?;
-            let (nanos, pos) = parse_iso_exact_frac(s, 3)?;
-            let secs = parse_iso_tz_suffix(s, pos, secs)?;
-            Some((secs, nanos))
+            let Some(secs) = parse_iso_ymd_hms(s, b'T') else {
+                return IsoModeResult::Invalid;
+            };
+            let Some((nanos, pos)) = parse_iso_exact_frac(s, 3) else {
+                return IsoModeResult::Invalid;
+            };
+            apply_tz_suffix(s, pos, secs, nanos)
         }
         TS_FMT_ISO_SPACE_SECS => {
             if s.len() != 19 {
-                return None;
+                return IsoModeResult::Invalid;
             }
-            Some((parse_iso_ymd_hms(s, b' ')?, 0))
+            opt_to_iso_mode(parse_iso_ymd_hms(s, b' ').map(|secs| (secs, 0)))
         }
         TS_FMT_ISO_SPACE_SECS_Z => {
-            let secs = parse_iso_ymd_hms(s, b' ')?;
-            let secs = parse_iso_tz_suffix(s, 19, secs)?;
-            Some((secs, 0))
+            let Some(secs) = parse_iso_ymd_hms(s, b' ') else {
+                return IsoModeResult::Invalid;
+            };
+            apply_tz_suffix(s, 19, secs, 0)
         }
         TS_FMT_ISO_T_SECS => {
             if s.len() != 19 {
-                return None;
+                return IsoModeResult::Invalid;
             }
-            Some((parse_iso_ymd_hms(s, b'T')?, 0))
+            opt_to_iso_mode(parse_iso_ymd_hms(s, b'T').map(|secs| (secs, 0)))
         }
         TS_FMT_ISO_T_SECS_Z => {
-            let secs = parse_iso_ymd_hms(s, b'T')?;
-            let secs = parse_iso_tz_suffix(s, 19, secs)?;
-            Some((secs, 0))
+            let Some(secs) = parse_iso_ymd_hms(s, b'T') else {
+                return IsoModeResult::Invalid;
+            };
+            apply_tz_suffix(s, 19, secs, 0)
         }
         TS_FMT_ISO_DATE_ONLY => {
             if s.len() != 10 {
-                return None;
+                return IsoModeResult::Invalid;
             }
-            parse_iso8601_parts(s)
+            opt_to_iso_mode(parse_iso8601_parts(s))
         }
         TS_FMT_ISO_T_VAR_FRAC_6 => {
-            let secs = parse_iso_ymd_hms(s, b'T')?;
-            let (nanos, pos) = parse_iso_opt_var_frac(s, 6)?;
-            (pos == s.len()).then_some((secs, nanos))
+            let Some(secs) = parse_iso_ymd_hms(s, b'T') else {
+                return IsoModeResult::Invalid;
+            };
+            let Some((nanos, pos)) = parse_iso_opt_var_frac(s, 6) else {
+                return IsoModeResult::Invalid;
+            };
+            opt_to_iso_mode((pos == s.len()).then_some((secs, nanos)))
         }
         TS_FMT_ISO_T_VAR_FRAC_6_Z => {
-            let secs = parse_iso_ymd_hms(s, b'T')?;
-            let (nanos, pos) = parse_iso_opt_var_frac(s, 6)?;
-            let secs = parse_iso_tz_suffix(s, pos, secs)?;
-            Some((secs, nanos))
+            let Some(secs) = parse_iso_ymd_hms(s, b'T') else {
+                return IsoModeResult::Invalid;
+            };
+            let Some((nanos, pos)) = parse_iso_opt_var_frac(s, 6) else {
+                return IsoModeResult::Invalid;
+            };
+            apply_tz_suffix(s, pos, secs, nanos)
         }
         TS_FMT_ISO_SPACE_VAR_FRAC_6 => {
-            let secs = parse_iso_ymd_hms(s, b' ')?;
-            let (nanos, pos) = parse_iso_opt_var_frac(s, 6)?;
-            (pos == s.len()).then_some((secs, nanos))
+            let Some(secs) = parse_iso_ymd_hms(s, b' ') else {
+                return IsoModeResult::Invalid;
+            };
+            let Some((nanos, pos)) = parse_iso_opt_var_frac(s, 6) else {
+                return IsoModeResult::Invalid;
+            };
+            opt_to_iso_mode((pos == s.len()).then_some((secs, nanos)))
         }
         TS_FMT_ISO_SPACE_VAR_FRAC_6_Z => {
-            let secs = parse_iso_ymd_hms(s, b' ')?;
-            let (nanos, pos) = parse_iso_opt_var_frac(s, 6)?;
-            let secs = parse_iso_tz_suffix(s, pos, secs)?;
-            Some((secs, nanos))
+            let Some(secs) = parse_iso_ymd_hms(s, b' ') else {
+                return IsoModeResult::Invalid;
+            };
+            let Some((nanos, pos)) = parse_iso_opt_var_frac(s, 6) else {
+                return IsoModeResult::Invalid;
+            };
+            apply_tz_suffix(s, pos, secs, nanos)
         }
         TS_FMT_ISO_T_VAR_FRAC_9 => {
-            let secs = parse_iso_ymd_hms(s, b'T')?;
-            let (nanos, pos) = parse_iso_opt_var_frac(s, 9)?;
-            (pos == s.len()).then_some((secs, nanos))
+            let Some(secs) = parse_iso_ymd_hms(s, b'T') else {
+                return IsoModeResult::Invalid;
+            };
+            let Some((nanos, pos)) = parse_iso_opt_var_frac(s, 9) else {
+                return IsoModeResult::Invalid;
+            };
+            opt_to_iso_mode((pos == s.len()).then_some((secs, nanos)))
         }
         TS_FMT_ISO_T_VAR_FRAC_9_Z => {
-            let secs = parse_iso_ymd_hms(s, b'T')?;
-            let (nanos, pos) = parse_iso_opt_var_frac(s, 9)?;
-            let secs = parse_iso_tz_suffix(s, pos, secs)?;
-            Some((secs, nanos))
+            let Some(secs) = parse_iso_ymd_hms(s, b'T') else {
+                return IsoModeResult::Invalid;
+            };
+            let Some((nanos, pos)) = parse_iso_opt_var_frac(s, 9) else {
+                return IsoModeResult::Invalid;
+            };
+            apply_tz_suffix(s, pos, secs, nanos)
         }
         TS_FMT_ISO_SPACE_VAR_FRAC_9 => {
-            let secs = parse_iso_ymd_hms(s, b' ')?;
-            let (nanos, pos) = parse_iso_opt_var_frac(s, 9)?;
-            (pos == s.len()).then_some((secs, nanos))
+            let Some(secs) = parse_iso_ymd_hms(s, b' ') else {
+                return IsoModeResult::Invalid;
+            };
+            let Some((nanos, pos)) = parse_iso_opt_var_frac(s, 9) else {
+                return IsoModeResult::Invalid;
+            };
+            opt_to_iso_mode((pos == s.len()).then_some((secs, nanos)))
         }
         TS_FMT_ISO_SPACE_VAR_FRAC_9_Z => {
-            let secs = parse_iso_ymd_hms(s, b' ')?;
-            let (nanos, pos) = parse_iso_opt_var_frac(s, 9)?;
-            let secs = parse_iso_tz_suffix(s, pos, secs)?;
-            Some((secs, nanos))
+            let Some(secs) = parse_iso_ymd_hms(s, b' ') else {
+                return IsoModeResult::Invalid;
+            };
+            let Some((nanos, pos)) = parse_iso_opt_var_frac(s, 9) else {
+                return IsoModeResult::Invalid;
+            };
+            apply_tz_suffix(s, pos, secs, nanos)
         }
         TS_FMT_ISO_SPACE_MICROS_Z => {
-            let secs = parse_iso_ymd_hms(s, b' ')?;
-            let (nanos, pos) = parse_iso_exact_frac(s, 6)?;
-            let secs = parse_iso_tz_suffix(s, pos, secs)?;
-            Some((secs, nanos))
+            let Some(secs) = parse_iso_ymd_hms(s, b' ') else {
+                return IsoModeResult::Invalid;
+            };
+            let Some((nanos, pos)) = parse_iso_exact_frac(s, 6) else {
+                return IsoModeResult::Invalid;
+            };
+            apply_tz_suffix(s, pos, secs, nanos)
         }
         TS_FMT_ISO_SPACE_MICROS => {
-            let secs = parse_iso_ymd_hms(s, b' ')?;
-            let (nanos, pos) = parse_iso_exact_frac(s, 6)?;
-            (pos == s.len()).then_some((secs, nanos))
+            let Some(secs) = parse_iso_ymd_hms(s, b' ') else {
+                return IsoModeResult::Invalid;
+            };
+            let Some((nanos, pos)) = parse_iso_exact_frac(s, 6) else {
+                return IsoModeResult::Invalid;
+            };
+            opt_to_iso_mode((pos == s.len()).then_some((secs, nanos)))
         }
         TS_FMT_ISO_SPACE_NANOS_Z => {
-            let secs = parse_iso_ymd_hms(s, b' ')?;
-            let (nanos, pos) = parse_iso_exact_frac(s, 9)?;
-            let secs = parse_iso_tz_suffix(s, pos, secs)?;
-            Some((secs, nanos))
+            let Some(secs) = parse_iso_ymd_hms(s, b' ') else {
+                return IsoModeResult::Invalid;
+            };
+            let Some((nanos, pos)) = parse_iso_exact_frac(s, 9) else {
+                return IsoModeResult::Invalid;
+            };
+            apply_tz_suffix(s, pos, secs, nanos)
         }
         TS_FMT_ISO_SPACE_NANOS => {
-            let secs = parse_iso_ymd_hms(s, b' ')?;
-            let (nanos, pos) = parse_iso_exact_frac(s, 9)?;
-            (pos == s.len()).then_some((secs, nanos))
+            let Some(secs) = parse_iso_ymd_hms(s, b' ') else {
+                return IsoModeResult::Invalid;
+            };
+            let Some((nanos, pos)) = parse_iso_exact_frac(s, 9) else {
+                return IsoModeResult::Invalid;
+            };
+            opt_to_iso_mode((pos == s.len()).then_some((secs, nanos)))
         }
         TS_FMT_ISO_T_MICROS => {
-            let secs = parse_iso_ymd_hms(s, b'T')?;
-            let (nanos, pos) = parse_iso_exact_frac(s, 6)?;
-            (pos == s.len()).then_some((secs, nanos))
+            let Some(secs) = parse_iso_ymd_hms(s, b'T') else {
+                return IsoModeResult::Invalid;
+            };
+            let Some((nanos, pos)) = parse_iso_exact_frac(s, 6) else {
+                return IsoModeResult::Invalid;
+            };
+            opt_to_iso_mode((pos == s.len()).then_some((secs, nanos)))
         }
         TS_FMT_ISO_T_NANOS => {
-            let secs = parse_iso_ymd_hms(s, b'T')?;
-            let (nanos, pos) = parse_iso_exact_frac(s, 9)?;
-            (pos == s.len()).then_some((secs, nanos))
+            let Some(secs) = parse_iso_ymd_hms(s, b'T') else {
+                return IsoModeResult::Invalid;
+            };
+            let Some((nanos, pos)) = parse_iso_exact_frac(s, 9) else {
+                return IsoModeResult::Invalid;
+            };
+            opt_to_iso_mode((pos == s.len()).then_some((secs, nanos)))
         }
         TS_FMT_ISO_T_MILLIS => {
-            let secs = parse_iso_ymd_hms(s, b'T')?;
-            let (nanos, pos) = parse_iso_exact_frac(s, 3)?;
-            (pos == s.len()).then_some((secs, nanos))
+            let Some(secs) = parse_iso_ymd_hms(s, b'T') else {
+                return IsoModeResult::Invalid;
+            };
+            let Some((nanos, pos)) = parse_iso_exact_frac(s, 3) else {
+                return IsoModeResult::Invalid;
+            };
+            opt_to_iso_mode((pos == s.len()).then_some((secs, nanos)))
         }
         TS_FMT_ISO_SPACE_MILLIS => {
-            let secs = parse_iso_ymd_hms(s, b' ')?;
-            let (nanos, pos) = parse_iso_exact_frac(s, 3)?;
-            (pos == s.len()).then_some((secs, nanos))
+            let Some(secs) = parse_iso_ymd_hms(s, b' ') else {
+                return IsoModeResult::Invalid;
+            };
+            let Some((nanos, pos)) = parse_iso_exact_frac(s, 3) else {
+                return IsoModeResult::Invalid;
+            };
+            opt_to_iso_mode((pos == s.len()).then_some((secs, nanos)))
         }
         TS_FMT_ISO_SPACE_MILLIS_Z => {
-            let secs = parse_iso_ymd_hms(s, b' ')?;
-            let (nanos, pos) = parse_iso_exact_frac(s, 3)?;
-            let secs = parse_iso_tz_suffix(s, pos, secs)?;
-            Some((secs, nanos))
+            let Some(secs) = parse_iso_ymd_hms(s, b' ') else {
+                return IsoModeResult::Invalid;
+            };
+            let Some((nanos, pos)) = parse_iso_exact_frac(s, 3) else {
+                return IsoModeResult::Invalid;
+            };
+            apply_tz_suffix(s, pos, secs, nanos)
         }
-        _ => parse_iso8601_parts(s),
+        _ => opt_to_iso_mode(parse_iso8601_parts(s)),
     }
 }
 
@@ -1421,19 +2088,19 @@ pub fn parse_timestamp_us_copy(s: &[u8], mode: u8) -> CsvResult<i64> {
             }
             parse_i64_copy(s).map_err(|_| bad_value("TIMESTAMP", s))
         }
-        _ => {
-            if let Some((secs, nanos)) = parse_iso8601_mode(s, mode) {
-                if let Some(us) = secs
-                    .checked_mul(1_000_000)
-                    .and_then(|v| v.checked_add((nanos / 1_000) as i64))
-                {
-                    if us != i64::MIN {
-                        return Ok(us);
-                    }
+        _ => match parse_iso8601_mode(s, mode) {
+            IsoModeResult::Ok(secs, nanos) => {
+                let us = (secs as i128) * 1_000_000 + ((nanos / 1_000) as i128);
+                if us > i64::MIN as i128 && us <= i64::MAX as i128 {
+                    return Ok(us as i64);
                 }
+                Err(bad_value("TIMESTAMP", s))
             }
-            Err(bad_value("TIMESTAMP", s))
-        }
+            IsoModeResult::FallbackNamedTz => Err(CsvError::fallback(
+                "named timezone requires legacy COPY parser",
+            )),
+            IsoModeResult::Invalid => Err(bad_value("TIMESTAMP", s)),
+        },
     }
 }
 
@@ -1451,19 +2118,19 @@ pub fn parse_timestamp_ns_copy(s: &[u8], mode: u8) -> CsvResult<i64> {
             }
             parse_i64_copy(s).map_err(|_| bad_value("TIMESTAMP_NS", s))
         }
-        _ => {
-            if let Some((secs, nanos)) = parse_iso8601_mode(s, mode) {
-                if let Some(ns) = secs
-                    .checked_mul(1_000_000_000)
-                    .and_then(|v| v.checked_add(nanos as i64))
-                {
-                    if ns != i64::MIN {
-                        return Ok(ns);
-                    }
+        _ => match parse_iso8601_mode(s, mode) {
+            IsoModeResult::Ok(secs, nanos) => {
+                let ns = (secs as i128) * 1_000_000_000 + (nanos as i128);
+                if ns > i64::MIN as i128 && ns <= i64::MAX as i128 {
+                    return Ok(ns as i64);
                 }
+                Err(bad_value("TIMESTAMP_NS", s))
             }
-            Err(bad_value("TIMESTAMP_NS", s))
-        }
+            IsoModeResult::FallbackNamedTz => Err(CsvError::fallback(
+                "named timezone requires legacy COPY parser",
+            )),
+            IsoModeResult::Invalid => Err(bad_value("TIMESTAMP_NS", s)),
+        },
     }
 }
 
@@ -1481,18 +2148,18 @@ pub fn parse_date_copy(s: &[u8], mode: u8) -> CsvResult<i64> {
             }
             parse_i64_copy(s).map_err(|_| bad_value("DATE", s))
         }
-        _ => {
-            if let Some((secs, nanos)) = parse_iso8601_mode(s, mode) {
-                if let Some(ms) = secs
-                    .checked_mul(1_000)
-                    .and_then(|v| v.checked_add((nanos / 1_000_000) as i64))
-                {
-                    if ms != i64::MIN {
-                        return Ok(ms);
-                    }
+        _ => match parse_iso8601_mode(s, mode) {
+            IsoModeResult::Ok(secs, nanos) => {
+                let ms = (secs as i128) * 1_000 + ((nanos / 1_000_000) as i128);
+                if ms > i64::MIN as i128 && ms <= i64::MAX as i128 {
+                    return Ok(ms as i64);
                 }
+                Err(bad_value("DATE", s))
             }
-            Err(bad_value("DATE", s))
-        }
+            IsoModeResult::FallbackNamedTz => Err(CsvError::fallback(
+                "named timezone requires legacy COPY parser",
+            )),
+            IsoModeResult::Invalid => Err(bad_value("DATE", s)),
+        },
     }
 }

@@ -2687,10 +2687,16 @@ impl DirectParquetSink {
     /// (or in-place when only one worker contributed to a partition).
     pub(crate) fn merge_worker_sinks(
         mut workers: Vec<DirectParquetSink>,
-        worker_sym_remaps: &[Vec<Option<Vec<i32>>>],
+        worker_sym_remaps: &[Vec<Option<AcVec<i32>>>],
+        cancel_flag: Option<&AtomicBool>,
     ) -> ParquetResult<DirectParquetSink> {
         if workers.is_empty() {
             return Err(fmt_err!(InvalidLayout, "cannot merge zero worker sinks"));
+        }
+        if let Some(flag) = cancel_flag {
+            if flag.load(Ordering::Relaxed) {
+                return Err(fmt_err!(Unsupported, "worker sink merge cancelled"));
+            }
         }
 
         // Release batch scratch buffers on all workers before merging.
@@ -2732,6 +2738,11 @@ impl DirectParquetSink {
 
         let merge_one = |(part_ts, mut contributors): (i64, Vec<(usize, PartitionBuffer)>)|
             -> ParquetResult<PartitionBuffer> {
+            if let Some(flag) = cancel_flag {
+                if flag.load(Ordering::Relaxed) {
+                    return Err(fmt_err!(Unsupported, "worker sink merge cancelled"));
+                }
+            }
             if contributors.len() == 1 {
                 let (w_idx, mut part) = contributors.pop().unwrap();
                 remap_partition_symbols_in_place(&mut part, &worker_sym_remaps[w_idx])?;
@@ -2783,6 +2794,11 @@ impl DirectParquetSink {
             }
 
             for (w_idx, part) in contributors {
+                if let Some(flag) = cancel_flag {
+                    if flag.load(Ordering::Relaxed) {
+                        return Err(fmt_err!(Unsupported, "worker sink merge cancelled"));
+                    }
+                }
                 let first_ts = match &part.cols[ts_col_idx] {
                     ColBuffer::Timestamps(ts) => ts[0],
                     _ => part.min_ts,
@@ -2947,23 +2963,13 @@ impl DirectParquetSink {
         })
     }
 
-    /// Sorts (when out-of-order) and writes all buffered partitions in parallel directly into
-    /// QuestDB native `.attachable` partition directories (`<colName>.d` and `.i` files).
-    /// Consumes the internal partition buffers progressively so memory is released per partition.
-    pub(crate) fn write_all_native_partitions(
+    /// Sorts all buffered partitions in place (in parallel when >= 2 partitions)
+    /// and drops per-batch scratch buffers so Java can stream the sorted native
+    /// column buffers to `.attachable` files via `FilesFacade`.
+    pub(crate) fn sort_all_partitions(
         &mut self,
-        targets: &[NativePartitionTarget],
         cancel_flag: Option<&AtomicBool>,
-    ) -> ParquetResult<Vec<PartitionEncodeResult>> {
-        if targets.len() != self.partitions.len() {
-            return Err(fmt_err!(
-                InvalidLayout,
-                "native target count {} does not match partition count {}",
-                targets.len(),
-                self.partitions.len()
-            ));
-        }
-
+    ) -> ParquetResult<()> {
         self.scratch_ts = AcVec::new_in(self.allocator.clone());
         self.scratch_part_ts = AcVec::new_in(self.allocator.clone());
         self.scratch_indices = AcVec::new_in(self.allocator.clone());
@@ -2972,124 +2978,40 @@ impl DirectParquetSink {
         self.scratch_cursors = AcVec::new_in(self.allocator.clone());
         self.scratch_part_ids = AcVec::new_in(self.allocator.clone());
 
-        let mut owned_parts: Vec<Option<PartitionBuffer>> = std::mem::take(&mut self.partitions)
-            .into_iter()
-            .map(Some)
-            .collect();
-        self.partition_map.clear();
-        self.last_part_idx = usize::MAX;
-
-        let mut work_items: Vec<(PartitionBuffer, std::path::PathBuf)> =
-            Vec::with_capacity(targets.len());
-        for t in targets {
-            let part = owned_parts
-                .get_mut(t.partition_idx)
-                .and_then(Option::take)
-                .ok_or_else(|| {
-                    fmt_err!(
-                        InvalidLayout,
-                        "invalid or duplicate native partition_idx {}",
-                        t.partition_idx
-                    )
-                })?;
-            work_items.push((part, t.dest_dir.clone()));
+        let num_parts = self.partitions.len();
+        if num_parts == 0 {
+            return Ok(());
         }
-
-        let specs = &self.specs;
         let ts_col_idx = self.ts_col_idx;
         let allocator = &self.allocator;
-        let num_parts = work_items.len();
 
-        let write_one = |(mut part, dest_dir): (PartitionBuffer, std::path::PathBuf)|
-            -> ParquetResult<PartitionEncodeResult> {
+        let sort_one = |part: &mut PartitionBuffer| -> ParquetResult<()> {
             if let Some(flag) = cancel_flag {
                 if flag.load(Ordering::Relaxed) {
-                    return Err(fmt_err!(Unsupported, "native partition write cancelled"));
+                    return Err(fmt_err!(Unsupported, "native partition sort cancelled"));
                 }
             }
-
-            part.sort_if_needed(ts_col_idx, allocator)?;
-
-            if let Some(flag) = cancel_flag {
-                if flag.load(Ordering::Relaxed) {
-                    return Err(fmt_err!(Unsupported, "native partition write cancelled"));
-                }
-            }
-
-            std::fs::create_dir_all(&dest_dir)
-                .map_err(ParquetError::from)
-                .with_context(|_| {
-                    format!(
-                        "could not create attachable partition directory '{}'",
-                        dest_dir.display()
-                    )
-                })?;
-
-            for (spec, col_buf) in specs.iter().zip(part.cols.iter()) {
-                let d_path = dest_dir.join(format!("{}.d", spec.name));
-                match col_buf {
-                    ColBuffer::Timestamps(ts) => {
-                        // SAFETY: `[i64]` has contiguous little-endian representation.
-                        let bytes = unsafe {
-                            slice::from_raw_parts(
-                                ts.as_ptr() as *const u8,
-                                ts.len() * std::mem::size_of::<i64>(),
-                            )
-                        };
-                        write_file_all(&d_path, bytes)?;
-                    }
-                    ColBuffer::Fixed { data, .. } => {
-                        write_file_all(&d_path, data)?;
-                    }
-                    ColBuffer::Varchar { aux, data } => {
-                        let i_path = dest_dir.join(format!("{}.i", spec.name));
-                        write_file_all(&d_path, data)?;
-                        write_file_all(&i_path, aux)?;
-                    }
-                    ColBuffer::String { aux, data } | ColBuffer::Binary { aux, data } => {
-                        let i_path = dest_dir.join(format!("{}.i", spec.name));
-                        write_file_all(&d_path, data)?;
-                        // SAFETY: `[i64]` has contiguous little-endian representation.
-                        let aux_bytes = unsafe {
-                            slice::from_raw_parts(
-                                aux.as_ptr() as *const u8,
-                                aux.len() * std::mem::size_of::<i64>(),
-                            )
-                        };
-                        write_file_all(&i_path, aux_bytes)?;
-                    }
-                }
-            }
-
-            let result = PartitionEncodeResult {
-                partition_ts: part.partition_ts,
-                row_count: part.row_count as i64,
-                min_ts: part.min_ts,
-                max_ts: part.max_ts,
-                parquet_file_size: 0,
-            };
-            drop(part);
-            Ok(result)
+            part.sort_if_needed(ts_col_idx, allocator)
         };
 
         if num_parts >= 2 {
-            POOL.install(|| work_items.into_par_iter().map(write_one).collect())
+            POOL.install(|| self.partitions.par_iter_mut().try_for_each(sort_one))
         } else {
-            work_items.into_iter().map(write_one).collect()
+            self.partitions.iter_mut().try_for_each(sort_one)
+        }
+    }
+
+    /// Releases all column buffers for `part_idx` back to `QdbAllocator` once written.
+    pub(crate) fn release_partition_buffers(&mut self, part_idx: usize) {
+        if let Some(part) = self.partitions.get_mut(part_idx) {
+            part.cols = Vec::new();
         }
     }
 }
 
-/// Target directory descriptor for writing one native `.attachable` partition directly from Rust.
-#[derive(Clone, Debug)]
-pub struct NativePartitionTarget {
-    pub partition_idx: usize,
-    pub dest_dir: std::path::PathBuf,
-}
-
 fn remap_partition_symbols_in_place(
     part: &mut PartitionBuffer,
-    sym_remaps: &[Option<Vec<i32>>],
+    sym_remaps: &[Option<AcVec<i32>>],
 ) -> ParquetResult<()> {
     for (c, remap_opt) in sym_remaps.iter().enumerate() {
         let Some(remap) = remap_opt else {
@@ -3115,18 +3037,6 @@ fn remap_partition_symbols_in_place(
                 }
             }
         }
-    }
-    Ok(())
-}
-
-fn write_file_all(path: &Path, bytes: &[u8]) -> ParquetResult<()> {
-    let mut file = File::create(path)
-        .map_err(ParquetError::from)
-        .with_context(|_| format!("could not create native column file '{}'", path.display()))?;
-    if !bytes.is_empty() {
-        file.write_all(bytes)
-            .map_err(ParquetError::from)
-            .with_context(|_| format!("could not write native column file '{}'", path.display()))?;
     }
     Ok(())
 }

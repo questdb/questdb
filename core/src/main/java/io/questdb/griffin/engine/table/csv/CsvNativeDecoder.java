@@ -29,12 +29,14 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.sql.ExecutionCircuitBreaker;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * JNI bindings for the Rust SIMD-vectorized CSV/TSV reader in {@code qdbr::csv_read}.
@@ -42,11 +44,12 @@ import io.questdb.std.str.Utf8s;
 public final class CsvNativeDecoder {
     public static final int COPY_ERR_CANCELLED = 5;
     public static final int COPY_ERR_COL_SYNTAX = 3;
+    public static final int COPY_ERR_FALLBACK = 6;
+    public static final int COPY_ERR_INTERNAL = 7;
     public static final int COPY_ERR_NONE = 0;
     public static final int COPY_ERR_OOM = 4;
     public static final int COPY_ERR_TS_OOB = 2;
     public static final int COPY_ERR_TS_PARSE = 1;
-    public static final int COPY_NATIVE_TARGET_BYTES = 16;
     public static final int COPY_PARTITION_RESULT_BYTES = 40;
     public static final int COPY_PARTITION_TARGET_BYTES = 24;
     public static final int COPY_STATS_LONGS = 9;
@@ -94,18 +97,7 @@ public final class CsvNativeDecoder {
 
     public static native void copyIngestDestroy(long sessionPtr);
 
-    public static native void copyIngestFinalizeNative(
-            long sessionPtr,
-            long targetsPtr,
-            int targetCount,
-            long symRemapsPtr,
-            int symRemapCount,
-            int targetColCount,
-            long cancelFlagAddr,
-            long resultsOutPtr
-    ) throws CairoException;
-
-    public static native void copyIngestFinalizeParquet(
+    public static native boolean copyIngestFinalizeParquet(
             long sessionPtr,
             long targetsPtr,
             int targetCount,
@@ -120,8 +112,15 @@ public final class CsvNativeDecoder {
             double bloomFilterFpp,
             double minCompressionRatio,
             long seqTxn,
-            long cancelFlagAddr,
+            @Nullable ExecutionCircuitBreaker circuitBreaker,
             long resultsOutPtr
+    ) throws CairoException;
+
+    public static native void copyIngestGetMergedColumnBuffers(
+            long sessionPtr,
+            int partIdx,
+            int colIdx,
+            long outBufInfoAddr
     ) throws CairoException;
 
     public static native int copyIngestGetPartitions(
@@ -133,6 +132,16 @@ public final class CsvNativeDecoder {
     public static native long copyIngestGetSymbolsLen(long sessionPtr);
 
     public static native long copyIngestGetSymbolsPtr(long sessionPtr);
+
+    public static native boolean copyIngestPrepareNative(
+            long sessionPtr,
+            long symRemapsPtr,
+            int symRemapCount,
+            int targetColCount,
+            @Nullable ExecutionCircuitBreaker circuitBreaker
+    ) throws CairoException;
+
+    public static native void copyIngestReleaseMergedPartition(long sessionPtr, int partIdx);
 
     public static native long copyIngestStage(
             long allocatorPtr,
@@ -153,7 +162,7 @@ public final class CsvNativeDecoder {
             int numFileCols,
             boolean isSkipBadRows,
             int workerCount,
-            long cancelFlagAddr,
+            @Nullable ExecutionCircuitBreaker circuitBreaker,
             long outStatsAddr
     ) throws CairoException;
 
@@ -223,10 +232,13 @@ public final class CsvNativeDecoder {
             int designatedTsProjIdx,
             boolean isDesignatedTsNano,
             long startLineNum,
+            boolean hasOmittedCols,
             long outDescAddr
     ) throws CairoException;
 
     public static native long retainedCapacity(long buffersPtr);
+
+    public static native int scanCopyPreflight(long bufAddr, long bufLen, byte delimiter) throws CairoException;
 
     public static native int scanQuoteParity(long bufAddr, long bufLen);
 

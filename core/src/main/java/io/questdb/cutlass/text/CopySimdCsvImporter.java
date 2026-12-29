@@ -31,7 +31,6 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.MapWriter;
 import io.questdb.cairo.PartitionBy;
-import io.questdb.cairo.StringTypeDriver;
 import io.questdb.cairo.SymbolMapWriter;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableToken;
@@ -42,6 +41,7 @@ import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.sql.ExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TableRecordMetadata;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.api.MemoryMA;
 import io.questdb.cairo.vm.api.MemoryR;
 import io.questdb.cairo.wal.WalWriter;
@@ -245,10 +245,12 @@ public final class CopySimdCsvImporter {
         long partsAddr = 0;
         long targetsAddr = 0;
         long resultsAddr = 0;
+        long bufInfoAddr = 0;
         long symDescsOrRemapsAddr = 0;
         long symDescsOrRemapsBytes = 0;
         final long colMetaBytes = (long) targetColCount * 5L * Long.BYTES;
         final long statsBytes = (long) CsvNativeDecoder.COPY_STATS_LONGS * Long.BYTES;
+        final long bufInfoBytes = 4L * Long.BYTES;
         long partsBytes = 0;
         long targetsBytes = 0;
         long resultsBytes = 0;
@@ -264,17 +266,16 @@ public final class CopySimdCsvImporter {
         boolean isStagingCreated = false;
 
         try {
-            // Check cancellation before starting boundary/indexing phases.
             checkCancelled(circuitBreaker, CopyImportTask.PHASE_BOUNDARY_CHECK);
-            importer.runSimdPhasePrologue(CopyImportTask.PHASE_BOUNDARY_CHECK);
             final long dataStart = computeDataStart(mappedAddr, fileLength, importer.isForceHeader());
-            importer.runSimdPhaseEpilogue(CopyImportTask.PHASE_BOUNDARY_CHECK, 0);
-
+            if (dataStart < 0) {
+                return false;
+            }
             checkCancelled(circuitBreaker, CopyImportTask.PHASE_INDEXING);
-            importer.runSimdPhasePrologue(CopyImportTask.PHASE_INDEXING);
-            importer.validateWorkDirForSimd();
 
-            // Pack column metadata for Rust CopyIngestSession::stage.
+            // Pack column metadata and stage in Rust BEFORE emitting phase prologues so
+            // COPY_ERR_FALLBACK (bare CR, mid-field quotes, named TZ, extra fields with omitted
+            // columns) falls back cleanly to legacy ParallelCsvFileImporter with zero side effects.
             try (DirectUtf8Sink tableNameSink = new DirectUtf8Sink(64, true, MemoryTag.NATIVE_PARALLEL_IMPORT);
                  DirectUtf8Sink colNamesSink = new DirectUtf8Sink(256, true, MemoryTag.NATIVE_PARALLEL_IMPORT)) {
                 tableNameSink.put(tableToken.getTableName());
@@ -320,7 +321,7 @@ public final class CopySimdCsvImporter {
                         csvColCount,
                         atomicity == Atomicity.SKIP_ROW,
                         importer.getWorkerCount(),
-                        0L,
+                        circuitBreaker,
                         statsAddr
                 );
             } finally {
@@ -339,6 +340,15 @@ public final class CopySimdCsvImporter {
             final long errorLine = Unsafe.getLong(statsAddr + 48);
             final long errorOffset = Unsafe.getLong(statsAddr + 56);
             final long errorFileCol = Unsafe.getLong(statsAddr + 64);
+
+            if (sessionPtr == 0 && errorKind == CsvNativeDecoder.COPY_ERR_FALLBACK) {
+                return false;
+            }
+
+            importer.runSimdPhasePrologue(CopyImportTask.PHASE_BOUNDARY_CHECK);
+            importer.runSimdPhaseEpilogue(CopyImportTask.PHASE_BOUNDARY_CHECK, 0);
+            importer.runSimdPhasePrologue(CopyImportTask.PHASE_INDEXING);
+            importer.validateWorkDirForSimd();
 
             if (sessionPtr == 0) {
                 throwStructuredPartitionedError(
@@ -383,6 +393,7 @@ public final class CopySimdCsvImporter {
             importer.runSimdPhasePrologue(CopyImportTask.PHASE_SYMBOL_TABLE_MERGE);
 
             final BitSet symbolNullFlags = new BitSet(targetColCount);
+            final BitSet seenSymCols = new BitSet(targetColCount);
             final IntList symColIndices = new IntList();
             final IntList expectedSymbolCounts = isParquetTarget ? new IntList(targetColCount) : null;
             final ObjList<ObjList<String>> newSymbolsToAdd = isParquetTarget ? new ObjList<>(targetColCount) : null;
@@ -409,6 +420,7 @@ public final class CopySimdCsvImporter {
                     final int uniqueCount = Unsafe.getInt(symWirePtr + pos + 8);
                     pos += 12;
 
+                    seenSymCols.set(targetCol);
                     if (hasNull) {
                         symbolNullFlags.set(targetCol);
                     }
@@ -418,7 +430,9 @@ public final class CopySimdCsvImporter {
                     symColIndices.add(targetCol);
 
                     final int existingCount = isParquetTarget ? mapWriter.getSymbolCount() : 0;
-                    final ObjList<String> added = isParquetTarget ? new ObjList<>() : null;
+                    final ObjList<String> added = isParquetTarget
+                            ? new ObjList<>(existingCount == 0 ? uniqueCount : 16)
+                            : null;
                     if (isParquetTarget) {
                         expectedSymbolCounts.setQuick(targetCol, existingCount);
                         newSymbolsToAdd.setQuick(targetCol, added);
@@ -450,6 +464,26 @@ public final class CopySimdCsvImporter {
                         } else {
                             final int globalKey = mapWriter.put(strSink);
                             remap.add(globalKey);
+                        }
+                    }
+                }
+            }
+
+            // Ensure any target SYMBOL column omitted from the CSV file marks nullFlag and
+            // emits an explicit SymbolEncodeDesc on FORMAT PARQUET.
+            if (rowsValid > 0) {
+                for (int c = 0; c < targetColCount; c++) {
+                    if (ColumnType.isSymbol(writerMeta.getColumnType(c)) && targetToFileCol[c] < 0) {
+                        symbolNullFlags.set(c);
+                        if (!seenSymCols.get(c)) {
+                            final MapWriter mapWriter = writer.getSymbolMapWriter(c);
+                            final DirectIntList remap = new DirectIntList(1, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                            unifiedToGlobal.add(remap);
+                            symColIndices.add(c);
+                            if (isParquetTarget) {
+                                expectedSymbolCounts.setQuick(c, mapWriter.getSymbolCount());
+                                newSymbolsToAdd.setQuick(c, new ObjList<>(0));
+                            }
                         }
                     }
                 }
@@ -487,10 +521,10 @@ public final class CopySimdCsvImporter {
             checkCancelled(circuitBreaker, CopyImportTask.PHASE_MOVE_PARTITIONS);
             importer.runSimdPhasePrologue(CopyImportTask.PHASE_MOVE_PARTITIONS);
 
-            resultsBytes = (long) partCount * CsvNativeDecoder.COPY_PARTITION_RESULT_BYTES;
-            resultsAddr = Unsafe.malloc(resultsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
-
             if (isParquetTarget) {
+                resultsBytes = (long) partCount * CsvNativeDecoder.COPY_PARTITION_RESULT_BYTES;
+                resultsAddr = Unsafe.malloc(resultsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+
                 // Direct-to-Parquet path: build self-owned read-only projected symbol tables and
                 // encode data.parquet + _pm straight into a collision-resistant registered staging
                 // directory, eliminating all intermediate uncompressed native partition files!
@@ -629,7 +663,7 @@ public final class CopySimdCsvImporter {
                         configuration.getPartitionEncoderParquetCompressionCodec(),
                         configuration.getPartitionEncoderParquetCompressionLevel()
                 );
-                CsvNativeDecoder.copyIngestFinalizeParquet(
+                final boolean isEncoded = CsvNativeDecoder.copyIngestFinalizeParquet(
                         sessionPtr,
                         targetsAddr,
                         partCount,
@@ -644,9 +678,12 @@ public final class CopySimdCsvImporter {
                         configuration.getPartitionEncoderParquetBloomFilterFpp(),
                         configuration.getPartitionEncoderParquetMinCompressionRatio(),
                         snapshotSeqTxn,
-                        0L,
+                        circuitBreaker,
                         resultsAddr
                 );
+                if (!isEncoded) {
+                    throwCancelled(CopyImportTask.PHASE_MOVE_PARTITIONS);
+                }
 
                 // Close all _pm file descriptors before fsync / atomic commit.
                 for (int i = 0, n = openedMetaFds.size(); i < n; i++) {
@@ -709,14 +746,34 @@ public final class CopySimdCsvImporter {
                             newSymbolsToAdd,
                             isStagingFilesSynced
                     );
+                } catch (TableReferenceOutOfDateException e) {
+                    importer.setSkipTruncateOnCleanUp(true);
+                    throw TextImportException.instance(
+                            CopyImportTask.PHASE_ATTACH_PARTITIONS,
+                            e.getFlyweightMessage()
+                    );
                 } finally {
                     roleLock.unlock();
                 }
                 if (committed < 0) {
-                    throw TextImportException.instance(
-                            CopyImportTask.PHASE_ATTACH_PARTITIONS,
-                            "could not commit direct parquet partitions [table="
-                    ).put(tableToken.getTableName()).put(']');
+                    final boolean isTableModifiedConcurrently = writer.getRowCount() > 0
+                            || writer.getSeqTxn() != snapshotSeqTxn
+                            || writer.getTxn() != snapshotTxn
+                            || writer.getMetadataVersion() != snapshotMetadataVersion
+                            || (tableToken.isWal()
+                            && (engine.getTableSequencerAPI().getTxnTracker(tableToken).getSeqTxn() != snapshotSeqTxn
+                            || engine.getTableSequencerAPI().getStructureVersion(tableToken) != snapshotMetadataVersion));
+                    if (isTableModifiedConcurrently) {
+                        importer.setSkipTruncateOnCleanUp(true);
+                        throw TextImportException.instance(
+                                CopyImportTask.PHASE_ATTACH_PARTITIONS,
+                                "target table modified concurrently during COPY [table="
+                        ).put(tableToken.getTableName()).put(']');
+                    }
+                    // Table is still empty and unchanged (e.g., checkpoint, purge lock, or MV registered);
+                    // fall back cleanly to legacy ParallelCsvFileImporter without truncating anything.
+                    importer.resetSimdStateForFallback();
+                    return false;
                 }
 
                 // Enforce the same dual-generation durable epoch check as attachPartitions() for WAL ADAPTIVE.
@@ -727,7 +784,16 @@ public final class CopySimdCsvImporter {
                     final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
                     final long commitTxn = writer.getTxn();
                     if (tracker.getPinnedEpochTxn() >= commitTxn && tracker.getOtherPinnedEpochTxn() < commitTxn) {
-                        writer.advanceDurableEpochAfter("direct parquet copy, second generation");
+                        try {
+                            writer.advanceDurableEpochAfter("direct parquet copy, second generation");
+                        } catch (CairoException e) {
+                            if (engine.isDataSyncFailureFatal(e)) {
+                                throw e;
+                            }
+                            LOG.critical().$("could not take the save points that cover the import [table=").$(tableToken)
+                                    .$(", e=").$((Throwable) e).I$();
+                            throw importer.buildImportNotDurableException();
+                        }
                     }
                     if (tracker.getPinnedEpochTxn() < commitTxn || tracker.getOtherPinnedEpochTxn() < commitTxn) {
                         throw importer.buildImportNotDurableException();
@@ -735,10 +801,11 @@ public final class CopySimdCsvImporter {
                 }
 
                 importer.runSimdPhaseEpilogue(CopyImportTask.PHASE_ATTACH_PARTITIONS, 0);
-                importer.runSimdFlushOnly();
             } else {
-                // Native table path: mark symbol null flags, write sorted .attachable partition dirs
-                // directly from Rust in parallel, then attach + flush via ParallelCsvFileImporter.
+                // Native table path: mark symbol null flags, merge + sort partitions in parallel
+                // inside Rust, then stream sorted .attachable column files through FilesFacade so
+                // every directory and file operation honors FilesFacade contracts and never clobbers
+                // pre-existing .attachable directories.
                 for (int c = 0; c < targetColCount; c++) {
                     if (symbolNullFlags.get(c)) {
                         final MapWriter mapWriter = writer.getSymbolMapWriter(c);
@@ -763,13 +830,24 @@ public final class CopySimdCsvImporter {
                     }
                 }
 
+                checkCancelled(circuitBreaker, CopyImportTask.PHASE_MOVE_PARTITIONS);
+                if (!CsvNativeDecoder.copyIngestPrepareNative(
+                        sessionPtr,
+                        symDescsOrRemapsAddr,
+                        symCount,
+                        targetColCount,
+                        circuitBreaker
+                )) {
+                    throwCancelled(CopyImportTask.PHASE_MOVE_PARTITIONS);
+                }
+
                 final DateFormat dirFormat = PartitionBy.getPartitionDirFormatMethod(
                         writerMeta.getTimestampType(),
                         partitionBy
                 );
                 final StringSink dirNameSink = new StringSink();
-                targetsBytes = (long) partCount * CsvNativeDecoder.COPY_NATIVE_TARGET_BYTES;
-                targetsAddr = Unsafe.malloc(targetsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+                final int fileOpenOpts = configuration.getWriterFileOpenOpts();
+                bufInfoAddr = Unsafe.malloc(bufInfoBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
 
                 try (Path dstPath = new Path()) {
                     dstPath.of(configuration.getDbRoot()).concat(tableToken);
@@ -782,6 +860,7 @@ public final class CopySimdCsvImporter {
                     }
 
                     for (int p = 0; p < partCount; p++) {
+                        checkCancelled(circuitBreaker, CopyImportTask.PHASE_MOVE_PARTITIONS);
                         final long partTs = Unsafe.getLong(partsAddr + (long) p * 16L);
                         final long partRows = Unsafe.getLong(partsAddr + (long) p * 16L + 8L);
 
@@ -792,32 +871,34 @@ public final class CopySimdCsvImporter {
                         dstPath.trimTo(rootLen)
                                 .concat(dirName)
                                 .put(configuration.getAttachPartitionSuffix());
-                        final DirectUtf8Sink dstSink = new DirectUtf8Sink(dstPath.size(), true, MemoryTag.NATIVE_PARALLEL_IMPORT);
-                        dstSink.put(dstPath);
-                        pathSinks.add(dstSink);
+                        if (ff.mkdir(dstPath.$(), configuration.getMkDirMode()) != 0) {
+                            throw CairoException.critical(ff.errno())
+                                    .put("could not create attachable partition directory [path='").put(dstPath).put("']");
+                        }
                         createdAttachableDirs.add(dstPath.toString());
+                        final int partDirLen = dstPath.size();
 
-                        final long base = targetsAddr + (long) p * CsvNativeDecoder.COPY_NATIVE_TARGET_BYTES;
-                        Unsafe.putInt(base, p);
-                        Unsafe.putInt(base + 4, dstSink.size());
-                        Unsafe.putLong(base + 8, dstSink.ptr());
+                        for (int c = 0; c < targetColCount; c++) {
+                            CsvNativeDecoder.copyIngestGetMergedColumnBuffers(sessionPtr, p, c, bufInfoAddr);
+                            final long dataPtr = Unsafe.getLong(bufInfoAddr);
+                            final long dataBytes = Unsafe.getLong(bufInfoAddr + 8);
+                            final long auxPtr = Unsafe.getLong(bufInfoAddr + 16);
+                            final long auxBytes = Unsafe.getLong(bufInfoAddr + 24);
+                            final CharSequence colName = writerMeta.getColumnName(c);
 
+                            dstPath.trimTo(partDirLen).concat(colName).put(".d");
+                            writeNativeBufferViaFf(ff, dstPath, dataPtr, dataBytes, fileOpenOpts);
+
+                            final int colType = writerMeta.getColumnType(c);
+                            if (colType == ColumnType.VARCHAR || colType == ColumnType.STRING) {
+                                dstPath.trimTo(partDirLen).concat(colName).put(".i");
+                                writeNativeBufferViaFf(ff, dstPath, auxPtr, auxBytes, fileOpenOpts);
+                            }
+                        }
+                        CsvNativeDecoder.copyIngestReleaseMergedPartition(sessionPtr, p);
                         importer.addSimdPartition(partTs, dirName, partRows);
                     }
                 }
-
-                checkCancelled(circuitBreaker, CopyImportTask.PHASE_MOVE_PARTITIONS);
-
-                CsvNativeDecoder.copyIngestFinalizeNative(
-                        sessionPtr,
-                        targetsAddr,
-                        partCount,
-                        symDescsOrRemapsAddr,
-                        symCount,
-                        targetColCount,
-                        0L,
-                        resultsAddr
-                );
 
                 importer.runSimdPhaseEpilogue(CopyImportTask.PHASE_MOVE_PARTITIONS, 0);
 
@@ -876,6 +957,9 @@ public final class CopySimdCsvImporter {
             }
             if (resultsAddr != 0) {
                 Unsafe.free(resultsAddr, resultsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
+            }
+            if (bufInfoAddr != 0) {
+                Unsafe.free(bufInfoAddr, bufInfoBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
             }
             if (symDescsOrRemapsAddr != 0) {
                 Unsafe.free(symDescsOrRemapsAddr, symDescsOrRemapsBytes, MemoryTag.NATIVE_PARALLEL_IMPORT);
@@ -1021,6 +1105,22 @@ public final class CopySimdCsvImporter {
 
         try {
             final long dataStart = computeDataStart(mappedAddr, fileLength, textLoader.isHeaderDetected());
+            if (dataStart < 0) {
+                return false;
+            }
+            final int preflight = CsvNativeDecoder.scanCopyPreflight(mappedAddr + dataStart, fileLength - dataStart, delimiter);
+            if (preflight < 0) {
+                return false;
+            }
+            final boolean hasQuotes = preflight > 0;
+            final boolean hasOmittedCols = omittedTargetCols.size() > 0;
+            final CairoEngine engine = textWriter.getEngine();
+            final int maxUncommittedRows = textWriter.getMaxUncommittedRows();
+            final long o3MaxLag = textWriter.getO3MaxLag();
+            final int batchRows = maxUncommittedRows > 0
+                    ? Math.min(SERIAL_BATCH_ROWS, maxUncommittedRows)
+                    : SERIAL_BATCH_ROWS;
+
             projFileColsAddr = Unsafe.malloc(intArrBytes, MemoryTag.NATIVE_IMPORT);
             projColTypesAddr = Unsafe.malloc(intArrBytes, MemoryTag.NATIVE_IMPORT);
             projTsModesAddr = Unsafe.malloc(modeBytes, MemoryTag.NATIVE_IMPORT);
@@ -1050,73 +1150,113 @@ public final class CopySimdCsvImporter {
             long totalRowsSeen = 0;
             long totalRowsImported = 0;
             long totalErrors = 0;
+            boolean hasCommittedIntermediate = false;
 
-            while (cursor < fileLength) {
-                if (circuitBreaker != null && circuitBreaker.checkIfTripped()) {
-                    writer.rollback();
-                    final TextImportException ex = TextImportException.instance(CopyImportTask.NO_PHASE, "import was cancelled");
-                    ex.setCancelled(true);
-                    throw ex;
-                }
+            try {
+                while (cursor < fileLength) {
+                    if (circuitBreaker != null && circuitBreaker.checkIfTripped()) {
+                        writer.rollback();
+                        final TextImportException ex = TextImportException.instance(CopyImportTask.NO_PHASE, "import was cancelled");
+                        ex.setCancelled(true);
+                        throw ex;
+                    }
 
-                final int rowsValid = CsvNativeDecoder.parseBatchCopy(
-                        buffersPtr,
-                        mappedAddr,
-                        cursor,
-                        fileLength,
-                        true,
-                        delimiter,
-                        true,
-                        csvColCount,
-                        SERIAL_BATCH_ROWS,
-                        projTsModesAddr,
-                        atomicity == Atomicity.SKIP_ROW,
-                        designatedTsProjIdx,
-                        isNanoTs,
-                        totalRowsSeen,
-                        outDescAddr
-                );
-
-                if (rowsValid < 0) {
-                    writer.rollback();
-                    final long errLine = Unsafe.getLong(outDescAddr + 6L * Long.BYTES);
-                    final long errCol = Unsafe.getLong(outDescAddr + 8L * Long.BYTES);
-                    throw TextImportException.instance(CopyImportTask.NO_PHASE, "bad syntax [line=")
-                            .put(errLine).put(", col=").put(errCol).put(']');
-                }
-
-                cursor = Unsafe.getLong(outDescAddr);
-                final long rowsSeen = Unsafe.getLong(outDescAddr + 2L * Long.BYTES);
-                final long tsErrs = Unsafe.getLong(outDescAddr + 3L * Long.BYTES);
-                final long colErrs = Unsafe.getLong(outDescAddr + 4L * Long.BYTES);
-                totalRowsSeen += rowsSeen;
-                totalErrors += tsErrs + colErrs;
-
-                if (rowsValid > 0) {
-                    final long o3Skipped = writeSerialBatch(
-                            writer,
-                            tableWriter,
-                            walWriter,
-                            outDescAddr,
-                            numProj,
-                            projTargetCols,
-                            projColTypes,
-                            omittedTargetCols,
-                            designatedTsProjIdx,
-                            targetTsIdx,
-                            isNanoTs,
+                    final int rowsValid = CsvNativeDecoder.parseBatchCopy(
+                            buffersPtr,
+                            mappedAddr,
+                            cursor,
+                            fileLength,
+                            true,
+                            delimiter,
+                            hasQuotes,
+                            csvColCount,
+                            batchRows,
+                            projTsModesAddr,
                             atomicity == Atomicity.SKIP_ROW,
-                            rowsValid,
-                            utf8View,
-                            strSink,
-                            directStr
+                            designatedTsProjIdx,
+                            isNanoTs,
+                            totalRowsSeen,
+                            hasOmittedCols,
+                            outDescAddr
                     );
-                    totalRowsImported += rowsValid - o3Skipped;
-                    totalErrors += o3Skipped;
-                }
-            }
 
-            writer.commit();
+                    if (rowsValid < 0) {
+                        final long errKind = Unsafe.getLong(outDescAddr + 5L * Long.BYTES);
+                        if (errKind == CsvNativeDecoder.COPY_ERR_FALLBACK) {
+                            if (!hasCommittedIntermediate) {
+                                writer.rollback();
+                                return false;
+                            }
+                            // Intermediate commit already flushed rows before `cursor`; finish remaining
+                            // bytes through legacy TextLoader with zero duplicate or dropped rows.
+                            resumeSerialLegacyTail(
+                                    engine,
+                                    textLoader,
+                                    mappedAddr + cursor,
+                                    mappedAddr + fileLength,
+                                    circuitBreaker,
+                                    totalRowsSeen,
+                                    totalRowsImported,
+                                    totalErrors,
+                                    outStats
+                            );
+                            return true;
+                        }
+                        writer.rollback();
+                        final long errLine = Unsafe.getLong(outDescAddr + 6L * Long.BYTES);
+                        final long errCol = Unsafe.getLong(outDescAddr + 8L * Long.BYTES);
+                        if (errKind == CsvNativeDecoder.COPY_ERR_TS_OOB && targetTsIdx >= 0) {
+                            ColumnType.getTimestampDriver(writerMeta.getColumnType(targetTsIdx)).validateBounds(-1L);
+                        }
+                        throw TextImportException.instance(CopyImportTask.NO_PHASE, "bad syntax [line=")
+                                .put(errLine).put(", col=").put(errCol).put(']');
+                    }
+
+                    final long nextCursor = Unsafe.getLong(outDescAddr);
+                    if (nextCursor <= cursor) {
+                        throw CairoException.nonCritical()
+                                .put("SIMD CSV serial parser made no progress [offset=").put(cursor).put(']');
+                    }
+                    cursor = nextCursor;
+                    final long rowsSeen = Unsafe.getLong(outDescAddr + 2L * Long.BYTES);
+                    final long tsErrs = Unsafe.getLong(outDescAddr + 3L * Long.BYTES);
+                    final long colErrs = Unsafe.getLong(outDescAddr + 4L * Long.BYTES);
+                    totalRowsSeen += rowsSeen;
+                    totalErrors += tsErrs + colErrs;
+
+                    if (rowsValid > 0) {
+                        final long o3Skipped = writeSerialBatch(
+                                writer,
+                                tableWriter,
+                                walWriter,
+                                outDescAddr,
+                                numProj,
+                                projTargetCols,
+                                projColTypes,
+                                omittedTargetCols,
+                                designatedTsProjIdx,
+                                targetTsIdx,
+                                isNanoTs,
+                                atomicity == Atomicity.SKIP_ROW,
+                                rowsValid,
+                                utf8View,
+                                strSink,
+                                directStr
+                        );
+                        totalRowsImported += rowsValid - o3Skipped;
+                        totalErrors += o3Skipped;
+                        if (maxUncommittedRows > 0 && writer.getUncommittedRowCount() >= maxUncommittedRows) {
+                            fencedIc(engine, writer, o3MaxLag);
+                            hasCommittedIntermediate = true;
+                        }
+                    }
+                }
+
+                fencedCommit(engine, writer);
+            } catch (Throwable t) {
+                writer.rollback();
+                throw t;
+            }
             outStats[0] = totalRowsSeen;
             outStats[1] = totalRowsImported;
             outStats[2] = totalErrors;
@@ -1143,15 +1283,14 @@ public final class CopySimdCsvImporter {
 
     private static void checkCancelled(@Nullable ExecutionCircuitBreaker circuitBreaker, byte phase) {
         if (circuitBreaker != null && circuitBreaker.checkIfTripped()) {
-            final TextImportException ex = TextImportException.instance(phase, "import cancelled [phase=")
-                    .put(CopyImportTask.getPhaseName(phase))
-                    .put(", msg=`cancelled`]");
-            ex.setCancelled(true);
-            throw ex;
+            throwCancelled(phase);
         }
     }
 
     private static long computeDataStart(long addr, long len, boolean hasHeader) {
+        if (!hasHeader) {
+            return 0;
+        }
         long start = 0;
         if (len >= 3
                 && Unsafe.getByte(addr) == (byte) 0xEF
@@ -1159,14 +1298,47 @@ public final class CopySimdCsvImporter {
                 && Unsafe.getByte(addr + 2) == (byte) 0xBF) {
             start = 3;
         }
-        if (hasHeader && start < len) {
+        if (start < len) {
             final long nlOff = CsvNativeDecoder.findFirstUnquotedNewline(addr + start, len - start, false, true);
+            final long headerEnd = nlOff < 0 ? len : start + nlOff;
+            for (long p = start; p < headerEnd; p++) {
+                if (Unsafe.getByte(addr + p) == '\r' && (nlOff < 0 || p + 1 != headerEnd)) {
+                    // Bare CR inside header line: fall back cleanly to legacy lexer.
+                    return -1;
+                }
+            }
             if (nlOff < 0) {
                 return len;
             }
-            start += nlOff + 1;
+            start = headerEnd + 1;
         }
         return start;
+    }
+
+    private static void fencedCommit(CairoEngine engine, TableWriterAPI writer) {
+        final Lock roleLock = engine.getRoleSwitchReadLock();
+        roleLock.lock();
+        try {
+            if (engine.isReadOnlyMode()) {
+                throw CairoException.readOnlyAccess();
+            }
+            writer.commit();
+        } finally {
+            roleLock.unlock();
+        }
+    }
+
+    private static void fencedIc(CairoEngine engine, TableWriterAPI writer, long o3MaxLag) {
+        final Lock roleLock = engine.getRoleSwitchReadLock();
+        roleLock.lock();
+        try {
+            if (engine.isReadOnlyMode()) {
+                throw CairoException.readOnlyAccess();
+            }
+            writer.ic(o3MaxLag);
+        } finally {
+            roleLock.unlock();
+        }
     }
 
     private static boolean isSupportedColumnType(int colType) {
@@ -1205,7 +1377,10 @@ public final class CopySimdCsvImporter {
             return -1;
         }
         if (locale != null && locale != DateLocaleFactory.EN_LOCALE) {
-            return -1;
+            final String localeName = locale.getName();
+            if (!"en".equalsIgnoreCase(localeName) && !"en-US".equalsIgnoreCase(localeName)) {
+                return -1;
+            }
         }
         return switch (pattern) {
             case "yyyy-MM-ddTHH:mm:ss.SSSUUUz", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ" -> CsvNativeDecoder.TS_FMT_ISO_T_MICROS_Z;
@@ -1266,6 +1441,61 @@ public final class CopySimdCsvImporter {
         return -1;
     }
 
+    private static void resumeSerialLegacyTail(
+            CairoEngine engine,
+            TextLoader textLoader,
+            long lo,
+            long hi,
+            @Nullable ExecutionCircuitBreaker circuitBreaker,
+            long priorRowsSeen,
+            long priorRowsImported,
+            long priorErrors,
+            long[] outStats
+    ) throws TextImportException {
+        textLoader.restart(false);
+        textLoader.setState(TextLoader.LOAD_DATA);
+        final long chunkBytes = 64L * 1024L;
+        long pos = lo;
+        while (pos < hi) {
+            if (circuitBreaker != null && circuitBreaker.checkIfTripped()) {
+                final TextImportException ex = TextImportException.instance(CopyImportTask.NO_PHASE, "import was cancelled");
+                ex.setCancelled(true);
+                throw ex;
+            }
+            final long end = Math.min(pos + chunkBytes, hi);
+            textLoader.parse(pos, end, Integer.MAX_VALUE);
+            pos = end;
+        }
+        final Lock roleLock = engine.getRoleSwitchReadLock();
+        roleLock.lock();
+        try {
+            if (engine.isReadOnlyMode()) {
+                throw CairoException.readOnlyAccess();
+            }
+            textLoader.wrapUp();
+        } catch (TextException e) {
+            throw TextImportException.instance(CopyImportTask.NO_PHASE, e.getFlyweightMessage());
+        } finally {
+            roleLock.unlock();
+        }
+        long tailErrors = textLoader.getErrorLineCount();
+        final LongList colErrors = textLoader.getColumnErrorCounts();
+        for (int i = 0, n = colErrors.size(); i < n; i++) {
+            tailErrors += colErrors.getQuick(i);
+        }
+        outStats[0] = priorRowsSeen + textLoader.getParsedLineCount();
+        outStats[1] = priorRowsImported + textLoader.getWrittenLineCount();
+        outStats[2] = priorErrors + tailErrors;
+    }
+
+    private static void throwCancelled(byte phase) throws TextImportException {
+        final TextImportException ex = TextImportException.instance(phase, "import cancelled [phase=")
+                .put(CopyImportTask.getPhaseName(phase))
+                .put(", msg=`cancelled`]");
+        ex.setCancelled(true);
+        throw ex;
+    }
+
     private static void throwStructuredPartitionedError(
             ParallelCsvFileImporter importer,
             int tsColType,
@@ -1275,12 +1505,12 @@ public final class CopySimdCsvImporter {
             long errorFileCol
     ) throws TextImportException {
         if (errorKind == CsvNativeDecoder.COPY_ERR_CANCELLED) {
-            final TextImportException ex = TextImportException.instance(
-                    CopyImportTask.PHASE_INDEXING,
-                    "import cancelled [phase=indexing, msg=`cancelled`]"
-            );
-            ex.setCancelled(true);
-            throw ex;
+            throwCancelled(CopyImportTask.PHASE_INDEXING);
+        }
+        if (errorKind == CsvNativeDecoder.COPY_ERR_INTERNAL) {
+            throw CairoException.nonCritical()
+                    .put("internal SIMD CSV ingest failure [line=").put(errorLine)
+                    .put(", column=").put(errorFileCol).put(']');
         }
         if (errorKind == CsvNativeDecoder.COPY_ERR_TS_PARSE) {
             throw TextImportException.instance(
@@ -1343,24 +1573,26 @@ public final class CopySimdCsvImporter {
             return 0;
         }
         long skipped = 0;
-        if (tableWriter != null && tableWriter.isColumnarAppendSupported()) {
+        if (tableWriter != null) {
             int offset = 0;
             while (offset < rows) {
-                final int run = appendSerialTableColumnarRun(
-                        tableWriter,
-                        outDescAddr,
-                        offset,
-                        rows - offset,
-                        numProj,
-                        projTargetCols,
-                        projColTypes,
-                        omittedTargetCols,
-                        designatedTsProjIdx,
-                        targetTsIdx,
-                        isNanoTs,
-                        utf8View,
-                        strSink
-                );
+                final int run = tableWriter.isColumnarAppendSupported()
+                        ? appendSerialTableColumnarRun(
+                                tableWriter,
+                                outDescAddr,
+                                offset,
+                                rows - offset,
+                                numProj,
+                                projTargetCols,
+                                projColTypes,
+                                omittedTargetCols,
+                                designatedTsProjIdx,
+                                targetTsIdx,
+                                isNanoTs,
+                                utf8View,
+                                strSink
+                        )
+                        : 0;
                 if (run > 0) {
                     offset += run;
                 } else {
@@ -1483,7 +1715,9 @@ public final class CopySimdCsvImporter {
                                 final long ptr = Unsafe.getLong(entry + 8);
                                 strSink.clear();
                                 utf8View.of(ptr, ptr + len);
-                                Utf8s.utf8ToUtf16(utf8View, strSink);
+                                if (!Utf8s.utf8ToUtf16(utf8View, strSink)) {
+                                    throw CairoException.nonCritical().put("invalid UTF-8 in symbol value");
+                                }
                                 dst.putInt(writer.putColumnarSymbol(dstCol, strSink));
                             }
                         }
@@ -1598,7 +1832,9 @@ public final class CopySimdCsvImporter {
                                 final long ptr = Unsafe.getLong(entry + 8);
                                 strSink.clear();
                                 utf8View.of(ptr, ptr + len);
-                                Utf8s.utf8ToUtf16(utf8View, strSink);
+                                if (!Utf8s.utf8ToUtf16(utf8View, strSink)) {
+                                    throw CairoException.nonCritical().put("invalid UTF-8 in symbol value");
+                                }
                                 dst.putInt(writer.resolveColumnarSymbol(dstCol, strSink));
                             }
                         }
@@ -1675,13 +1911,45 @@ public final class CopySimdCsvImporter {
             dstData.putBlockOfBytes(srcDataPtr + srcDataStart, srcDataBytes);
         }
         final long shift = dstDataBase - srcDataStart;
+        final long auxBytes = (long) runLen << 3;
         final long srcAuxBase = srcAuxPtr + ((long) (rowOffset + 1) << 3);
         if (shift == 0) {
-            dstAux.putBlockOfBytes(srcAuxBase, (long) runLen << 3);
+            dstAux.putBlockOfBytes(srcAuxBase, auxBytes);
+        } else if (auxBytes < dstAux.getAppendAddressSize()) {
+            final long dstPtr = dstAux.getAppendAddress();
+            for (int i = 0; i < runLen; i++) {
+                Unsafe.putLong(dstPtr + ((long) i << 3), Unsafe.getLong(srcAuxBase + ((long) i << 3)) + shift);
+            }
+            dstAux.skip(auxBytes);
         } else {
             for (int i = 0; i < runLen; i++) {
                 dstAux.putLong(Unsafe.getLong(srcAuxBase + ((long) i << 3)) + shift);
             }
+        }
+    }
+
+    private static void writeNativeBufferViaFf(
+            FilesFacade ff,
+            Path filePath,
+            long ptr,
+            long byteLen,
+            int fileOpenOpts
+    ) {
+        final long colFd = TableUtils.openRWFresh(ff, filePath.$(), LOG, fileOpenOpts);
+        try {
+            long offset = 0;
+            while (offset < byteLen) {
+                final long written = ff.write(colFd, ptr + offset, byteLen - offset, offset);
+                if (written <= 0) {
+                    throw CairoException.critical(ff.errno())
+                            .put("could not write native column file [path='").put(filePath)
+                            .put("', offset=").put(offset)
+                            .put(", remaining=").put(byteLen - offset).put(']');
+                }
+                offset += written;
+            }
+        } finally {
+            ff.close(colFd);
         }
     }
 
@@ -1773,7 +2041,9 @@ public final class CopySimdCsvImporter {
                         final long ptr = Unsafe.getLong(entry + 8);
                         strSink.clear();
                         utf8View.of(ptr, ptr + len);
-                        Utf8s.utf8ToUtf16(utf8View, strSink);
+                        if (!Utf8s.utf8ToUtf16(utf8View, strSink)) {
+                            throw CairoException.nonCritical().put("invalid UTF-8 in symbol value");
+                        }
                         row.putSym(dstCol, strSink);
                     }
                 }

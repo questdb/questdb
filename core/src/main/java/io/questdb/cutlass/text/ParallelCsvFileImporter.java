@@ -166,9 +166,11 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
     private long importId;
     // path to import directory under, usually $inputWorkRoot/$tableName
     private CharSequence importRoot;
+    private long initialSeqTxn = -1;
     // name of file to process in inputRoot dir
     private CharSequence inputFileName;
     private boolean isTableNameLocked;
+    private boolean skipTruncateOnCleanUp;
     // incremented in phase 2
     private long linesIndexed;
     private RecordMetadata metadata;
@@ -353,6 +355,8 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         writer = Misc.free(writer);
         metadata = null;
         importId = -1;
+        initialSeqTxn = -1;
+        skipTruncateOnCleanUp = false;
         Misc.clear(chunkStats);
         Misc.clear(indexChunkStats);
         Misc.clear(partitionKeysAndSizes);
@@ -816,8 +820,15 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
     }
 
     private void cleanUp() {
-        if (targetTableStatus == TableUtils.TABLE_EXISTS && writer != null) {
-            writer.truncate();
+        if (targetTableStatus == TableUtils.TABLE_EXISTS && writer != null && !skipTruncateOnCleanUp) {
+            final boolean isConcurrentWalAdvance = tableToken != null
+                    && tableToken.isWal()
+                    && initialSeqTxn >= 0
+                    && (writer.getSeqTxn() != initialSeqTxn
+                    || cairoEngine.getTableSequencerAPI().getTxnTracker(tableToken).getSeqTxn() != initialSeqTxn);
+            if (!isConcurrentWalAdvance) {
+                writer.truncate();
+            }
         }
         closeWriter();
         if (targetTableStatus == TableUtils.TABLE_DOES_NOT_EXIST && targetTableCreated) {
@@ -1850,13 +1861,21 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         return forceHeader;
     }
 
+    void resetSimdStateForFallback() {
+        Misc.clear(partitions);
+        rowsHandled = 0;
+        rowsImported = 0;
+        errors = 0;
+        phaseErrors = 0;
+    }
+
     void runSimdAttachAndFlush() throws TextImportException {
         attachPartitions();
         flushImportedTable();
     }
 
-    void runSimdFlushOnly() {
-        flushImportedTable();
+    void setSkipTruncateOnCleanUp(boolean skipTruncateOnCleanUp) {
+        this.skipTruncateOnCleanUp = skipTruncateOnCleanUp;
     }
 
     void runSimdPhaseEpilogue(byte phase, long errorsInPhase) {
@@ -1972,6 +1991,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                                 .put(" [view=").put(tableToken.getTableName()).put(']');
                     }
                     initWriterAndOverrideImportMetadata(names, types, typeManager, securityContext);
+                    initialSeqTxn = writer.getSeqTxn();
 
                     if (writer.getRowCount() > 0) {
                         throw TextException.$("target table must be empty [table=").put(tableName).put(']');

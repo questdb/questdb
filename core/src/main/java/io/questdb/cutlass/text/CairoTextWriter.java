@@ -183,6 +183,10 @@ public class CairoTextWriter implements Closeable, Mutable {
         return atomicity;
     }
 
+    CairoEngine getEngine() {
+        return engine;
+    }
+
     IntList getRemapIndex() {
         return remapIndex;
     }
