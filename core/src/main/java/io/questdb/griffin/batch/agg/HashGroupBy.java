@@ -120,9 +120,9 @@ final class HashGroupBy implements BatchOperator {
         isFusedFinished = false;
         final SymbolTableSource symSource = segment != null ? segment : input;
         if (segment != null) {
-            groups.open(open, symSource, segment.getActiveDriverCount(), segment.retainsNativePages(), segment.rowBound());
+            groups.open(open, symSource, segment.getActiveDriverCount(), segment.retainsNativePages(), segment.rowBound(), segment.hasHandedInput());
         } else {
-            groups.open(open, symSource, 1, open.retainsInputPages(), inputSize);
+            groups.open(open, symSource, 1, open.retainsInputPages(), inputSize, false);
         }
         if (fusedOutput != null) {
             fusedOutput.open(symSource);
@@ -153,12 +153,16 @@ final class HashGroupBy implements BatchOperator {
 
     @Override
     public @Nullable NativeRun.GroupPushTarget asGroupPushTarget() {
-        return segment == null && !isKeepingTexts && morselSource == null ? groups.asGroupPushTarget() : null;
+        return segment == null && !isKeepingTexts && morselSource == null && groups.needsInput() ? groups.asGroupPushTarget() : null;
     }
 
     @Override
     public Progress execute(BatchView input, BatchView output) {
         assert segment == null : "the drivers of a segment group its rows";
+        if (!groups.needsInput()) {
+            output.setRowCount(0);
+            return Progress.FINISHED;
+        }
         groups.push(0, morselSource != null ? morselSource.deliveredOrdinal() : 0, input);
         output.setRowCount(0);
         return Progress.NEED_INPUT;
@@ -172,7 +176,7 @@ final class HashGroupBy implements BatchOperator {
         }
         assert reader != null;
         if (partCount < 0) {
-            if (segment == null) {
+            if (segment == null && groups.needsInput()) {
                 groups.complete(circuitBreaker);
             }
             partCount = groups.getPartCount();

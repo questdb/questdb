@@ -1091,6 +1091,27 @@ impl Groups {
         let (keys, texts) = self.map.into_keys();
         (StoredGroups { keys, states: self.states }, texts)
     }
+
+    /// Mutable access to the states array for capped probe-only workers.
+    pub(super) fn states_mut(&mut self) -> &mut RowArray {
+        &mut self.states
+    }
+
+    /// Probes existing keys in the map without inserting new ones, writing group numbers or
+    /// `NO_NUMBER` for misses.
+    ///
+    /// # Safety
+    /// As for [`KeyMap::find`].
+    pub(super) unsafe fn probe(
+        &mut self,
+        keys: &mut KeyReader,
+        rows: usize,
+    ) -> KernelResult<&[u32]> {
+        let numbers = room_for(rows, &mut self.numbers)?;
+        // SAFETY: forwarded to the caller.
+        unsafe { self.map.find(keys, numbers) }?;
+        Ok(self.numbers(rows))
+    }
 }
 
 /// Adds each of the states at `from` to those at the same place of `into`.

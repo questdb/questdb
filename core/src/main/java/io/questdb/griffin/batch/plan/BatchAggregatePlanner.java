@@ -357,10 +357,11 @@ public final class BatchAggregatePlanner {
             }
             return groups;
         }
-        final GroupSpec spec = GroupSpec.of(plan, base, limit == null ? state.rowNumbers.get(plan) : null);
+        final LimitPlan aggLimit = limit == null ? generator.lowering.aggregateGroupLimit(plan) : null;
+        final GroupSpec spec = GroupSpec.of(plan, base, limit == null && aggLimit == null ? state.rowNumbers.get(plan) : null);
         spec.addProjection(operators, state.scope());
         add(operators, limit != null ? new PhysicalDistinct(spec.getRows(), spec.getTupleColumns(), limit, false)
-                : new PhysicalHashGroupBy(new PhysicalHashGroups(spec), null));
+                : new PhysicalHashGroupBy(aggLimit != null ? PhysicalHashGroups.ofLimited(spec, aggLimit) : new PhysicalHashGroups(spec), null));
         if (needsSort(plan, false)) {
             add(operators, streamSort(plan, spec.getMetadata()));
         }

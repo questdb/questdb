@@ -50,6 +50,7 @@ use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Arena;
 use crate::kernel::expr::errors::{CellError, CellErrors};
 use crate::kernel::group::apart::Apart;
+use crate::kernel::group::capped;
 use crate::kernel::group::fused::{
     ConsumerKind, FinishProgress, FusedConsumer, FusedOuterAgg, FusedTopN,
 };
@@ -59,6 +60,7 @@ use crate::kernel::group::table::{
     add_empty, arg_merge_chunk_rows, merge_states, GroupRun, Groups, Merging, StoredGroups,
 };
 use crate::kernel::key_columns::{hash_rows, KeyReader, SymbolKeys};
+use crate::kernel::key_map::NO_NUMBER;
 use crate::kernel::key_spec::KeySpec;
 use crate::kernel::lists::{pop, Excess, Renew};
 use crate::kernel::order_by;
@@ -300,7 +302,7 @@ impl Morsels {
 }
 
 /// What a driver finds.
-struct Source {
+pub(super) struct Source {
     /// The groups in its table, until a merge takes them. None without a key.
     groups: Option<Groups>,
     collected: Collected,
@@ -308,7 +310,7 @@ struct Source {
 }
 
 /// It goes from its driver to the merge, and from there to a driver of the next execution.
-type Found = Box<Source, QdbAllocator>;
+pub(super) type Found = Box<Source, QdbAllocator>;
 
 impl Renew for Source {
     fn renew(&mut self, excess: &mut Excess) {
@@ -357,6 +359,21 @@ impl Source {
             + self.collected.merged()
             + self.morsels.numbers.len().min(1)
     }
+
+    pub(super) fn groups_ref(&self) -> Option<&Groups> {
+        self.groups.as_ref()
+    }
+
+    pub(super) fn heaps_mut(&mut self) -> &mut [Heap] {
+        &mut self.collected.heaps
+    }
+
+    pub(super) fn defer_large_merges(&mut self) {
+        self.collected
+            .heaps
+            .iter_mut()
+            .for_each(Heap::defer_large_merges);
+    }
 }
 
 /// Resumable state for a bounded `Progress::NotDone` compaction step across partitions and
@@ -393,6 +410,8 @@ pub struct GroupDriver {
     /// Whether the input ended, or a push failed half way, which leaves rows out.
     is_ended: bool,
     failure: CellErrors,
+    /// Lazily allocated scratch for Wave 5E capped probe-only admission.
+    capped_scratch: Option<Box<capped::CappedScratch, QdbAllocator>>,
 }
 
 /// What a thread needs to merge groups by a key.
@@ -773,6 +792,7 @@ impl GroupDriver {
             counted: AcVec::new_in(allocator.clone()),
             is_ended: false,
             failure: CellErrors::new(allocator.clone()),
+            capped_scratch: None,
             spec,
         })
     }
@@ -803,6 +823,12 @@ impl GroupDriver {
         self.counted.renew(excess);
         self.is_ended = false;
         self.failure.renew(excess);
+        if let Some(scratch) = &mut self.capped_scratch {
+            scratch.renew(excess);
+            if excess.takes(size_of::<capped::CappedScratch>()) {
+                self.capped_scratch = None;
+            }
+        }
     }
 
     /// Makes what the driver finds its groups in, before the first ones.
@@ -821,8 +847,244 @@ impl GroupDriver {
         Ok((&self.spec, source))
     }
 
-    fn allocator(&self) -> &QdbAllocator {
+    pub(super) fn allocator(&self) -> &QdbAllocator {
         self.counted.allocator()
+    }
+
+    pub(super) fn tier(&self) -> Tier {
+        self.tier
+    }
+
+    pub(super) fn is_ended(&self) -> bool {
+        self.is_ended
+    }
+
+    pub(super) fn set_ended(&mut self, ended: bool) {
+        self.is_ended = ended;
+    }
+
+    pub(super) fn add_seen_rows(&mut self, rows: usize) {
+        self.seen_rows = self.seen_rows.saturating_add(rows);
+    }
+
+    pub(super) fn validate_push(&self, grouping: &Grouping) -> KernelResult<()> {
+        if !std::ptr::eq(&*grouping.spec, &*self.spec) {
+            return Err(KernelError::invalid("a driver of another GROUP BY"));
+        }
+        if self.is_ended {
+            return Err(ended());
+        }
+        Ok(())
+    }
+
+    pub(super) fn ensure_open(&mut self) -> KernelResult<()> {
+        let _ = self.open()?;
+        Ok(())
+    }
+
+    pub(super) fn take_capped_scratch(
+        &mut self,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Box<capped::CappedScratch, QdbAllocator>> {
+        match self.capped_scratch.take() {
+            Some(scratch) => Ok(scratch),
+            None => Ok(Box::try_new_in(
+                capped::CappedScratch::new(allocator),
+                allocator.clone(),
+            )?),
+        }
+    }
+
+    pub(super) fn put_capped_scratch(&mut self, scratch: Box<capped::CappedScratch, QdbAllocator>) {
+        self.capped_scratch = Some(scratch);
+    }
+
+    pub(super) fn table_group_count(&self) -> usize {
+        self.source.as_deref().map_or(0, Source::table_groups)
+    }
+
+    pub(super) fn table_run(&self) -> KernelResult<GroupRun> {
+        let source = self.source.as_deref().ok_or_else(ended)?;
+        let groups = source
+            .groups
+            .as_ref()
+            .ok_or_else(|| KernelError::invalid("missing groups for capped admission"))?;
+        Ok(groups.run())
+    }
+
+    pub(super) fn keys_mut(&mut self) -> KernelResult<&mut KeyReader> {
+        self.keys
+            .as_mut()
+            .ok_or_else(|| KernelError::invalid("missing key reader for capped admission"))
+    }
+
+    /// # Safety
+    /// `error` points to readable memory for the duration of this call.
+    pub(super) unsafe fn record_failure(&mut self, error: CellError) -> KernelResult<()> {
+        self.failure.clear();
+        // SAFETY: forwarded to the caller.
+        unsafe { self.failure.push(error) }
+    }
+
+    /// # Safety
+    /// As for [`GroupDriver::add`].
+    pub(super) unsafe fn add_batch_admitting(
+        &mut self,
+        spec: &GroupSpec,
+        grouping: &Grouping,
+        input: &GroupInput,
+    ) -> KernelResult<Option<CellError>> {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.add(spec, grouping, input) }
+    }
+
+    /// # Safety
+    /// As for [`GroupDriver::add`].
+    pub(super) unsafe fn probe_existing_admitting(
+        &mut self,
+        spec: &GroupSpec,
+        key: &KeySpec,
+        input: &GroupInput,
+    ) -> KernelResult<(Option<CellError>, usize)> {
+        // SAFETY: forwarded to the caller.
+        let failure = unsafe { self.inputs.read(spec, input) }?;
+        if failure.is_some() {
+            return Ok((failure, 0));
+        }
+        let source = &mut **self.source.as_mut().ok_or_else(ended)?;
+        let (Some(keys), Some(groups)) = (&mut self.keys, &mut source.groups) else {
+            return Err(KernelError::invalid("missing groups for capped admission"));
+        };
+        let failure = unsafe {
+            keys.read_columns(
+                &key.shape,
+                input.columns,
+                &key.columns,
+                input.rows,
+                self.tier,
+            )
+        }?;
+        if failure.is_some() {
+            return Ok((failure, 0));
+        }
+        keys.fill_words(input.rows, SymbolKeys::Own, self.tier)?;
+        let numbers = unsafe { groups.probe(keys, input.rows) }?;
+        let miss = numbers
+            .iter()
+            .position(|&n| n == NO_NUMBER)
+            .unwrap_or(input.rows);
+        Ok((None, miss))
+    }
+
+    /// # Safety
+    /// Follows a successful [`Self::probe_existing_admitting`] on the same `input` with `miss == rows`.
+    pub(super) unsafe fn add_existing_admitting(
+        &mut self,
+        spec: &GroupSpec,
+        input: &GroupInput,
+        rows: usize,
+    ) -> KernelResult<Option<CellError>> {
+        let Source { groups, collected, .. } = &mut **self.source.as_mut().ok_or_else(ended)?;
+        let Some(groups) = groups.as_ref() else {
+            return Err(KernelError::invalid("missing groups for capped admission"));
+        };
+        let target = Target::Numbered {
+            numbers: groups.numbers(rows),
+            states: groups.states(),
+        };
+        // SAFETY: forwarded to the caller.
+        unsafe { self.inputs.add(spec, input, target, &mut collected.heaps) }
+    }
+
+    /// # Safety
+    /// Follows [`Self::probe_existing_admitting`] where `0..rows` all matched existing keys.
+    pub(super) unsafe fn read_and_add_existing_admitting(
+        &mut self,
+        spec: &GroupSpec,
+        input: &GroupInput,
+        rows: usize,
+    ) -> KernelResult<Option<CellError>> {
+        // SAFETY: forwarded to the caller.
+        let failure = unsafe { self.inputs.read(spec, input) }?;
+        if failure.is_some() {
+            return Ok(failure);
+        }
+        unsafe { self.add_existing_admitting(spec, input, rows) }
+    }
+
+    /// Ensures this driver owns a `Source` whose `groups.states` has `cap` initialized empty rows
+    /// (without allocating a `KeyMap` index on peer workers).
+    pub(super) fn ensure_capped_states(
+        &mut self,
+        spec: &GroupSpec,
+        cap: usize,
+    ) -> KernelResult<()> {
+        let allocator = self.counted.allocator();
+        let source = match &mut self.source {
+            Some(source) => source,
+            none => none.insert(Source::boxed(spec, self.tier, allocator)?),
+        };
+        let Some(groups) = source.groups.as_mut() else {
+            return Err(KernelError::invalid("missing groups for capped probe"));
+        };
+        if groups.states().is_empty() {
+            add_empty(groups.states_mut(), spec, cap)?;
+        }
+        debug_assert_eq!(groups.states().len(), cap);
+        Ok(())
+    }
+
+    /// # Safety
+    /// As for [`Inputs::read`].
+    pub(super) unsafe fn read_inputs_only(
+        &mut self,
+        spec: &GroupSpec,
+        input: &GroupInput,
+    ) -> KernelResult<Option<CellError>> {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.inputs.read(spec, input) }
+    }
+
+    /// # Safety
+    /// Every slot in `slots` is `< states.len()`, and `input` columns are readable.
+    pub(super) unsafe fn read_and_add_numbered_capped(
+        &mut self,
+        spec: &GroupSpec,
+        input: &GroupInput,
+        slots: &[u32],
+    ) -> KernelResult<Option<CellError>> {
+        // SAFETY: forwarded to the caller.
+        let failure = unsafe { self.inputs.read(spec, input) }?;
+        if failure.is_some() {
+            return Ok(failure);
+        }
+        let Source { groups, collected, .. } = &mut **self.source.as_mut().ok_or_else(ended)?;
+        let Some(groups) = groups.as_ref() else {
+            return Err(KernelError::invalid("missing groups for capped probe"));
+        };
+        let target = Target::Numbered { numbers: slots, states: groups.states() };
+        unsafe { self.inputs.add(spec, input, target, &mut collected.heaps) }
+    }
+
+    /// # Safety
+    /// `slot < states.len()`, and `input` columns are readable.
+    pub(super) unsafe fn read_and_add_one_capped(
+        &mut self,
+        spec: &GroupSpec,
+        input: &GroupInput,
+        slot: usize,
+    ) -> KernelResult<Option<CellError>> {
+        // SAFETY: forwarded to the caller.
+        let failure = unsafe { self.inputs.read(spec, input) }?;
+        if failure.is_some() {
+            return Ok(failure);
+        }
+        let Source { groups, collected, .. } = &mut **self.source.as_mut().ok_or_else(ended)?;
+        let Some(groups) = groups.as_ref() else {
+            return Err(KernelError::invalid("missing groups for capped probe"));
+        };
+        let target = Target::One(groups.states().row(slot));
+        unsafe { self.inputs.add(spec, input, target, &mut collected.heaps) }
     }
 
     /// The error of the cell for which a call returned [`Progress::Failed`].
@@ -889,6 +1151,34 @@ impl GroupDriver {
         if self.compact_state.is_some() {
             return self.resume_compact(grouping);
         }
+        if let Some(capped) = grouping.capped.as_deref() {
+            match capped.state() {
+                capped::STATE_ADMITTING => {
+                    // SAFETY: forwarded to the caller.
+                    return unsafe { capped::push_admitting(self, grouping, capped, input) };
+                }
+                capped::STATE_FROZEN => {
+                    if let Some(frozen) = capped.frozen() {
+                        // SAFETY: forwarded to the caller.
+                        return unsafe { capped::push_frozen(self, grouping, frozen, input) };
+                    }
+                }
+                _ => {}
+            }
+        }
+        // SAFETY: forwarded to the caller.
+        unsafe { self.push_step_uncapped(grouping, input) }
+    }
+
+    /// Uncapped body of [`Self::push_step`], also used when Phase 1 falls back to uncapped mode.
+    ///
+    /// # Safety
+    /// As for [`GroupDriver::push`].
+    pub(super) unsafe fn push_step_uncapped(
+        &mut self,
+        grouping: &Grouping,
+        input: &GroupInput,
+    ) -> KernelResult<Progress> {
         let is_batch = input.rows <= BATCH_ROWS || !self.spec.reads_columns();
         let progress = if is_batch || self.inputs.takes_long(&self.spec, input) {
             // SAFETY: forwarded to the caller, as below.
@@ -1427,6 +1717,7 @@ enum Done {
 /// What the next round does.
 #[derive(Copy, Clone)]
 enum Step {
+    MergeCapped,
     MergeTables,
     MergeMorsels,
     Spread,
@@ -1489,6 +1780,8 @@ pub struct Grouping {
     rounds: Rounds<Found, Merge, Grouped>,
     /// What the drivers of the last execution found, emptied for those of the next.
     spare: AcVec<Found>,
+    /// Wave 5E probe-only admission cap state (declared after `rounds` so `rounds` drops first).
+    capped: Option<Box<capped::CappedState, QdbAllocator>>,
 }
 
 // SAFETY: raw pointers of the parts lead into memory they own, and the methods say which
@@ -1650,7 +1943,59 @@ impl Grouping {
             fused_failure: Mutex::new(CellErrors::new(allocator.clone())),
             rounds: Rounds::new(allocator),
             spare: AcVec::new_in(allocator.clone()),
+            capped: None,
         })
+    }
+
+    /// Configures the Wave 5E admission cap (`0` disables; `1..=4_096` enables when the spec
+    /// supports capped probing). Must be called before any driver pushes rows in this execution.
+    pub fn set_admission_cap(&mut self, cap: usize) -> KernelResult<()> {
+        let is_eligible = (1..=capped::MAX_CAPPED_GROUPS).contains(&cap)
+            && self.consumer_kind == ConsumerKind::None
+            && self.spec.keys.is_some()
+            && !self.spec.aggregations.is_empty()
+            && !self.spec.merges_in_order
+            && !self.spec.can_fail_update
+            && !self.spec.has_text_limits;
+        if !is_eligible {
+            if let Some(capped) = &mut self.capped {
+                capped.disable();
+            }
+            return Ok(());
+        }
+        let key = self.spec.key()?;
+        let allocator = self.spare.allocator();
+        let state = match &mut self.capped {
+            Some(state) => state,
+            none => none.insert(Box::try_new_in(
+                capped::CappedState::new(key, allocator)?,
+                allocator.clone(),
+            )?),
+        };
+        state.arm(cap);
+        Ok(())
+    }
+
+    /// Whether Phase 1 admission has decided (either frozen into `FrozenKeySet` or disabled).
+    pub fn is_admission_decided(&self) -> bool {
+        self.capped
+            .as_deref()
+            .is_none_or(capped::CappedState::is_decided)
+    }
+
+    /// Ends Phase 1 early when the coordinator releases peers before `cap` keys were admitted.
+    /// Leaves an already-frozen key set untouched.
+    pub fn end_admission(&self) {
+        if let Some(capped) = self.capped.as_deref() {
+            capped.end_admission();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn capped_state_for_test(&self) -> u8 {
+        self.capped
+            .as_deref()
+            .map_or(capped::STATE_DISABLED, capped::CappedState::state)
     }
 
     /// Supplies the estimated total input rows across all drivers (0 when unknown) so drivers can
@@ -1729,6 +2074,12 @@ impl Grouping {
         if let Some(grouped) = self.rounds.renew(sources) {
             self.spare = grouped.sources;
         }
+        if let Some(capped) = &mut self.capped {
+            capped.renew(excess);
+            if excess.takes(size_of::<capped::CappedState>()) {
+                self.capped = None;
+            }
+        }
         if let Ok(errors) = self.fused_failure.get_mut() {
             errors.renew(excess);
         }
@@ -1796,9 +2147,28 @@ impl Grouping {
         if self.has_fused_failure()? {
             return Ok(RoundStep::CellFailed);
         }
+        let is_capped_frozen = self
+            .capped
+            .as_deref()
+            .is_some_and(capped::CappedState::is_frozen);
         let step = self.rounds.next_step(
-            |sources| Merge::new(&self.spec, self.partitioning, self.consumer_kind, sources),
-            |merge| merge.next_round(&self.spec, &self.consumer, &self.fused_failure),
+            |sources| {
+                Merge::new(
+                    &self.spec,
+                    self.partitioning,
+                    self.consumer_kind,
+                    is_capped_frozen,
+                    sources,
+                )
+            },
+            |merge| {
+                merge.next_round(
+                    &self.spec,
+                    &self.consumer,
+                    &self.fused_failure,
+                    self.capped.as_deref(),
+                )
+            },
         )?;
         if self.has_fused_failure()? {
             return Ok(RoundStep::CellFailed);
@@ -1955,9 +2325,27 @@ impl Merge {
         spec: &GroupSpec,
         partitioning: Partitioning,
         consumer_kind: ConsumerKind,
+        is_capped_frozen: bool,
         sources: AcVec<Found>,
     ) -> KernelResult<Self> {
         let allocator = sources.allocator().clone();
+        if is_capped_frozen {
+            return Ok(Self {
+                step: Step::MergeCapped,
+                round: Round::new(&allocator),
+                spread: Partitioning { bits: 0, ..partitioning },
+                consumer_kind,
+                tables_merge: None,
+                morsels_merge: None,
+                result: Grouped {
+                    whole: GroupRun::EMPTY,
+                    partitions: AcVec::new_in(allocator),
+                    group_count: 0,
+                    partitioning: Partitioning { bits: 0, ..partitioning },
+                    sources,
+                },
+            });
+        }
         let groups: usize = sources.iter().map(|source| source.table_groups()).sum();
         let largest = sources
             .iter()
@@ -2017,6 +2405,7 @@ impl Merge {
         spec: &GroupSpec,
         consumer_lock: &RwLock<FusedConsumer>,
         fused_failure: &Mutex<CellErrors>,
+        capped: Option<&capped::CappedState>,
     ) -> KernelResult<Next<Self, Grouped>> {
         const CONSUME_STEP_GROUPS: usize = 65_536;
         let Self {
@@ -2056,6 +2445,17 @@ impl Merge {
         })?;
         while round.tasks() == 0 {
             *step = match *step {
+                Step::MergeCapped => {
+                    let frozen = capped
+                        .and_then(capped::CappedState::frozen)
+                        .ok_or_else(|| {
+                            KernelError::invalid("missing frozen key set for capped merge")
+                        })?;
+                    let whole = capped::merge_capped_sources(spec, frozen, &mut result.sources)?;
+                    result.group_count = whole.rows;
+                    result.whole = whole;
+                    Step::MergeStates
+                }
                 Step::MergeTables => {
                     if let Some(whole) = result.merge_tables_step(spec, tables_merge)? {
                         result.group_count = whole.rows;
@@ -2693,11 +3093,15 @@ impl Merge {
 }
 
 impl Grouped {
-    /// Frees driver source tables, text arenas, and heaps once fused consumers no longer read them.
+    /// Clears driver source tables, text arenas, and heaps once fused consumers no longer read them.
+    /// Small single-driver unpartitioned sources retain their warm buffers so repeated small queries
+    /// avoid reallocating; larger or multi-driver sources release memory eagerly.
     fn clear_sources(&mut self) {
-        let mut all = Excess::new(usize::MAX);
+        let is_small_warm =
+            self.partitioning.bits == 0 && self.sources.len() <= 1 && self.group_count <= 4_096;
+        let mut excess = Excess::new(if is_small_warm { 0 } else { usize::MAX });
         for source in self.sources.iter_mut() {
-            source.renew(&mut all);
+            source.renew(&mut excess);
         }
     }
 

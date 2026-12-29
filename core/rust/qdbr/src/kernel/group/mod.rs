@@ -146,6 +146,7 @@
 
 mod apart;
 mod bucket;
+mod capped;
 mod clusters;
 pub(crate) mod dict_cache;
 mod distinct;

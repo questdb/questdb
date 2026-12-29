@@ -28,6 +28,7 @@ mod arg_row;
 #[cfg(feature = "jni-exports")]
 mod bucket;
 mod calls;
+mod capped;
 mod clusters;
 mod distinct;
 mod hash;

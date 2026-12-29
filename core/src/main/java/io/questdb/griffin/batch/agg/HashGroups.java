@@ -66,6 +66,10 @@ import org.jetbrains.annotations.Nullable;
  * parallel drivers within its idle byte budget while dropping extra readers after the first.
  */
 final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.GroupPushTarget, QuietCloseable {
+    // Maximum unordered LIMIT group count eligible for probe-only admission capping (must match Rust MAX_CAPPED_GROUPS).
+    private static final long MAX_ADMISSION_CAP = 4_096;
+    // Unordered LIMIT above this aggregated HashGroups for probe-only admission capping, or null.
+    private final @Nullable GroupLimit admissionLimit;
     private final ObjList<SharedOpen.Hold<BatchOpen>> buildHolds;
     // those whose row numbers the rows may have, the one whose rows are the groups first
     private final ObjList<JoinBuild> builds;
@@ -89,8 +93,14 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
     private @Nullable SqlExecutionContext executionContext;
     // total distinct groups across active sets when spec.isCountOnly() is true
     private long groupCount;
+    // whether any combine round produced multiple parallel merge tasks in the open execution
+    private boolean hasPartitionedCombine;
+    // whether probe-only admission capping is armed in Rust for the open execution
+    private boolean isAdmissionCapped;
     // whether every row is in its group
     private boolean isComplete;
+    // whether a deterministic LIMIT 0 / empty range above this grouping skips all input
+    private boolean isEmptyLimit;
     // whether the memory has the groups in its list
     private boolean isKept;
     // whether the groups are those of the numbers. The build is the same for every driver that asks.
@@ -106,7 +116,7 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
      * rows are the groups first. {@code memory}: that of the groups, which stay for the next execution then, or null.
      */
     HashGroups(GroupSpec spec, ObjList<AggregateCall> calls, ObjList<JoinBuild> builds, @Nullable ExecutionMemory memory) {
-        this(spec, calls, builds, memory, null);
+        this(spec, calls, builds, memory, null, null);
     }
 
     HashGroups(
@@ -115,6 +125,17 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
             ObjList<JoinBuild> builds,
             @Nullable ExecutionMemory memory,
             @Nullable FusedGroupConsumer fusedConsumer
+    ) {
+        this(spec, calls, builds, memory, fusedConsumer, null);
+    }
+
+    HashGroups(
+            GroupSpec spec,
+            ObjList<AggregateCall> calls,
+            ObjList<JoinBuild> builds,
+            @Nullable ExecutionMemory memory,
+            @Nullable FusedGroupConsumer fusedConsumer,
+            @Nullable GroupLimit admissionLimit
     ) {
         this.spec = spec;
         this.calls = calls;
@@ -125,6 +146,7 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
         }
         this.memory = memory;
         this.fusedConsumer = fusedConsumer;
+        this.admissionLimit = admissionLimit;
         this.isMorselOrdered = spec.isMorselOrdered();
         this.isSpecFixed = GroupSpec.hasFixedParams(calls) && (fusedConsumer == null || fusedConsumer.isSpecFixed());
         for (int i = 0, n = spec.getSetCount(); i < n; i++) {
@@ -136,6 +158,7 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
     public void close() {
         destroy();
         destroySpecs();
+        Misc.free(admissionLimit);
         Misc.free(fusedConsumer);
         Misc.freeObjListAndKeepObjects(drivers);
         Misc.freeObjList(calls);
@@ -156,6 +179,9 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
                 throw NativeExpressions.cellError(NativeGroups.fusedFailure(set.address));
             }
             taskCount += setTasks;
+        }
+        if (taskCount > 1) {
+            hasPartitionedCombine = true;
         }
         if (taskCount == 0) {
             final int setLo = getSetLo();
@@ -195,9 +221,10 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
             }
             isComplete = true;
             // extra drivers never push or merge again in this execution; release them early when partitioned or unkept,
-            // and destroy all drivers once a fused consumer has finished streaming every partition
+            // and keep driver 0 warm only for small single-driver kept re-executions
             if (fusedConsumer != null) {
-                for (int i = drivers.size() - 1; i >= 0; i--) {
+                final int keep = memory != null && !hasPartitionedCombine && driverCount == 1 ? 1 : 0;
+                for (int i = drivers.size() - 1; i >= keep; i--) {
                     drivers.getQuick(i).destroy();
                 }
             } else if (partCount > 1 || memory == null) {
@@ -207,6 +234,13 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
             }
         }
         return taskCount;
+    }
+
+    @Override
+    public void endLead() {
+        if (isAdmissionCapped) {
+            NativeGroups.endAdmission(sets.getQuick(0).address);
+        }
     }
 
     @Override
@@ -231,6 +265,11 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
     }
 
     @Override
+    public boolean isLeadComplete() {
+        return !isAdmissionCapped || NativeGroups.isAdmissionDecided(sets.getQuick(0).address);
+    }
+
+    @Override
     public boolean merge(int part, int driver) {
         checkCancelled();
         final int set = getSet(part);
@@ -245,7 +284,12 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
 
     @Override
     public boolean needsInput() {
-        return !(fusedConsumer instanceof FusedGroupConsumer.TopN topN && topN.isEmptyLimit());
+        return !isEmptyLimit && !(fusedConsumer instanceof FusedGroupConsumer.TopN topN && topN.isEmptyLimit());
+    }
+
+    @Override
+    public boolean wantsLead() {
+        return isAdmissionCapped;
     }
 
     @Override
@@ -301,7 +345,8 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
     }
 
     private boolean canFuseGroupPush() {
-        return spec.getSetCount() == 1
+        return !isEmptyLimit
+                && spec.getSetCount() == 1
                 && spec.getNumbers() == null
                 && !spec.isCountOnly()
                 && !spec.isRowCount()
@@ -462,7 +507,7 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
      * {@code expectedRows}: estimated total input rows across all drivers, or negative when unknown.
      */
     void open(BatchOpen open, int driverCount, boolean retainsPages, long expectedRows) throws SqlException {
-        open(open, null, driverCount, retainsPages, expectedRows);
+        open(open, null, driverCount, retainsPages, expectedRows, false);
     }
 
     /**
@@ -476,11 +521,30 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
             boolean retainsPages,
             long expectedRows
     ) throws SqlException {
+        open(open, input, driverCount, retainsPages, expectedRows, false);
+    }
+
+    /**
+     * Opens the groups for {@code driverCount} drivers of the execution that {@code open} opens, with {@code input}
+     * providing static symbol tables for any fused consumer or admission limit, and {@code hasHandedInput} noting
+     * whether upstream drivers hand batches directly into this segment.
+     */
+    void open(
+            BatchOpen open,
+            @Nullable SymbolTableSource input,
+            int driverCount,
+            boolean retainsPages,
+            long expectedRows,
+            boolean hasHandedInput
+    ) throws SqlException {
         final SqlExecutionContext context = open.getExecutionContext();
         for (int i = 0, n = buildHolds.size(); i < n; i++) {
             buildHolds.getQuick(i).attach(open);
         }
+        hasPartitionedCombine = false;
+        isAdmissionCapped = false;
         isComplete = false;
+        isEmptyLimit = false;
         isNumbered = false;
         partCount = 0;
         groupCount = 0;
@@ -511,6 +575,17 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
             set.address = fusedConsumer.createOrRenew(set.address, set.spec, allocator(), driverCount);
             NativeGroups.setExpectedRows(set.address, rowHint);
         } else {
+            long admissionCap = 0;
+            if (admissionLimit != null) {
+                assert sets.size() == 1 && input != null;
+                admissionLimit.open(input, context);
+                final long needed = admissionLimit.getAdmissionGroupCount();
+                if (needed == 0) {
+                    isEmptyLimit = true;
+                } else if (needed > 0 && needed <= MAX_ADMISSION_CAP && !hasHandedInput && spec.supportsAdmissionCap()) {
+                    admissionCap = needed;
+                }
+            }
             for (int i = 0, n = sets.size(); i < n; i++) {
                 final KeyedGroups set = sets.getQuick(i);
                 if (set.address == 0) {
@@ -521,6 +596,14 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
                     NativeGroups.renew(set.address, driverCount, 0);
                 }
                 NativeGroups.setExpectedRows(set.address, rowHint);
+            }
+            if (admissionLimit != null) {
+                final long addr = sets.getQuick(0).address;
+                NativeGroups.setAdmissionCap(addr, admissionCap);
+                isAdmissionCapped = admissionCap > 0 && !NativeGroups.isAdmissionDecided(addr);
+                if (isEmptyLimit) {
+                    isComplete = true;
+                }
             }
         }
         this.driverCount = driverCount;
@@ -619,7 +702,10 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
         for (int i = drivers.size() - 1; i > 0 && excessBytes() > 0; i--) {
             drivers.getQuick(i).destroy();
         }
+        hasPartitionedCombine = false;
+        isAdmissionCapped = false;
         isComplete = false;
+        isEmptyLimit = false;
         partCount = 0;
         groupCount = 0;
     }
@@ -649,7 +735,10 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
                 set.address = 0;
             }
         }
+        hasPartitionedCombine = false;
+        isAdmissionCapped = false;
         isComplete = false;
+        isEmptyLimit = false;
         partCount = 0;
         groupCount = 0;
         if (isKept) {

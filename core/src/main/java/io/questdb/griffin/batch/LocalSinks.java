@@ -278,6 +278,12 @@ final class LocalSinks extends SegmentDelivery.Headless {
         }
     }
 
+    void endLead() {
+        if (sink != null) {
+            sink.endLead();
+        }
+    }
+
     @Nullable PipelineSink getSink() {
         return sink;
     }
@@ -286,11 +292,19 @@ final class LocalSinks extends SegmentDelivery.Headless {
         return sink != null;
     }
 
+    boolean isLeadComplete() {
+        return sink == null || sink.isLeadComplete();
+    }
+
     /**
      * Whether the drivers have a sink that needs a row, see {@link PipelineSink#needsInput()}, or keep their rows themselves.
      */
     boolean needsInput() {
         return sink == null || sink.needsInput();
+    }
+
+    boolean wantsLead() {
+        return sink != null && sink.wantsLead();
     }
 
     /**

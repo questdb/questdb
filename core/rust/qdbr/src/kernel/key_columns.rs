@@ -1194,6 +1194,12 @@ impl StoredKeys {
     /// Each row starts with a key.
     pub unsafe fn read_at(&mut self, rows: impl Iterator<Item = u64>) -> KernelResult<()> {
         self.rows.clear();
+        let hint = rows.size_hint().1.map_or(crate::kernel::BATCH_ROWS, |hi| {
+            hi.min(crate::kernel::BATCH_ROWS)
+        });
+        if self.rows.capacity() < hint {
+            let _ = self.rows.reserve(hint);
+        }
         self.rows.extend(rows)?;
         let form = self.words.form;
         let words = self.words.begin(self.rows.len())?;

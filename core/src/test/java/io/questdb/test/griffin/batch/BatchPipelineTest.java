@@ -44,6 +44,7 @@ import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.FiberWaitCoordinator;
 import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
@@ -1326,6 +1327,108 @@ public class BatchPipelineTest extends AbstractCairoTest {
                 engine.getBatchTestHooks().setSmallDataShared(false);
             }
         }, configuration, LOG));
+    }
+
+    /**
+     * When a non-head OrderedGather driver charges grown output bytes via {@code tryChargeAhead} and then returns
+     * {@code PUBLISH_HOLDS_PAGES} because {@code willPark && driver.hasPages()}, it must refund those ahead bytes so
+     * {@code QueryBudget} and {@code OrderedGather.release()} under {@code -ea} observe zero leaked storage.
+     */
+    @Test(timeout = 60_000)
+    public void testOrderedGatherRefundsAheadBytesWhenNonHeadWillParkHoldingPages() throws Exception {
+        configure();
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 2_048);
+        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 32 * 1024 * 1024);
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        final AtomicLong nonHeadBatchRows = new AtomicLong();
+        final CountDownLatch nonHeadSeen = new CountDownLatch(1);
+        TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+            @Override
+            public boolean canReadAhead() {
+                return true;
+            }
+
+            @Override
+            public boolean onGet(Record rec, int count) {
+                final long x = rec.getLong(0);
+                if (x > 2_048) {
+                    if (nonHeadBatchRows.incrementAndGet() >= 2_048) {
+                        nonHeadSeen.countDown();
+                    }
+                } else if (x == 1) {
+                    try {
+                        nonHeadSeen.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return true;
+            }
+        });
+        try {
+            assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
+                engine.execute(
+                        "CREATE TABLE pq_gather AS ("
+                                + "SELECT x, timestamp_sequence(0, 86_400_000L) ts FROM long_sequence(16_384)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY",
+                        context
+                );
+                engine.execute("ALTER TABLE pq_gather CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
+                // Wide computed VARCHAR grows output batch bytes well past the initial slot reservation (grown > 0)
+                // while Parquet decoding holds pages (driver.hasPages() == true) and LIMIT 5 triggers willPark == true.
+                final String sql = "SELECT x, ('pad_' || lpad(x::STRING, 256, 'x'))::VARCHAR big_s "
+                        + "FROM pq_gather WHERE test_latched_counter() LIMIT 5";
+                final StringSink expected = new StringSink();
+                final QueryEngine previousEngine = context.getQueryEngine();
+                context.setQueryEngine(QueryEngine.LEGACY);
+                nonHeadSeen.countDown();
+                TestUtils.printSql(compiler, context, sql, expected);
+
+                engine.getBatchTestHooks().setSmallDataShared(true);
+                context.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                    for (int iter = 0; iter < 3; iter++) {
+                        final CountDownLatch iterLatch = new CountDownLatch(1);
+                        nonHeadBatchRows.set(0);
+                        TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                            @Override
+                            public boolean canReadAhead() {
+                                return true;
+                            }
+
+                            @Override
+                            public boolean onGet(Record rec, int count) {
+                                final long x = rec.getLong(0);
+                                if (x > 2_048) {
+                                    if (nonHeadBatchRows.incrementAndGet() >= 2_048) {
+                                        iterLatch.countDown();
+                                    }
+                                } else if (x == 1) {
+                                    try {
+                                        iterLatch.await(5, TimeUnit.SECONDS);
+                                    } catch (InterruptedException e) {
+                                        Thread.currentThread().interrupt();
+                                    }
+                                }
+                                return true;
+                            }
+                        });
+                        final String actual = String.join("\n", rows(factory, context)) + "\n";
+                        TestUtils.assertEquals("iter=" + iter, expected.toString(), actual);
+                        final MemoryTracker tracker = context.getMemoryTracker();
+                        if (tracker != null) {
+                            Assert.assertEquals("iter=" + iter + " leaked tracked bytes", 0L, tracker.getUsed());
+                        }
+                    }
+                } finally {
+                    context.setQueryEngine(previousEngine);
+                    engine.getBatchTestHooks().setSmallDataShared(false);
+                }
+            }, configuration, LOG));
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+        }
     }
 
     @Test

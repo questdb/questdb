@@ -91,11 +91,13 @@ public final class NativeGroups {
     private static final MethodHandle DESTROY_DRIVER = NativeCalls.bind("qdb_group_destroy_driver", null, JAVA_LONG);
     private static final MethodHandle DESTROY_READER = NativeCalls.bind("qdb_group_destroy_reader", null, JAVA_LONG);
     private static final MethodHandle DESTROY_SPEC = NativeCalls.bind("qdb_group_destroy_spec", null, JAVA_LONG);
+    private static final MethodHandle END_ADMISSION = NativeCalls.bind("qdb_group_end_admission", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle FAILURE = NativeCalls.bindGetter("qdb_group_failure", JAVA_LONG);
     private static final MethodHandle FETCH = NativeCalls.bind("qdb_group_reader_fetch", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle FINISH = NativeCalls.bind("qdb_group_finish", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle FREE_PART = NativeCalls.bind("qdb_group_free_part", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle FUSED_FAILURE = NativeCalls.bindGetter("qdb_group_fused_failure", JAVA_LONG);
+    private static final MethodHandle IS_ADMISSION_DECIDED = NativeCalls.bindGetter("qdb_group_is_admission_decided", JAVA_LONG);
     private static final MethodHandle KEEP_TEXTS = NativeCalls.bind("qdb_group_reader_keep_texts", JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle MERGE = NativeCalls.bind("qdb_group_merge", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle MERGE_WORKER = NativeCalls.bind("qdb_group_merge_worker", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
@@ -111,6 +113,7 @@ public final class NativeGroups {
     private static final MethodHandle RENEW_OUTER_AGG = NativeCalls.bind("qdb_group_renew_outer_agg", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle RENEW_READER = NativeCalls.bind("qdb_group_renew_reader", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle RENEW_TOPN = NativeCalls.bind("qdb_group_renew_topn", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle SET_ADMISSION_CAP = NativeCalls.bind("qdb_group_set_admission_cap", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle SET_EXPECTED_ROWS = NativeCalls.bind("qdb_group_set_expected_rows", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle TEXT_BYTES = NativeCalls.bindGetter("qdb_group_text_bytes", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle TOPN_READ = NativeCalls.bind("qdb_group_topn_read", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
@@ -290,6 +293,18 @@ public final class NativeGroups {
     }
 
     /**
+     * Ends Phase 1 admission early (transitioning admitting to uncapped full-parallel while keeping a frozen key set
+     * untouched).
+     */
+    public static void endAdmission(long grouping) {
+        try {
+            NativeCalls.check((long) END_ADMISSION.invokeExact(grouping));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
      * The address of the error of the cell that failed the last {@link #push}, see {@link NativeExpressions#cellError}.
      */
     public static long failure(long driver) {
@@ -340,6 +355,17 @@ public final class NativeGroups {
     public static long fusedFailure(long grouping) {
         try {
             return NativeCalls.check((long) FUSED_FAILURE.invokeExact(grouping));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Whether Phase 1 admission has decided (frozen or disabled) for {@code grouping}.
+     */
+    public static boolean isAdmissionDecided(long grouping) {
+        try {
+            return NativeCalls.check((long) IS_ADMISSION_DECIDED.invokeExact(grouping)) != 0;
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }
@@ -503,6 +529,18 @@ public final class NativeGroups {
     public static long topNRows(long grouping) {
         try {
             return NativeCalls.check((long) TOPN_ROWS.invokeExact(grouping));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Configures the probe-only admission cap ({@code 1..=4_096}) for unordered {@code GROUP BY ... LIMIT N},
+     * or {@code 0} to disable capping.
+     */
+    public static void setAdmissionCap(long grouping, long cap) {
+        try {
+            NativeCalls.check((long) SET_ADMISSION_CAP.invokeExact(grouping, cap));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

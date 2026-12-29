@@ -58,6 +58,9 @@ import io.questdb.std.datetime.millitime.MillisecondClock;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+
 /**
  * A group of drivers that put out rows in parallel, morsel by morsel, see {@link SegmentRows}, delivering through the
  * delivery each execution chooses for their consumer, see
@@ -73,8 +76,19 @@ import org.jetbrains.annotations.TestOnly;
  * the scan in order reaches the scan through {@link ScanAccess}.
  */
 public final class DriverSegment extends QueryTaskGroup implements BatchSource, ScanAccess {
+    // Maximum raw input rows driver 0 scans alone during sink-requested admission lead before releasing peers.
+    static final long ADMISSION_LEAD_INPUT_ROWS = 262_144L;
     // the rows of the first batches of a driver whose operators write values of a width they cannot tell
     static final int FIRST_BATCH_ROWS = 32;
+    private static final VarHandle PEER_LAUNCH_DEFERRED;
+
+    static {
+        try {
+            PEER_LAUNCH_DEFERRED = MethodHandles.lookup().findVarHandle(DriverSegment.class, "isPeerLaunchDeferred", boolean.class);
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
     // about what it takes to open, wake and release a driver
     private static final long DRIVER_NANOS = 12_500L;
     // how long the first driver runs alone for a consumer that reads few rows, about what a few others take to start, and the
@@ -185,6 +199,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     private Mode mode = Mode.PARALLEL;
     // whether the owner deferred launching driver 0 so it can drive it directly first
     private boolean isDriver0LaunchDeferred;
+    // whether peer drivers 1..activeDriverCount-1 stay parked until driver 0 finishes sink-requested admission lead
+    private volatile boolean isPeerLaunchDeferred;
     // whether the delivery was opened for this execution
     private boolean isDeliveryOpen;
     // whether a consumer retains output buffers across next() calls (default true until BatchPipeline says otherwise)
@@ -497,6 +513,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         isDeliveryPaused = false;
         activeDriverCount = openDriverCount = lastOpenDriverCount = taskCount = 0;
         hasLeftAlone = isResumingAfterErrors = isDriver0LaunchDeferred = false;
+        isPeerLaunchDeferred = false;
         handoffState = HANDOFF_NONE;
         handoffUpstream = null;
         handoffPrep = null;
@@ -737,6 +754,18 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         if (mode != Mode.LEADING) {
             return false;
         }
+        if (local != null && local.wantsLead()) {
+            if (local.isLeadComplete()) {
+                return true;
+            }
+            if (scheduler.getClaimedRows() >= ADMISSION_LEAD_INPUT_ROWS
+                    || leadWaits > LEAD_WAITS
+                    || leadReadWaits > LEAD_READ_WAITS) {
+                local.endLead();
+                return true;
+            }
+            return false;
+        }
         if (leadWaits > LEAD_WAITS || leadReadWaits > LEAD_READ_WAITS) {
             return true;
         }
@@ -851,6 +880,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         hasSeededFirstObservations = false;
         isResumingAfterErrors = false;
         isDriver0LaunchDeferred = false;
+        isPeerLaunchDeferred = false;
         final boolean isSingleFrameBeforeRelease = isSingleFrame;
         isSingleFrame = false;
         enoughRows = Long.MAX_VALUE;
@@ -1075,6 +1105,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         isStarted = false;
         hasSeededFirstObservations = false;
         isDriver0LaunchDeferred = false;
+        isPeerLaunchDeferred = false;
         handoffState = HANDOFF_NONE;
         handoffUpstream = null;
         handoffPrep = null;
@@ -1174,8 +1205,29 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         return scheduler == loneScheduler;
     }
 
-    boolean hasHandedInput() {
+    public boolean hasHandedInput() {
         return handedInput != null;
+    }
+
+    boolean hasDeferredPeers() {
+        return isPeerLaunchDeferred;
+    }
+
+    void launchDeferredPeers() {
+        if (PEER_LAUNCH_DEFERRED.compareAndSet(this, true, false) && !isStopped) {
+            launchChainedTasks(1);
+        }
+    }
+
+    void endLeadAndLaunchDeferredPeers() {
+        if (PEER_LAUNCH_DEFERRED.compareAndSet(this, true, false)) {
+            if (local != null) {
+                local.endLead();
+            }
+            if (!isStopped) {
+                launchChainedTasks(1);
+            }
+        }
     }
 
     boolean isPoolOpen() {
@@ -2007,10 +2059,10 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             final long rowCount = Math.min(enoughRows, rowLimit);
             final boolean hasFewRows = local == null && BatchRuntime.isSmall(rowCount);
             final boolean canEndEarly = hasFewRows || latestKeyCount() >= 0 || local != null && local.canEndInput();
-            final boolean isLeading = openDriverCount < activeDriverCount
-                    && !rows.hasCostlyRows()
-                    && scheduler.getFailedMorsel() < 0
-                    && (canEndEarly || isInputBrief());
+            final boolean wantsSinkLead = local != null && local.wantsLead() && handedInput == null;
+            final boolean isLeading = scheduler.getFailedMorsel() < 0
+                    && ((wantsSinkLead && canRunWithoutTask())
+                    || (openDriverCount < activeDriverCount && !rows.hasCostlyRows() && (canEndEarly || isInputBrief())));
             leadNanos = 0;
             leadReadWaits = 0;
             leadRows = canEndEarly ? -1 : rows.workBound();
@@ -2106,12 +2158,26 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             drivers.getQuick(i).renewTask();
         }
         taskCount = activeDriverCount;
+        final boolean isDeferringPeers = local != null
+                && local.wantsLead()
+                && !local.isLeadComplete()
+                && handedInput == null
+                && activeDriverCount > 1;
         final boolean isDeferringDriver0 = isOwnerDrivingFirst
                 && activeDriverCount > 1
                 && hasWorkers()
                 && isLaunching()
                 && !isDispatcherQuiescing();
         isDriver0LaunchDeferred = isDeferringDriver0;
+        isPeerLaunchDeferred = isDeferringPeers;
+        if (isDeferringPeers) {
+            if (isDeferringDriver0) {
+                drivers.getQuick(0).makeReadyWithoutLaunch();
+            } else {
+                drivers.getQuick(0).wakeIfParked();
+            }
+            return;
+        }
         final int firstLaunched;
         if (isDeferringDriver0) {
             drivers.getQuick(0).makeReadyWithoutLaunch();
@@ -2193,7 +2259,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         }
         final long rowCount = Math.min(enoughRows, rowLimit);
         final boolean hasFewRows = local == null && BatchRuntime.isSmall(rowCount);
-        final boolean canEndEarly = hasFewRows || latestKeyCount() >= 0 || local != null && local.canEndInput();
+        final boolean canEndEarly = hasFewRows || latestKeyCount() >= 0 || local != null && (local.canEndInput() || local.wantsLead());
         if (canEndEarly || isInputBrief()) {
             return;
         }
@@ -2330,6 +2396,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             }
         }
         isDriver0LaunchDeferred = false;
+        isPeerLaunchDeferred = false;
         if (taskCount > 0) {
             failure = stopIdleTasks(failure);
         } else if (handedInput == null && openDriverCount > 0) {

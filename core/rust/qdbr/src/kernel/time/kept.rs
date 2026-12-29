@@ -444,6 +444,10 @@ impl KeptRows {
         let from = from.min(rows);
         let from_u32 = from as u32;
         self.kept_rows.clear();
+        let reserve = needed.min(from);
+        if reserve > self.kept_rows.capacity() {
+            let _ = self.kept_rows.reserve(reserve);
+        }
         let mut collect_err: Option<KernelError> = None;
         visit(&mut |row| {
             let r = *row;

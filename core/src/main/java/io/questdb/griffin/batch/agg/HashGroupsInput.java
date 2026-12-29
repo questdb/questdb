@@ -33,6 +33,7 @@ import io.questdb.griffin.batch.PipelineSink;
 import io.questdb.griffin.batch.ResultInput;
 import io.questdb.griffin.batch.RetainedRows;
 import io.questdb.griffin.batch.RowRetention;
+import io.questdb.griffin.batch.SegmentPreparation;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.IntHashSet;
@@ -108,7 +109,12 @@ final class HashGroupsInput extends ResultInput implements RowRetention {
 
     @Override
     public void openResult(BatchOpen opened) throws SqlException {
-        groups.open(opened, segment.getActiveDriverCount(), segment.retainsNativePages(), segment.rowBound());
+        groups.open(opened, segment, segment.getActiveDriverCount(), segment.retainsNativePages(), segment.rowBound(), segment.hasHandedInput());
+    }
+
+    @Override
+    public boolean prepareSegment(SegmentPreparation.Host host) {
+        return groups.needsInput();
     }
 
     @Override

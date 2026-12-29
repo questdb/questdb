@@ -385,6 +385,16 @@ impl ChunkReader {
     }
 }
 
+impl Renew for ChunkReader {
+    fn renew(&mut self, excess: &mut Excess) {
+        self.columns.renew(excess);
+        self.keys.renew(excess);
+        self.states.renew(excess);
+        self.batch.renew(excess);
+        self.patched.renew(excess);
+    }
+}
+
 fn inner_column_count(spec: &GroupSpec) -> usize {
     let key_cols = spec.keys.as_ref().map_or(0, |k| k.fields.len());
     key_cols + spec.results.len()
@@ -399,7 +409,6 @@ enum TopNFinishStage {
 
 /// Fused per-partition `Merge -> OrderBy(Top-N) -> Destroy` consumer.
 pub(super) struct FusedTopN {
-    inner_spec: Arc<GroupSpec, QdbAllocator>,
     plan: ChunkPlan,
     order_by: OrderBy,
     chunk_rows: usize,
@@ -514,7 +523,6 @@ impl FusedTopN {
         }
         Ok(Box::try_new_in(
             Self {
-                inner_spec,
                 plan,
                 order_by,
                 chunk_rows,
@@ -536,7 +544,7 @@ impl FusedTopN {
         order_spec: &order_by::Spec,
         column_dictionaries: &[u64],
         drivers: usize,
-        _excess: &mut Excess,
+        excess: &mut Excess,
     ) -> KernelResult<()> {
         if order_spec.limit.rows == u64::MAX {
             return Err(KernelError::invalid("fused Top-N requires a bounded LIMIT"));
@@ -548,8 +556,6 @@ impl FusedTopN {
         }
         let worker_count = drivers.max(1);
         let chunk_rows = Self::chunk_rows_for(order_spec.limit.rows);
-        let allocator = self.workers.allocator().clone();
-        self.plan = Self::build_plan(&self.inner_spec, order_spec, &allocator)?;
         self.chunk_rows = chunk_rows;
         let adjusted_spec = order_by::Spec {
             keys: order_spec.keys,
@@ -573,9 +579,15 @@ impl FusedTopN {
         self.column_dictionaries.clear();
         self.column_dictionaries
             .extend_from_slice(column_dictionaries)?;
-        for worker in self.workers.iter_mut() {
+        for (idx, worker) in self.workers.iter_mut().enumerate() {
             if let Ok(slot) = worker.get_mut() {
-                *slot = None;
+                if idx == 0 {
+                    if let Some(chunk) = slot.as_mut() {
+                        chunk.renew(excess);
+                    }
+                } else {
+                    *slot = None;
+                }
             }
         }
         while self.workers.len() < worker_count {
@@ -588,13 +600,22 @@ impl FusedTopN {
         Ok(())
     }
 
-    fn park(&mut self, _excess: &mut Excess) {
+    fn park(&mut self, excess: &mut Excess) {
         self.key_dictionaries.fill(0);
         self.column_dictionaries.fill(0);
         let _ = self.order_by.trim_idle();
-        for worker in self.workers.iter_mut() {
+        for (idx, worker) in self.workers.iter_mut().enumerate() {
             if let Ok(slot) = worker.get_mut() {
-                *slot = None;
+                if idx == 0 {
+                    if let Some(chunk) = slot.as_mut() {
+                        chunk.renew(excess);
+                        if excess.has_more() {
+                            *slot = None;
+                        }
+                    }
+                } else {
+                    *slot = None;
+                }
             }
         }
         self.rows = 0;
@@ -687,9 +708,15 @@ impl FusedTopN {
             ));
         }
         if self.finish_stage == TopNFinishStage::FinishWorkers {
-            for worker in self.workers.iter_mut() {
+            for (idx, worker) in self.workers.iter_mut().enumerate() {
                 if let Ok(slot) = worker.get_mut() {
-                    *slot = None;
+                    if idx == 0 {
+                        if let Some(chunk) = slot.as_mut() {
+                            chunk.clear_chunk();
+                        }
+                    } else {
+                        *slot = None;
+                    }
                 }
             }
             for slot in 0..self.workers.len() {
@@ -847,9 +874,15 @@ impl FusedOuterAgg {
         self.column_dictionaries.clear();
         self.column_dictionaries
             .extend_from_slice(column_dictionaries)?;
-        for worker in self.workers.iter_mut() {
+        for (idx, worker) in self.workers.iter_mut().enumerate() {
             if let Ok(worker) = worker.get_mut() {
-                worker.chunk = None;
+                if idx == 0 {
+                    if let Some(chunk) = worker.chunk.as_mut() {
+                        chunk.renew(excess);
+                    }
+                } else {
+                    worker.chunk = None;
+                }
                 if let Some(driver) = worker.driver.as_mut() {
                     driver.renew(&mut self.outer, excess);
                 }
@@ -872,9 +905,18 @@ impl FusedOuterAgg {
         self.column_dictionaries.fill(0);
         let worker_count = self.workers.len().max(1);
         self.outer.renew(worker_count, excess);
-        for worker in self.workers.iter_mut() {
+        for (idx, worker) in self.workers.iter_mut().enumerate() {
             if let Ok(worker) = worker.get_mut() {
-                worker.chunk = None;
+                if idx == 0 {
+                    if let Some(chunk) = worker.chunk.as_mut() {
+                        chunk.renew(excess);
+                        if excess.has_more() {
+                            worker.chunk = None;
+                        }
+                    }
+                } else {
+                    worker.chunk = None;
+                }
                 if let Some(driver) = worker.driver.as_mut() {
                     driver.renew(&mut self.outer, excess);
                 }
@@ -974,11 +1016,17 @@ impl FusedOuterAgg {
             ));
         }
         if self.finish_stage == OuterFinishStage::FinishWorkers {
-            for worker in self.workers.iter_mut() {
+            for (idx, worker) in self.workers.iter_mut().enumerate() {
                 let worker = worker
                     .get_mut()
                     .map_err(|_| KernelError::invalid("fused outer worker poisoned"))?;
-                worker.chunk = None;
+                if idx == 0 {
+                    if let Some(chunk) = worker.chunk.as_mut() {
+                        chunk.clear_chunk();
+                    }
+                } else {
+                    worker.chunk = None;
+                }
                 if let Some(driver) = worker.driver.as_mut() {
                     self.outer.finish(driver)?;
                 }

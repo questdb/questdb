@@ -1,0 +1,889 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.griffin.batch;
+
+import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.read.ScanReadMode;
+import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
+import io.questdb.cairo.sql.BindVariableService;
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
+import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.str.StringSink;
+import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
+import org.junit.Test;
+
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * End-to-end integration tests for Wave 5E probe-only admission capping on aggregated
+ * unordered {@code GROUP BY ... LIMIT N} queries (ClickBench Q17 family).
+ */
+public class BatchGroupLimitTest extends AbstractCairoTest {
+
+    @Test
+    public void testBindVariablesAcrossCachedPlanReexecutions() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 2_048);
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            try {
+                engine.getBatchTestHooks().setSmallDataShared(true);
+                createHitsTable(engine, context, 40_000, 6_000);
+                final HashMap<String, String> ref = buildFullGroupOracle(
+                        compiler,
+                        context,
+                        "SELECT UserID, SearchPhrase, count(*) c, sum(v) s FROM hits GROUP BY UserID, SearchPhrase",
+                        2
+                );
+
+                final String singleBindSql = "SELECT UserID, SearchPhrase, count(*) c, sum(v) s "
+                        + "FROM hits GROUP BY UserID, SearchPhrase LIMIT $1";
+                context.setQueryEngine(QueryEngine.BATCH);
+                final BindVariableService bvs = context.getBindVariableService();
+                bvs.clear();
+                bvs.setLong(0, 10L);
+                try (RecordCursorFactory factory = compiler.compile(singleBindSql, context).getRecordCursorFactory()) {
+                    final long[] limits = {10L, 5_000L, 0L, -5L, 1L, 10L, 200L, 10L};
+                    for (long lim : limits) {
+                        bvs.setLong(0, lim);
+                        final int expectedRows = lim == 0 ? 0 : (int) Math.min(Math.abs(lim), ref.size());
+                        assertCursorMatchesOracle(factory, context, 2, expectedRows, ref, "LIMIT $1=" + lim);
+                        assertZeroTrackedMemory(context);
+                    }
+                }
+
+                // Verify that LIMIT $1 = 10 actually caps native peak memory (proving bind variables stay capped).
+                final long savedLimit = configuration.getQueryMemoryLimitBytes();
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L << 20);
+                try {
+                    final BindVariableServiceImpl memBvs = new BindVariableServiceImpl(configuration);
+                    final SqlExecutionContextImpl memCtx = new SqlExecutionContextImpl(engine, 4);
+                    memCtx.with(context.getSecurityContext(), memBvs, null, -1, null);
+                    memCtx.setQueryEngine(QueryEngine.BATCH);
+                    final long uncappedPeak = measurePeakTrackedMemory(
+                            compiler,
+                            memCtx,
+                            "SELECT UserID, SearchPhrase, count(*) c, sum(v) s FROM hits GROUP BY UserID, SearchPhrase"
+                    );
+                    memBvs.clear();
+                    memBvs.setLong(0, 10L);
+                    final long cappedBindPeak = measurePeakTrackedMemory(compiler, memCtx, singleBindSql);
+                    Assert.assertTrue(
+                            "expected LIMIT $1=10 peak memory (" + cappedBindPeak + ") < uncapped (" + uncappedPeak + ")",
+                            cappedBindPeak < uncappedPeak / 2
+                    );
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, savedLimit);
+                }
+
+                final String rangeBindSql = "SELECT UserID, SearchPhrase, count(*) c, sum(v) s "
+                        + "FROM hits GROUP BY UserID, SearchPhrase LIMIT $1, $2";
+                bvs.clear();
+                bvs.setLong(0, 5L);
+                bvs.setLong(1, 10L);
+                try (RecordCursorFactory factory = compiler.compile(rangeBindSql, context).getRecordCursorFactory()) {
+                    final long[][] ranges = {
+                            {5L, 10L},
+                            {5L, 5L},
+                            {0L, 10L},
+                            {10L, 5L},
+                            {-5L, -1L},
+                            {100L, 120L},
+                            {0L, 0L},
+                    };
+                    for (long[] r : ranges) {
+                        bvs.setLong(0, r[0]);
+                        bvs.setLong(1, r[1]);
+                        final long lo = Math.min(Math.abs(r[0]), Math.abs(r[1]));
+                        final long hi = Math.max(Math.abs(r[0]), Math.abs(r[1]));
+                        final int expectedRows = (int) Math.max(0L, Math.min(hi, ref.size()) - lo);
+                        assertCursorMatchesOracle(factory, context, 2, expectedRows, ref, "LIMIT " + r[0] + ", " + r[1]);
+                        assertZeroTrackedMemory(context);
+                    }
+                }
+            } finally {
+                engine.getBatchTestHooks().setSmallDataShared(false);
+                pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testExclusionsAndContextsOrderByHavingRollupFusedOuterAgg() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 2_048);
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            try {
+                engine.getBatchTestHooks().setSmallDataShared(true);
+                createHitsTable(engine, context, 32_000, 1_500);
+
+                // 1. ORDER BY must NOT cap: exact match with LEGACY.
+                assertExactMatchesLegacy(
+                        compiler,
+                        context,
+                        "SELECT UserID, SearchPhrase, count(*) c, sum(v) s "
+                                + "FROM hits GROUP BY UserID, SearchPhrase "
+                                + "ORDER BY c DESC, UserID ASC NULLS FIRST, SearchPhrase ASC NULLS FIRST LIMIT 10"
+                );
+
+                // 2. HAVING must NOT cap: every returned row satisfies HAVING and matches full oracle.
+                final HashMap<String, String> havingRef = buildFullGroupOracle(
+                        compiler,
+                        context,
+                        "SELECT UserID, SearchPhrase, count(*) c FROM hits GROUP BY UserID, SearchPhrase HAVING count(*) > 20",
+                        2
+                );
+                Assert.assertTrue("expected >10 groups satisfying HAVING", havingRef.size() > 10);
+                assertUnorderedMatchesOracle(
+                        compiler,
+                        context,
+                        "SELECT UserID, SearchPhrase, count(*) c FROM hits GROUP BY UserID, SearchPhrase HAVING count(*) > 20 LIMIT 5",
+                        2,
+                        5,
+                        havingRef
+                );
+
+                // 3. FusedOuterAgg: LIMIT 1 on outer count(*) must return full distinct UserID count, NOT 1!
+                assertExactMatchesLegacy(
+                        compiler,
+                        context,
+                        "SELECT count(*) FROM (SELECT UserID, sum(v) s FROM hits GROUP BY UserID) LIMIT 1"
+                );
+                // Inner LIMIT 5 capped inside subquery, outer count(*) must return 5.
+                assertExactMatchesLegacy(
+                        compiler,
+                        context,
+                        "SELECT count(*) FROM (SELECT UserID, sum(v) s FROM hits GROUP BY UserID LIMIT 5)"
+                );
+
+                // 4. ROLLUP / GROUPING SETS must NOT cap wrongly: every returned row matches full ROLLUP oracle.
+                final HashMap<String, String> rollupRef = buildFullGroupOracle(
+                        compiler,
+                        context,
+                        "SELECT UserID, SearchPhrase, grouping_id(UserID, SearchPhrase) g, count(*) c FROM hits GROUP BY ROLLUP(UserID, SearchPhrase)",
+                        3
+                );
+                assertUnorderedMatchesOracle(
+                        compiler,
+                        context,
+                        "SELECT UserID, SearchPhrase, grouping_id(UserID, SearchPhrase) g, count(*) c FROM hits GROUP BY ROLLUP(UserID, SearchPhrase) LIMIT 10",
+                        3,
+                        10,
+                        rollupRef
+                );
+
+                // 5. Rich aggregate mix: FILTER, first, last, first_not_null, last_not_null, avg, min, max, sum, count_distinct.
+                final String richBase = "SELECT UserID, SearchPhrase, "
+                        + "count(*) c, "
+                        + "sum(v) sv, "
+                        + "sum(v) FILTER (WHERE flag) sf, "
+                        + "avg(d) av, "
+                        + "min(v) mnv, "
+                        + "max(v) mxv, "
+                        + "first(v) fv, "
+                        + "last(v) lv, "
+                        + "first_not_null(nv) fnn, "
+                        + "last_not_null(nv) lnn, "
+                        + "count_distinct(tag) cd "
+                        + "FROM hits GROUP BY UserID, SearchPhrase";
+                final HashMap<String, String> richRef = buildFullGroupOracle(compiler, context, richBase, 2);
+                assertUnorderedMatchesOracle(compiler, context, richBase + " LIMIT 10", 2, 10, richRef);
+                assertUnorderedMatchesOracle(compiler, context, richBase + " LIMIT 32", 2, 32, richRef);
+
+                // 6. Aggregates that fall back cleanly (approx_median, string_agg).
+                final String fallbackBase = "SELECT UserID, approx_median(v) am, string_agg(tag_s, ',') sa FROM hits GROUP BY UserID";
+                final HashMap<String, String> fallbackRef = buildFullGroupOracle(compiler, context, fallbackBase, 1);
+                assertUnorderedMatchesOracle(compiler, context, fallbackBase + " LIMIT 10", 1, 10, fallbackRef);
+
+                // 7. Projection above GROUP BY under LIMIT.
+                final String projBase = "SELECT UserID, SearchPhrase, c * 2 doubled "
+                        + "FROM (SELECT UserID, SearchPhrase, count(*) c FROM hits GROUP BY UserID, SearchPhrase)";
+                final HashMap<String, String> projRef = buildFullGroupOracle(compiler, context, projBase, 2);
+                assertUnorderedMatchesOracle(compiler, context, projBase + " LIMIT 10", 2, 10, projRef);
+
+                // 8. Runtime-constant LIMIT expression (now()-derived): must return exact count matching the expression
+                // and every returned group must match the full oracle.
+                final HashMap<String, String> userRef = buildFullGroupOracle(
+                        compiler,
+                        context,
+                        "SELECT UserID, count(*) c FROM hits GROUP BY UserID",
+                        1
+                );
+                context.setQueryEngine(QueryEngine.BATCH);
+                try (
+                        RecordCursorFactory factory = compiler.compile(
+                                "SELECT UserID, count(*) c FROM hits GROUP BY UserID LIMIT (now()::LONG % 5) + 3",
+                                context
+                        ).getRecordCursorFactory();
+                        RecordCursor cursor = factory.getCursor(context)
+                ) {
+                    int count = 0;
+                    final RecordMetadata md = factory.getMetadata();
+                    final Record rec = cursor.getRecord();
+                    final StringSink keySink = new StringSink();
+                    final StringSink valSink = new StringSink();
+                    while (cursor.hasNext()) {
+                        formatColumns(rec, md, 0, 1, keySink);
+                        formatColumns(rec, md, 1, md.getColumnCount(), valSink);
+                        final String key = keySink.toString();
+                        Assert.assertEquals("runtime-constant LIMIT row mismatch for key " + key, userRef.get(key), valSink.toString());
+                        count++;
+                    }
+                    Assert.assertTrue("runtime-constant LIMIT emitted out-of-range rows: " + count, count >= 3 && count <= 7);
+                }
+
+                // 9. CTE context containing capped GROUP BY LIMIT.
+                final HashMap<String, String> q17Ref = buildFullGroupOracle(
+                        compiler,
+                        context,
+                        "SELECT UserID, SearchPhrase, count(*) c FROM hits GROUP BY UserID, SearchPhrase",
+                        2
+                );
+                final String cteSql = "WITH g AS (SELECT UserID, SearchPhrase, count(*) c FROM hits GROUP BY UserID, SearchPhrase LIMIT 10) "
+                        + "SELECT UserID, SearchPhrase, c FROM g";
+                assertUnorderedMatchesOracle(compiler, context, cteSql, 2, 10, q17Ref);
+            } finally {
+                engine.getBatchTestHooks().setSmallDataShared(false);
+                pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testKeyShapesEmptyLowCardinalityAllNullsParquetAndReadModes() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 2_048);
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            try {
+                engine.getBatchTestHooks().setSmallDataShared(true);
+                // 1. Empty table.
+                engine.execute("CREATE TABLE empty_t (k LONG, s VARCHAR, v LONG)", context);
+                assertExactMatchesLegacy(compiler, context, "SELECT k, s, count(*) FROM empty_t GROUP BY k, s LIMIT 10");
+
+                // 2. All-NULL keys.
+                engine.execute(
+                        "CREATE TABLE all_null_t AS ("
+                                + "SELECT NULL::LONG k, NULL::VARCHAR s, x v FROM long_sequence(10_000)"
+                                + ")",
+                        context
+                );
+                assertExactMatchesLegacy(compiler, context, "SELECT k, s, count(*), sum(v) FROM all_null_t GROUP BY k, s LIMIT 10");
+
+                // 3. Low-cardinality fallback (> ADMISSION_SCAN_ROWS = 65_536 rows, only 5 distinct keys < LIMIT 10).
+                engine.execute(
+                        "CREATE TABLE low_card_t AS ("
+                                + "SELECT (x % 5) k, ('p_' || (x % 5))::VARCHAR s, x v FROM long_sequence(80_000)"
+                                + ")",
+                        context
+                );
+                final HashMap<String, String> lowCardRef = buildFullGroupOracle(
+                        compiler,
+                        context,
+                        "SELECT k, s, count(*), sum(v) FROM low_card_t GROUP BY k, s",
+                        2
+                );
+                assertUnorderedMatchesOracle(
+                        compiler,
+                        context,
+                        "SELECT k, s, count(*), sum(v) FROM low_card_t GROUP BY k, s LIMIT 10",
+                        2,
+                        5,
+                        lowCardRef
+                );
+                // Selective filter fallback (< cap keys until far into scan).
+                final HashMap<String, String> selRef = buildFullGroupOracle(
+                        compiler,
+                        context,
+                        "SELECT k, s, count(*) FROM low_card_t WHERE v % 2_000 = 0 GROUP BY k, s",
+                        2
+                );
+                assertUnorderedMatchesOracle(
+                        compiler,
+                        context,
+                        "SELECT k, s, count(*) FROM low_card_t WHERE v % 2_000 = 0 GROUP BY k, s LIMIT 10",
+                        2,
+                        selRef.size(),
+                        selRef
+                );
+
+                // 4. Diverse key shapes: (VARCHAR, VARCHAR), (SYMBOL, INT), (SHORT, BYTE), (DOUBLE, FLOAT).
+                engine.execute("""
+                        CREATE TABLE shapes_t AS (
+                            SELECT
+                                CASE WHEN x % 19 = 0 THEN NULL::VARCHAR
+                                     WHEN x % 3 = 0 THEN ('a' || (x % 500))::VARCHAR
+                                     WHEN x % 3 = 1 THEN ('long_varchar_key_value_' || (x % 500))::VARCHAR
+                                     ELSE ('utf8_🚀_' || (x % 500))::VARCHAR END v1,
+                                CASE WHEN x % 23 = 0 THEN NULL::VARCHAR ELSE ('b_payload_' || (x % 500))::VARCHAR END v2,
+                                CASE WHEN x % 17 = 0 THEN NULL::SYMBOL ELSE ('sym_' || (x % 200))::SYMBOL END sym,
+                                (x % 300)::INT ik,
+                                ((x % 200) - 100)::SHORT sk,
+                                ((x % 100) - 50)::BYTE bk,
+                                CASE WHEN x % 29 = 0 THEN NULL::DOUBLE
+                                     WHEN x % 29 = 1 THEN -0.0
+                                     WHEN x % 29 = 2 THEN 0.0
+                                     WHEN x % 29 = 3 THEN 1.0 / 0.0
+                                     WHEN x % 29 = 4 THEN -1.0 / 0.0
+                                     ELSE (x % 250) * 0.5 END dk,
+                                (x % 100)::LONG val,
+                                timestamp_sequence(0, 1_000_000) ts
+                            FROM long_sequence(30_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY
+                        """, context);
+
+                final String[][] shapeQueries = {
+                        {"SELECT v1, v2, count(*), sum(val) FROM shapes_t GROUP BY v1, v2", "2"},
+                        {"SELECT sym, ik, count(*), sum(val) FROM shapes_t GROUP BY sym, ik", "2"},
+                        {"SELECT sk, bk, count(*), sum(val) FROM shapes_t GROUP BY sk, bk", "2"},
+                        {"SELECT dk, count(*), sum(val) FROM shapes_t GROUP BY dk", "1"},
+                };
+
+                // Test native partitions across MMAP, IO, DIRECT_IO + EXPLAIN ANALYZE (deferred-peers task path!).
+                for (ScanReadMode mode : new ScanReadMode[]{ScanReadMode.MMAP, ScanReadMode.IO, ScanReadMode.DIRECT_IO}) {
+                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode.getName());
+                    for (String[] q : shapeQueries) {
+                        final int keyCols = Integer.parseInt(q[1]);
+                        final HashMap<String, String> ref = buildFullGroupOracle(compiler, context, q[0], keyCols);
+                        assertUnorderedMatchesOracle(compiler, context, q[0] + " LIMIT 10", keyCols, 10, ref);
+                        assertUnorderedMatchesOracle(compiler, context, q[0] + " LIMIT 25", keyCols, 25, ref);
+                    }
+                    // Exercise EXPLAIN ANALYZE (non-task-free path with deferred peer launch).
+                    assertExplainAnalyzeRunsCleanly(
+                            compiler,
+                            context,
+                            "EXPLAIN ANALYZE SELECT sym, ik, count(*), sum(val) FROM shapes_t GROUP BY sym, ik LIMIT 10"
+                    );
+                }
+
+                // Convert partitions to Parquet and re-verify!
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, ScanReadMode.MMAP.getName());
+                engine.execute("ALTER TABLE shapes_t CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
+                for (String[] q : shapeQueries) {
+                    final int keyCols = Integer.parseInt(q[1]);
+                    final HashMap<String, String> ref = buildFullGroupOracle(compiler, context, q[0], keyCols);
+                    assertUnorderedMatchesOracle(compiler, context, q[0] + " LIMIT 10", keyCols, 10, ref);
+                    assertUnorderedMatchesOracle(compiler, context, q[0] + " LIMIT 32", keyCols, 32, ref);
+                }
+            } finally {
+                engine.getBatchTestHooks().setSmallDataShared(false);
+                pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testQ17CompositeLongVarcharMultiWorkerAndSingleWorker() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 2_048);
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            try {
+                engine.getBatchTestHooks().setSmallDataShared(true);
+                createHitsTable(engine, context, 50_000, 6_500);
+                final String baseSql = "SELECT UserID, SearchPhrase, count(*) c FROM hits GROUP BY UserID, SearchPhrase";
+                final HashMap<String, String> ref = buildFullGroupOracle(compiler, context, baseSql, 2);
+                Assert.assertTrue("expected >5000 distinct groups", ref.size() > 5_000);
+
+                final SqlExecutionContext serialCtx = TestUtils.createSqlExecutionCtx(engine, 1);
+                final Object[][] cases = {
+                        {"LIMIT 0", 0},
+                        {"LIMIT 1", 1},
+                        {"LIMIT 10", 10},
+                        {"LIMIT 16", 16},
+                        {"LIMIT 17", 17},
+                        {"LIMIT 64", 64},
+                        {"LIMIT 5, 10", 5},
+                        {"LIMIT 10, 5", 5},
+                        {"LIMIT 5, 5", 0},
+                        {"LIMIT -5", 5},
+                        {"LIMIT 10000", ref.size()},
+                };
+                for (SqlExecutionContext ctx : new SqlExecutionContext[]{context, serialCtx}) {
+                    for (Object[] c : cases) {
+                        final String clause = (String) c[0];
+                        final int expectedRows = (Integer) c[1];
+                        assertUnorderedMatchesOracle(compiler, ctx, baseSql + " " + clause, 2, expectedRows, ref);
+                    }
+                }
+            } finally {
+                engine.getBatchTestHooks().setSmallDataShared(false);
+                pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testTightMemoryLimitOomAndCancellationMidScan() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 2_048);
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            try {
+                engine.getBatchTestHooks().setSmallDataShared(true);
+                createHitsTable(engine, context, 40_000, 5_000);
+                final String baseSql = "SELECT UserID, SearchPhrase, count(*) c FROM hits GROUP BY UserID, SearchPhrase";
+                final String limSql = baseSql + " LIMIT 10";
+                final HashMap<String, String> ref = buildFullGroupOracle(compiler, context, baseSql, 2);
+
+                // 1. Tight memory tracker limits: must either return exact matches or throw OOM cleanly with 0 leaks.
+                final long savedLimit = configuration.getQueryMemoryLimitBytes();
+                try {
+                    for (long limitBytes : new long[]{16 * 1024L, 64 * 1024L, 256 * 1024L, 1024 * 1024L}) {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limitBytes);
+                        final SqlExecutionContext oomCtx = TestUtils.createSqlExecutionCtx(engine, 4);
+                        oomCtx.setQueryEngine(QueryEngine.BATCH);
+                        try (RecordCursorFactory factory = compiler.compile(limSql, oomCtx).getRecordCursorFactory()) {
+                            assertCursorMatchesOracle(factory, oomCtx, 2, 10, ref, "limitBytes=" + limitBytes);
+                        } catch (CairoException e) {
+                            Assert.assertTrue("expected memory limit error, got: " + e.getMessage(), e.isOutOfMemory() || e.getMessage().contains("memory"));
+                        }
+                        assertZeroTrackedMemory(oomCtx);
+                    }
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, savedLimit);
+                }
+
+                // 2. Mid-scan cancellation on both normal Mode.LEADING and EXPLAIN ANALYZE deferred-peers paths.
+                final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
+                final SqlExecutionContextImpl cancelCtx = new SqlExecutionContextImpl(engine, 4);
+                cancelCtx.with(context.getSecurityContext(), null, null, -1, breaker);
+                cancelCtx.setQueryEngine(QueryEngine.BATCH);
+                final AtomicInteger steps = new AtomicInteger();
+                for (String query : new String[]{limSql, "EXPLAIN ANALYZE " + limSql}) {
+                    breaker.reset();
+                    steps.set(0);
+                    engine.getBatchTestHooks().setNativeStepObserver(() -> {
+                        if (steps.incrementAndGet() >= 2) {
+                            breaker.cancel();
+                        }
+                    });
+                    try (
+                            RecordCursorFactory factory = compiler.compile(query, cancelCtx).getRecordCursorFactory();
+                            RecordCursor cursor = factory.getCursor(cancelCtx)
+                    ) {
+                        while (cursor.hasNext()) {
+                            // drain until cancelled or completed
+                        }
+                    } catch (CairoException e) {
+                        Assert.assertTrue("expected cancel exception, got: " + e.getMessage(), e.isInterruption());
+                    } finally {
+                        engine.getBatchTestHooks().setNativeStepObserver(null);
+                    }
+                    assertZeroTrackedMemory(cancelCtx);
+                }
+
+                // 3. Deterministic memory-cap property: LIMIT 10 uses far less peak native memory than uncapped GROUP BY.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L << 20);
+                try {
+                    final SqlExecutionContext memCtx = TestUtils.createSqlExecutionCtx(engine, 4);
+                    memCtx.setQueryEngine(QueryEngine.BATCH);
+                    final long uncappedPeak = measurePeakTrackedMemory(compiler, memCtx, baseSql);
+                    final long cappedPeak = measurePeakTrackedMemory(compiler, memCtx, limSql);
+                    Assert.assertTrue(
+                            "expected capped LIMIT 10 peak memory (" + cappedPeak + ") < uncapped (" + uncappedPeak + ")",
+                            cappedPeak < uncappedPeak / 2
+                    );
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, savedLimit);
+                }
+
+                // Engine and table remain healthy after OOM and cancellation.
+                assertUnorderedMatchesOracle(compiler, context, limSql, 2, 10, ref);
+            } finally {
+                engine.getBatchTestHooks().setNativeStepObserver(null);
+                engine.getBatchTestHooks().setSmallDataShared(false);
+                pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testAllKeyTypesAndAdditionalSqlContexts() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 2_048);
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            try {
+                engine.getBatchTestHooks().setSmallDataShared(true);
+                engine.execute(
+                        "CREATE TABLE all_keys AS ("
+                                + "SELECT "
+                                + "  CASE WHEN x % 60 = 0 THEN NULL::STRING "
+                                + "       WHEN x % 4 = 1 THEN ('s' || (x % 60))::STRING "
+                                + "       WHEN x % 4 = 2 THEN ('utf16_long_string_payload_' || (x % 60))::STRING "
+                                + "       WHEN x % 4 = 3 THEN ('emoji_🚀_' || (x % 60))::STRING "
+                                + "       ELSE ''::STRING END k_str, "
+                                + "  CASE WHEN x % 60 = 0 THEN NULL::UUID "
+                                + "       ELSE ('00000000-0000-0000-0000-' || lpad((x % 60)::STRING, 12, '0'))::UUID END k_uuid, "
+                                + "  CASE WHEN x % 60 = 0 THEN NULL::LONG256 "
+                                + "       ELSE ('0x' || lpad((x % 60)::STRING, 16, '0'))::LONG256 END k_l256, "
+                                + "  CASE WHEN x % 60 = 0 THEN NULL::DECIMAL(2, 1) ELSE ((x % 9) + 0.5)::DECIMAL(2, 1) END k_dec8, "
+                                + "  CASE WHEN x % 60 = 0 THEN NULL::DECIMAL(4, 2) ELSE ((x % 40) + 0.25)::DECIMAL(4, 2) END k_dec16, "
+                                + "  CASE WHEN x % 60 = 0 THEN NULL::DECIMAL(9, 2) ELSE ((x % 60) * 100 + 0.75)::DECIMAL(9, 2) END k_dec32, "
+                                + "  CASE WHEN x % 60 = 0 THEN NULL::DECIMAL(18, 4) ELSE ((x % 60) * 100000 + 0.1234)::DECIMAL(18, 4) END k_dec64, "
+                                + "  CASE WHEN x % 60 = 0 THEN NULL::DECIMAL(30, 4) ELSE ((x % 60) * 100000 + 0.5678)::DECIMAL(30, 4) END k_dec128, "
+                                + "  CASE WHEN x % 60 = 0 THEN NULL::DECIMAL(50, 6) ELSE ((x % 60) * 100000 + 0.654321)::DECIMAL(50, 6) END k_dec256, "
+                                + "  CASE WHEN x % 60 = 0 THEN NULL::IPV4 ELSE ('10.0.0.' || (x % 60))::IPV4 END k_ipv4, "
+                                + "  CASE WHEN x % 60 = 0 THEN NULL::CHAR ELSE substring('ABCDEFGHIJKLMNOPQRSTUVWXYZ', ((x % 26) + 1)::INT, 1)::CHAR END k_char, "
+                                + "  CASE WHEN x % 60 = 0 THEN NULL::GEOHASH(6c) "
+                                + "       ELSE cast(CASE (x % 6) "
+                                + "         WHEN 0 THEN 'sp052w' WHEN 1 THEN 'u4pruy' WHEN 2 THEN 'ezs42e' "
+                                + "         WHEN 3 THEN 'gcpvj0' WHEN 4 THEN 'dr5reg' ELSE '9q8yyk' END AS GEOHASH(6c)) END k_geo, "
+                                + "  CASE WHEN x % 60 = 0 THEN NULL::FLOAT "
+                                + "       WHEN x % 60 = 1 THEN (-0.0)::FLOAT "
+                                + "       WHEN x % 60 = 2 THEN (0.0)::FLOAT "
+                                + "       ELSE ((x % 60) * 1.5)::FLOAT END k_flt, "
+                                + "  (x % 100)::LONG v, "
+                                + "  timestamp_sequence(0, 10_000_000L) ts "
+                                + "FROM long_sequence(12_000)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY",
+                        context
+                );
+
+                // Every exotic key type: STRING, UUID, LONG256, DECIMAL8/16/32/64/128/256, IPV4, CHAR, GEOHASH, FLOAT.
+                final String[] keyCols = {
+                        "k_str", "k_uuid", "k_l256",
+                        "k_dec8", "k_dec16", "k_dec32", "k_dec64", "k_dec128", "k_dec256",
+                        "k_ipv4", "k_char", "k_geo", "k_flt"
+                };
+                for (String col : keyCols) {
+                    final String base = "SELECT " + col + ", count(*) c, sum(v) s FROM all_keys GROUP BY " + col;
+                    final HashMap<String, String> ref = buildFullGroupOracle(compiler, context, base, 1);
+                    final int cap = Math.min(5, ref.size());
+                    assertUnorderedMatchesOracle(compiler, context, base + " LIMIT " + cap, 1, cap, ref);
+                }
+
+                // Composite STRING + DECIMAL + FLOAT key.
+                final String compBase = "SELECT k_str, k_dec64, k_flt, count(*) c, sum(v) s FROM all_keys GROUP BY k_str, k_dec64, k_flt";
+                final HashMap<String, String> compRef = buildFullGroupOracle(compiler, context, compBase, 3);
+                assertUnorderedMatchesOracle(compiler, context, compBase + " LIMIT 10", 3, Math.min(10, compRef.size()), compRef);
+
+                // Additional SQL contexts:
+                // 1. DISTINCT ... LIMIT 10
+                final HashMap<String, String> distinctRef = buildFullGroupOracle(
+                        compiler,
+                        context,
+                        "SELECT DISTINCT k_str, k_ipv4 FROM all_keys",
+                        2
+                );
+                assertUnorderedMatchesOracle(
+                        compiler,
+                        context,
+                        "SELECT DISTINCT k_str, k_ipv4 FROM all_keys LIMIT 10",
+                        2,
+                        Math.min(10, distinctRef.size()),
+                        distinctRef
+                );
+
+                // 2. SAMPLE BY ... LIMIT 10 (exact match with LEGACY since SAMPLE BY preserves timestamp order)
+                assertExactMatchesLegacy(
+                        compiler,
+                        context,
+                        "SELECT ts, count(*) c, sum(v) s FROM all_keys SAMPLE BY 1m LIMIT 10"
+                );
+
+                // 3. 0-key unkeyed global aggregate under LIMIT 1
+                assertExactMatchesLegacy(
+                        compiler,
+                        context,
+                        "SELECT count(*) c, sum(v) s FROM all_keys LIMIT 1"
+                );
+
+                // 4. UNION ALL, EXCEPT, and INTERSECT containing capped GROUP BY LIMIT subqueries
+                final HashMap<String, String> ipv4Ref = buildFullGroupOracle(
+                        compiler,
+                        context,
+                        "SELECT k_ipv4, count(*) c FROM all_keys GROUP BY k_ipv4",
+                        1
+                );
+                context.setQueryEngine(QueryEngine.BATCH);
+                for (String setSql : new String[]{
+                        "(SELECT k_ipv4, count(*) c FROM all_keys GROUP BY k_ipv4 LIMIT 8) "
+                                + "UNION ALL "
+                                + "(SELECT k_ipv4, count(*) c FROM all_keys GROUP BY k_ipv4 LIMIT 8)",
+                        "(SELECT k_ipv4, count(*) c FROM all_keys GROUP BY k_ipv4 LIMIT 12) "
+                                + "EXCEPT "
+                                + "(SELECT k_ipv4, count(*) c FROM all_keys GROUP BY k_ipv4 LIMIT 4)",
+                        "(SELECT k_ipv4, count(*) c FROM all_keys GROUP BY k_ipv4 LIMIT 12) "
+                                + "INTERSECT "
+                                + "(SELECT k_ipv4, count(*) c FROM all_keys GROUP BY k_ipv4 LIMIT 60)"
+                }) {
+                    try (
+                            RecordCursorFactory factory = compiler.compile(setSql, context).getRecordCursorFactory();
+                            RecordCursor cursor = factory.getCursor(context)
+                    ) {
+                        final RecordMetadata md = factory.getMetadata();
+                        final Record rec = cursor.getRecord();
+                        final StringSink kSink = new StringSink();
+                        final StringSink vSink = new StringSink();
+                        int rows = 0;
+                        while (cursor.hasNext()) {
+                            formatColumns(rec, md, 0, 1, kSink);
+                            formatColumns(rec, md, 1, md.getColumnCount(), vSink);
+                            final String key = kSink.toString();
+                            Assert.assertEquals(setSql + " mismatch for key " + key, ipv4Ref.get(key), vSink.toString());
+                            rows++;
+                        }
+                        if (setSql.contains("UNION ALL")) {
+                            Assert.assertEquals(16, rows);
+                        } else if (setSql.contains("INTERSECT")) {
+                            Assert.assertEquals(12, rows);
+                        } else {
+                            Assert.assertTrue("EXCEPT should emit between 8 and 12 rows, got " + rows, rows >= 8 && rows <= 12);
+                        }
+                    }
+                    assertZeroTrackedMemory(context);
+                }
+            } finally {
+                engine.getBatchTestHooks().setSmallDataShared(false);
+                pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        }, configuration, LOG));
+    }
+
+    private static void assertCursorMatchesOracle(
+            RecordCursorFactory factory,
+            SqlExecutionContext context,
+            int keyColumnCount,
+            int expectedRowCount,
+            HashMap<String, String> oracle,
+            String label
+    ) throws SqlException {
+        final RecordMetadata meta = factory.getMetadata();
+        // Run twice to verify renew() reuse on cached factory; also verify cursor.toTop() on each run.
+        for (int run = 0; run < 2; run++) {
+            try (RecordCursor cursor = factory.getCursor(context)) {
+                verifyCursorPass(cursor, meta, keyColumnCount, expectedRowCount, oracle, label + " run=" + run);
+                cursor.toTop();
+                verifyCursorPass(cursor, meta, keyColumnCount, expectedRowCount, oracle, label + " toTop run=" + run);
+            }
+            assertZeroTrackedMemory(context);
+        }
+    }
+
+    private static void assertExactMatchesLegacy(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql
+    ) throws SqlException {
+        final StringSink legacyOut = new StringSink();
+        context.setQueryEngine(QueryEngine.LEGACY);
+        TestUtils.printSql(compiler, context, sql, legacyOut);
+
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+            for (int run = 0; run < 2; run++) {
+                final StringSink batchOut = new StringSink();
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    printCursor(cursor, factory.getMetadata(), batchOut);
+                    Assert.assertEquals(sql + " run=" + run, legacyOut.toString(), batchOut.toString());
+                    cursor.toTop();
+                    final StringSink toTopOut = new StringSink();
+                    printCursor(cursor, factory.getMetadata(), toTopOut);
+                    Assert.assertEquals(sql + " toTop run=" + run, legacyOut.toString(), toTopOut.toString());
+                }
+                assertZeroTrackedMemory(context);
+            }
+        }
+    }
+
+    private static void assertExplainAnalyzeRunsCleanly(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql
+    ) throws SqlException {
+        context.setQueryEngine(QueryEngine.BATCH);
+        final StringSink sink = new StringSink();
+        TestUtils.printSql(compiler, context, sql, sink);
+        Assert.assertTrue("expected non-empty EXPLAIN ANALYZE output", sink.length() > 0);
+        assertZeroTrackedMemory(context);
+    }
+
+    private static void assertUnorderedMatchesOracle(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            int keyColumnCount,
+            int expectedRowCount,
+            HashMap<String, String> oracle
+    ) throws SqlException {
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+            assertCursorMatchesOracle(factory, context, keyColumnCount, expectedRowCount, oracle, sql);
+        }
+    }
+
+    private static void assertZeroTrackedMemory(SqlExecutionContext context) {
+        final MemoryTracker tracker = context.getMemoryTracker();
+        if (tracker != null) {
+            Assert.assertEquals("leaked query tracked memory", 0L, tracker.getUsed());
+        }
+    }
+
+    private static HashMap<String, String> buildFullGroupOracle(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            int keyColumnCount
+    ) throws SqlException {
+        final HashMap<String, String> map = new HashMap<>();
+        context.setQueryEngine(QueryEngine.LEGACY);
+        try (
+                RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
+            final RecordMetadata meta = factory.getMetadata();
+            final Record record = cursor.getRecord();
+            final StringSink keySink = new StringSink();
+            final StringSink valSink = new StringSink();
+            while (cursor.hasNext()) {
+                formatColumns(record, meta, 0, keyColumnCount, keySink);
+                formatColumns(record, meta, keyColumnCount, meta.getColumnCount(), valSink);
+                final String prev = map.put(keySink.toString(), valSink.toString());
+                Assert.assertNull("duplicate key in oracle: " + keySink, prev);
+            }
+        }
+        return map;
+    }
+
+    private static void createHitsTable(
+            io.questdb.cairo.CairoEngine engine,
+            SqlExecutionContext context,
+            int rows,
+            int distinctGroups
+    ) throws SqlException {
+        engine.execute("DROP TABLE IF EXISTS hits", context);
+        engine.execute(
+                "CREATE TABLE hits AS ("
+                        + "SELECT "
+                        + "CASE WHEN (x % " + distinctGroups + ") = 0 THEN NULL::LONG "
+                        + "ELSE ((x % " + distinctGroups + ") * 1_000_003L - 50_000L) END UserID, "
+                        + "CASE WHEN (x % " + distinctGroups + ") % 5 = 0 THEN NULL::VARCHAR "
+                        + "WHEN (x % " + distinctGroups + ") % 5 = 1 THEN ('s' || (x % " + distinctGroups + "))::VARCHAR "
+                        + "WHEN (x % " + distinctGroups + ") % 5 = 2 THEN ('longer_search_phrase_payload_' || (x % " + distinctGroups + "))::VARCHAR "
+                        + "WHEN (x % " + distinctGroups + ") % 5 = 3 THEN ('utf8_🚀_🎉_' || (x % " + distinctGroups + "))::VARCHAR "
+                        + "ELSE ''::VARCHAR END SearchPhrase, "
+                        + "(x % 1_000)::LONG v, "
+                        + "CASE WHEN x % 7 = 0 THEN NULL::LONG ELSE (x % 500)::LONG END nv, "
+                        + "(x % 3 = 0) flag, "
+                        + "((x % 100) * 0.25)::DOUBLE d, "
+                        + "(x % 17)::INT tag, "
+                        + "('t' || (x % 5))::VARCHAR tag_s, "
+                        + "timestamp_sequence(0, 1_000) ts "
+                        + "FROM long_sequence(" + rows + ")"
+                        + ") TIMESTAMP(ts) PARTITION BY DAY",
+                context
+        );
+    }
+
+    private static void formatColumns(
+            Record record,
+            RecordMetadata meta,
+            int from,
+            int to,
+            StringSink sink
+    ) {
+        sink.clear();
+        for (int i = from; i < to; i++) {
+            if (i > from) {
+                sink.put('\t');
+            }
+            CursorPrinter.printColumn(record, meta, i, sink, false, false, "<NULL>");
+        }
+    }
+
+    private static long measurePeakTrackedMemory(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql
+    ) throws SqlException {
+        long peak = 0;
+        try (
+                RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
+            final MemoryTracker tracker = context.getMemoryTracker();
+            Assert.assertNotNull(tracker);
+            while (cursor.hasNext()) {
+                peak = Math.max(peak, tracker.getUsed());
+            }
+            peak = Math.max(peak, tracker.getUsed());
+        }
+        assertZeroTrackedMemory(context);
+        return peak;
+    }
+
+    private static void printCursor(RecordCursor cursor, RecordMetadata meta, StringSink out) {
+        CursorPrinter.println(meta, out);
+        final Record record = cursor.getRecord();
+        while (cursor.hasNext()) {
+            TestUtils.println(record, meta, out);
+        }
+    }
+
+    private static String verifyCursorPass(
+            RecordCursor cursor,
+            RecordMetadata meta,
+            int keyColumnCount,
+            int expectedRowCount,
+            HashMap<String, String> oracle,
+            String label
+    ) {
+        final HashSet<String> seenKeys = new HashSet<>();
+        final StringSink keySink = new StringSink();
+        final StringSink valSink = new StringSink();
+        final StringSink transcript = new StringSink();
+        final Record record = cursor.getRecord();
+        int rows = 0;
+        while (cursor.hasNext()) {
+            formatColumns(record, meta, 0, keyColumnCount, keySink);
+            formatColumns(record, meta, keyColumnCount, meta.getColumnCount(), valSink);
+            final String key = keySink.toString();
+            final String val = valSink.toString();
+            Assert.assertTrue(label + ": duplicate group key emitted: " + key, seenKeys.add(key));
+            final String expectedVal = oracle.get(key);
+            Assert.assertNotNull(label + ": emitted unknown group key: " + key, expectedVal);
+            Assert.assertEquals(label + ": aggregate mismatch for key=" + key, expectedVal, val);
+            transcript.put(key).put('\t').put(val).put('\n');
+            rows++;
+        }
+        Assert.assertEquals(label + ": row count mismatch", expectedRowCount, rows);
+        return transcript.toString();
+    }
+}

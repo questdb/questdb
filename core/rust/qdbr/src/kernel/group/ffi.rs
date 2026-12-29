@@ -445,6 +445,41 @@ pub extern "C" fn qdb_group_set_expected_rows(
     call(CONTEXT, run)
 }
 
+/// Configures the probe-only admission cap (`0` disables, `1..=4_096` enables), see
+/// [`Grouping::set_admission_cap`].
+#[no_mangle]
+pub extern "C" fn qdb_group_set_admission_cap(grouping: *mut Held<Grouping>, cap: i64) -> i64 {
+    // SAFETY: called during open before any driver pushes rows.
+    let run = || unsafe {
+        let cap = size(cap, "admission cap")?;
+        live_mut(grouping, "grouping")?.value.set_admission_cap(cap)
+    };
+    call(CONTEXT, run)
+}
+
+/// Returns `1` when Phase 1 admission has decided (frozen or disabled) or `0` while Driver 0 is
+/// still admitting, see [`Grouping::is_admission_decided`].
+#[no_mangle]
+pub extern "C" fn qdb_group_is_admission_decided(grouping: *const Held<Grouping>) -> i64 {
+    read(CONTEXT, || {
+        // SAFETY: Java passes a live grouping; reads an atomic state.
+        let grouping = unsafe { live(grouping, "grouping") }?;
+        Ok(i64::from(grouping.value.is_admission_decided()))
+    })
+}
+
+/// Ends Phase 1 admission early (transitioning `ADMITTING -> DISABLED` while leaving `FROZEN`
+/// untouched), see [`Grouping::end_admission`].
+#[no_mangle]
+pub extern "C" fn qdb_group_end_admission(grouping: *const Held<Grouping>) -> i64 {
+    // SAFETY: Java passes a live grouping.
+    let run = || unsafe {
+        live(grouping, "grouping")?.value.end_admission();
+        Ok(())
+    };
+    call(CONTEXT, run)
+}
+
 #[no_mangle]
 pub extern "C" fn qdb_group_destroy(grouping: *mut Held<Grouping>) {
     // SAFETY: see `qdb_group_destroy_spec`.

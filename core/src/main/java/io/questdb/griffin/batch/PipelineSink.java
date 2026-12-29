@@ -87,9 +87,22 @@ public interface PipelineSink {
     }
 
     /**
+     * Ends a sink-requested driver-0 lead phase early when the segment decides to launch peer drivers.
+     */
+    default void endLead() {
+    }
+
+    /**
      * Ends the state of driver {@code driver}, on that driver: false when the driver must call again to go on.
      */
     default boolean finish(int driver) {
+        return true;
+    }
+
+    /**
+     * Whether a sink-requested driver-0 lead phase has reached its decision so peer drivers can launch immediately.
+     */
+    default boolean isLeadComplete() {
         return true;
     }
 
@@ -136,6 +149,13 @@ public interface PipelineSink {
      * allowing trailing filters to count matching rows via popcnt without materializing selection indices.
      */
     default boolean readsNoColumns() {
+        return false;
+    }
+
+    /**
+     * Whether driver 0 should lead alone before peer drivers start (e.g. probe-only admission capping).
+     */
+    default boolean wantsLead() {
         return false;
     }
 }

@@ -40,6 +40,7 @@ import org.jetbrains.annotations.Nullable;
  */
 final class GroupLimit implements QuietCloseable {
     private final @Nullable LimitBounds bounds;
+    private long admissionGroupCount;
     private long groupCount;
 
     /**
@@ -61,6 +62,15 @@ final class GroupLimit implements QuietCloseable {
         return bounds != null;
     }
 
+    /**
+     * The exact upper bound of groups needed by a deterministic first-N {@code LIMIT} above an aggregated
+     * {@code HashGroups} ({@code 0} for empty bounds such as {@code LIMIT 0} or {@code LIMIT 5, 5},
+     * {@link Long#MAX_VALUE} when unbounded, negative, or non-deterministic).
+     */
+    long getAdmissionGroupCount() {
+        return admissionGroupCount;
+    }
+
     long getGroupCount() {
         return groupCount;
     }
@@ -75,11 +85,21 @@ final class GroupLimit implements QuietCloseable {
     void open(SymbolTableSource input, SqlExecutionContext executionContext) throws SqlException {
         if (bounds == null) {
             groupCount = Long.MAX_VALUE;
+            admissionGroupCount = Long.MAX_VALUE;
             return;
         }
         bounds.init(input, executionContext);
         final LimitBounds.Values values = bounds.getValues();
         groupCount = values.isFirstN() ? values.getLimit() : Long.MAX_VALUE;
+        final boolean isStable = bounds.getLoFunction().isStableWithinExecution()
+                && !bounds.getLoFunction().isRandom()
+                && (bounds.getHiFunction() == null
+                || (bounds.getHiFunction().isStableWithinExecution() && !bounds.getHiFunction().isRandom()));
+        if (!isStable || !values.isFirstN()) {
+            admissionGroupCount = Long.MAX_VALUE;
+        } else {
+            admissionGroupCount = values.getLo() == values.getHi() ? 0 : values.getLimit();
+        }
     }
 
     /**

@@ -52,8 +52,10 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
     private static final int TAKE_PENDING = 1;
     private static final int TAKE_READY = 0;
     // a producer that waits for capacity ahead of the head, for pages it measured, for pages it has not measured, which
-    // another lookup's measure may let it take, or for its morsel to become the head
+    // another lookup's measure may let it take, for its morsel to become the head, or because its non-head slot already
+    // holds at least enoughRows rows for the consumer
     private static final int WAIT_AHEAD = 0;
+    private static final int WAIT_ENOUGH = 4;
     private static final int WAIT_HEAD = 3;
     private static final int WAIT_PAGES = 1;
     private static final int WAIT_UNMEASURED_PAGES = 2;
@@ -250,8 +252,8 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
                         isAdvanced = true;
                     }
                     if (isAdvanced) {
-                        drainHeadWaiters(wakeups);
                         drainHeadWaiterList(wakeups);
+                        drainHeadWaiters(wakeups);
                     }
                     final int end = scheduler.end();
                     if (taken == null && (nextOrdinal >= end || slot(nextOrdinal).size() > 0 || slot(nextOrdinal).error.hasError())) {
@@ -428,7 +430,7 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
                         metrics.addMetric(PlanAnalysis.Metric.AHEAD_WAKES, 1);
                     }
                 } else {
-                    isWaitingForCapacity |= kind != WAIT_HEAD;
+                    isWaitingForCapacity |= kind != WAIT_HEAD && kind != WAIT_ENOUGH;
                     moveWaiter(i, kept++);
                 }
             }
@@ -520,8 +522,12 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
                         addWaiter(driver, ordinal, WAIT_AHEAD, grown, driver.takeCapacityWake());
                         return PUBLISH_DEFERRED;
                     }
-                    final boolean willPark = isHead && slot.rows + lease.getView().getRowCount() >= driver.getEnoughRows();
+                    final long enough = driver.getEnoughRows();
+                    final boolean willPark = enough > 0 && slot.rows + lease.getView().getRowCount() >= enough;
                     if (willPark && driver.hasPages()) {
+                        if (!isHead && grown > 0) {
+                            changeAhead(-grown);
+                        }
                         owners.remove(leaseOwners);
                         return PUBLISH_HOLDS_PAGES;
                     }
@@ -534,8 +540,12 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
                     slot.bytes += bytes;
                     observeRetained();
                     if (willPark) {
-                        pageEvictor.park(driver, true, false, false);
-                        headWaiters.add(driver);
+                        if (isHead) {
+                            pageEvictor.park(driver, true, false, false);
+                            headWaiters.add(driver);
+                        } else {
+                            addPublishedEnoughWaiter(driver, ordinal);
+                        }
                         return PUBLISH_PARKED;
                     }
                     return isHead ? PUBLISH_ACCEPTED_HEAD : PUBLISH_ACCEPTED;
@@ -725,13 +735,40 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
     }
 
     /**
+     * Parks {@code driver}, the producer of non-head morsel {@code ordinal}, after publishing a lease that brought
+     * its slot to at least {@code enoughRows} rows. Stays parked without keeping decode pages until the head reaches
+     * {@code ordinal} and the consumer drains below {@code enoughRows}.
+     */
+    private void addPublishedEnoughWaiter(BatchDriver driver, int ordinal) {
+        pageEvictor.park(driver, true, false, false);
+        waiters.add(driver);
+        waitOrdinals.add(ordinal);
+        waitKinds.add(WAIT_ENOUGH);
+        waitBytes.add(0);
+        observeWait();
+    }
+
+    /**
      * Wakes into {@code wakeups} the producers whose morsels the head reached, and, without a memory limit, those that
      * wait for capacity ahead of the head, which the gather allows them itself: an advance of the head frees it.
+     * A {@link #WAIT_ENOUGH} producer promoted to head while its slot (plus any currently borrowed head lease) still
+     * holds at least {@code enoughRows} rows transfers to {@link #headWaiters} instead of waking prematurely.
      */
     private void drainHeadWaiters(ObjList<BatchDriver> wakeups) {
         int kept = 0;
         for (int i = 0, n = waiters.size(); i < n; i++) {
-            if (waitOrdinals.getQuick(i) <= nextOrdinal || aheadAccount.getBudget() == null && waitKinds.getQuick(i) == WAIT_AHEAD) {
+            final int kind = waitKinds.getQuick(i);
+            if (waitOrdinals.getQuick(i) <= nextOrdinal) {
+                final BatchDriver driver = waiters.getQuick(i);
+                final long headRows = slot(nextOrdinal).rows
+                        + (taken != null && taken.getOrdinal() == nextOrdinal ? taken.getView().getRowCount() : 0);
+                if (kind == WAIT_ENOUGH && headRows >= driver.getEnoughRows()) {
+                    headWaiters.add(driver);
+                } else {
+                    pageEvictor.markUnparked(driver.getDriverIndex());
+                    wakeups.add(driver);
+                }
+            } else if (aheadAccount.getBudget() == null && kind == WAIT_AHEAD) {
                 final BatchDriver driver = waiters.getQuick(i);
                 pageEvictor.markUnparked(driver.getDriverIndex());
                 wakeups.add(driver);
@@ -1030,11 +1067,11 @@ final class OrderedGather implements SegmentDelivery, QueryBudget.CapacityWaiter
             }
             return TAKE_END;
         } finally {
-            if (isAdvanced) {
-                drainHeadWaiters(wakeups);
-            }
             if (isAdvanced || isReleased) {
                 drainHeadWaiterList(wakeups);
+            }
+            if (isAdvanced) {
+                drainHeadWaiters(wakeups);
             }
         }
     }

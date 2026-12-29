@@ -1015,7 +1015,11 @@ public final class BatchPlanGenerator {
             }
         }
         final int drivers = state.parallelism().getDrivers();
-        final PhysicalHashGroups groups = new PhysicalHashGroups(GroupSpec.of(aggregate, rows.metadata(), state.rowNumbers.get(aggregate)));
+        final LimitPlan aggLimit = lowering.aggregateGroupLimit(aggregate);
+        final GroupSpec spec = GroupSpec.of(aggregate, rows.metadata(), aggLimit == null ? state.rowNumbers.get(aggregate) : null);
+        final PhysicalHashGroups groups = aggLimit != null
+                ? PhysicalHashGroups.ofLimited(spec, aggLimit)
+                : new PhysicalHashGroups(spec);
         final PhysicalSegment segment;
         try {
             segment = rows.collect(groups);

@@ -1050,6 +1050,44 @@ public final class BatchOperatorLowering {
     }
 
     /**
+     * The unordered {@code LIMIT} directly above an aggregated {@link AggregatePlan}, through nothing but unshared
+     * projections without Level-4 runtime filters, eligible for probe-only admission capping, or null.
+     */
+    @Nullable LimitPlan aggregateGroupLimit(AggregatePlan aggregate) {
+        if (aggregate.getAggregates().size() == 0
+                || aggregate.hasGroupingSets()
+                || aggregate.isSingleGroup()
+                || aggregate.getStreamKeyIndex() >= 0
+                || BatchAggregatePlanner.canStream(aggregate)
+                || generator.aggregates.needsSort(aggregate, false)
+                || generator.sharedResults.isProducer(aggregate)
+                || state.hasLevel4RuntimeFilters(aggregate)) {
+            return null;
+        }
+        for (int i = state.chainBase, n = state.chain.size(); i < n; i++) {
+            if (state.chain.getQuick(i) instanceof LimitPlan limit
+                    && !BatchOpen.canSuspend(limit.getLo(), limit.getHi())
+                    && !PlanRules.readsSubquery(limit.getLo())
+                    && (limit.getHi() == null || !PlanRules.readsSubquery(limit.getHi()))
+                    && reachesAggregateThroughPlainProjects(limit.getChild(), aggregate)) {
+                return limit;
+            }
+        }
+        return null;
+    }
+
+    private boolean reachesAggregateThroughPlainProjects(LogicalPlan plan, AggregatePlan aggregate) {
+        LogicalPlan current = plan;
+        while (current instanceof ProjectPlan project) {
+            if (generator.sharedResults.isProducer(project) || state.hasLevel4RuntimeFilters(project)) {
+                return false;
+            }
+            current = project.getChild();
+        }
+        return current == aggregate;
+    }
+
+    /**
      * The LIMIT that reads the groups of {@code aggregate}, a GROUP BY without aggregates in no particular order, through
      * nothing but projections, or null. Any groups serve it, so the GROUP BY can stop at as many as it reads.
      */

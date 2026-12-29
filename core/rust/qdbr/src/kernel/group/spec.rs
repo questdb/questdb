@@ -297,6 +297,8 @@ pub struct GroupSpec {
     pub(super) can_fail_update: bool,
     /// Compact argument-row layout for `Pass::Skip` when strictly smaller than `row_size()`.
     pub(super) arg_row: Option<ArgRowSpec>,
+    /// Whether any aggregate enforces a text-size limit (`string_agg` / `string_distinct_agg`).
+    pub(super) has_text_limits: bool,
 }
 
 impl GroupSpec {
@@ -339,6 +341,7 @@ impl GroupSpec {
             merges_in_order: false,
             can_fail_update: false,
             arg_row: None,
+            has_text_limits: false,
         };
         if let Some(aggregate) = own {
             spec.state_size = aggregate.state_size();
@@ -467,6 +470,10 @@ impl GroupSpec {
         self.state_size = offset + size;
         self.merges_in_order |= kernel.merges_in_order();
         self.can_fail_update |= aggregate.can_fail_update();
+        self.has_text_limits |= matches!(
+            call.function,
+            Function::StringAgg | Function::StringDistinctAgg
+        );
         self.aggregations.push(Aggregation {
             aggregate,
             args,

@@ -1637,6 +1637,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                 segment.signal();
                 if (claimed == MorselScheduler.EXHAUSTED) {
                     finishInput();
+                    if (driverIndex == 0 && segment.hasDeferredPeers()) {
+                        segment.endLeadAndLaunchDeferredPeers();
+                    }
                     continue;
                 }
                 ordinal = claimed;
@@ -1693,6 +1696,13 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
             if (pipeline.hasEnoughInput()) {
                 // before the driver hands over its batch, which may park it
                 segment.endInput();
+            }
+            if (driverIndex == 0 && segment.hasDeferredPeers()) {
+                if (local != null && local.isLeadComplete()) {
+                    segment.launchDeferredPeers();
+                } else if (scheduler.getClaimedRows() >= DriverSegment.ADMISSION_LEAD_INPUT_ROWS) {
+                    segment.endLeadAndLaunchDeferredPeers();
+                }
             }
             if (progress == DriverPipeline.Step.OUTPUT) {
                 pending = spare;
@@ -1811,6 +1821,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                     }
                 }
                 end = step(isConsumer);
+                if (driverIndex == 0 && end != RunEnd.YIELDED && segment.hasDeferredPeers()) {
+                    segment.endLeadAndLaunchDeferredPeers();
+                }
                 if (end == RunEnd.WAIT) {
                     final int currentOrdinal = ordinal;
                     // a stop cannot release the wait while the run arms it
@@ -1829,6 +1842,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                     return;
                 }
             } catch (Throwable th) {
+                if (driverIndex == 0 && segment.hasDeferredPeers()) {
+                    segment.endLeadAndLaunchDeferredPeers();
+                }
                 try {
                     failDriver(generation, clearWait(th));
                 } finally {

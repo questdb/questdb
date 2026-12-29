@@ -762,6 +762,45 @@ public final class GroupSpec {
     }
 
     /**
+     * Whether this grouping supports probe-only admission capping for unordered {@code GROUP BY ... LIMIT N}.
+     * Rejects unkeyed, multi-set, stream, count-only, morsel-ordered, row-numbered, text-limited, order-merging,
+     * and update-failing aggregates so dropping unadmitted groups can never change query errors or semantics.
+     */
+    boolean supportsAdmissionCap() {
+        if (sets.size() != 1
+                || isSingleGroup()
+                || isStream
+                || isCountOnly
+                || isRowCount
+                || isSymbolDistinctCount
+                || isTimestampEndpoints
+                || isMorselOrdered
+                || numbers != null
+                || textLimits != null
+                || calls.size() == 0) {
+            return false;
+        }
+        for (int i = 0, n = calls.size(); i < n; i++) {
+            final FunctionExpression call = calls.getQuick(i);
+            final AggregateLowering.Family family = call.getOverload().getAggregateLowering();
+            if (family == null || BatchAggregateCompiler.mergesInOrder(call)) {
+                return false;
+            }
+            final boolean isUpdateFallible = switch (family) {
+                case APPROX_MEDIAN, APPROX_PERCENTILE, ARRAY_AGG, ARRAY_ELEM_AVG, ARRAY_ELEM_MAX,
+                     ARRAY_ELEM_MIN, ARRAY_ELEM_SUM, SPARKLINE -> true;
+                case FIRST, FIRST_NOT_NULL, LAST, LAST_NOT_NULL, ARG_MIN, ARG_MAX ->
+                        ColumnType.isArray(call.getDataType());
+                default -> false;
+            };
+            if (isUpdateFallible) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * What computes the stream key for one driver of an execution, which the caller owns, or null when the rows have it as a
      * column.
      */

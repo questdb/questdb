@@ -319,13 +319,19 @@ fn buckets_at_an_offset_have_the_key_of_each_row() {
     const MINUTE: i64 = 60_000_000;
     let mut rng = StdRng::seed_from_u64(test_seed());
     for name in ["TIMESTAMP_FLOOR_OFFSET", "TIMESTAMP_FLOOR_OFFSET_UTC"] {
-        for zone in [None, Some("UTC"), Some("+03:30"), Some("-07:00")] {
+        for (zone, zone_shift) in [
+            (None, 0),
+            (Some("UTC"), 0),
+            (Some("+03:30"), 30 * MINUTE),
+            (Some("-07:00"), 0),
+        ] {
             for (offset, start) in [("00:00", 0), ("00:15", 15 * MINUTE)] {
                 let tas = TestAllocatorState::new();
                 let mut state = floor_at_offset(name, offset, zone, &tas);
                 state.open().unwrap();
-                // a row each minute, from the middle of a bucket on
-                let first = 20_000 * 24 * 60 * MINUTE + start + rng.random_range(1..60) * MINUTE;
+                // a row each minute, strictly inside a local hour bucket (never on a boundary)
+                let first = 20_000 * 24 * 60 * MINUTE + start - zone_shift
+                    + rng.random_range(1..60) * MINUTE;
                 let mut rows: Vec<_> = (0..3_000).map(|row| Some(first + row * MINUTE)).collect();
                 if rng.random() {
                     rows.reverse();
