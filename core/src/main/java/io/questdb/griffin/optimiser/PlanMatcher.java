@@ -94,6 +94,7 @@ final class PlanMatcher implements Mutable {
     private final IntIntHashMap twinIds = new IntIntHashMap();
     // undo log for twinIds while a mark is active: pairs of (otherColumnId, previousTwinId or TWIN_ABSENT)
     private final IntList twinLog = new IntList();
+    private boolean isVolatileAllowed;
 
     /**
      * {@code equalColumns}: the columns of the first plans that hold the same values, any of which stands for the
@@ -119,6 +120,7 @@ final class PlanMatcher implements Mutable {
         scans.clear();
         twinIds.clear();
         twinLog.clear();
+        isVolatileAllowed = false;
     }
 
     private static boolean isSameSets(ObjList<IntList> sets, ObjList<IntList> otherSets) {
@@ -623,7 +625,7 @@ final class PlanMatcher implements Mutable {
             return LogicalPlans.isSameExpression(expression, other);
         }
         if (call.getDataType() != otherCall.getDataType() || !LogicalPlans.isSameFunction(call, otherCall)
-                || call.isVolatile() || SqlExecutionRequirements.isObservedCall(call)) {
+                || (!isVolatileAllowed && call.isVolatile()) || SqlExecutionRequirements.isObservedCall(call)) {
             return false;
         }
         final int count = call.getArgumentCount();
@@ -653,13 +655,23 @@ final class PlanMatcher implements Mutable {
      * of its columns, see {@link #twinOf}. A column of {@code other} that {@code plan} computes and drops has no twin.
      */
     boolean isSame(LogicalPlan plan, LogicalPlan other) {
+        return isSame(plan, other, false);
+    }
+
+    boolean isSame(LogicalPlan plan, LogicalPlan other, boolean isVolatileAllowed) {
+        final boolean isPrevVolatileAllowed = this.isVolatileAllowed;
+        this.isVolatileAllowed = isVolatileAllowed;
         final int mark = mark();
-        if (isSamePlan(plan, other)) {
-            commit(mark);
-            return true;
+        try {
+            if (isSamePlan(plan, other)) {
+                commit(mark);
+                return true;
+            }
+            rollback(mark);
+            return false;
+        } finally {
+            this.isVolatileAllowed = isPrevVolatileAllowed;
         }
-        rollback(mark);
-        return false;
     }
 
     private boolean isSamePlan(LogicalPlan plan, LogicalPlan other) {

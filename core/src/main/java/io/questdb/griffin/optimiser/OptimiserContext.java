@@ -67,6 +67,7 @@ import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.griffin.plan.logical.UniqueColumnNames;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.jit.JitUtil;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
@@ -88,6 +89,8 @@ final class OptimiserContext implements Mutable {
     private final BoundExpressionRewriter rewriter;
     private final PlanNodePools planNodes;
     private final UniqueColumnNames inputAliases = new UniqueColumnNames();
+    // Column ids of DOUBLE/FLOAT join keys normalized via (+ 0.0 / + 0.0f) so -0.0 hashes as +0.0.
+    private final IntHashSet normalizedFloatKeyIds = new IntHashSet();
     private final PlanTables planTables;
     private final UniqueColumnNames readNames = new UniqueColumnNames();
     private int copiedPlanNodes;
@@ -166,6 +169,7 @@ final class OptimiserContext implements Mutable {
         hasSharedSources = false;
         isParallelGroupByEnabled = false;
         isTimestampRequired = false;
+        normalizedFloatKeyIds.clear();
     }
 
     /**
@@ -603,6 +607,22 @@ final class OptimiserContext implements Mutable {
 
     void setFullFatJoins(boolean isFullFatJoins) {
         this.isFullFatJoins = isFullFatJoins;
+    }
+
+    boolean isNormalizedFloatKey(int columnId) {
+        return normalizedFloatKeyIds.contains(columnId);
+    }
+
+    void markNormalizedFloatKey(int columnId) {
+        normalizedFloatKeyIds.add(columnId);
+    }
+
+    ConstantExpression doubleZero(int position) {
+        return planNodes.constants.next().ofDouble(0.0, position);
+    }
+
+    ConstantExpression floatZero(int position) {
+        return planNodes.constants.next().ofFloat(0.0f, position);
     }
 
     ColumnExpression column(int columnId, int type, int position) {

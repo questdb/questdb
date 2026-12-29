@@ -83,6 +83,18 @@ public final class LogicalPlans {
     private LogicalPlans() {
     }
 
+    /**
+     * True when no expression depends on the order of the rows it is evaluated over, see {@link #isOrderIndependent}.
+     */
+    public static boolean areOrderIndependent(ObjList<? extends BoundExpression> expressions) {
+        for (int i = 0, n = expressions.size(); i < n; i++) {
+            if (!isOrderIndependent(expressions.getQuick(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public static boolean canPushJoinFilter(JoinPlan join, int source, int lastInput) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         return canPushJoinFilter(ordered, ordered.indexOf(join.getInputs().getQuick(source)), lastInput);
@@ -555,12 +567,12 @@ public final class LogicalPlans {
      */
     public static boolean hasSortUnderStableProjects(LogicalPlan plan) {
         while (plan instanceof ProjectPlan project) {
-            if (!areOrderIndependent(project.getExpressions())) {
+            if (project.isSharedProducer() || !areOrderIndependent(project.getExpressions())) {
                 return false;
             }
             plan = project.getChild();
         }
-        return plan instanceof SortPlan sort && !sort.isMarkoutHorizon() && sort.isLimited();
+        return plan instanceof SortPlan sort && !sort.isSharedProducer() && !sort.isMarkoutHorizon() && sort.isLimited();
     }
 
     /**
@@ -592,6 +604,60 @@ public final class LogicalPlans {
             }
         }
         return false;
+    }
+
+    public static boolean isFloatingPoint(int type) {
+        return type == ColumnType.FLOAT || type == ColumnType.DOUBLE;
+    }
+
+    public static boolean hasTemporalJoinStep(JoinPlan join) {
+        final ObjList<JoinInput> steps = join.getOrderedInputs();
+        for (int i = 1, n = steps.size(); i < n; i++) {
+            if (!steps.getQuick(i).getJoinType().isRelational()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static boolean hasTimestampWindowFunction(WindowPlan window) {
+        final ObjList<FunctionExpression> functions = window.getFunctions();
+        final ObjList<WindowSpec> specs = window.getSpecs();
+        for (int i = 0, n = functions.size(); i < n; i++) {
+            final FunctionExpression fn = functions.getQuick(i);
+            if ((fn.getFunctionFlags() & BoundExpression.DESIGNATED_TIMESTAMP) != 0
+                    || WindowPlan.readsDesignatedTimestamp(fn, specs.getQuick(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether {@code child} of {@code plan} must preserve its designated timestamp when {@code plan}'s own consumer
+     * requires {@code isTimestampRequired}. Shared by passes that may drop or hide a child's timestamp.
+     */
+    public static boolean isChildTimestampRequired(LogicalPlan plan, LogicalPlan child, boolean isTimestampRequired) {
+        return switch (plan) {
+            case SampleByPlan _, FillPlan _, LatestByPlan _, HorizonJoinPlan _, WindowJoinPlan _,
+                 GuardedReadPlan _ -> true;
+            case SetOperationPlan operation ->
+                    isTimestampRequired || operation.getOutput().getTimestampIndex() >= 0
+                            || operation.getOperation() != SetOperationKind.UNION_ALL;
+            case AggregatePlan aggregate ->
+                    aggregate.getTimestampColumnId() >= 0 || aggregate.getOutput().getTimestampIndex() >= 0
+                            || hasTimestampAggregate(aggregate.getAggregates());
+            case SortPlan sort -> sort.isMarkoutHorizon();
+            case ProjectPlan project ->
+                    project.hasTimestampDeclaration() || isTimestampRequired && project.getOutput().getTimestampIndex() >= 0;
+            case WindowPlan window -> isTimestampRequired || hasTimestampWindowFunction(window);
+            case JoinPlan join -> hasTemporalJoinStep(join)
+                    || ((isTimestampRequired || join.hasExplicitTimestamp())
+                    && join.getOrderedInputs().size() > 0
+                    && child == join.getOrderedInputs().getQuick(0).getInput());
+            case FilterPlan _, LimitPlan _, DistinctPlan _ -> isTimestampRequired;
+            default -> true;
+        };
     }
 
     /**
@@ -2135,18 +2201,6 @@ public final class LogicalPlans {
         return null;
     }
 
-    /**
-     * True when no expression depends on the order of the rows it is evaluated over, see {@link #isOrderIndependent}.
-     */
-    private static boolean areOrderIndependent(ObjList<? extends BoundExpression> expressions) {
-        for (int i = 0, n = expressions.size(); i < n; i++) {
-            if (!isOrderIndependent(expressions.getQuick(i))) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     private static boolean areStable(ObjList<? extends BoundExpression> expressions) {
         for (int i = 0, n = expressions.size(); i < n; i++) {
             if (!isStable(expressions.getQuick(i))) {
@@ -2303,10 +2357,6 @@ public final class LogicalPlans {
             }
         }
         return false;
-    }
-
-    private static boolean isFloatingPoint(int type) {
-        return type == ColumnType.FLOAT || type == ColumnType.DOUBLE;
     }
 
     /**

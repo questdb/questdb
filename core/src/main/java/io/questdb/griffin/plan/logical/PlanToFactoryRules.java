@@ -651,7 +651,14 @@ public final class PlanToFactoryRules {
      * to its probed rows until the probe ends, see {@link #isNullKeyMatchDeferrable}. Null otherwise.
      */
     public static @Nullable JoinInput deferredNullKeyStep(LimitPlan limit) {
-        if (LogicalPlans.skipProjects(limit.getChild()) instanceof JoinPlan join && isNullKeyMatchDeferrable(join, 1)) {
+        LogicalPlan cur = limit.getChild();
+        while (cur instanceof ProjectPlan project) {
+            if (project.isSharedProducer()) {
+                return null;
+            }
+            cur = project.getChild();
+        }
+        if (cur instanceof JoinPlan join && !join.isSharedProducer() && isNullKeyMatchDeferrable(join, 1)) {
             return join.getOrderedInputs().getQuick(1);
         }
         return null;
@@ -1092,11 +1099,23 @@ public final class PlanToFactoryRules {
      * emits at least {@code n} rows for. Null otherwise.
      */
     public static JoinPlan masterSuffixJoin(LimitPlan limit) {
-        LogicalPlan limited = LogicalPlans.skipProjects(limit.getChild());
-        if (limited instanceof SortPlan sort && sort.getAlgorithm() != null && sort.getAlgorithm().isInputOrder()) {
-            limited = LogicalPlans.skipProjects(sort.getChild());
+        LogicalPlan limited = limit.getChild();
+        while (limited instanceof ProjectPlan project) {
+            if (project.isSharedProducer()) {
+                return null;
+            }
+            limited = project.getChild();
         }
-        return LogicalPlans.mayKeepLastRows(limit) && limited instanceof JoinPlan join && LogicalPlans.isMasterRowGrouped(join) ? join : null;
+        if (limited instanceof SortPlan sort && !sort.isSharedProducer() && sort.getAlgorithm() != null && sort.getAlgorithm().isInputOrder()) {
+            limited = sort.getChild();
+            while (limited instanceof ProjectPlan project) {
+                if (project.isSharedProducer()) {
+                    return null;
+                }
+                limited = project.getChild();
+            }
+        }
+        return LogicalPlans.mayKeepLastRows(limit) && limited instanceof JoinPlan join && !join.isSharedProducer() && LogicalPlans.isMasterRowGrouped(join) ? join : null;
     }
 
     /**
@@ -1110,12 +1129,19 @@ public final class PlanToFactoryRules {
         }
         LogicalPlan master = join.getOrderedInputs().getQuick(0).getInput();
         while (master instanceof ProjectPlan project) {
-            if (!LogicalPlans.isStableWithinExecution(project.getExpressions())) {
+            if (project.isSharedProducer() || !LogicalPlans.isStableWithinExecution(project.getExpressions())) {
                 return null;
             }
             master = project.getChild();
         }
-        return master instanceof FilterPlan filter ? fusedScan(filter) : master instanceof ScanPlan scan ? scan : null;
+        if (master.isSharedProducer()) {
+            return null;
+        }
+        if (master instanceof FilterPlan filter) {
+            final ScanPlan scan = fusedScan(filter);
+            return scan != null && !scan.isSharedProducer() ? scan : null;
+        }
+        return master instanceof ScanPlan scan ? scan : null;
     }
 
     /**

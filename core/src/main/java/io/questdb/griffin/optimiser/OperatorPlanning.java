@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.TableAccessInfo;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.agg.BatchAggregateCompiler;
 import io.questdb.griffin.engine.orderby.SortKeyEncoder;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -505,7 +506,14 @@ final class OperatorPlanning implements Mutable {
      * filter folded to true reports the capability of its input, which applies a LIMIT of its own, not this one.
      */
     static boolean isInputLimit(LogicalPlan plan) {
-        return LogicalPlans.skipProjects(plan) instanceof FilterPlan filter
+        LogicalPlan cur = plan;
+        while (cur instanceof ProjectPlan project) {
+            if (project.isSharedProducer()) {
+                return false;
+            }
+            cur = project.getChild();
+        }
+        return cur instanceof FilterPlan filter && !filter.isSharedProducer() && !filter.getChild().isSharedProducer()
                 && (PlanToFactoryRules.isFusedFilter(filter) || filter.getAlgorithm() == FilterPlan.Algorithm.PARALLEL)
                 && PhysicalProperties.implementsLimit(plan) == PhysicalProperties.Capability.YES;
     }
@@ -1558,13 +1566,34 @@ final class OperatorPlanning implements Mutable {
         return LogicalPlans.leadingBranch(input) == input || read.getShape().isRebuilt() ? target : null;
     }
 
+    private static boolean hasMergesInOrderAggregate(AggregatePlan aggregate) {
+        final ObjList<FunctionExpression> aggregates = aggregate.getAggregates();
+        for (int i = 0, n = aggregates.size(); i < n; i++) {
+            if (BatchAggregateCompiler.mergesInOrder(aggregates.getQuick(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Has the scan under {@code aggregate} read its table from the last row to the first, and returns whether it does: the
      * batch engine reads the rows of a stage in the order that the plan states, where the page frames of any other GROUP BY
-     * come in the order that it asks for. The rows of a join or of an index have one order only.
+     * come in the order that it asks for. The rows of a join or of an index have one order only, and aggregates whose
+     * states merge in input order (such as {@code isOrdered} and {@code haversine_dist_deg}) require forward scan order.
      */
     private static boolean reverseScan(AggregatePlan aggregate) {
-        if (LogicalPlans.skipProjectsAndFilters(aggregate.getChild()) instanceof ScanPlan scan
+        if (hasMergesInOrderAggregate(aggregate)) {
+            return false;
+        }
+        LogicalPlan cur = aggregate.getChild();
+        while (cur instanceof ProjectPlan || cur instanceof FilterPlan) {
+            if (cur.isSharedProducer()) {
+                return false;
+            }
+            cur = cur.inputAt(0);
+        }
+        if (cur instanceof ScanPlan scan && !scan.isSharedProducer()
                 && scan.getAccessPath() == ScanPlan.AccessPath.PAGE_FRAMES && scan.getScanDirection() == SortDirection.ASCENDING) {
             scan.setScanDirection(SortDirection.DESCENDING);
             return true;

@@ -33,6 +33,7 @@ import io.questdb.test.griffin.fuzz.FuzzSource;
 import io.questdb.test.griffin.fuzz.FuzzTable;
 import io.questdb.test.griffin.fuzz.GeneratedQuery;
 import io.questdb.test.griffin.fuzz.PredicateGenerator;
+import io.questdb.test.griffin.fuzz.QueryShape;
 import io.questdb.test.griffin.fuzz.expr.BindContext;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
 
@@ -169,7 +170,9 @@ public final class GroupingSetsClause {
             }
             appendReferenceBranch(reference, sets.getQuick(s), keys, groupingIdArgs, aggregate, alias, from, where, tsColumn, stride);
         }
-        return new GeneratedQuery(sql.toString(), true).withReference(reference.toString());
+        return new GeneratedQuery(sql.toString(), true)
+                .withShape(QueryShape.GROUPING_SETS)
+                .withReference(reference.toString());
     }
 
     private static void appendAggregate(StringSink sink, Rnd rnd, ObjList<FuzzColumn> columns, String alias) {

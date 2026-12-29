@@ -31,10 +31,12 @@ import io.questdb.griffin.CharacterStoreEntry;
 import io.questdb.griffin.CompilerTemporaries;
 import io.questdb.griffin.HintArguments;
 import io.questdb.griffin.OperatorExpression;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.SqlHints;
+import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.plan.logical.AggregatePlan;
@@ -42,6 +44,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
+import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinDependency;
@@ -54,6 +57,8 @@ import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PhysicalProperties;
+import io.questdb.griffin.plan.logical.PlanReadIds;
 import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
@@ -80,9 +85,18 @@ import static io.questdb.griffin.bind.BindContext.*;
 final class JoinBinder implements Mutable {
     // Maximum subquery row count kept as an IN-cursor set filter over an indexed SYMBOL column so small lookups
     // still use SYMBOL_SUBQUERY index scans while larger subqueries lower to parallel hash semi-joins.
-    private static final long MAX_INDEXED_SYMBOL_SET_ROWS = 4_096;
-    // stops at a window, which a correlated value sub-query does not compute, see bindValueInput()
-    private static final PlanVisitor NO_WINDOWS = plan -> plan instanceof WindowPlan ? TreeWalk.STOP : TreeWalk.CONTINUE;
+    private static final long MAX_INDEXED_SYMBOL_SET_ROWS = 2_048;
+    private final IntList windowOuterIds = new IntList();
+    private final PlanReadIds windowOuterReads = new PlanReadIds();
+    private boolean hasCorrelatedWindow;
+    // stops at a window whose subtree reads an outer column, which a correlated value sub-query does not compute
+    private final PlanVisitor correlatedWindowSearch = plan -> {
+        if (plan instanceof WindowPlan && windowOuterReads.isOuterReadBy(plan, windowOuterIds)) {
+            hasCorrelatedWindow = true;
+            return TreeWalk.STOP;
+        }
+        return TreeWalk.CONTINUE;
+    };
     private final SqlBinder binder;
     private final CairoConfiguration configuration;
     private final BindContext ctx;
@@ -137,6 +151,8 @@ final class JoinBinder implements Mutable {
     private final JoinedSubqueries joinedSubqueries;
     // the conjuncts of the conjunction being built, see BindContext.combinePredicates()
     private final ObjList<ExpressionNode> tmpConjuncts = new ObjList<>();
+    // reusable stack for iterative traversal of deep AND chains without JVM stack overflow
+    private final ObjList<ExpressionNode> conjunctionStack = new ObjList<>();
     private int equalityLeftIndex = -1;
     private int equalityRightIndex = -1;
     private ExpressionNode firstForwardJoinReference;
@@ -214,6 +230,15 @@ final class JoinBinder implements Mutable {
         rejectedTerms = null;
         selectedTerms = null;
         tmpConjuncts.clear();
+        conjunctionStack.clear();
+        windowOuterIds.clear();
+        hasCorrelatedWindow = false;
+    }
+
+    boolean hasCorrelatedWindow(LogicalPlan root) {
+        hasCorrelatedWindow = false;
+        root.walkTopDown(correlatedWindowSearch);
+        return hasCorrelatedWindow;
     }
 
     /**
@@ -401,14 +426,28 @@ final class JoinBinder implements Mutable {
      * column of its query at {@code queryIndex} of {@code query}: the value is a column of the join that can key it.
      */
     private static boolean isPredicateKey(OutputSchema join, BoundExpression value, OutputSchema query, int queryIndex) {
-        return value instanceof ColumnExpression column && !column.isCast()
-                && LogicalPlans.isJoinKeyable(join, column.getColumnId(), query, query.getColumnId(queryIndex));
+        if (!(value instanceof ColumnExpression column) || column.isCast()) {
+            return false;
+        }
+        final int queryType = query.getColumnType(queryIndex);
+        if (LogicalPlans.isFloatingPoint(column.getDataType()) || LogicalPlans.isFloatingPoint(queryType)) {
+            return false;
+        }
+        return LogicalPlans.isJoinKeyable(join, column.getColumnId(), query, query.getColumnId(queryIndex));
+    }
+
+    static boolean isGuaranteedSingleRow(LogicalPlan plan) {
+        LogicalPlan cur = plan;
+        while (cur instanceof ProjectPlan project) {
+            cur = project.getChild();
+        }
+        return cur instanceof AggregatePlan agg && agg.getGroupingExpressions().size() == 0 && !agg.hasGroupingSets();
     }
 
     /**
      * The index of the only visible column of the output, -1 when it has none or several.
      */
-    private static int visibleColumnIndex(OutputSchema output) {
+    static int visibleColumnIndex(OutputSchema output) {
         int index = -1;
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             if (output.isVisible(i)) {
@@ -419,6 +458,105 @@ final class JoinBinder implements Mutable {
             }
         }
         return index;
+    }
+
+    private static @Nullable LogicalPlan findIndexedSymbolInput(
+            @Nullable JoinPlan sourceJoin,
+            int sourceInputCount,
+            @Nullable LogicalPlan singleInput,
+            int columnId
+    ) {
+        if (sourceJoin == null) {
+            return singleInput;
+        }
+        final ObjList<JoinInput> inputs = sourceJoin.getInputs();
+        int owner = -1;
+        for (int i = 0; i < sourceInputCount; i++) {
+            if (inputs.getQuick(i).getSourceOutput().getColumnIndexById(columnId) >= 0) {
+                owner = i;
+                break;
+            }
+        }
+        if (owner < 0) {
+            return null;
+        }
+        // Only keep as a pushable index filter when no outer/temporal step in the join can NULL-extend this input.
+        if (owner > 0 && inputs.getQuick(owner).getJoinType().isSlaveNulling()) {
+            return null;
+        }
+        for (int i = owner + 1; i < sourceInputCount; i++) {
+            if (inputs.getQuick(i).getJoinType().isMasterNulling()) {
+                return null;
+            }
+        }
+        return inputs.getQuick(owner).getInput();
+    }
+
+    private static @Nullable ScanPlan findIndexedSymbolScan(@Nullable LogicalPlan plan, int columnId) {
+        LogicalPlan cur = plan;
+        int curColId = columnId;
+        while (cur != null) {
+            if (cur instanceof ScanPlan scan) {
+                return !scan.hasHint(ScanPlan.HINT_NO_INDEX) && scan.getIndexedColumnIds().contains(curColId)
+                        ? scan : null;
+            }
+            if (cur instanceof FilterPlan filter) {
+                cur = filter.getChild();
+            } else if (cur instanceof ProjectPlan project) {
+                if (project.isMaterialized() || project.hasTimestampDeclaration()) {
+                    return null;
+                }
+                final ColumnExpression passed = LogicalPlans.passedColumn(project, curColId);
+                if (passed == null || !passed.isDirectReference() || passed.isCast()) {
+                    return null;
+                }
+                curColId = passed.getColumnId();
+                cur = project.getChild();
+            } else {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isAtMostOneRowSubquery(LogicalPlan root, @Nullable QueryModel model) {
+        if (LogicalPlans.isAtMostOneRow(root)) {
+            return true;
+        }
+        QueryModel cur = model;
+        while (cur != null
+                && cur.getJoinModels().size() == 1
+                && cur.getUnionModel() == null
+                && cur.getSampleBy() == null
+                && cur.getGroupingSets() == null) {
+            final ExpressionNode tableExpr = cur.getTableNameExpr();
+            if (tableExpr != null && tableExpr.type == ExpressionNode.FUNCTION
+                    && Chars.equalsIgnoreCase(tableExpr.token, "long_sequence")
+                    && tableExpr.paramCount == 1 && tableExpr.rhs != null
+                    && tableExpr.rhs.type == ExpressionNode.CONSTANT
+                    && (Chars.equals(tableExpr.rhs.token, "0") || Chars.equals(tableExpr.rhs.token, "1"))) {
+                return true;
+            }
+            cur = cur.getNestedModel();
+        }
+        return false;
+    }
+
+    private static boolean isDirectComparisonOp(CharSequence token) {
+        return Chars.equals(token, '=') || Chars.equals(token, '<') || Chars.equals(token, '>')
+                || Chars.equals(token, "<=") || Chars.equals(token, ">=")
+                || Chars.equals(token, "!=") || Chars.equals(token, "<>");
+    }
+
+    private static boolean isSymbolSemiJoinCandidate(LogicalPlan root) {
+        final OutputSchema out = root.getOutput();
+        for (int i = 0, n = out.getColumnCount(); i < n; i++) {
+            if (out.isVisible(i)) {
+                final int tag = ColumnType.tagOf(out.getColumnType(i));
+                return tag == ColumnType.SYMBOL || tag == ColumnType.VARCHAR || tag == ColumnType.STRING;
+            }
+        }
+        return false;
     }
 
     /**
@@ -819,14 +957,34 @@ final class JoinBinder implements Mutable {
      */
     private BoundExpression bindJoinConjunct(ExpressionNode expression, ExpressionNode conjunction, boolean hasKeyConjuncts, JoinPlan join,
                                              QueryModel source, int lastInput, int originalOnSource, SqlExecutionContext executionContext) throws SqlException {
-        final BindScope scope = ctx.scope();
-        if (ctx.functionBinder.isIntrinsicConjunction(expression)) {
-            final BoundExpression left = bindJoinConjunct(expression.lhs, conjunction, hasKeyConjuncts, join, source, lastInput, originalOnSource,
-                    executionContext);
-            final BoundExpression right = bindJoinConjunct(expression.rhs, conjunction, hasKeyConjuncts, join, source, lastInput, originalOnSource,
-                    executionContext);
-            return ctx.expressionRewriter.combineConjunction(left, right, expression.position);
+        if (!ctx.functionBinder.isIntrinsicConjunction(expression)) {
+            return bindSingleJoinConjunct(expression, conjunction, hasKeyConjuncts, join, source, lastInput, originalOnSource, executionContext);
         }
+        final int mark = conjunctionStack.size();
+        conjunctionStack.add(expression);
+        BoundExpression combined = null;
+        try {
+            while (conjunctionStack.size() > mark) {
+                final int last = conjunctionStack.size() - 1;
+                final ExpressionNode cur = conjunctionStack.getQuick(last);
+                conjunctionStack.setPos(last);
+                if (ctx.functionBinder.isIntrinsicConjunction(cur)) {
+                    conjunctionStack.add(cur.rhs);
+                    conjunctionStack.add(cur.lhs);
+                } else {
+                    final BoundExpression bound = bindSingleJoinConjunct(cur, conjunction, hasKeyConjuncts, join, source, lastInput, originalOnSource, executionContext);
+                    combined = combined == null ? bound : ctx.expressionRewriter.combineConjunction(combined, bound, cur.position);
+                }
+            }
+            return combined;
+        } finally {
+            conjunctionStack.setPos(mark);
+        }
+    }
+
+    private BoundExpression bindSingleJoinConjunct(ExpressionNode expression, ExpressionNode conjunction, boolean hasKeyConjuncts, JoinPlan join,
+                                                   QueryModel source, int lastInput, int originalOnSource, SqlExecutionContext executionContext) throws SqlException {
+        final BindScope scope = ctx.scope();
         final boolean isAndArgument = hasKeyConjuncts || expression != conjunction;
         final IntHashSet nativeTimestampIds = scope.joinNativeTimestampIds;
         nativeTimestampIds.clear();
@@ -1067,8 +1225,7 @@ final class JoinBinder implements Mutable {
             }
             final int sourceInputCount = join.getInputs().size();
             if (joinedSubqueries.hasPending(joinedMark)) {
-                final LogicalPlan singleInput = sourceInputCount == 1 ? join.getInputs().getQuick(0).getInput() : null;
-                resolveSetFilters(lateralBinder.correlationScope(join, sourceInputCount), singleInput, joinedMark, executionContext);
+                resolveSetFilters(lateralBinder.correlationScope(join, sourceInputCount), join, sourceInputCount, null, joinedMark, executionContext);
             }
             where = joinedSubqueries.detachJoined(where, joinedMark);
             for (int i = joinedMark; i < joinedEnd; i++) {
@@ -1354,12 +1511,54 @@ final class JoinBinder implements Mutable {
      * decorrelation turns it into ordinary joins. The join's output carries the query's columns hidden: WHERE reads
      * the value as the visible one, by id, see {@link FunctionBinder#addValueSubquery}.
      */
+    private boolean isJoinedUncorrelatedScalar(int value, OutputSchema scope, Subquery subquery, SqlExecutionContext executionContext) {
+        if (subquery.isCorrelated() || executionContext.getQueryEngine() != QueryEngine.BATCH) {
+            return false;
+        }
+        final ExpressionNode parent = joinedSubqueries.getValueParent(value);
+        if (parent == null) {
+            return false;
+        }
+        if (SqlKeywords.isCastKeyword(parent.token) || Chars.equals(parent.token, "::")) {
+            return false;
+        }
+        if (parent.type == ExpressionNode.OPERATION) {
+            if (parent.paramCount == 2 && (isDirectComparisonOp(parent.token)
+                    || SqlKeywords.isAndKeyword(parent.token) || SqlKeywords.isOrKeyword(parent.token))) {
+                return false;
+            }
+            if (parent.paramCount == 1 && SqlKeywords.isNotKeyword(parent.token)) {
+                return false;
+            }
+        }
+        final LogicalPlan query = subquery.getRoot();
+        final int valueIndex = visibleColumnIndex(query.getOutput());
+        if (valueIndex < 0 || !LogicalPlans.isAtMostOneRow(query)) {
+            return false;
+        }
+        if (parent.paramCount == 3 && SqlKeywords.isBetweenKeyword(parent.token)) {
+            if (ColumnType.isTimestamp(query.getOutput().getColumnType(valueIndex))) {
+                return false;
+            }
+            final ExpressionNode target = parent.args.getQuick(2);
+            if (target != null && target.type == ExpressionNode.LITERAL) {
+                final int col = FunctionBinder.findColumn(target, scope, null);
+                if (col >= 0 && ColumnType.isTimestamp(scope.getColumnType(col))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     private void bindValueInput(JoinPlan join, int value, int sourceInputCount, SqlExecutionContext executionContext) throws SqlException {
         Subquery subquery = joinedSubqueries.getSubquery(value);
         if (subquery == null) {
             subquery = bindValueSubquery(value, lateralBinder.correlationScope(join, sourceInputCount), executionContext);
         }
-        if (!subquery.isCorrelated()) {
+        final boolean isUncorrelatedScalar = !subquery.isCorrelated()
+                && isJoinedUncorrelatedScalar(value, join.getOutput(), subquery, executionContext);
+        if (!subquery.isCorrelated() && !isUncorrelatedScalar) {
             return;
         }
         final ExpressionNode node = joinedSubqueries.getQueryNode(value);
@@ -1372,15 +1571,21 @@ final class JoinBinder implements Mutable {
         if (!LogicalPlans.isAtMostOneRow(query)) {
             throw SqlException.$(node.position, "correlated scalar sub-query must return at most one row: aggregate without GROUP BY or LIMIT 1");
         }
-        if (!query.walkTopDown(NO_WINDOWS)) {
+        if (subquery.isCorrelated() && hasCorrelatedWindow(query)) {
             throw SqlException.$(node.position, "window functions are not supported in a correlated scalar sub-query");
+        }
+        if (isUncorrelatedScalar) {
+            ctx.functionBinder.detachValueSubquery(subquery);
         }
         final int index = join.getInputs().size();
         final CharSequence alias = unnamedAlias(node.queryModel);
-        final JoinInput step = ctx.planNodes.joinInputs.next().of(query, JoinKind.LEFT_OUTER, alias, node.position);
+        final JoinKind kind = isUncorrelatedScalar && isGuaranteedSingleRow(query) ? JoinKind.CROSS : JoinKind.LEFT_OUTER;
+        final JoinInput step = ctx.planNodes.joinInputs.next().of(query, kind, alias, node.position);
         step.setSubquery(true);
-        step.setDependent(true);
-        addSubqueryDependencies(join, index, query);
+        if (subquery.isCorrelated()) {
+            step.setDependent(true);
+            addSubqueryDependencies(join, index, query);
+        }
         inputModels.add(-1 - value);
         join.getInputs().add(step);
         final OutputSchema output = join.getOutput();
@@ -1415,6 +1620,8 @@ final class JoinBinder implements Mutable {
     private boolean isSetFilter(
             int predicate,
             OutputSchema scope,
+            @Nullable JoinPlan sourceJoin,
+            int sourceInputCount,
             @Nullable LogicalPlan singleInput,
             SqlExecutionContext executionContext
     ) throws SqlException {
@@ -1429,9 +1636,11 @@ final class JoinBinder implements Mutable {
             return false;
         }
         final LogicalPlan root = subquery.getRoot();
+        final int columnId = scope.getColumnId(column);
+        final LogicalPlan targetInput = findIndexedSymbolInput(sourceJoin, sourceInputCount, singleInput, columnId);
         if (!isSymbolSemiJoinCandidate(root)
                 || isAtMostOneRowSubquery(root, node.queryModel)
-                || (!joinedSubqueries.isAnti(predicate) && isSmallIndexedSymbolSet(singleInput, scope.getColumnId(column), root))) {
+                || (!joinedSubqueries.isAnti(predicate) && isSmallIndexedSymbolSet(targetInput, columnId, root))) {
             ctx.functionBinder.addValueSubquery(node.queryModel, subquery, -1);
             return true;
         }
@@ -1440,44 +1649,8 @@ final class JoinBinder implements Mutable {
         return false;
     }
 
-    private static boolean isAtMostOneRowSubquery(LogicalPlan root, @Nullable QueryModel model) {
-        if (LogicalPlans.isAtMostOneRow(root)) {
-            return true;
-        }
-        QueryModel cur = model;
-        while (cur != null
-                && cur.getJoinModels().size() == 1
-                && cur.getUnionModel() == null
-                && cur.getSampleBy() == null
-                && cur.getGroupingSets() == null) {
-            final ExpressionNode tableExpr = cur.getTableNameExpr();
-            if (tableExpr != null && tableExpr.type == ExpressionNode.FUNCTION
-                    && Chars.equalsIgnoreCase(tableExpr.token, "long_sequence")
-                    && tableExpr.paramCount == 1 && tableExpr.rhs != null
-                    && tableExpr.rhs.type == ExpressionNode.CONSTANT
-                    && (Chars.equals(tableExpr.rhs.token, "0") || Chars.equals(tableExpr.rhs.token, "1"))) {
-                return true;
-            }
-            cur = cur.getNestedModel();
-        }
-        return false;
-    }
-
-    private static boolean isSymbolSemiJoinCandidate(LogicalPlan root) {
-        final OutputSchema out = root.getOutput();
-        for (int i = 0, n = out.getColumnCount(); i < n; i++) {
-            if (out.isVisible(i)) {
-                final int tag = ColumnType.tagOf(out.getColumnType(i));
-                return tag == ColumnType.SYMBOL || tag == ColumnType.VARCHAR || tag == ColumnType.STRING;
-            }
-        }
-        return false;
-    }
-
-    private boolean isSmallIndexedSymbolSet(@Nullable LogicalPlan singleInput, int columnId, LogicalPlan subqueryRoot) {
-        if (!(singleInput instanceof ScanPlan scan)
-                || scan.hasHint(ScanPlan.HINT_NO_INDEX)
-                || !scan.getIndexedColumnIds().contains(columnId)) {
+    private boolean isSmallIndexedSymbolSet(@Nullable LogicalPlan targetInput, int columnId, LogicalPlan subqueryRoot) {
+        if (findIndexedSymbolScan(targetInput, columnId) == null) {
             return false;
         }
         LogicalPlan cur = subqueryRoot;
@@ -1515,13 +1688,173 @@ final class JoinBinder implements Mutable {
         return false;
     }
 
+    private @Nullable BoundExpression bindShortCircuitGuard(
+            @Nullable ExpressionNode guardNode,
+            OutputSchema scope,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (guardNode == null) {
+            return null;
+        }
+        BoundExpression combined = null;
+        final int mark = conjunctionStack.size();
+        conjunctionStack.add(guardNode);
+        try {
+            while (conjunctionStack.size() > mark) {
+                final int last = conjunctionStack.size() - 1;
+                final ExpressionNode cur = conjunctionStack.getQuick(last);
+                conjunctionStack.setPos(last);
+                if (ctx.functionBinder.isIntrinsicConjunction(cur)) {
+                    conjunctionStack.add(cur.rhs);
+                    conjunctionStack.add(cur.lhs);
+                    continue;
+                }
+                final BoundExpression boundGuard = ctx.functionBinder.bindPredicate(cur, scope, null, executionContext);
+                if (boundGuard.isVolatile()
+                        || LogicalPlans.isUnstableWithinExecution(boundGuard)
+                        || Fallibility.mayFailOnColumnValue(boundGuard)
+                        || SqlExecutionRequirements.isObserved(boundGuard)
+                        || !ColumnType.isBoolean(boundGuard.getDataType())) {
+                    break;
+                }
+                combined = combined == null
+                        ? boundGuard
+                        : ctx.functionBinder.bindCall("and", cur.position, combined, boundGuard, scope, executionContext);
+            }
+        } finally {
+            conjunctionStack.setPos(mark);
+        }
+        return combined != null ? ctx.expressionRewriter.toOuterColumns(combined, scope) : null;
+    }
+
+    private BoundExpression wrapPredicateWithGuard(
+            BoundExpression outerGuard,
+            BoundExpression predicate,
+            OutputSchema output,
+            int pos,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final ObjList<BoundExpression> callArgs = ctx.functionBinder.getCallArguments();
+        final int argBase = callArgs.size();
+        try {
+            callArgs.add(outerGuard);
+            callArgs.add(predicate);
+            callArgs.add(ctx.planNodes.constants.next().ofBoolean(false, pos));
+            return ctx.functionBinder.bindCall("case", pos, argBase, output, executionContext);
+        } finally {
+            callArgs.set(argBase, callArgs.size(), null);
+            callArgs.setPos(argBase);
+        }
+    }
+
+    private void resolveNestedPredicate(
+            int index,
+            OutputSchema scope,
+            @Nullable JoinPlan sourceJoin,
+            int sourceInputCount,
+            @Nullable LogicalPlan singleInput,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (joinedSubqueries.getInValue(index) == null) {
+            resolveNestedExists(index, scope, executionContext);
+        } else {
+            resolveNestedIn(index, scope, sourceJoin, sourceInputCount, singleInput, executionContext);
+        }
+    }
+
+    /**
+     * Resolves a nested {@code EXISTS (query)} below OR, NOT, or CASE over the block's bound source {@code scope}.
+     * Caps uncorrelated sub-queries with {@code LIMIT 1} and applies any short-circuit guard around fallible
+     * correlated filters before lowering into a mark-join {@code count()} aggregate.
+     */
+    private void resolveNestedExists(int index, OutputSchema scope, SqlExecutionContext executionContext) throws SqlException {
+        final ExpressionNode existsNode = joinedSubqueries.getNode(index);
+        final ExpressionNode queryNode = existsNode.rhs;
+        final int pos = existsNode.position;
+        final Subquery sub = ctx.functionBinder.bindValueSubquery(queryNode, scope, executionContext);
+        LogicalPlan resolvedInnerRoot = sub.getRoot();
+        final boolean isMarkCorrelated = sub.isCorrelated();
+        if (!isMarkCorrelated) {
+            if (PhysicalProperties.rowBoundLimit(resolvedInnerRoot) > 1) {
+                final LimitPlan limit = ctx.planNodes.limits.next().of(
+                        resolvedInnerRoot,
+                        ctx.planNodes.constants.next().ofInt(1, pos),
+                        null,
+                        pos
+                );
+                limit.deriveOutput();
+                resolvedInnerRoot = limit;
+            }
+        } else {
+            final ExpressionNode guardNode = joinedSubqueries.getGuard(index);
+            if (guardNode != null) {
+                LogicalPlan parent = null;
+                LogicalPlan cur = resolvedInnerRoot;
+                while (cur instanceof ProjectPlan project) {
+                    parent = project;
+                    cur = project.getChild();
+                }
+                if (cur instanceof FilterPlan innerFilter && Fallibility.mayFailOnColumnValue(innerFilter.getPredicate())) {
+                    final BoundExpression outerGuard = bindShortCircuitGuard(guardNode, scope, executionContext);
+                    if (outerGuard != null) {
+                        final BoundExpression guarded = wrapPredicateWithGuard(
+                                outerGuard,
+                                innerFilter.getPredicate(),
+                                innerFilter.getChild().getOutput(),
+                                innerFilter.getPosition(),
+                                executionContext
+                        );
+                        final FilterPlan replacement = ctx.planNodes.filters.next().of(
+                                innerFilter.getChild(),
+                                guarded,
+                                innerFilter.getPosition()
+                        );
+                        if (parent != null) {
+                            parent.replaceInput(0, replacement);
+                        } else {
+                            resolvedInnerRoot = replacement;
+                        }
+                    }
+                }
+            }
+        }
+
+        final FunctionExpression count = (FunctionExpression) ctx.functionBinder.bindCall(
+                "count",
+                pos,
+                ctx.functionBinder.getCallArguments().size(),
+                resolvedInnerRoot.getOutput(),
+                executionContext
+        );
+        final AggregatePlan agg = ctx.planNodes.aggregates.next().of(resolvedInnerRoot, pos);
+        agg.getAggregates().add(count);
+        agg.getOutput().add(ctx.planNodes.nextColumnId(), "__qdb_mark", count.getDataType(), true);
+
+        final QueryModel markModel = joinedSubqueries.nextMarkModel(pos);
+        final Subquery markSub;
+        if (isMarkCorrelated) {
+            markSub = ctx.planNodes.subqueries.next().ofCorrelated(agg, sub.getDepth(), markModel);
+        } else {
+            markSub = sub.of(agg, sub.getDepth(), sub.isStable(), markModel);
+            ctx.functionBinder.addValueSubquery(markModel, markSub, -1);
+        }
+        joinedSubqueries.resolveNestedValue(index, markSub, markModel);
+    }
+
     /**
      * Resolves a nested {@code value IN (query)} below OR, NOT, or CASE over the block's bound source {@code scope}.
      * Keeps uncorrelated SYMBOL column and explicit {@code ::SYMBOL} casts on the native {@code InSymbolCursorFunctionFactory}
      * path (preserving SubqueryMerge and zero-copy TextSet). For all other cases, binds the inner query once and builds
      * the logical mark-join aggregate directly over its bound plan.
      */
-    private void resolveNestedIn(int index, OutputSchema scope, SqlExecutionContext executionContext) throws SqlException {
+    private void resolveNestedIn(
+            int index,
+            OutputSchema scope,
+            @Nullable JoinPlan sourceJoin,
+            int sourceInputCount,
+            @Nullable LogicalPlan singleInput,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
         final ExpressionNode inNode = joinedSubqueries.getNode(index);
         final ExpressionNode lhsNode = inNode.lhs;
         final ExpressionNode queryNode = inNode.rhs;
@@ -1536,12 +1869,24 @@ final class JoinBinder implements Mutable {
         if (isSymbolCandidate) {
             boundSubquery = ctx.functionBinder.bindValueSubquery(queryNode, scope, executionContext);
             if (!boundSubquery.isCorrelated()) {
-                ctx.functionBinder.addValueSubquery(queryNode.queryModel, boundSubquery, -1);
-                joinedSubqueries.resolveKept(index);
-                return;
+                final LogicalPlan root = boundSubquery.getRoot();
+                final boolean isSmallIndexed = boundLhs instanceof ColumnExpression col && !col.isCast()
+                        && isSmallIndexedSymbolSet(
+                        findIndexedSymbolInput(sourceJoin, sourceInputCount, singleInput, col.getColumnId()),
+                        col.getColumnId(),
+                        root
+                );
+                if (!isSymbolSemiJoinCandidate(root)
+                        || isAtMostOneRowSubquery(root, queryNode.queryModel)
+                        || isSmallIndexed) {
+                    ctx.functionBinder.addValueSubquery(queryNode.queryModel, boundSubquery, -1);
+                    joinedSubqueries.resolveKept(index);
+                    return;
+                }
+                ctx.functionBinder.detachValueSubquery(boundSubquery);
             }
             innerRoot = boundSubquery.getRoot();
-            isInnerCorrelated = true;
+            isInnerCorrelated = boundSubquery.isCorrelated();
         } else {
             boundSubquery = null;
             innerRoot = null;
@@ -1557,6 +1902,14 @@ final class JoinBinder implements Mutable {
 
         final BoundExpression outerLhs = ctx.expressionRewriter.toOuterColumns(boundLhs, scope);
         final boolean hasOuterLhs = ctx.expressionRewriter.hasOuterColumnMapped();
+        BoundExpression outerGuard = null;
+        boolean hasOuterGuard = false;
+        if (Fallibility.mayFailOnColumnValue(boundLhs)) {
+            outerGuard = bindShortCircuitGuard(joinedSubqueries.getGuard(index), scope, executionContext);
+            if (outerGuard != null) {
+                hasOuterGuard = ctx.expressionRewriter.hasOuterColumnMapped();
+            }
+        }
 
         final Subquery reusableUncorrelated;
         final LogicalPlan resolvedInnerRoot;
@@ -1565,9 +1918,11 @@ final class JoinBinder implements Mutable {
         if (innerRoot != null) {
             reusableUncorrelated = null;
             resolvedInnerRoot = innerRoot;
-            isMarkCorrelated = isInnerCorrelated;
+            isMarkCorrelated = isInnerCorrelated || hasOuterLhs || hasOuterGuard
+                    || LogicalPlans.hasSubquery(outerLhs) || outerGuard != null && LogicalPlans.hasSubquery(outerGuard);
             markDepth = boundSubquery.getDepth();
-        } else if (hasOuterLhs || LogicalPlans.hasSubquery(outerLhs)) {
+        } else if (hasOuterLhs || hasOuterGuard || LogicalPlans.hasSubquery(outerLhs)
+                || outerGuard != null && LogicalPlans.hasSubquery(outerGuard)) {
             reusableUncorrelated = null;
             final int outerColumnBase = ctx.scope().outerColumnCount();
             try {
@@ -1598,7 +1953,10 @@ final class JoinBinder implements Mutable {
                 queryNode.position
         );
         final BoundExpression eq = ctx.functionBinder.bindCall("=", pos, outerLhs, innerColExpr, innerOutput, executionContext);
-        final FilterPlan filter = ctx.planNodes.filters.next().of(resolvedInnerRoot, eq, pos);
+        final BoundExpression filterPred = outerGuard != null
+                ? wrapPredicateWithGuard(outerGuard, eq, innerOutput, pos, executionContext)
+                : eq;
+        final FilterPlan filter = ctx.planNodes.filters.next().of(resolvedInnerRoot, filterPred, pos);
         final FunctionExpression count = (FunctionExpression) ctx.functionBinder.bindCall(
                 "count",
                 pos,
@@ -1641,11 +1999,26 @@ final class JoinBinder implements Mutable {
      * Collects into {@link #tmpConjuncts} the conjuncts of the expression.
      */
     private void collectConjuncts(ExpressionNode expression) {
-        if (ctx.functionBinder.isIntrinsicConjunction(expression)) {
-            collectConjuncts(expression.lhs);
-            collectConjuncts(expression.rhs);
-        } else {
+        if (!ctx.functionBinder.isIntrinsicConjunction(expression)) {
             tmpConjuncts.add(expression);
+            return;
+        }
+        final int mark = conjunctionStack.size();
+        conjunctionStack.add(expression);
+        try {
+            while (conjunctionStack.size() > mark) {
+                final int last = conjunctionStack.size() - 1;
+                final ExpressionNode cur = conjunctionStack.getQuick(last);
+                conjunctionStack.setPos(last);
+                if (ctx.functionBinder.isIntrinsicConjunction(cur)) {
+                    conjunctionStack.add(cur.rhs);
+                    conjunctionStack.add(cur.lhs);
+                } else {
+                    tmpConjuncts.add(cur);
+                }
+            }
+        } finally {
+            conjunctionStack.setPos(mark);
         }
     }
 
@@ -1737,23 +2110,34 @@ final class JoinBinder implements Mutable {
     private void collectForwardConditions(
             ExpressionNode expression, JoinPlan join, int origin, boolean hasNonEquiNullingJoin
     ) throws SqlException {
-        if (expression.isAnd()) {
-            collectForwardConditions(expression.lhs, join, origin, hasNonEquiNullingJoin);
-            collectForwardConditions(expression.rhs, join, origin, hasNonEquiNullingJoin);
-            return;
-        }
-        final int last = lastJoinReferenceSource(expression, join);
-        int target = -1;
-        for (int i = origin + 1, n = join.getInputs().size(); i < n; i++) {
-            if (join.getInputs().getQuick(i).getJoinType().isMasterNulling()) {
-                if (i <= last || join.getInputs().getQuick(last).getJoinType().isBarrier()) {
-                    throw forwardJoinReference(findForwardJoinReference(expression, join, origin));
+        final int mark = conjunctionStack.size();
+        conjunctionStack.add(expression);
+        try {
+            while (conjunctionStack.size() > mark) {
+                final int lastIdx = conjunctionStack.size() - 1;
+                final ExpressionNode cur = conjunctionStack.getQuick(lastIdx);
+                conjunctionStack.setPos(lastIdx);
+                if (cur.isAnd()) {
+                    conjunctionStack.add(cur.rhs);
+                    conjunctionStack.add(cur.lhs);
+                    continue;
                 }
-                target = last;
-                break;
+                final int last = lastJoinReferenceSource(cur, join);
+                int target = -1;
+                for (int i = origin + 1, n = join.getInputs().size(); i < n; i++) {
+                    if (join.getInputs().getQuick(i).getJoinType().isMasterNulling()) {
+                        if (i <= last || join.getInputs().getQuick(last).getJoinType().isBarrier()) {
+                            throw forwardJoinReference(findForwardJoinReference(cur, join, origin));
+                        }
+                        target = last;
+                        break;
+                    }
+                }
+                collectJoinConditions(cur, join, target, true, hasNonEquiNullingJoin);
             }
+        } finally {
+            conjunctionStack.setPos(mark);
         }
-        collectJoinConditions(expression, join, target, true, hasNonEquiNullingJoin);
     }
 
     private ExpressionNode collectJoinConditions(
@@ -1762,11 +2146,39 @@ final class JoinBinder implements Mutable {
         if (expression == null) {
             return null;
         }
-        if (ctx.functionBinder.isIntrinsicConjunction(expression)) {
-            final ExpressionNode left = collectJoinConditions(expression.lhs, join, origin, hasBarriers, hasNonEquiNullingJoin);
-            final ExpressionNode right = collectJoinConditions(expression.rhs, join, origin, hasBarriers, hasNonEquiNullingJoin);
-            return ctx.combinePredicates(left, right);
+        if (!ctx.functionBinder.isIntrinsicConjunction(expression)) {
+            return collectSingleJoinCondition(expression, join, origin, hasBarriers, hasNonEquiNullingJoin);
         }
+        final int mark = conjunctionStack.size();
+        conjunctionStack.add(expression);
+        ExpressionNode combined = null;
+        try {
+            while (conjunctionStack.size() > mark) {
+                final int last = conjunctionStack.size() - 1;
+                final ExpressionNode cur = conjunctionStack.getQuick(last);
+                conjunctionStack.setPos(last);
+                if (cur == null) {
+                    continue;
+                }
+                if (ctx.functionBinder.isIntrinsicConjunction(cur)) {
+                    conjunctionStack.add(cur.rhs);
+                    conjunctionStack.add(cur.lhs);
+                } else {
+                    final ExpressionNode kept = collectSingleJoinCondition(cur, join, origin, hasBarriers, hasNonEquiNullingJoin);
+                    if (kept != null) {
+                        combined = ctx.combinePredicates(combined, kept);
+                    }
+                }
+            }
+            return combined;
+        } finally {
+            conjunctionStack.setPos(mark);
+        }
+    }
+
+    private ExpressionNode collectSingleJoinCondition(
+            ExpressionNode expression, JoinPlan join, int origin, boolean hasBarriers, boolean hasNonEquiNullingJoin
+    ) throws SqlException {
         if (isColumnEquality(expression, join)) {
             final OutputSchema output = join.getOutput();
             final int leftIndex = FunctionBinder.checkColumn(expression.lhs, equalityLeftIndex, output, null);
@@ -2124,11 +2536,28 @@ final class JoinBinder implements Mutable {
      * filter for -1.
      */
     private int countJoinFilterConjuncts(ExpressionNode conjunction, int filterInput, JoinPlan join, int lastInput) {
-        if (ctx.functionBinder.isIntrinsicConjunction(conjunction)) {
-            return countJoinFilterConjuncts(conjunction.lhs, filterInput, join, lastInput)
-                    + countJoinFilterConjuncts(conjunction.rhs, filterInput, join, lastInput);
+        if (!ctx.functionBinder.isIntrinsicConjunction(conjunction)) {
+            return joinFilterInput(conjunction, join, lastInput) == filterInput ? 1 : 0;
         }
-        return joinFilterInput(conjunction, join, lastInput) == filterInput ? 1 : 0;
+        final int mark = conjunctionStack.size();
+        conjunctionStack.add(conjunction);
+        int count = 0;
+        try {
+            while (conjunctionStack.size() > mark) {
+                final int last = conjunctionStack.size() - 1;
+                final ExpressionNode cur = conjunctionStack.getQuick(last);
+                conjunctionStack.setPos(last);
+                if (ctx.functionBinder.isIntrinsicConjunction(cur)) {
+                    conjunctionStack.add(cur.rhs);
+                    conjunctionStack.add(cur.lhs);
+                } else if (joinFilterInput(cur, join, lastInput) == filterInput) {
+                    count++;
+                }
+            }
+            return count;
+        } finally {
+            conjunctionStack.setPos(mark);
+        }
     }
 
     private ExpressionNode findForwardJoinReference(ExpressionNode expression, JoinPlan join, int origin) {
@@ -2170,11 +2599,25 @@ final class JoinBinder implements Mutable {
     }
 
     private boolean hasOwnJoinKey(ExpressionNode expression, JoinPlan join, int input) {
-        if (ctx.functionBinder.isIntrinsicConjunction(expression)) {
-            return hasOwnJoinKey(expression.lhs, join, input) || hasOwnJoinKey(expression.rhs, join, input);
+        final int mark = conjunctionStack.size();
+        conjunctionStack.add(expression);
+        try {
+            while (conjunctionStack.size() > mark) {
+                final int last = conjunctionStack.size() - 1;
+                final ExpressionNode cur = conjunctionStack.getQuick(last);
+                conjunctionStack.setPos(last);
+                if (ctx.functionBinder.isIntrinsicConjunction(cur)) {
+                    conjunctionStack.add(cur.rhs);
+                    conjunctionStack.add(cur.lhs);
+                } else if (isInputEquality(cur, join)
+                        && Math.max(joinOutputSource(join, equalityLeftIndex), joinOutputSource(join, equalityRightIndex)) == input) {
+                    return true;
+                }
+            }
+            return false;
+        } finally {
+            conjunctionStack.setPos(mark);
         }
-        return isInputEquality(expression, join)
-                && Math.max(joinOutputSource(join, equalityLeftIndex), joinOutputSource(join, equalityRightIndex)) == input;
     }
 
     /**
@@ -2683,25 +3126,50 @@ final class JoinBinder implements Mutable {
             rejectedTerms = null;
             return;
         }
-        if (ctx.functionBinder.isIntrinsicConjunction(expression)) {
-            splitJoinTerms(expression.lhs, terms, join, origin);
-            final ExpressionNode selectedLeft = selectedTerms;
-            final ExpressionNode rejectedLeft = rejectedTerms;
-            splitJoinTerms(expression.rhs, terms, join, origin);
-            selectedTerms = ctx.combinePredicates(selectedLeft, selectedTerms);
-            rejectedTerms = rejectedLeft == expression.lhs && rejectedTerms == expression.rhs
-                    ? expression : ctx.combinePredicates(rejectedLeft, rejectedTerms);
+        if (!ctx.functionBinder.isIntrinsicConjunction(expression)) {
+            final boolean isSelected = isSelectedJoinTerm(expression, terms, join, origin);
+            selectedTerms = isSelected ? expression : null;
+            rejectedTerms = isSelected ? null : expression;
             return;
         }
-        final boolean isSelected = switch (terms) {
+        final int mark = conjunctionStack.size();
+        conjunctionStack.add(expression);
+        ExpressionNode selected = null;
+        ExpressionNode rejected = null;
+        boolean hasSelected = false;
+        try {
+            while (conjunctionStack.size() > mark) {
+                final int last = conjunctionStack.size() - 1;
+                final ExpressionNode cur = conjunctionStack.getQuick(last);
+                conjunctionStack.setPos(last);
+                if (cur == null) {
+                    continue;
+                }
+                if (ctx.functionBinder.isIntrinsicConjunction(cur)) {
+                    conjunctionStack.add(cur.rhs);
+                    conjunctionStack.add(cur.lhs);
+                } else if (isSelectedJoinTerm(cur, terms, join, origin)) {
+                    hasSelected = true;
+                    selected = ctx.combinePredicates(selected, cur);
+                } else {
+                    rejected = ctx.combinePredicates(rejected, cur);
+                }
+            }
+            selectedTerms = selected;
+            rejectedTerms = hasSelected ? rejected : expression;
+        } finally {
+            conjunctionStack.setPos(mark);
+        }
+    }
+
+    private boolean isSelectedJoinTerm(ExpressionNode expression, JoinTerms terms, JoinPlan join, int origin) {
+        return switch (terms) {
             // A constant join term is classified by its spelling, not by Function.isConstant(): function calls and
             // parameters remain runtime predicates even when their selected implementation folds at binding.
             case CONSTANT -> isCompileTimeJoinConstant(expression);
             case LATEST_FILTER -> isLatestFilterTerm(expression, join);
             case POST_JOIN_FILTER -> isPostJoinFilterReference(expression, join, origin);
         };
-        selectedTerms = isSelected ? expression : null;
-        rejectedTerms = isSelected ? null : expression;
     }
 
     /**
@@ -2896,7 +3364,7 @@ final class JoinBinder implements Mutable {
                     }
                     subquery = bindValueSubquery(i, correlationScope, executionContext);
                 }
-                isCorrelated |= subquery.isCorrelated();
+                isCorrelated |= subquery.isCorrelated() || isJoinedUncorrelatedScalar(i, correlationScope, subquery, executionContext);
             }
         }
         return isCorrelated;
@@ -2950,7 +3418,7 @@ final class JoinBinder implements Mutable {
      */
     void resolveSetFilters(LogicalPlan input, CharSequence alias, int joinedMark, SqlExecutionContext executionContext)
             throws SqlException {
-        resolveSetFilters(lateralBinder.correlationScope(input.getOutput(), alias), input, joinedMark, executionContext);
+        resolveSetFilters(lateralBinder.correlationScope(input.getOutput(), alias), null, 0, input, joinedMark, executionContext);
     }
 
     /**
@@ -2959,15 +3427,17 @@ final class JoinBinder implements Mutable {
      */
     void resolveSetFilters(
             OutputSchema scope,
+            @Nullable JoinPlan sourceJoin,
+            int sourceInputCount,
             @Nullable LogicalPlan singleInput,
             int joinedMark,
             SqlExecutionContext executionContext
     ) throws SqlException {
         for (int i = joinedMark, n = joinedSubqueries.size(); i < n; i++) {
             if (joinedSubqueries.isPendingTopLevel(i)) {
-                joinedSubqueries.resolve(i, isSetFilter(i, scope, singleInput, executionContext));
+                joinedSubqueries.resolve(i, isSetFilter(i, scope, sourceJoin, sourceInputCount, singleInput, executionContext));
             } else if (joinedSubqueries.isPendingNested(i)) {
-                resolveNestedIn(i, scope, executionContext);
+                resolveNestedPredicate(i, scope, sourceJoin, sourceInputCount, singleInput, executionContext);
             }
         }
     }

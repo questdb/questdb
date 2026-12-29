@@ -238,7 +238,7 @@ final class SubplanSharing implements OptimiserPass {
             return plan;
         }
         try {
-            collect(plan, 0, false, false, false);
+            collect(plan, 0, false, false, context.isTimestampRequired());
             final int statementCandidates = candidates.size();
             shareCandidates(0);
             collectSurvivingScalars(plan);
@@ -373,29 +373,6 @@ final class SubplanSharing implements OptimiserPass {
         return false;
     }
 
-    private static boolean hasTemporalJoinStep(JoinPlan join) {
-        final ObjList<JoinInput> steps = join.getOrderedInputs();
-        for (int i = 1, n = steps.size(); i < n; i++) {
-            if (!steps.getQuick(i).getJoinType().isRelational()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean hasTimestampWindowFunction(WindowPlan window) {
-        final ObjList<FunctionExpression> functions = window.getFunctions();
-        final ObjList<WindowSpec> specs = window.getSpecs();
-        for (int i = 0, n = functions.size(); i < n; i++) {
-            final FunctionExpression fn = functions.getQuick(i);
-            if ((fn.getFunctionFlags() & BoundExpression.DESIGNATED_TIMESTAMP) != 0
-                    || WindowPlan.readsDesignatedTimestamp(fn, specs.getQuick(i))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     /**
      * Lists the plans to share in the plan, and, of the statement itself, the scalar sub-queries that its conditions
      * compare values with. {@code isHandedOut}: the consumer of the rows of the plan is a GROUP BY that takes them as
@@ -436,36 +413,18 @@ final class SubplanSharing implements OptimiserPass {
             case ProjectPlan project -> isHandedOut && !project.hasTimestampDeclaration();
             default -> false;
         };
-        final boolean isProjectKeyedJoin = isKeyedJoinInput
-                && plan instanceof ProjectPlan project
-                && !project.hasTimestampDeclaration()
-                && LogicalPlans.isPlainColumnProjection(project);
-        final boolean isTemporalJoin = plan instanceof JoinPlan join && hasTemporalJoinStep(join);
+        final boolean isChildKeyedJoinFromUnary = isKeyedJoinInput && (
+                plan instanceof ProjectPlan project && !project.hasTimestampDeclaration()
+                        || plan instanceof AggregatePlan aggregate && isSharedGrouping(aggregate)
+        );
         int signature = plan instanceof ScanPlan scan ? scan.getTableToken().getTableId() : 0;
         for (int i = 0, n = plan.inputCount(); i < n; i++) {
             final LogicalPlan child = plan.inputAt(i);
             final boolean isChildKeyedJoin = plan instanceof JoinPlan join
                     ? isKeyedRelationalJoinInput(join, child)
-                    : isProjectKeyedJoin;
-            final boolean isChildTimestampRequired = switch (plan) {
-                case SampleByPlan _, FillPlan _, LatestByPlan _, HorizonJoinPlan _, WindowJoinPlan _,
-                     GuardedReadPlan _ -> true;
-                case SetOperationPlan operation ->
-                        isTimestampRequired || operation.getOutput().getTimestampIndex() >= 0
-                                || operation.getOperation() != SetOperationKind.UNION_ALL;
-                case AggregatePlan aggregate ->
-                        aggregate.getTimestampColumnId() >= 0 || aggregate.getOutput().getTimestampIndex() >= 0;
-                case SortPlan sort -> sort.isMarkoutHorizon();
-                case ProjectPlan project ->
-                        project.hasTimestampDeclaration() || isTimestampRequired && project.getOutput().getTimestampIndex() >= 0;
-                case WindowPlan window -> isTimestampRequired || hasTimestampWindowFunction(window);
-                case JoinPlan join -> isTemporalJoin
-                        || ((isTimestampRequired || join.hasExplicitTimestamp())
-                        && join.getOrderedInputs().size() > 0
-                        && child == join.getOrderedInputs().getQuick(0).getInput());
-                case FilterPlan _, LimitPlan _, DistinctPlan _ -> isTimestampRequired;
-                default -> true;
-            };
+                    || isKeyedJoinInput && join.getOrderedInputs().size() > 0 && child == join.getOrderedInputs().getQuick(0).getInput()
+                    : isChildKeyedJoinFromUnary;
+            final boolean isChildTimestampRequired = LogicalPlans.isChildTimestampRequired(plan, child, isTimestampRequired);
             signature = 31 * signature + collect(child, owner, isInputHandedOut, isChildKeyedJoin, isChildTimestampRequired);
         }
         if (!(plan instanceof ProjectPlan)) {
@@ -666,7 +625,9 @@ final class SubplanSharing implements OptimiserPass {
             copy = projectCopy;
         } else {
             final SharedReadPlan other = plan instanceof SharedReadPlan read ? read : null;
-            final SharedReadPlan read = planNodes.sharedReads.next().of(other != null ? other.getTarget() : plan, position);
+            final LogicalPlan target = other != null ? other.getTarget() : plan;
+            target.markSharedProducer();
+            final SharedReadPlan read = planNodes.sharedReads.next().of(target, position);
             for (int i = 0, n = plan.getOutput().getColumnCount(); i < n; i++) {
                 read.getTargetColumnIds().add(other != null ? other.getTargetColumnIds().getQuick(i) : plan.getOutput().getColumnId(i));
             }
@@ -752,8 +713,11 @@ final class SubplanSharing implements OptimiserPass {
     private boolean share(int shared, int other) {
         final LogicalPlan plan = candidates.getQuick(shared);
         final LogicalPlan copy = candidates.getQuick(other);
+        final boolean isVolatileAllowed = plan.isMaterialized() && copy.isMaterialized()
+                && plan.getMaterializedCteId() > 0
+                && plan.getMaterializedCteId() == copy.getMaterializedCteId();
         matcher.clear();
-        if (!matcher.isSame(plan, copy)) {
+        if (!matcher.isSame(plan, copy, isVolatileAllowed)) {
             return false;
         }
         final OutputSchema input = plan.getOutput();

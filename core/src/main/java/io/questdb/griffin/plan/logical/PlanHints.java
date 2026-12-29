@@ -29,6 +29,7 @@ import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.griffin.HintArguments;
 import io.questdb.griffin.SqlHints;
 import io.questdb.std.Chars;
+import io.questdb.std.GenericLexer;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
@@ -358,6 +359,22 @@ public final class PlanHints implements Mutable {
             reasons.setQuick(index, null);
         } else {
             add(hint, declaration, argument, target, null);
+        }
+    }
+
+    /**
+     * Matches every declared entry of {@code hint} naming {@code argument} (case-insensitively, unquoted) with {@code target}.
+     */
+    public void matchByArgument(String hint, CharSequence argument, Object target) {
+        for (int i = 0, n = hints.size(); i < n; i++) {
+            final CharSequence arg = arguments.getQuick(i);
+            if (arg != null && hints.getQuick(i).equals(hint)
+                    && Chars.equalsIgnoreCase(GenericLexer.unquote(arg), argument)) {
+                if (targets.getQuick(i) == null) {
+                    targets.setQuick(i, target);
+                    reasons.setQuick(i, null);
+                }
+            }
         }
     }
 

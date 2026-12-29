@@ -334,12 +334,26 @@ public final class PlanVerifier {
      * window join step the generator builds has the physical choice operator planning records for it.
      */
     public void verify(LogicalPlan root, PlanStage stage, String pass) {
+        verifyForest(root, null, stage, pass);
+    }
+
+    /**
+     * Verifies {@code root} together with any detached shared producer roots as a single forest so that
+     * {@link SharedReadPlan} and {@link DomainReadPlan} targets living in detached producers are checked against the
+     * full visited set.
+     */
+    public void verifyForest(LogicalPlan root, @Nullable ObjList<LogicalPlan> detachedProducers, PlanStage stage, String pass) {
         this.root = root;
         this.pass = pass;
         this.stage = stage;
         clearWalkState();
         try {
             plan(root);
+            if (detachedProducers != null) {
+                for (int i = 0, n = detachedProducers.size(); i < n; i++) {
+                    plan(detachedProducers.getQuick(i));
+                }
+            }
             for (int i = 0, n = domainReads.size(); i < n; i++) {
                 node = domainReads.getQuick(i);
                 final int producerIndex = visited.indexOf(domainReads.getQuick(i).getProducer());

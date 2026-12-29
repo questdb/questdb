@@ -354,6 +354,16 @@ final class ColumnReads implements Mutable {
     }
 
     /**
+     * Starts a walk from a detached shared producer whose consumers read only {@code externalRequiredIds}.
+     */
+    void ofRequired(IntHashSet externalRequiredIds, IntHashSet readColumnIds) {
+        clear();
+        this.readColumnIds = readColumnIds;
+        readColumnIds.clear();
+        readColumnIds.addAll(externalRequiredIds);
+    }
+
+    /**
      * Adds the output columns the plan keeps whether or not a consumer reads them: an aggregate or a SAMPLE BY keeps its
      * grouping keys, which define its groups, and a projection keeps its declared designated timestamp. The SAMPLE BY
      * cursor buckets its rows whether or not a key outputs the bucket, so it keeps its bucket key only where its query

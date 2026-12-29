@@ -1547,13 +1547,15 @@ public class QueryFuzzTest extends AbstractCairoTest {
                     "SELECT ts, x FROM t WHERE test_fault() ORDER BY ts DESC, x LIMIT 5",
                     "SELECT ts, x FROM t WHERE test_fault() ORDER BY ts, x DESC LIMIT 2, 5",
                     "SELECT t.ts, h.offset o, u.x FROM t HORIZON JOIN u ON (sym) LIST (-1s, 0s) AS h WHERE test_fault() ORDER BY t.ts, o DESC LIMIT 5",
-                    "SELECT t.ts, t.x, u.x ux FROM t ASOF JOIN u ON (sym) WHERE test_fault() ORDER BY t.ts, ux DESC LIMIT 5"
+                    "SELECT t.ts, t.x, u.x ux FROM t ASOF JOIN u ON (sym) WHERE test_fault() ORDER BY t.ts, ux DESC LIMIT 5",
+                    // Stream Group By emits each bucket as soon as the next bucket arrives, so a presorted Top K stops early
+                    "SELECT ts, c FROM (SELECT ts, count() c FROM t WHERE test_fault() SAMPLE BY 1m) ORDER BY ts, c DESC LIMIT 5"
             };
             final String[] drained = {
                     "SELECT ts, x FROM t WHERE test_fault() ORDER BY x DESC, ts LIMIT 5",
                     "SELECT t.ts, t.x, u.x ux FROM t SPLICE JOIN u ON (sym) WHERE test_fault() ORDER BY t.ts, ux DESC LIMIT 5",
                     "SELECT ts, x FROM t WHERE test_fault() ORDER BY ts, x DESC LIMIT 5_000",
-                    "SELECT ts, c FROM (SELECT ts, count() c FROM t WHERE test_fault() SAMPLE BY 1m) ORDER BY ts, c DESC LIMIT 5"
+                    "SELECT ts, c FROM (SELECT ts, count() c FROM t WHERE test_fault() SAMPLE BY 1m ALIGN TO FIRST OBSERVATION) ORDER BY ts, c DESC LIMIT 5"
             };
             final QueryEngine engineBefore = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
@@ -1591,13 +1593,15 @@ public class QueryFuzzTest extends AbstractCairoTest {
                     "SELECT t.x, g.c FROM t JOIN (SELECT k, count() c FROM u GROUP BY k) g ON t.k = g.k WHERE test_fault() LIMIT 5",
                     "SELECT a.x, b.x FROM t a ASOF JOIN u b WHERE test_fault() LIMIT 5",
                     // the LIMIT of a subquery below the aggregate
-                    "SELECT count() FROM (SELECT x FROM t WHERE test_fault() LIMIT 5)"
+                    "SELECT count() FROM (SELECT x FROM t WHERE test_fault() LIMIT 5)",
+                    // Stream Group By emits buckets as they close, so LIMIT stops reading upstream rows early
+                    "SELECT ts, count() FROM t WHERE test_fault() SAMPLE BY 1m LIMIT 3"
             };
             final String[] drained = {
                     "SELECT x FROM t WHERE test_fault()",
                     "SELECT count() FROM t WHERE test_fault() LIMIT 5",
                     "SELECT k, count() FROM t WHERE test_fault() GROUP BY k LIMIT 2",
-                    "SELECT ts, count() FROM t WHERE test_fault() SAMPLE BY 1m LIMIT 3",
+                    "SELECT ts, count() FROM t WHERE test_fault() SAMPLE BY 1m ALIGN TO FIRST OBSERVATION LIMIT 3",
                     "SELECT x FROM t WHERE test_fault() ORDER BY x DESC LIMIT 3",
                     "SELECT g.k, g.c FROM (SELECT k, count() c FROM t WHERE test_fault() GROUP BY k) g JOIN u ON u.k = g.k LIMIT 5"
             };
@@ -1609,6 +1613,22 @@ public class QueryFuzzTest extends AbstractCairoTest {
                 }
                 for (String sql : drained) {
                     Assert.assertFalse(sql, batchPlanStopsFaultAtLimit(sql));
+                }
+                // Confirm Stream Group By actually stops reading input before row 500 while blocking hash GROUP BY drains it
+                TestFaultFunctionFactory.armToFailAfter(500);
+                try {
+                    printSql("SELECT ts, count() FROM t WHERE test_fault() SAMPLE BY 1m LIMIT 3", new StringSink());
+                } finally {
+                    TestFaultFunctionFactory.disarm();
+                }
+                TestFaultFunctionFactory.armToFailAfter(500);
+                try {
+                    printSql("SELECT k, count() FROM t WHERE test_fault() GROUP BY k LIMIT 2", new StringSink());
+                    Assert.fail("blocking GROUP BY must drain input and surface test_fault()");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "test_fault: injected failure");
+                } finally {
+                    TestFaultFunctionFactory.disarm();
                 }
             } finally {
                 sqlExecutionContext.setQueryEngine(engineBefore);

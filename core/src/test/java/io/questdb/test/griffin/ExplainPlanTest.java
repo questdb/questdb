@@ -22246,53 +22246,51 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         """);
     }
 
-    @Test // TODO: this should use interval scan with two ranges !
+    @Test
     public void testSelectStaticTsInterval6() throws Exception {
         assertQuery("select * from tab where (ts > '2020-03-01' and ts < '2020-03-10') or (ts > '2020-04-01' and ts < '2020-04-10') ")
                 .ddl("create table tab ( l long, ts timestamp) timestamp(ts);")
                 .withBatchPlan("""
-                        -------------------------------------
-                        | Id | Operation  | Table | Workers |
-                        -------------------------------------
-                        |* 0 | Table Scan | tab   |       1 |
-                        -------------------------------------
+                        ----------------------------------------
+                        | Id | Operation     | Table | Workers |
+                        ----------------------------------------
+                        |* 0 | Interval Scan | tab   |       1 |
+                        ----------------------------------------
 
-                          0 - filter: ts > '2020-03-01'::TIMESTAMP AND ts < '2020-03-10'::TIMESTAMP OR ts > '2020-04-01'::TIMESTAMP AND ts < '2020-04-10'::TIMESTAMP
+                          0 - intervals: ts in [2020-03-01T00:00:00.000001Z, 2020-03-10T00:00:00Z), [2020-04-01T00:00:00.000001Z, 2020-04-10T00:00:00Z)
 
                         Note
                           - output ordered by ts
                         """)
                 .assertsPlan("""
-                        Async JIT Filter workers: 1
-                          filter: ((2020-03-01T00:00:00.000000Z<ts and ts<2020-03-10T00:00:00.000000Z) or (2020-04-01T00:00:00.000000Z<ts and ts<2020-04-10T00:00:00.000000Z))
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: tab
+                        PageFrame
+                            Row forward scan
+                            Interval forward scan on: tab
+                              intervals: [("2020-03-01T00:00:00.000001Z","2020-03-09T23:59:59.999999Z"),("2020-04-01T00:00:00.000001Z","2020-04-09T23:59:59.999999Z")]
                         """);
     }
 
-    @Test // TODO: this should use interval scan with two ranges !
+    @Test
     public void testSelectStaticTsInterval7() throws Exception {
         assertQuery("select * from tab where (ts between '2020-03-01' and '2020-03-10') or (ts between '2020-04-01' and '2020-04-10') ")
                 .ddl("create table tab ( l long, ts timestamp) timestamp(ts);")
                 .withBatchPlan("""
-                        -------------------------------------
-                        | Id | Operation  | Table | Workers |
-                        -------------------------------------
-                        |* 0 | Table Scan | tab   |       1 |
-                        -------------------------------------
+                        ----------------------------------------
+                        | Id | Operation     | Table | Workers |
+                        ----------------------------------------
+                        |* 0 | Interval Scan | tab   |       1 |
+                        ----------------------------------------
 
-                          0 - filter: ts BETWEEN '2020-03-01'::TIMESTAMP AND '2020-03-10'::TIMESTAMP OR ts BETWEEN '2020-04-01'::TIMESTAMP AND '2020-04-10'::TIMESTAMP
+                          0 - intervals: ts in [2020-03-01T00:00:00Z, 2020-03-10T00:00:00.000001Z), [2020-04-01T00:00:00Z, 2020-04-10T00:00:00.000001Z)
 
                         Note
                           - output ordered by ts
                         """)
                 .assertsPlan("""
-                        Async Filter workers: 1
-                          filter: (ts between 1583020800000000 and 1583798400000000 or ts between 1585699200000000 and 1586476800000000)
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: tab
+                        PageFrame
+                            Row forward scan
+                            Interval forward scan on: tab
+                              intervals: [("2020-03-01T00:00:00.000000Z","2020-03-10T00:00:00.000000Z"),("2020-04-01T00:00:00.000000Z","2020-04-10T00:00:00.000000Z")]
                         """);
     }
 
@@ -26836,18 +26834,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .assertsPlan("""
                             Encode sort
                               keys: [a]
-                                VirtualRecord
-                                  functions: [a,case([0L<count,b::long*count])]
-                                    Async Window Join workers: 1
-                                      vectorized: true
-                                      window lo: 1000000 preceding (include prevailing)
-                                      window hi: 2000000 following
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                                Async Window Join workers: 1
+                                  vectorized: false
+                                  window lo: 1000000 preceding (include prevailing)
+                                  window hi: 2000000 following
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
 
             assertQuery("select x1.a, sum(x1.b) from x x1 window join x x2 range between 1 second preceding and 2 second following order by 10*x1.a")
@@ -26877,18 +26873,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                   keys: [column]
                                     VirtualRecord
                                       functions: [a,sum,10*a]
-                                        VirtualRecord
-                                          functions: [a,case([0L<count,b::long*count])]
-                                            Async Window Join workers: 1
-                                              vectorized: true
-                                              window lo: 1000000 preceding (include prevailing)
-                                              window hi: 2000000 following
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
+                                        Async Window Join workers: 1
+                                          vectorized: false
+                                          window lo: 1000000 preceding (include prevailing)
+                                          window hi: 2000000 following
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
                             """);
 
             assertQuery("select x1.a, sum(x1.b) from x x1 window join x x2 range between 1 second preceding and 2 second following order by 1 desc")
@@ -26913,18 +26907,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .assertsPlan("""
                             Encode sort
                               keys: [a desc]
-                                VirtualRecord
-                                  functions: [a,case([0L<count,b::long*count])]
-                                    Async Window Join workers: 1
-                                      vectorized: true
-                                      window lo: 1000000 preceding (include prevailing)
-                                      window hi: 2000000 following
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                                Async Window Join workers: 1
+                                  vectorized: false
+                                  window lo: 1000000 preceding (include prevailing)
+                                  window hi: 2000000 following
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
                             """);
 
             assertQuery("select 10*x1.a as a10, sum(x1.b) from x x1 window join x x2 range between 1 second preceding and 2 second following order by a10")
@@ -26951,18 +26943,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                               keys: [a10]
                                 VirtualRecord
                                   functions: [10*a,sum]
-                                    VirtualRecord
-                                      functions: [a,case([0L<count,b::long*count])]
-                                        Async Window Join workers: 1
-                                          vectorized: true
-                                          window lo: 1000000 preceding (include prevailing)
-                                          window hi: 2000000 following
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: x
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: x
+                                    Async Window Join workers: 1
+                                      vectorized: false
+                                      window lo: 1000000 preceding (include prevailing)
+                                      window hi: 2000000 following
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: x
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: x
                             """);
 
             assertQuery("select x1.a as a0, sum(x1.b) from x x1 window join x x2 range between 1 second preceding and 2 second following order by 10*x1.a desc, 1 asc")
@@ -26992,18 +26982,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                   keys: [column desc, a0]
                                     VirtualRecord
                                       functions: [a,sum,10*a]
-                                        VirtualRecord
-                                          functions: [a,case([0L<count,b::long*count])]
-                                            Async Window Join workers: 1
-                                              vectorized: true
-                                              window lo: 1000000 preceding (include prevailing)
-                                              window hi: 2000000 following
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
+                                        Async Window Join workers: 1
+                                          vectorized: false
+                                          window lo: 1000000 preceding (include prevailing)
+                                          window hi: 2000000 following
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
                             """);
 
             assertQuery("select x1.a as a0, sum(x1.b), x1.ts from x x1 window join x x2 range between 1 second preceding and 2 second following order by 10*x1.a desc, 1 asc")
@@ -27033,18 +27021,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                   keys: [column desc, a0]
                                     VirtualRecord
                                       functions: [a,sum,ts,10*a]
-                                        VirtualRecord
-                                          functions: [a,ts,case([0L<count,b::long*count])]
-                                            Async Window Join workers: 1
-                                              vectorized: true
-                                              window lo: 1000000 preceding (include prevailing)
-                                              window hi: 2000000 following
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
+                                        Async Window Join workers: 1
+                                          vectorized: false
+                                          window lo: 1000000 preceding (include prevailing)
+                                          window hi: 2000000 following
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
                             """);
 
             assertQuery("select x1.ts, to_utc(x1.ts, 'Europe/Berlin') berlin_ts, x1.a as a0, sum(x1.b) from x x1 window join x x2 range between 1 second preceding and 2 second following order by 10*x1.a desc, 3 asc, berlin_ts desc")
@@ -27074,18 +27060,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                   keys: [column desc, a0, berlin_ts desc]
                                     VirtualRecord
                                       functions: [ts,to_utc(ts),a,sum,10*a]
-                                        VirtualRecord
-                                          functions: [a,ts,case([0L<count,b::long*count])]
-                                            Async Window Join workers: 1
-                                              vectorized: true
-                                              window lo: 1000000 preceding (include prevailing)
-                                              window hi: 2000000 following
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
+                                        Async Window Join workers: 1
+                                          vectorized: false
+                                          window lo: 1000000 preceding (include prevailing)
+                                          window hi: 2000000 following
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
                             """);
         });
     }

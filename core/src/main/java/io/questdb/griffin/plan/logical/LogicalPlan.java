@@ -49,6 +49,7 @@ public abstract sealed class LogicalPlan implements PlanFactSource
     private boolean isNotMaterialized;
     private boolean isPhysicalFrozen;
     private boolean isSharedProducer;
+    private int materializedCteId;
     private RowCopy outputCopy;
     private int position = -1;
     private RowOrder rowOrder = RowOrder.REQUIRED;
@@ -66,6 +67,7 @@ public abstract sealed class LogicalPlan implements PlanFactSource
         isNotMaterialized = false;
         isPhysicalFrozen = false;
         isSharedProducer = false;
+        materializedCteId = 0;
         output.clearAndTrim();
         outputCopy = null;
         position = -1;
@@ -131,6 +133,10 @@ public abstract sealed class LogicalPlan implements PlanFactSource
         return stage;
     }
 
+    public int getMaterializedCteId() {
+        return materializedCteId;
+    }
+
     public boolean isMaterialized() {
         return isMaterialized;
     }
@@ -170,6 +176,10 @@ public abstract sealed class LogicalPlan implements PlanFactSource
 
     public void markSharedProducer() {
         isSharedProducer = true;
+    }
+
+    public void setMaterializedCteId(int materializedCteId) {
+        this.materializedCteId = materializedCteId;
     }
 
     /**

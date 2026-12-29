@@ -29,6 +29,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.FillMode;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
@@ -52,6 +53,8 @@ import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
+import io.questdb.griffin.plan.logical.WindowJoinPlan;
+import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -183,6 +186,15 @@ final class PlanOrder {
                 tolerance[i] = computedTolerance(project.getExpressions().getQuick(i), node.inputAt(0).getOutput(), input.tolerance);
             }
         }
+        if (node instanceof DistinctPlan && input != null && input.limit == null) {
+            // DISTINCT depends only on the set of input rows, never on their order: dropping hidden sort/bucket keys
+            // in a projection directly beneath DISTINCT is not a real order cut (unlike an order-dependent aggregate or LIMIT).
+            if (input.mode != Mode.CUT
+                    || input.boundary != null && node.inputAt(0) instanceof ProjectPlan
+                    && of(input.boundary, ignored, isLegacyOrder).mode == Mode.KEYS) {
+                return new PlanOrder(Mode.UNORDERED, null, tolerance, null, null);
+            }
+        }
         if (input != null && !(node instanceof ProjectPlan) && (input.mode == Mode.CUT || input.limit != null)) {
             return new PlanOrder(Mode.CUT, null, tolerance, input.limit, input.boundary != null ? input.boundary : input.limit);
         }
@@ -206,12 +218,19 @@ final class PlanOrder {
                 }
                 return new PlanOrder(Mode.UNORDERED, null, tolerance, null, null);
             }
-            final boolean ordered = count == 0 || PlanToFactoryRules.postingDistinctScan((AggregatePlan) group) != null;
+            if (group instanceof AggregatePlan agg && agg.getAlgorithm() != null && agg.getStreamKeyIndex() >= 0) {
+                if (count == 1) {
+                    return new PlanOrder(Mode.SEQUENCE, null, tolerance, null, null);
+                }
+                return new PlanOrder(Mode.KEYS, new int[]{agg.getStreamKeyIndex()}, tolerance, null, null);
+            }
+            final boolean ordered = count == 0;
             return new PlanOrder(ordered ? Mode.SEQUENCE : Mode.UNORDERED, null, tolerance, null, null);
         }
         if (input == null) {
             // a read of several index keys for an aggregate without keys delivers them key by key within each page frame
-            final boolean isKeyPerFrame = node instanceof ScanPlan scan && scan.getIndexOrder() == IndexOrder.KEY_PER_FRAME;
+            final boolean isKeyPerFrame = node instanceof ScanPlan scan
+                    && scan.getAccessPath() != null && scan.getIndexOrder() == IndexOrder.KEY_PER_FRAME;
             return new PlanOrder(isKeyPerFrame ? Mode.UNORDERED : Mode.SEQUENCE, null, tolerance, null, null);
         }
         Mode mode = input.mode;
@@ -247,8 +266,7 @@ final class PlanOrder {
                 if (step.getJoinType().isTemporal() && (rightUnordered || mode != Mode.SEQUENCE && !isMatchedByRow)) {
                     return new PlanOrder(Mode.CUT, null, tolerance, null, rightUnordered ? right : join.inputAt(0));
                 }
-                if (!isLegacyOrder && !step.getJoinType().isTemporal() || step.isKeyed() && step.getJoinType().isMasterNulling() || rightUnordered
-                        || mode != Mode.SEQUENCE) {
+                if (!step.getJoinType().isTemporal() || step.isKeyed() && step.getJoinType().isMasterNulling() || rightUnordered || mode != Mode.SEQUENCE) {
                     mode = Mode.UNORDERED;
                     keys = null;
                 }
@@ -287,9 +305,32 @@ final class PlanOrder {
             }
         } else if (node instanceof LimitPlan bound && mode != Mode.SEQUENCE) {
             limit = bound;
-        } else if (node instanceof WindowPlan && mode != Mode.SEQUENCE) {
-            mode = Mode.CUT;
-            boundary = node.inputAt(0);
+        } else if (node instanceof WindowJoinPlan windowJoin) {
+            final ObjList<WindowJoinStep> steps = windowJoin.getSteps();
+            for (int s = 0, m = steps.size(); s < m; s++) {
+                final WindowJoinStep step = steps.getQuick(s);
+                final ObjList<FunctionExpression> aggs = step.getAggregates();
+                final IntList aggIds = step.getAggregateColumnIds();
+                for (int i = 0, n = aggs.size(); i < n; i++) {
+                    final int colIdx = output.getColumnIndexById(aggIds.getQuick(i));
+                    if (colIdx >= 0) {
+                        tolerance[colIdx] = accumulationTolerance(aggs.getQuick(i));
+                    }
+                }
+            }
+        } else if (node instanceof WindowPlan window) {
+            final ObjList<FunctionExpression> functions = window.getFunctions();
+            final IntList functionIds = window.getFunctionColumnIds();
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                final int colIdx = output.getColumnIndexById(functionIds.getQuick(i));
+                if (colIdx >= 0) {
+                    tolerance[colIdx] = accumulationTolerance(functions.getQuick(i));
+                }
+            }
+            if (mode != Mode.SEQUENCE) {
+                mode = Mode.CUT;
+                boundary = node.inputAt(0);
+            }
         }
         if (node instanceof ProjectPlan && input.limit != null && mode != Mode.CUT) {
             boolean identical = tolerance.length == input.tolerance.length;
@@ -322,7 +363,7 @@ final class PlanOrder {
     private static double accumulationTolerance(FunctionExpression call) {
         return switch (call.getName()) {
             // sum_t is the sum of the tests
-            case "sum", "sum_t", "avg", "ksum", "nsum", "geomean", "corr", "covar_pop", "covar_samp", "regr_intercept", "regr_r2", "regr_slope",
+            case "sum", "sum_t", "avg", "ksum", "nsum", "geomean", "haversine_dist_deg", "corr", "covar_pop", "covar_samp", "regr_intercept", "regr_r2", "regr_slope",
                  "stddev", "stddev_pop", "stddev_samp", "var_pop", "var_samp", "variance", "vwap", "weighted_avg",
                  "weighted_stddev", "weighted_stddev_freq", "weighted_stddev_rel" -> switch (ColumnType.tagOf(call.getDataType())) {
                 case ColumnType.DOUBLE -> 1e-12;
@@ -361,19 +402,53 @@ final class PlanOrder {
      * row ids are legacy's, and over a backward scan the row ids follow the frames each plan's scan cuts.
      */
     private static boolean hasOpenTieOrder(SortPlan sort) {
-        switch (sort.getAlgorithm()) {
+        final SortPlan.Algorithm algorithm = sort.getAlgorithm();
+        if (algorithm == null) {
+            return false;
+        }
+        switch (algorithm) {
             case LIGHT, LIMITED, PRESORTED_LIMITED -> {
-                LogicalPlan input = sort.getChild();
-                while (input instanceof ProjectPlan || input instanceof FilterPlan || input instanceof LimitPlan
-                        || input instanceof SortPlan nested && !nested.requiresSort()) {
-                    input = input.inputAt(0);
+                final LogicalPlan input = sortInput(sort);
+                if (input instanceof SampleByPlan sample && !PlanToFactoryRules.isKeyedSampleBy(sample)
+                        && sort.getColumnIds().contains(sample.getTimestampColumnId())) {
+                    return false;
                 }
-                return !(input instanceof ScanPlan scan) || scan.getScanDirection() == SortDirection.DESCENDING;
+                if (input instanceof AggregatePlan agg && agg.getAlgorithm() != null && agg.getStreamKeyIndex() >= 0
+                        && agg.getGroupingExpressions().size() == 1
+                        && sort.getColumnIds().contains(agg.getOutput().getColumnId(agg.getStreamKeyIndex()))) {
+                    return false;
+                }
+                if (!(input instanceof ScanPlan scan)) {
+                    return true;
+                }
+                if (scan.getScanDirection() == SortDirection.DESCENDING) {
+                    return true;
+                }
+                return isDescendingTimestampMultiKeySort(sort, scan);
+            }
+            case MATERIALIZED, COPIED_LIMITED, PRESORTED_COPIED_LIMITED -> {
+                final LogicalPlan input = sortInput(sort);
+                return input instanceof ScanPlan scan && isDescendingTimestampMultiKeySort(sort, scan);
             }
             default -> {
                 return false;
             }
         }
+    }
+
+    private static boolean isDescendingTimestampMultiKeySort(SortPlan sort, ScanPlan scan) {
+        return sort.getColumnIds().size() > 1
+                && sort.getDirections().getQuick(0) == SortDirection.DESCENDING
+                && sort.getColumnIds().getQuick(0) == scan.getOutput().getTimestampColumnId();
+    }
+
+    private static LogicalPlan sortInput(SortPlan sort) {
+        LogicalPlan input = sort.getChild();
+        while (input instanceof ProjectPlan || input instanceof FilterPlan || input instanceof LimitPlan
+                || input instanceof SortPlan nested && !nested.requiresSort()) {
+            input = input.inputAt(0);
+        }
+        return input;
     }
 
     private static boolean joinsKeyedSetOperation(LogicalPlan node, boolean isJoined) {

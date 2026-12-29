@@ -26,7 +26,6 @@ package io.questdb.griffin.bind;
 
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.Subquery;
@@ -73,8 +72,9 @@ final class JoinedSubqueries implements Mutable {
     // the bound value an IN predicate looks up, null until bound and for any other sub-query
     private final ObjList<BoundExpression> boundInValues = new ObjList<>();
     private final BindContext ctx;
+    // the short-circuit boolean guard under which a nested IN / EXISTS evaluates, or null when unguarded
+    private final ObjList<ExpressionNode> guards = new ObjList<>();
     private final IntList kinds = new IntList();
-    private final ObjectPool<QueryColumn> markColumns = new ObjectPool<>(QueryColumn.FACTORY, 4);
     private final ObjectPool<QueryModel> markModels = new ObjectPool<>(QueryModel.FACTORY, 4);
     // the predicate, or the query node of a value sub-query
     private final ObjList<ExpressionNode> nodes = new ObjList<>();
@@ -83,6 +83,12 @@ final class JoinedSubqueries implements Mutable {
     // the bound value sub-query, or the bound query of a correlated set filter candidate; null until bound and for any
     // other predicate, whose query binds as the block joins it
     private final ObjList<Subquery> subqueries = new ObjList<>();
+    // reusable iterative traversal stacks (avoids JVM stack overflow on deep AND/OR chains)
+    private final ObjList<ExpressionNode> andStack = new ObjList<>();
+    private final ObjList<ExpressionNode> keptConjuncts = new ObjList<>();
+    private final ObjList<ExpressionNode> walkStack = new ObjList<>();
+    // immediate AST parent of a VALUE sub-query node, or null for predicates / top-level
+    private final ObjList<ExpressionNode> valueParents = new ObjList<>();
 
     JoinedSubqueries(BindContext ctx) {
         this.ctx = ctx;
@@ -90,14 +96,18 @@ final class JoinedSubqueries implements Mutable {
 
     @Override
     public void clear() {
+        andStack.clear();
         boundInValues.clear();
         conjuncts.clear();
+        guards.clear();
+        keptConjuncts.clear();
         kinds.clear();
-        markColumns.clear();
         markModels.clear();
         nodes.clear();
         states.clear();
         subqueries.clear();
+        valueParents.clear();
+        walkStack.clear();
     }
 
     /**
@@ -105,11 +115,30 @@ final class JoinedSubqueries implements Mutable {
      * sub-query but an operand of IN and the query of EXISTS, which bind as cursors. The clause keeps them.
      */
     void collectValues(@Nullable ExpressionNode where) {
-        if (where != null && ctx.functionBinder.isIntrinsicConjunction(where)) {
-            collectValues(where.lhs);
-            collectValues(where.rhs);
-        } else {
-            collectValues(where, where);
+        if (where == null || !hasQuery(where)) {
+            return;
+        }
+        if (!ctx.functionBinder.isIntrinsicConjunction(where)) {
+            collectValues(where, where, null);
+            return;
+        }
+        final int mark = walkStack.size();
+        walkStack.add(where);
+        try {
+            while (walkStack.size() > mark) {
+                final ExpressionNode cur = popWalk();
+                if (cur == null) {
+                    continue;
+                }
+                if (ctx.functionBinder.isIntrinsicConjunction(cur)) {
+                    walkStack.add(cur.rhs);
+                    walkStack.add(cur.lhs);
+                } else {
+                    collectValues(cur, cur, null);
+                }
+            }
+        } finally {
+            walkStack.setPos(mark);
         }
     }
 
@@ -120,8 +149,11 @@ final class JoinedSubqueries implements Mutable {
     void bindFirst(int first, ExpressionNode query) {
         for (int i = first + 1, n = nodes.size(); i < n && conjuncts.getQuick(i) == conjuncts.getQuick(first); i++) {
             if (nodes.getQuick(i) == query) {
+                final ExpressionNode parent = valueParents.getQuick(i);
                 nodes.remove(i);
                 nodes.insert(first, 1, query);
+                valueParents.remove(i);
+                valueParents.insert(first, 1, parent);
                 return;
             }
         }
@@ -154,24 +186,62 @@ final class JoinedSubqueries implements Mutable {
         if (where == null) {
             return null;
         }
-        if (ctx.functionBinder.isIntrinsicConjunction(where)) {
-            final ExpressionNode left = extract(where.lhs, isNestedJoined);
-            final ExpressionNode right = extract(where.rhs, isNestedJoined);
-            if (left == null || right == null) {
-                return left == null ? right : left;
+        if (!ctx.functionBinder.isIntrinsicConjunction(where)) {
+            return extractSingleConjunct(where, isNestedJoined);
+        }
+        final int walkMark = walkStack.size();
+        final int andMark = andStack.size();
+        final int keptMark = keptConjuncts.size();
+        walkStack.add(where);
+        try {
+            while (walkStack.size() > walkMark) {
+                final ExpressionNode cur = popWalk();
+                if (cur == null) {
+                    continue;
+                }
+                if (ctx.functionBinder.isIntrinsicConjunction(cur)) {
+                    andStack.add(cur);
+                    walkStack.add(cur.rhs);
+                    walkStack.add(cur.lhs);
+                } else {
+                    final ExpressionNode kept = extractSingleConjunct(cur, isNestedJoined);
+                    if (kept != null) {
+                        keptConjuncts.add(kept);
+                    }
+                }
             }
-            where.lhs = left;
-            where.rhs = right;
-            return where;
+            return rebuildConjunction(andMark, keptMark);
+        } finally {
+            walkStack.setPos(walkMark);
+            andStack.setPos(andMark);
+            keptConjuncts.setPos(keptMark);
         }
-        if (isPredicate(where)) {
-            return addPredicate(where, where, SEMI);
+    }
+
+    private @Nullable ExpressionNode extractSingleConjunct(ExpressionNode conjunct, boolean isNestedJoined) {
+        if (isPredicate(conjunct)) {
+            return addPredicate(conjunct, conjunct, SEMI);
         }
-        if (where.type == ExpressionNode.OPERATION && where.paramCount == 1 && SqlKeywords.isNotKeyword(where.token)
-                && where.rhs != null && isPredicate(where.rhs)) {
-            return addPredicate(where.rhs, where, ANTI);
+        if (conjunct.type == ExpressionNode.OPERATION && conjunct.paramCount == 1 && SqlKeywords.isNotKeyword(conjunct.token)
+                && conjunct.rhs != null && isPredicate(conjunct.rhs)) {
+            return addPredicate(conjunct.rhs, conjunct, ANTI);
         }
-        return isNestedJoined ? rewriteNestedPredicates(where, where) : where;
+        return isNestedJoined ? rewriteNestedPredicates(conjunct, conjunct, null) : conjunct;
+    }
+
+    private @Nullable ExpressionNode rebuildConjunction(int andMark, int keptMark) {
+        final int keptCount = keptConjuncts.size() - keptMark;
+        if (keptCount == 0) {
+            return null;
+        }
+        ExpressionNode acc = keptConjuncts.getQuick(keptMark);
+        for (int i = 1; i < keptCount; i++) {
+            final ExpressionNode and = andStack.getQuick(andMark + i - 1);
+            and.lhs = acc;
+            and.rhs = keptConjuncts.getQuick(keptMark + i);
+            acc = and;
+        }
+        return acc;
     }
 
     /**
@@ -188,6 +258,14 @@ final class JoinedSubqueries implements Mutable {
      */
     ExpressionNode getConjunct(int index) {
         return conjuncts.getQuick(index);
+    }
+
+    /**
+     * The short-circuit boolean guard expression under which a nested predicate evaluates, or null when unguarded.
+     */
+    @Nullable
+    ExpressionNode getGuard(int index) {
+        return guards.getQuick(index);
     }
 
     /**
@@ -226,6 +304,11 @@ final class JoinedSubqueries implements Mutable {
     @Nullable
     Subquery getSubquery(int index) {
         return subqueries.getQuick(index);
+    }
+
+    @Nullable
+    ExpressionNode getValueParent(int index) {
+        return valueParents.getQuick(index);
     }
 
     /**
@@ -382,10 +465,12 @@ final class JoinedSubqueries implements Mutable {
     void truncate(int mark) {
         boundInValues.setPos(mark);
         conjuncts.setPos(mark);
+        guards.setPos(mark);
         kinds.setPos(mark);
         nodes.setPos(mark);
         states.setPos(mark);
         subqueries.setPos(mark);
+        valueParents.setPos(mark);
     }
 
     static boolean isExplicitSymbolCast(@Nullable ExpressionNode node) {
@@ -412,13 +497,22 @@ final class JoinedSubqueries implements Mutable {
         return predicate.paramCount == 2 && predicate.lhs.type == ExpressionNode.LITERAL;
     }
 
-    private void add(ExpressionNode node, ExpressionNode conjunct, int kind, int state) {
+    private void add(
+            ExpressionNode node,
+            ExpressionNode conjunct,
+            int kind,
+            int state,
+            @Nullable ExpressionNode guard,
+            @Nullable ExpressionNode valueParent
+    ) {
         boundInValues.add(null);
         conjuncts.add(conjunct);
+        guards.add(guard);
         nodes.add(node);
         kinds.add(kind);
         states.add(state);
         subqueries.add(null);
+        valueParents.add(valueParent);
     }
 
     /**
@@ -428,11 +522,11 @@ final class JoinedSubqueries implements Mutable {
     @Nullable
     private ExpressionNode addPredicate(ExpressionNode predicate, ExpressionNode conjunct, int kind) {
         final boolean isCandidate = isSetFilterCandidate(predicate);
-        add(predicate, conjunct, kind, isCandidate ? PENDING : DETACHED);
+        add(predicate, conjunct, kind, isCandidate ? PENDING : DETACHED, null, null);
         return isCandidate ? conjunct : null;
     }
 
-    private void collectValues(@Nullable ExpressionNode node, ExpressionNode conjunct) {
+    private void collectValues(@Nullable ExpressionNode node, ExpressionNode conjunct, @Nullable ExpressionNode parent) {
         if (node == null) {
             return;
         }
@@ -442,7 +536,7 @@ final class JoinedSubqueries implements Mutable {
                     return;
                 }
             }
-            add(node, conjunct, VALUE, DETACHED);
+            add(node, conjunct, VALUE, DETACHED, null, parent);
             return;
         }
         if (node.type == ExpressionNode.FUNCTION && SqlKeywords.isExistsKeyword(node.token)) {
@@ -459,7 +553,7 @@ final class JoinedSubqueries implements Mutable {
         for (int i = 0, n = node.operandCount(); i < n; i++) {
             final ExpressionNode operand = node.operandAt(i);
             if (!isIn || operand == null || operand.type != ExpressionNode.QUERY) {
-                collectValues(operand, conjunct);
+                collectValues(operand, conjunct, node);
             }
         }
     }
@@ -469,23 +563,53 @@ final class JoinedSubqueries implements Mutable {
         if (where == null) {
             return null;
         }
-        if (ctx.functionBinder.isIntrinsicConjunction(where)) {
-            final ExpressionNode left = detach(where.lhs, mark);
-            final ExpressionNode right = detach(where.rhs, mark);
-            if (left == null || right == null) {
-                return left == null ? right : left;
-            }
-            where.lhs = left;
-            where.rhs = right;
-            return where;
+        if (!ctx.functionBinder.isIntrinsicConjunction(where)) {
+            return detachSingleConjunct(where, mark);
         }
+        final int walkMark = walkStack.size();
+        final int andMark = andStack.size();
+        final int keptMark = keptConjuncts.size();
+        walkStack.add(where);
+        try {
+            while (walkStack.size() > walkMark) {
+                final ExpressionNode cur = popWalk();
+                if (cur == null) {
+                    continue;
+                }
+                if (ctx.functionBinder.isIntrinsicConjunction(cur)) {
+                    andStack.add(cur);
+                    walkStack.add(cur.rhs);
+                    walkStack.add(cur.lhs);
+                } else {
+                    final ExpressionNode kept = detachSingleConjunct(cur, mark);
+                    if (kept != null) {
+                        keptConjuncts.add(kept);
+                    }
+                }
+            }
+            return rebuildConjunction(andMark, keptMark);
+        } finally {
+            walkStack.setPos(walkMark);
+            andStack.setPos(andMark);
+            keptConjuncts.setPos(keptMark);
+        }
+    }
+
+    private @Nullable ExpressionNode detachSingleConjunct(ExpressionNode conjunct, int mark) {
         for (int i = mark, n = conjuncts.size(); i < n; i++) {
-            if (conjuncts.getQuick(i) == where && states.getQuick(i) == JOINED) {
+            if (conjuncts.getQuick(i) == conjunct && states.getQuick(i) == JOINED) {
                 states.setQuick(i, DETACHED);
                 return null;
             }
         }
-        return where;
+        return conjunct;
+    }
+
+    private ExpressionNode popWalk() {
+        final int last = walkStack.size() - 1;
+        final ExpressionNode node = walkStack.getQuick(last);
+        walkStack.setPos(last);
+        return node;
     }
 
     private boolean isPendingNestedNode(ExpressionNode node) {
@@ -497,61 +621,226 @@ final class JoinedSubqueries implements Mutable {
         return false;
     }
 
+    private boolean hasQuery(@Nullable ExpressionNode root) {
+        if (root == null) {
+            return false;
+        }
+        final int mark = walkStack.size();
+        walkStack.add(root);
+        try {
+            while (walkStack.size() > mark) {
+                final ExpressionNode cur = popWalk();
+                if (cur.type == ExpressionNode.QUERY) {
+                    return true;
+                }
+                if (cur.paramCount < 3) {
+                    if (cur.rhs != null) {
+                        walkStack.add(cur.rhs);
+                    }
+                    if (cur.lhs != null) {
+                        walkStack.add(cur.lhs);
+                    }
+                } else {
+                    for (int i = cur.args.size() - 1; i >= 0; i--) {
+                        final ExpressionNode arg = cur.args.getQuick(i);
+                        if (arg != null) {
+                            walkStack.add(arg);
+                        }
+                    }
+                }
+            }
+            return false;
+        } finally {
+            walkStack.setPos(mark);
+        }
+    }
+
+    private @Nullable ExpressionNode collectNotPureOrGuard(@Nullable ExpressionNode node, @Nullable ExpressionNode guard, int position) {
+        if (node == null) {
+            return guard;
+        }
+        final int mark = walkStack.size();
+        walkStack.add(node);
+        try {
+            while (walkStack.size() > mark) {
+                final ExpressionNode cur = popWalk();
+                if (cur == null) {
+                    continue;
+                }
+                if (!hasQuery(cur)) {
+                    guard = combineAndGuard(guard, makeNot(cloneAst(cur), position), position);
+                } else if (cur.type == ExpressionNode.OPERATION && cur.paramCount == 2 && SqlKeywords.isOrKeyword(cur.token)) {
+                    walkStack.add(cur.rhs);
+                    walkStack.add(cur.lhs);
+                } else {
+                    // Stop at the first short-circuiting branch that contains a sub-query:
+                    // branches to its right may only be safe when that sub-query evaluates false.
+                    break;
+                }
+            }
+            return guard;
+        } finally {
+            walkStack.setPos(mark);
+        }
+    }
+
+    private @Nullable ExpressionNode collectPureAndGuard(@Nullable ExpressionNode node, @Nullable ExpressionNode guard, int position) {
+        if (node == null) {
+            return guard;
+        }
+        final int mark = walkStack.size();
+        walkStack.add(node);
+        try {
+            while (walkStack.size() > mark) {
+                final ExpressionNode cur = popWalk();
+                if (cur == null) {
+                    continue;
+                }
+                if (!hasQuery(cur)) {
+                    guard = combineAndGuard(guard, cloneAst(cur), position);
+                } else if (ctx.functionBinder.isIntrinsicConjunction(cur)) {
+                    walkStack.add(cur.rhs);
+                    walkStack.add(cur.lhs);
+                } else {
+                    // Stop at the first short-circuiting branch that contains a sub-query:
+                    // branches to its right may only be safe when that sub-query evaluates true.
+                    break;
+                }
+            }
+            return guard;
+        } finally {
+            walkStack.setPos(mark);
+        }
+    }
+
+    private ExpressionNode cloneAst(ExpressionNode node) {
+        return ExpressionNode.deepClone(ctx.bindingExpressions, node);
+    }
+
+    private ExpressionNode combineAndGuard(@Nullable ExpressionNode existing, ExpressionNode extra, int position) {
+        if (existing == null) {
+            return extra;
+        }
+        final ExpressionNode and = ctx.bindingExpressions.next().of(ExpressionNode.OPERATION, "and", 0, position);
+        and.paramCount = 2;
+        and.lhs = existing;
+        and.rhs = extra;
+        return and;
+    }
+
+    private ExpressionNode makeEq(ExpressionNode left, ExpressionNode right, int position) {
+        final ExpressionNode eq = ctx.bindingExpressions.next().of(ExpressionNode.OPERATION, "=", 0, position);
+        eq.paramCount = 2;
+        eq.lhs = cloneAst(left);
+        eq.rhs = cloneAst(right);
+        return eq;
+    }
+
+    private ExpressionNode makeNot(ExpressionNode operand, int position) {
+        final ExpressionNode not = ctx.bindingExpressions.next().of(ExpressionNode.OPERATION, "not", 0, position);
+        not.paramCount = 1;
+        not.rhs = operand;
+        return not;
+    }
+
     /**
-     * Rewrites EXISTS (Q) below OR / NOT / CASE inside WHERE into {@code 0L < (SELECT count() FROM (Q))} and records
-     * nested {@code val IN (Q)} predicates as {@link #PENDING_NESTED} so {@link JoinBinder} binds each inner query once
-     * over the block's bound source schema and lowers non-set-filter cases directly into logical mark-join plans.
+     * Records nested {@code EXISTS (Q)} and {@code val IN (Q)} predicates below OR / NOT / CASE inside WHERE as
+     * {@link #PENDING_NESTED} along with their short-circuit boolean guard, so {@link JoinBinder} binds each inner
+     * query once over the block's bound source schema and lowers them directly into logical mark-join plans.
      */
-    private @Nullable ExpressionNode rewriteNestedPredicates(@Nullable ExpressionNode node, ExpressionNode conjunct) {
-        if (node == null || node.type == ExpressionNode.QUERY) {
+    private @Nullable ExpressionNode rewriteNestedPredicates(
+            @Nullable ExpressionNode node,
+            ExpressionNode conjunct,
+            @Nullable ExpressionNode guard
+    ) {
+        if (node == null || node.type == ExpressionNode.QUERY || !hasQuery(node)) {
             return node;
         }
         if (isPredicate(node)) {
-            if (node.paramCount == 1) {
-                return rewriteNestedExists(node);
+            add(node, conjunct, SEMI, PENDING_NESTED, guard != null ? cloneAst(guard) : null, null);
+            return node;
+        }
+        if (node.type == ExpressionNode.OPERATION && node.paramCount == 2 && SqlKeywords.isOrKeyword(node.token)) {
+            node.lhs = rewriteNestedPredicates(node.lhs, conjunct, guard);
+            final ExpressionNode rhsGuard = collectNotPureOrGuard(node.lhs, guard, node.position);
+            node.rhs = rewriteNestedPredicates(node.rhs, conjunct, rhsGuard);
+            return node;
+        }
+        if (ctx.functionBinder.isIntrinsicConjunction(node)) {
+            node.lhs = rewriteNestedPredicates(node.lhs, conjunct, guard);
+            final ExpressionNode rhsGuard = collectPureAndGuard(node.lhs, guard, node.position);
+            node.rhs = rewriteNestedPredicates(node.rhs, conjunct, rhsGuard);
+            return node;
+        }
+        if (node.type == ExpressionNode.FUNCTION && SqlKeywords.isCaseKeyword(node.token)) {
+            if (node.paramCount == 2) {
+                node.lhs = rewriteNestedPredicates(node.lhs, conjunct, guard);
+                final ExpressionNode thenGuard = collectPureAndGuard(node.lhs, guard, node.position);
+                node.rhs = rewriteNestedPredicates(node.rhs, conjunct, thenGuard);
+                return node;
             }
-            add(node, conjunct, SEMI, PENDING_NESTED);
+            if (node.paramCount >= 3 && node.args.size() == node.paramCount) {
+                final boolean hasElse = (node.paramCount & 1) == 1;
+                final int lim = hasElse ? 0 : -1;
+                ExpressionNode branchGuard = guard;
+                boolean isBranchGuardOpen = true;
+                for (int i = node.paramCount - 1; i > lim; i -= 2) {
+                    final ExpressionNode when = rewriteNestedPredicates(node.args.getQuick(i), conjunct, branchGuard);
+                    node.args.setQuick(i, when);
+                    final ExpressionNode thenGuard = isBranchGuardOpen
+                            ? collectPureAndGuard(when, branchGuard, node.position)
+                            : branchGuard;
+                    node.args.setQuick(i - 1, rewriteNestedPredicates(node.args.getQuick(i - 1), conjunct, thenGuard));
+                    if (isBranchGuardOpen) {
+                        branchGuard = collectNotPureOrGuard(when, branchGuard, node.position);
+                        if (hasQuery(when)) {
+                            isBranchGuardOpen = false;
+                        }
+                    }
+                }
+                if (hasElse) {
+                    node.args.setQuick(0, rewriteNestedPredicates(node.args.getQuick(0), conjunct, branchGuard));
+                }
+                return node;
+            }
+        }
+        if (node.type == ExpressionNode.FUNCTION && node.paramCount >= 3 && node.args.size() == node.paramCount
+                && Chars.equals(node.token, "switch")) {
+            final ExpressionNode key = rewriteNestedPredicates(node.args.getQuick(node.paramCount - 1), conjunct, guard);
+            node.args.setQuick(node.paramCount - 1, key);
+            final boolean isKeyPure = !hasQuery(key);
+            final boolean hasElse = (node.paramCount & 1) == 0;
+            final int lim = hasElse ? 0 : -1;
+            ExpressionNode branchGuard = guard;
+            boolean isBranchGuardOpen = isKeyPure;
+            for (int i = node.paramCount - 2; i > lim; i -= 2) {
+                final ExpressionNode val = rewriteNestedPredicates(node.args.getQuick(i), conjunct, branchGuard);
+                node.args.setQuick(i, val);
+                final boolean isValPure = !hasQuery(val);
+                final ExpressionNode eq = isBranchGuardOpen && isValPure ? makeEq(key, val, node.position) : null;
+                final ExpressionNode thenGuard = eq != null ? combineAndGuard(branchGuard, eq, node.position) : branchGuard;
+                node.args.setQuick(i - 1, rewriteNestedPredicates(node.args.getQuick(i - 1), conjunct, thenGuard));
+                if (isBranchGuardOpen) {
+                    if (eq != null) {
+                        branchGuard = combineAndGuard(branchGuard, makeNot(cloneAst(eq), node.position), node.position);
+                    } else {
+                        isBranchGuardOpen = false;
+                    }
+                }
+            }
+            if (hasElse) {
+                node.args.setQuick(0, rewriteNestedPredicates(node.args.getQuick(0), conjunct, branchGuard));
+            }
             return node;
         }
         if (node.paramCount < 3) {
-            node.lhs = rewriteNestedPredicates(node.lhs, conjunct);
-            node.rhs = rewriteNestedPredicates(node.rhs, conjunct);
+            node.lhs = rewriteNestedPredicates(node.lhs, conjunct, guard);
+            node.rhs = rewriteNestedPredicates(node.rhs, conjunct, guard);
         } else {
             for (int i = 0, n = node.args.size(); i < n; i++) {
-                node.args.setQuick(i, rewriteNestedPredicates(node.args.getQuick(i), conjunct));
+                node.args.setQuick(i, rewriteNestedPredicates(node.args.getQuick(i), conjunct, guard));
             }
         }
         return node;
-    }
-
-    private ExpressionNode rewriteNestedExists(ExpressionNode existsNode) {
-        final ExpressionNode queryNode = existsNode.rhs;
-        final QueryModel innerQuery = queryNode.queryModel;
-        final int pos = existsNode.position;
-        final QueryModel fromSource = markModels.next();
-        fromSource.setModelPosition(pos);
-        fromSource.setNestedModel(innerQuery);
-        fromSource.setNestedModelIsSubQuery(true);
-        fromSource.setWrittenInView(innerQuery.isWrittenInView());
-
-        final QueryModel selectModel = markModels.next();
-        selectModel.setModelPosition(pos);
-        selectModel.setNestedModel(fromSource);
-        selectModel.setWrittenInView(innerQuery.isWrittenInView());
-
-        final ExpressionNode countAst = ctx.bindingExpressions.next().of(ExpressionNode.FUNCTION, "count", 0, pos);
-        countAst.paramCount = 0;
-        final QueryColumn countCol = markColumns.next().of("__qdb_mark", countAst, false);
-        selectModel.addField(countCol);
-        selectModel.getColumns().add(countCol);
-
-        final ExpressionNode wrappedQuery = ctx.bindingExpressions.next().of(ExpressionNode.QUERY, null, 0, queryNode.position);
-        wrappedQuery.queryModel = selectModel;
-        final ExpressionNode zero = ctx.bindingExpressions.next().of(ExpressionNode.CONSTANT, "0L", 0, pos);
-        final ExpressionNode lt = ctx.bindingExpressions.next().of(ExpressionNode.OPERATION, "<", 0, pos);
-        lt.paramCount = 2;
-        lt.lhs = zero;
-        lt.rhs = wrappedQuery;
-        return lt;
     }
 }

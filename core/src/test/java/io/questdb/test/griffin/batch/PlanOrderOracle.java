@@ -41,6 +41,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.model.QueryModel;
+import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
@@ -73,6 +74,7 @@ import java.math.BigDecimal;
 import java.math.MathContext;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -375,7 +377,7 @@ public final class PlanOrderOracle {
                     return false;
                 }
             }
-            try (SubtreeCompiler subtree = new SubtreeCompiler(engine, List.of(0, 0), null, null);
+            try (SubtreeCompiler subtree = new SubtreeCompiler(engine, List.of(0, 0), null, false, null, null, null);
                  RecordCursorFactory projected = subtree.compile(sql, context).getRecordCursorFactory();
                  RecordCursor cursor = projected.getCursor(context)) {
                 final RecordMetadata metadata = projected.getMetadata();
@@ -624,6 +626,7 @@ public final class PlanOrderOracle {
         private final int lo;
         // the expected rows are those of a test, see PlanOrder#ofExpected
         private final boolean isPrinted;
+        private final OutputSchema replayTargetOutput;
         // the path of the node the replay table stands for, and the table, when the case is the part of a plan above a cut
         private final List<Integer> replayPath;
         private final String replayTable;
@@ -635,10 +638,18 @@ public final class PlanOrderOracle {
         }
 
         Case(String sql, LogicalPlan root, List<List<String>> expected, boolean isPrinted) throws SqlException {
-            this(sql, root, expected, isPrinted, null, null);
+            this(sql, root, expected, isPrinted, null, null, null);
         }
 
-        private Case(String sql, LogicalPlan root, List<List<String>> expected, boolean isPrinted, List<Integer> replayPath, String replayTable)
+        private Case(
+                String sql,
+                LogicalPlan root,
+                List<List<String>> expected,
+                boolean isPrinted,
+                List<Integer> replayPath,
+                String replayTable,
+                OutputSchema replayTargetOutput
+        )
                 throws SqlException {
             this.sql = sql;
             this.root = root;
@@ -650,14 +661,19 @@ public final class PlanOrderOracle {
             this.expected = expected;
             this.replayPath = replayPath;
             this.replayTable = replayTable;
+            this.replayTargetOutput = replayTargetOutput;
             final LogicalPlan input = hiddenKeys != null ? hiddenKeys.boundary : limit != null ? limit.getChild() : order.boundary;
             if (input == null) {
                 reference = expected;
                 boundaryOrder = order;
             } else {
-                try (SubtreeCompiler compiler = subtreeCompiler(input);
+                final boolean isPositiveLimit = limit != null && limit.getLo() instanceof ConstantExpression loConst && LogicalPlans.limitValue(loConst) > 0;
+                try (SubtreeCompiler compiler = subtreeCompiler(input, isPositiveLimit);
                      RecordCursorFactory child = compiler.compile(sql, context).getRecordCursorFactory()) {
                     reference = isPrinted ? print(child, context) : read(child, context);
+                    if (compiler.isReferenceReversed()) {
+                        Collections.reverse(reference);
+                    }
                 }
                 boundaryOrder = isPrinted ? PlanOrder.ofExpected(input, false) : PlanOrder.of(input);
             }
@@ -790,7 +806,11 @@ public final class PlanOrderOracle {
          * replay table in place of the node it stands for.
          */
         private SubtreeCompiler subtreeCompiler(LogicalPlan subtree) {
-            return new SubtreeCompiler(engine, pathTo(subtree), replayPath, replayTable);
+            return subtreeCompiler(subtree, false);
+        }
+
+        private SubtreeCompiler subtreeCompiler(LogicalPlan subtree, boolean isPositiveLimit) {
+            return new SubtreeCompiler(engine, pathTo(subtree), subtree.getOutput(), isPositiveLimit, replayPath, replayTable, replayTargetOutput);
         }
 
         /**
@@ -798,7 +818,7 @@ public final class PlanOrderOracle {
          * rows an engine delivered there.
          */
         private SubtreeCompiler replayCompiler(String table) {
-            return new SubtreeCompiler(engine, List.of(), pathTo(order.boundary), table);
+            return new SubtreeCompiler(engine, List.of(), null, false, pathTo(order.boundary), table, order.boundary.getOutput());
         }
 
         private List<Integer> pathTo(LogicalPlan node) {
@@ -901,7 +921,15 @@ public final class PlanOrderOracle {
                     Assert.assertEquals(input.size(), replayed.size());
                     query.boundaryOrder.compareSlice(input, replayed, query.order, 0, input.size(), actual);
                 } else {
-                    final Case upper = new Case(query.sql, replay.getReplayedRoot(), replayed, false, query.pathTo(query.order.boundary), table);
+                    final Case upper = new Case(
+                            query.sql,
+                            replay.getReplayedRoot(),
+                            replayed,
+                            false,
+                            query.pathTo(query.order.boundary),
+                            table,
+                            query.order.boundary.getOutput()
+                    );
                     if (upper.order.mode == PlanOrder.Mode.CUT) {
                         Assert.assertEquals(query.sql, replayed, actual);
                     } else {
@@ -920,15 +948,30 @@ public final class PlanOrderOracle {
      */
     private static final class SubtreeCompiler extends SqlCompilerImpl {
         private final List<Integer> generatedPath;
+        private final OutputSchema generatedTargetOutput;
+        private final boolean isPositiveLimit;
         private final List<Integer> replayPath;
         private final String replayTable;
+        private final OutputSchema replayTargetOutput;
+        private boolean referenceReversed;
         private LogicalPlan replayedRoot;
 
-        SubtreeCompiler(CairoEngine engine, List<Integer> generatedPath, List<Integer> replayPath, String replayTable) {
+        SubtreeCompiler(
+                CairoEngine engine,
+                List<Integer> generatedPath,
+                OutputSchema generatedTargetOutput,
+                boolean isPositiveLimit,
+                List<Integer> replayPath,
+                String replayTable,
+                OutputSchema replayTargetOutput
+        ) {
             super(engine);
             this.generatedPath = generatedPath;
+            this.generatedTargetOutput = generatedTargetOutput;
+            this.isPositiveLimit = isPositiveLimit;
             this.replayPath = replayPath;
             this.replayTable = replayTable;
+            this.replayTargetOutput = replayTargetOutput;
         }
 
         /**
@@ -936,6 +979,10 @@ public final class PlanOrderOracle {
          */
         LogicalPlan getReplayedRoot() {
             return replayedRoot;
+        }
+
+        boolean isReferenceReversed() {
+            return referenceReversed;
         }
 
         @Override
@@ -949,15 +996,94 @@ public final class PlanOrderOracle {
                 root = replay(root, context);
             }
             replayedRoot = root;
+            LogicalPlan node = resolveGeneratedNode(root);
+            // When executing an AggregatePlan standalone as a cut on BATCH, materialize all of its output columns
+            // so the cut table matches LEGACY's column values rather than leaving pruned-for-consumer columns NULL.
+            if (node instanceof AggregatePlan agg && agg.hasReadOutputColumns()) {
+                agg.clearReadOutputColumns();
+            }
+            if (generatedTargetOutput != null && !sameOutputColumns(node.getOutput(), generatedTargetOutput)
+                    && containsAllColumnIds(node.getOutput(), generatedTargetOutput)) {
+                node = projectTargetColumns(node, generatedTargetOutput);
+            }
+            return generatePlan(node, context);
+        }
+
+        private static boolean containsAllColumnIds(OutputSchema actual, OutputSchema target) {
+            for (int i = 0, n = target.getColumnCount(); i < n; i++) {
+                if (actual.getColumnIndexById(target.getColumnId(i)) < 0) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static boolean sameOutputColumns(OutputSchema actual, OutputSchema target) {
+            final int n = target.getColumnCount();
+            if (actual.getColumnCount() != n) {
+                return false;
+            }
+            for (int i = 0; i < n; i++) {
+                if (actual.getColumnId(i) != target.getColumnId(i)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static ProjectPlan projectTargetColumns(LogicalPlan node, OutputSchema target) {
+            final OutputSchema actual = node.getOutput();
+            final ProjectPlan project = new ProjectPlan().of(node, node.getPosition());
+            for (int i = 0, n = target.getColumnCount(); i < n; i++) {
+                final int colIdx = actual.getColumnIndexById(target.getColumnId(i));
+                project.getOutput().addColumnFrom(actual, colIdx);
+                project.getExpressions().add(
+                        new ColumnExpression().of(actual.getColumnId(colIdx), actual.getColumnType(colIdx), node.getPosition())
+                );
+            }
+            project.setStage(node.getStage());
+            return project;
+        }
+
+        private LogicalPlan resolveGeneratedNode(LogicalPlan root) {
+            referenceReversed = false;
             LogicalPlan node = root;
+            boolean validPath = true;
             for (int next : generatedPath) {
+                if (next < 0 || next >= node.inputCount()) {
+                    validPath = false;
+                    break;
+                }
                 final LimitPlan limit = node instanceof LimitPlan bound ? bound : null;
                 node = node.inputAt(next);
                 if (limit != null) {
                     readEveryRow(node, limit);
+                    if (isPositiveLimit && limit.getLo() instanceof ConstantExpression loConst && LogicalPlans.limitValue(loConst) < 0) {
+                        // BATCH NegativeLimitReversal adds an outer re-sort above the positive LimitPlan,
+                        // so BATCH's generatedPath is one step deeper than LEGACY's; stop right at limit.getChild().
+                        referenceReversed = true;
+                        break;
+                    }
                 }
             }
-            return generatePlan(node, context);
+            if (validPath && (generatedTargetOutput == null || containsAllColumnIds(node.getOutput(), generatedTargetOutput))) {
+                return node;
+            }
+            if (generatedTargetOutput != null) {
+                final PlanOrder altOrder = PlanOrder.of(root);
+                final LogicalPlan alt = altOrder.limit != null ? altOrder.limit.getChild() : altOrder.boundary;
+                if (alt != null && containsAllColumnIds(alt.getOutput(), generatedTargetOutput)) {
+                    if (altOrder.limit != null) {
+                        readEveryRow(alt, altOrder.limit);
+                        if (isPositiveLimit && altOrder.limit.getLo() instanceof ConstantExpression loConst
+                                && LogicalPlans.limitValue(loConst) < 0) {
+                            referenceReversed = true;
+                        }
+                    }
+                    return alt;
+                }
+            }
+            return node;
         }
 
         /**
@@ -982,32 +1108,56 @@ public final class PlanOrderOracle {
             LogicalPlan node = root;
             LogicalPlan parent = null;
             int edge = -1;
+            boolean validPath = true;
             for (int next : replayPath) {
+                if (next < 0 || next >= node.inputCount()) {
+                    validPath = false;
+                    break;
+                }
                 parent = node;
                 edge = next;
                 node = node.inputAt(next);
             }
+            if (!validPath || (replayTargetOutput != null && !containsAllColumnIds(node.getOutput(), replayTargetOutput))) {
+                final PlanOrder altOrder = PlanOrder.of(root);
+                if (altOrder.boundary != null && (replayTargetOutput == null || containsAllColumnIds(altOrder.boundary.getOutput(), replayTargetOutput))) {
+                    final List<Integer> altPath = new ArrayList<>();
+                    if (findPath(root, altOrder.boundary, altPath)) {
+                        node = root;
+                        parent = null;
+                        edge = -1;
+                        for (int next : altPath) {
+                            parent = node;
+                            edge = next;
+                            node = node.inputAt(next);
+                        }
+                    }
+                }
+            }
             final var token = context.getCairoEngine().verifyTableName(replayTable);
             final var table = getPlanTablesForTesting().acquire(token, 0, context);
             final OutputSchema output = node.getOutput();
+            final OutputSchema storedOutput = replayTargetOutput != null && containsAllColumnIds(output, replayTargetOutput)
+                    ? replayTargetOutput : output;
             final ScanPlan scan = new ScanPlan().of(token, table.getMetadataVersion(), node.getPosition());
             final IntList storedColumns = new IntList();
-            for (int col = 0; col < output.getColumnCount(); col++) {
-                if (!ColumnType.isNull(output.getColumnType(col))) {
-                    Assert.assertEquals(output.getColumnType(col), table.getColumnType(col));
+            for (int col = 0; col < storedOutput.getColumnCount(); col++) {
+                if (!ColumnType.isNull(storedOutput.getColumnType(col))) {
+                    Assert.assertEquals(storedOutput.getColumnType(col), table.getColumnType(col));
                     storedColumns.add(col);
                     scan.getSourceColumnIndexes().add(col);
                 }
             }
-            scan.getOutput().copyFrom(output);
+            scan.getOutput().copyFrom(storedOutput);
             scan.getOutput().retain(storedColumns);
             for (int i = 0, n = storedColumns.size(); i < n; i++) {
                 final int col = storedColumns.getQuick(i);
                 scan.getOutput().setColumnName(i, replayColumn(col), null);
                 scan.getOutput().setSymbolTableStatic(i, table.isSymbolTableStatic(col));
             }
+            scan.readFrames();
             scan.setStage(node.getStage());
-            final ProjectPlan replay = replayProjection(scan, output, node, table);
+            final ProjectPlan replay = replayProjection(scan, output, storedOutput, node, table);
             if (parent == null) {
                 return replay;
             }
@@ -1020,18 +1170,32 @@ public final class PlanOrderOracle {
 
         /**
          * Projects the scan of the stored columns to the output of the replaced node, its names, and a NULL constant
-         * for each NULL-typed column, which the scan does not read.
+         * for each NULL-typed or pruned column that the scan does not read.
          */
-        private static ProjectPlan replayProjection(ScanPlan scan, OutputSchema output, LogicalPlan node, PlanTable table) {
+        private static ProjectPlan replayProjection(
+                ScanPlan scan,
+                OutputSchema output,
+                OutputSchema storedOutput,
+                LogicalPlan node,
+                PlanTable table
+        ) {
             final ProjectPlan project = new ProjectPlan().of(scan, node.getPosition());
             project.getOutput().copyFrom(output);
             for (int col = 0; col < output.getColumnCount(); col++) {
-                final boolean isNull = ColumnType.isNull(output.getColumnType(col));
-                project.getExpressions().add(isNull
-                        ? new ConstantExpression().ofNull(node.getPosition())
-                        : new ColumnExpression().of(output.getColumnId(col), output.getColumnType(col), node.getPosition()));
-                if (!isNull) {
-                    project.getOutput().setSymbolTableStatic(col, table.isSymbolTableStatic(col));
+                final int storedIdx = storedOutput.getColumnIndexById(output.getColumnId(col));
+                final int colType = output.getColumnType(col);
+                final boolean isNull = storedIdx < 0 || ColumnType.isNull(colType) || ColumnType.isNull(storedOutput.getColumnType(storedIdx));
+                if (isNull) {
+                    project.getExpressions().add(
+                            ColumnType.isNull(colType) || ColumnType.isArray(colType) || colType == ColumnType.ARRAY_STRING
+                                    ? new ConstantExpression().ofNull(node.getPosition())
+                                    : new ConstantExpression().ofNullOfType(colType, node.getPosition())
+                    );
+                } else {
+                    project.getExpressions().add(
+                            new ColumnExpression().of(output.getColumnId(col), colType, node.getPosition())
+                    );
+                    project.getOutput().setSymbolTableStatic(col, table.isSymbolTableStatic(storedIdx));
                 }
             }
             project.setStage(node.getStage());

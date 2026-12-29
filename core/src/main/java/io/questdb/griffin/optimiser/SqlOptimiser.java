@@ -52,10 +52,12 @@ import io.questdb.griffin.plan.logical.PlanStage;
 import io.questdb.griffin.plan.logical.PlanTables;
 import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.SharedReadPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.UniqueColumnNames;
+import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
@@ -86,14 +88,30 @@ public final class SqlOptimiser implements Mutable {
     private static final String BINDING = "SqlBinder.bind";
     private final AccessPathPlanning accessPathPlanning;
     private final IntHashSet columnIds;
+    private final ColumnPruning columnPruning;
     private final OptimiserContext context;
+    private final ObjList<SharedReadPlan> detachedPlaceholders = new ObjList<>();
+    private final ObjList<LogicalPlan> detachedProducers = new ObjList<>();
     private final FilterPushdown filterPushdown;
+    private final ObjList<SharedReadPlan> foundSharedReads = new ObjList<>();
     private final NullRowEvaluator nullRowEvaluator;
+    private final ObjList<SharedReadPlan> orderedPlaceholders = new ObjList<>();
+    private final ObjList<LogicalPlan> orderedProducers = new ObjList<>();
     private final WrittenOrderReduction outerJoinReduction;
     private final OperatorPlanning operatorPlanning;
     private final ObjList<OptimiserPass> passes = new ObjList<>(16);
+    private final PlanNodePools planNodes;
     private final RuntimeFilterCatalog runtimeFilterCatalog = new RuntimeFilterCatalog();
     private final RuntimeFilterPlanning runtimeFilterPlanning;
+    private final IntHashSet sharedRequiredIds = new IntHashSet();
+    private final PlanVisitor sharedReadCollector = node -> {
+        if (node instanceof SharedReadPlan read) {
+            foundSharedReads.add(read);
+        }
+        return TreeWalk.CONTINUE;
+    };
+    private final int subplanSharingIndex;
+    private final IntList topoState = new IntList();
     private final ColumnExpression tmpColumn = new ColumnExpression();
     private final IntIntHashMap tmpColumnMap = new IntIntHashMap();
     private final ObjList<BoundExpression> tmpConjuncts = new ObjList<>();
@@ -136,6 +154,7 @@ public final class SqlOptimiser implements Mutable {
             PlanHints planHints
     ) {
         this.columnIds = temporaries.ids;
+        this.planNodes = planNodes;
         final IntList tmpIndexes = temporaries.indexes;
         final IntList tmpValues = temporaries.values;
         final IntList tmpKeys = temporaries.masterKeys;
@@ -204,14 +223,16 @@ public final class SqlOptimiser implements Mutable {
         // Sharing takes over a sub-query that a single expression reads.
         passes.add(new SubqueryMerge(context));
         // Sharing meets the plans of the statement with every column that its sub-queries, optimised already, may read.
+        subplanSharingIndex = passes.size();
         passes.add(new SubplanSharing(context, planNodes));
         // A projection of the arguments of an aggregate comes before pruning, which drops the columns it alone reads.
         passes.add(new SymbolArgumentProjection(context, characterStore, takenNames));
         passes.add(new WindowJoinDecomposition(configuration, context, planNodes, characterStore, takenNames));
         // Rewrite single-column count_distinct into two-stage GROUP BY before ColumnPruning pushes unread outputs down.
         passes.add(new DistinctAggregateRewrite(context, planNodes, filterPushdown, characterStore, takenNames));
-        passes.add(new ColumnPruning(context, aggregateInputOrder, projectionMerge, columnReads, tmpExpressions, projects, tmpIndexes, tmpValues,
-                columnIds, tmpPlans, tmpPlanPath, tmpSchema));
+        columnPruning = new ColumnPruning(context, aggregateInputOrder, projectionMerge, columnReads, tmpExpressions, projects, tmpIndexes, tmpValues,
+                columnIds, tmpPlans, tmpPlanPath, tmpSchema);
+        passes.add(columnPruning);
         passes.add(projectionMerge);
         passes.add(new ValueListMerge(context));
         // The endpoint LIMIT reads the input that the merge leaves, a table read through at most a filter.
@@ -293,8 +314,32 @@ public final class SqlOptimiser implements Mutable {
             reachStage(activeVerifier, root, PlanStage.BOUND, BINDING);
         }
         LogicalPlan plan = root;
-        for (int i = 0, n = passes.size(); i < n; i++) {
+        for (int i = 0; i <= subplanSharingIndex; i++) {
             plan = apply(activeVerifier, passes.getQuick(i), plan);
+        }
+        if (context.hasSharedSources()) {
+            detachSharedProducers(plan);
+        }
+        try {
+            for (int i = subplanSharingIndex + 1, n = passes.size(); i < n; i++) {
+                final OptimiserPass pass = passes.getQuick(i);
+                if (detachedProducers.size() == 0) {
+                    plan = apply(activeVerifier, pass, plan);
+                } else {
+                    plan = applyWithIsolatedProducers(activeVerifier, pass, plan);
+                }
+            }
+            if (detachedProducers.size() > 0) {
+                plan = reattachSharedProducers(plan, activeVerifier);
+            }
+        } finally {
+            detachedProducers.clear();
+            detachedPlaceholders.clear();
+            orderedProducers.clear();
+            orderedPlaceholders.clear();
+            foundSharedReads.clear();
+            sharedRequiredIds.clear();
+            topoState.clear();
         }
         return plan;
     }
@@ -357,6 +402,43 @@ public final class SqlOptimiser implements Mutable {
         context.setFullFatJoins(isFullFatJoins);
     }
 
+    private static boolean isExactSchemaMatch(OutputSchema producerOut, OutputSchema readOut, IntList targetIds) {
+        final int n = readOut.getColumnCount();
+        if (producerOut.getColumnCount() != n || producerOut.getTimestampIndex() != readOut.getTimestampIndex()) {
+            return false;
+        }
+        for (int i = 0; i < n; i++) {
+            final int id = producerOut.getColumnId(i);
+            if (id != readOut.getColumnId(i)
+                    || targetIds.getQuick(i) != id
+                    || producerOut.getColumnType(i) != readOut.getColumnType(i)
+                    || producerOut.isVisible(i) != readOut.isVisible(i)
+                    || !Chars.equals(producerOut.getColumnName(i), readOut.getColumnName(i))) {
+                return false;
+            }
+            final CharSequence pq = producerOut.getColumnQualifier(i);
+            final CharSequence rq = readOut.getColumnQualifier(i);
+            if (pq == null ? rq != null : (rq == null || !Chars.equals(pq, rq))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean replacePlaceholder(LogicalPlan node, SharedReadPlan target, LogicalPlan replacement) {
+        for (int i = 0, n = node.inputCount(); i < n; i++) {
+            final LogicalPlan child = node.inputAt(i);
+            if (child == target) {
+                node.replaceInput(i, replacement);
+                return true;
+            }
+            if (replacePlaceholder(child, target, replacement)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Runs the pass over the plan; under paranoia, checks that the plan is at the stage the pass requires, records the
      * facts the pass compares its result with, checks the plan the pass returns by the pass's own checks, then records
@@ -379,6 +461,13 @@ public final class SqlOptimiser implements Mutable {
 
     private void clearPasses() {
         passClearCount++;
+        detachedProducers.clear();
+        detachedPlaceholders.clear();
+        orderedProducers.clear();
+        orderedPlaceholders.clear();
+        foundSharedReads.clear();
+        sharedRequiredIds.clear();
+        topoState.clear();
         tmpColumn.clear();
         tmpColumnMap.clear();
         tmpConjuncts.clear();
@@ -391,6 +480,240 @@ public final class SqlOptimiser implements Mutable {
         tmpProjectionIds.clear();
         tmpSteps.clear();
         Misc.clearObjList(passes);
+    }
+
+    private LogicalPlan applyWithIsolatedProducers(
+            @Nullable PlanVerifier activeVerifier,
+            OptimiserPass pass,
+            LogicalPlan plan
+    ) throws SqlException {
+        if (activeVerifier != null) {
+            activeVerifier.requireStage(plan, pass.getRequiredStage(), pass.getName());
+            for (int j = 0, m = detachedProducers.size(); j < m; j++) {
+                activeVerifier.requireStage(detachedProducers.getQuick(j), pass.getRequiredStage(), pass.getName());
+            }
+        }
+        final LogicalPlan rewrittenRoot;
+        if (pass == columnPruning) {
+            rewrittenRoot = columnPruning.apply(plan);
+            for (int j = 0, m = detachedProducers.size(); j < m; j++) {
+                final LogicalPlan producer = detachedProducers.getQuick(j);
+                final SharedReadPlan placeholder = detachedPlaceholders.getQuick(j);
+                sharedRequiredIds.clear();
+                foundSharedReads.clear();
+                rewrittenRoot.walkTopDown(sharedReadCollector);
+                for (int k = 0; k < j; k++) {
+                    detachedProducers.getQuick(k).walkTopDown(sharedReadCollector);
+                }
+                for (int r = 0, rn = foundSharedReads.size(); r < rn; r++) {
+                    final SharedReadPlan read = foundSharedReads.getQuick(r);
+                    if (read.getTarget() == producer) {
+                        sharedRequiredIds.addAll(read.getTargetColumnIds());
+                        if (read == placeholder && placeholder.getOutput().getTimestampIndex() >= 0) {
+                            sharedRequiredIds.add(placeholder.getTargetColumnIds().getQuick(placeholder.getOutput().getTimestampIndex()));
+                        }
+                    }
+                }
+                foundSharedReads.clear();
+                final LogicalPlan pruned = columnPruning.pruneWithRequired(producer, sharedRequiredIds);
+                if (pruned != producer) {
+                    retargetProducer(j, producer, pruned, rewrittenRoot);
+                }
+            }
+        } else {
+            rewrittenRoot = pass.apply(plan);
+            for (int j = 0, m = detachedProducers.size(); j < m; j++) {
+                final LogicalPlan producer = detachedProducers.getQuick(j);
+                final LogicalPlan rewritten = pass.apply(producer);
+                if (rewritten != producer) {
+                    retargetProducer(j, producer, rewritten, rewrittenRoot);
+                }
+            }
+        }
+        for (int j = detachedProducers.size() - 1; j >= 0; j--) {
+            LogicalPlans.deriveTimestamps(detachedProducers.getQuick(j));
+        }
+        LogicalPlans.deriveTimestamps(rewrittenRoot);
+        if (activeVerifier != null) {
+            // Keep nodes rewritable (DECORRELATED) until reattachSharedProducers() finishes after the pass loop.
+            reachedStage = pass.getProducedStage() == PlanStage.REWRITTEN ? PlanStage.DECORRELATED : pass.getProducedStage();
+            rewrittenRoot.walkTopDown(stageMarks);
+            for (int j = 0, m = detachedProducers.size(); j < m; j++) {
+                detachedProducers.getQuick(j).walkTopDown(stageMarks);
+            }
+            activeVerifier.verifyForest(rewrittenRoot, detachedProducers, reachedStage, pass.getName());
+        }
+        return rewrittenRoot;
+    }
+
+    private void detachSharedProducers(LogicalPlan root) {
+        detachedProducers.clear();
+        detachedPlaceholders.clear();
+        detachSharedProducers0(root);
+        if (detachedProducers.size() > 1) {
+            sortDetachedProducers();
+        }
+    }
+
+    private void detachSharedProducers0(LogicalPlan node) {
+        for (int i = 0, n = node.inputCount(); i < n; i++) {
+            final LogicalPlan child = node.inputAt(i);
+            detachSharedProducers0(child);
+            if (child.isSharedProducer()) {
+                final SharedReadPlan placeholder = planNodes.sharedReads.next().of(child, child.getPosition());
+                final OutputSchema childOut = child.getOutput();
+                placeholder.getOutput().copyFrom(childOut);
+                for (int k = 0, m = childOut.getColumnCount(); k < m; k++) {
+                    placeholder.getTargetColumnIds().add(childOut.getColumnId(k));
+                }
+                if (child.getStage() != null) {
+                    placeholder.setStage(child.getStage());
+                }
+                node.replaceInput(i, placeholder);
+                detachedProducers.add(child);
+                detachedPlaceholders.add(placeholder);
+            }
+        }
+    }
+
+    private void dfsProducerOrder(int u) {
+        topoState.setQuick(u, 1);
+        final int mark = foundSharedReads.size();
+        detachedProducers.getQuick(u).walkTopDown(sharedReadCollector);
+        final int end = foundSharedReads.size();
+        for (int i = mark; i < end; i++) {
+            final int v = detachedProducers.indexOf(foundSharedReads.getQuick(i).getTarget());
+            if (v >= 0 && topoState.getQuick(v) == 0) {
+                dfsProducerOrder(v);
+            }
+        }
+        foundSharedReads.setPos(mark);
+        topoState.setQuick(u, 2);
+        orderedProducers.add(detachedProducers.getQuick(u));
+        orderedPlaceholders.add(detachedPlaceholders.getQuick(u));
+    }
+
+    private void sortDetachedProducers() {
+        final int m = detachedProducers.size();
+        topoState.clear();
+        for (int i = 0; i < m; i++) {
+            topoState.add(0);
+        }
+        orderedProducers.clear();
+        orderedPlaceholders.clear();
+        foundSharedReads.clear();
+        for (int i = 0; i < m; i++) {
+            if (topoState.getQuick(i) == 0) {
+                dfsProducerOrder(i);
+            }
+        }
+        // Reverse post-order puts consumers before producers.
+        detachedProducers.clear();
+        detachedPlaceholders.clear();
+        for (int i = orderedProducers.size() - 1; i >= 0; i--) {
+            detachedProducers.add(orderedProducers.getQuick(i));
+            detachedPlaceholders.add(orderedPlaceholders.getQuick(i));
+        }
+        orderedProducers.clear();
+        orderedPlaceholders.clear();
+    }
+
+    private void retargetProducer(int index, LogicalPlan oldProducer, LogicalPlan newProducer, LogicalPlan root) {
+        newProducer.markSharedProducer();
+        detachedProducers.setQuick(index, newProducer);
+        context.getPlanHints().copyTarget(oldProducer, newProducer);
+        foundSharedReads.clear();
+        root.walkTopDown(sharedReadCollector);
+        for (int i = 0, m = detachedProducers.size(); i < m; i++) {
+            detachedProducers.getQuick(i).walkTopDown(sharedReadCollector);
+        }
+        for (int i = 0, n = foundSharedReads.size(); i < n; i++) {
+            final SharedReadPlan read = foundSharedReads.getQuick(i);
+            if (read.getTarget() == oldProducer) {
+                read.of(newProducer, read.getPosition());
+            }
+        }
+        foundSharedReads.clear();
+    }
+
+    private LogicalPlan adaptProducerForRead(LogicalPlan producer, SharedReadPlan read) {
+        final OutputSchema producerOut = producer.getOutput();
+        final OutputSchema readOut = read.getOutput();
+        final IntList targetIds = read.getTargetColumnIds();
+        // Keep a pass-through adapter above a shared ProjectPlan producer so downstream sort payload
+        // extraction and sort-timestamp settling never re-run or mutate the shared projection itself.
+        if (!(producer instanceof ProjectPlan) && isExactSchemaMatch(producerOut, readOut, targetIds)) {
+            return producer;
+        }
+        final ProjectPlan adapter = planNodes.projects.next().of(producer, read.getPosition());
+        for (int k = 0, n = readOut.getColumnCount(); k < n; k++) {
+            final int targetId = targetIds.getQuick(k);
+            final int prodIdx = producerOut.getColumnIndexById(targetId);
+            adapter.getExpressions().add(context.column(targetId, producerOut.getColumnType(prodIdx), read.getPosition()));
+            adapter.getOutput().addColumnFrom(readOut, k);
+            adapter.getOutput().setSymbolTableStatic(k, producerOut.isSymbolTableStatic(prodIdx));
+        }
+        adapter.getOutput().setTimestampIndex(readOut.getTimestampIndex());
+        adapter.setRowOrder(read.getRowOrder());
+        if (read.getStage() != null) {
+            adapter.setStage(read.getStage());
+        }
+        adapter.deriveColumnReferenceCounts(columnIds);
+        return adapter;
+    }
+
+    private LogicalPlan reattachSharedProducers(LogicalPlan root, @Nullable PlanVerifier activeVerifier) {
+        for (int j = detachedProducers.size() - 1; j >= 0; j--) {
+            final LogicalPlan producer = detachedProducers.getQuick(j);
+            final SharedReadPlan placeholder = detachedPlaceholders.getQuick(j);
+            producer.markSharedProducer();
+            final LogicalPlan replacement = adaptProducerForRead(producer, placeholder);
+            boolean isAttached = root == placeholder;
+            if (isAttached) {
+                root = replacement;
+            } else {
+                isAttached = replacePlaceholder(root, placeholder, replacement);
+                for (int k = 0; !isAttached && k < j; k++) {
+                    isAttached = replacePlaceholder(detachedProducers.getQuick(k), placeholder, replacement);
+                }
+            }
+            if (!isAttached) {
+                foundSharedReads.clear();
+                root.walkTopDown(sharedReadCollector);
+                for (int k = 0; k < j; k++) {
+                    detachedProducers.getQuick(k).walkTopDown(sharedReadCollector);
+                }
+                SharedReadPlan surviving = null;
+                for (int r = 0, rn = foundSharedReads.size(); r < rn; r++) {
+                    final SharedReadPlan read = foundSharedReads.getQuick(r);
+                    if (read.getTarget() == producer) {
+                        surviving = read;
+                        break;
+                    }
+                }
+                foundSharedReads.clear();
+                if (surviving != null) {
+                    final LogicalPlan fallback = adaptProducerForRead(producer, surviving);
+                    if (root == surviving) {
+                        root = fallback;
+                    } else if (!replacePlaceholder(root, surviving, fallback)) {
+                        for (int k = 0; k < j; k++) {
+                            if (replacePlaceholder(detachedProducers.getQuick(k), surviving, fallback)) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        detachedProducers.clear();
+        detachedPlaceholders.clear();
+        LogicalPlans.deriveTimestamps(root);
+        LogicalPlans.deriveColumnReferenceCounts(root, columnIds);
+        if (activeVerifier != null) {
+            reachStage(activeVerifier, root, PlanStage.REWRITTEN, "shared producer reattachment");
+        }
+        return root;
     }
 
     /**

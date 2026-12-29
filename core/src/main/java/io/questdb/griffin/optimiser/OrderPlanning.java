@@ -450,12 +450,23 @@ final class OrderPlanning implements OptimiserPass {
                     removeUnreadTemporalOrder(join);
                 }
                 final ObjList<JoinInput> ordered = join.getOrderedInputs();
-                final boolean isMasterReordered = reordering.isReordered() && LogicalPlans.isMasterOrderPreserved(join);
+                boolean hasTemporal = false;
+                for (int i = 1, n = ordered.size(); i < n; i++) {
+                    if (ordered.getQuick(i).getJoinType().isTemporal()) {
+                        hasTemporal = true;
+                        break;
+                    }
+                }
+                final boolean isMasterReordered = reordering.isReordered()
+                        && (LogicalPlans.isMasterOrderPreserved(join) || context.isBatch() && !hasTemporal);
                 for (int i = 0, n = ordered.size(); i < n; i++) {
                     final JoinInput input = ordered.getQuick(i);
                     if (input.getInput() != null) {
-                        input.setInput(removeReorderedSorts0(input.getInput(), i == 0 && isMasterReordered ? Reordering.RESORTED : Reordering.NONE,
-                                isTimestampRead, resortedAggregate));
+                        final boolean isUnorderedHashInput = context.isBatch() && i > 0
+                                && input.getJoinType().isRelational() && input.isKeyed();
+                        input.setInput(removeReorderedSorts0(input.getInput(),
+                                i == 0 && isMasterReordered || isUnorderedHashInput ? Reordering.RESORTED : Reordering.NONE,
+                                i == 0 && isTimestampRead, resortedAggregate));
                     }
                 }
             }
@@ -468,9 +479,12 @@ final class OrderPlanning implements OptimiserPass {
                     horizon.replaceInput(input, removeReorderedSorts0(input, Reordering.NONE, isTimestampRead, resortedAggregate));
                 }
             }
-            case AggregatePlan aggregate when aggregate == resortedAggregate && LogicalPlans.isAggregateOrderIndependent(aggregate) ->
+            case AggregatePlan aggregate when (aggregate == resortedAggregate || context.isBatch() && !aggregate.isInputOrderKept())
+                    && LogicalPlans.isAggregateOrderIndependent(aggregate) ->
                     aggregate.replaceInput(0, removeReorderedSorts0(aggregate.getChild(),
-                            reordering.isReordered() ? Reordering.RESORTED : Reordering.NONE, isTimestampRead, resortedAggregate));
+                            aggregate == resortedAggregate ? (reordering.isReordered() ? Reordering.RESORTED : Reordering.NONE) : Reordering.RESORTED,
+                            aggregate == resortedAggregate ? isTimestampRead : LogicalPlans.isChildTimestampRequired(aggregate, aggregate.getChild(), false),
+                            resortedAggregate));
             case SetOperationPlan operation -> {
                 for (int i = 0, n = plan.inputCount(); i < n; i++) {
                     final LogicalPlan input = plan.inputAt(i);

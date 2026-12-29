@@ -156,6 +156,7 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
     // Each IntList contains indices into groupBy for columns active in that grouping set.
     // Empty IntList = empty set () = grand total. Null means no GROUPING SETS syntax.
     private ObjList<IntList> groupingSets;
+    private int cteId;
     private CharSequence cteName;
     private ExpressionNode havingClause;
     private int havingPosition;
@@ -354,6 +355,7 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         aliasToColumnMap.clear();
         // TODO: replace booleans with an enum-like type: UPDATE/MAT_VIEW/INSERT_AS_SELECT/SELECT
         //  default is SELECT
+        cteId = 0;
         cteName = null;
         isUpdateModel = false;
         isCommaJoin = false;
@@ -910,6 +912,10 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         this.havingPosition = position;
     }
 
+    public int getCteId() {
+        return cteId;
+    }
+
     public CharSequence getCteName() {
         return cteName;
     }
@@ -920,6 +926,10 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
 
     public boolean isNotMaterialized() {
         return isNotMaterialized;
+    }
+
+    public void setCteId(int cteId) {
+        this.cteId = cteId;
     }
 
     public void setCteName(CharSequence cteName) {

@@ -94,7 +94,7 @@ final class WindowTopN implements OptimiserPass {
         if (!context.isBatch()) {
             return plan;
         }
-        return visit(plan, false);
+        return visit(plan, context.isTimestampRequired(), false);
     }
 
     @Override
@@ -292,30 +292,7 @@ final class WindowTopN implements OptimiserPass {
         return colId;
     }
 
-    private static boolean hasTemporalJoinStep(JoinPlan join) {
-        final ObjList<JoinInput> steps = join.getOrderedInputs();
-        for (int i = 1, n = steps.size(); i < n; i++) {
-            if (!steps.getQuick(i).getJoinType().isRelational()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean hasTimestampWindowFunction(WindowPlan window) {
-        final ObjList<FunctionExpression> functions = window.getFunctions();
-        final ObjList<WindowSpec> specs = window.getSpecs();
-        for (int i = 0, n = functions.size(); i < n; i++) {
-            final FunctionExpression fn = functions.getQuick(i);
-            if ((fn.getFunctionFlags() & BoundExpression.DESIGNATED_TIMESTAMP) != 0
-                    || WindowPlan.readsDesignatedTimestamp(fn, specs.getQuick(i))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private LogicalPlan rewrite(LogicalPlan plan, boolean isTimestampRequired) throws SqlException {
+    private LogicalPlan rewrite(LogicalPlan plan, boolean isTimestampRequired, boolean isOrderObserved) throws SqlException {
         if (!(plan instanceof FilterPlan filter)
                 || filter.getLimitCount() != null
                 || Fallibility.mayFailOnColumnValue(filter.getPredicate())
@@ -376,7 +353,7 @@ final class WindowTopN implements OptimiserPass {
             return plan;
         }
         if (firstSpec.getPartitionBy().size() == 0) {
-            return rewriteUnpartitionedTopN(filter, window, firstSpec, bestBound, isTimestampRequired);
+            return rewriteUnpartitionedTopN(filter, window, firstSpec, bestBound, isTimestampRequired, isOrderObserved);
         }
         if (isBestExactOne) {
             return rewritePartitionedLatestBy(filter, window, firstSpec);
@@ -460,7 +437,8 @@ final class WindowTopN implements OptimiserPass {
             WindowPlan window,
             WindowSpec spec,
             long topK,
-            boolean isTimestampRequired
+            boolean isTimestampRequired,
+            boolean isOrderObserved
     ) {
         final LogicalPlan input = window.getChild();
         if (input instanceof LimitPlan || input.isMaterialized() || input.isSharedProducer()) {
@@ -482,7 +460,7 @@ final class WindowTopN implements OptimiserPass {
         final int sortTsColId = ColumnType.isTimestamp(inputSchema.getColumnType(firstOrderIdx)) ? firstOrderColId : -1;
         final boolean isPreservingDesignatedTimestamp = sortTsColId == inputTsColId
                 && (inputTsColId < 0 || orderDirs.getQuick(0) == SortDirection.ASCENDING);
-        if (!isPreservingDesignatedTimestamp && isTimestampRequired) {
+        if (isOrderObserved || !isPreservingDesignatedTimestamp && isTimestampRequired) {
             return filter;
         }
 
@@ -508,34 +486,30 @@ final class WindowTopN implements OptimiserPass {
         return filter;
     }
 
-    private LogicalPlan visit(LogicalPlan plan, boolean isTimestampRequired) throws SqlException {
+    private LogicalPlan visit(LogicalPlan plan, boolean isTimestampRequired, boolean isOrderObserved) throws SqlException {
         final boolean isProtected = plan.isMaterialized() || plan.isSharedProducer();
         final boolean isEffectiveRequired = isTimestampRequired || isProtected;
-        final boolean isTemporalJoin = plan instanceof JoinPlan join && hasTemporalJoinStep(join);
+        final boolean isEffectiveOrderObserved = isOrderObserved || isProtected;
         for (int i = 0, n = plan.inputCount(); i < n; i++) {
             final LogicalPlan child = plan.inputAt(i);
-            final boolean isChildTimestampRequired = switch (plan) {
+            final boolean isChildTimestampRequired = LogicalPlans.isChildTimestampRequired(plan, child, isEffectiveRequired);
+            final boolean isChildOrderObserved = switch (plan) {
                 case SampleByPlan _, FillPlan _, LatestByPlan _, HorizonJoinPlan _, WindowJoinPlan _,
-                     GuardedReadPlan _, SetOperationPlan _ -> true;
-                case AggregatePlan aggregate ->
-                        aggregate.getTimestampColumnId() >= 0 || aggregate.getOutput().getTimestampIndex() >= 0;
-                case SortPlan sort -> sort.isMarkoutHorizon();
-                case ProjectPlan project ->
-                        project.hasTimestampDeclaration() || isEffectiveRequired && project.getOutput().getTimestampIndex() >= 0;
-                case WindowPlan window -> isEffectiveRequired || hasTimestampWindowFunction(window);
-                case JoinPlan join -> isTemporalJoin
-                        || ((isEffectiveRequired || join.hasExplicitTimestamp())
-                        && join.getOrderedInputs().size() > 0
-                        && child == join.getOrderedInputs().getQuick(0).getInput());
-                case FilterPlan _, LimitPlan _, DistinctPlan _ -> isEffectiveRequired;
+                     GuardedReadPlan _, LimitPlan _ -> true;
+                case AggregatePlan aggregate -> !LogicalPlans.isAggregateOrderIndependent(aggregate);
+                case SortPlan _ -> false;
+                case ProjectPlan project -> isEffectiveOrderObserved || !LogicalPlans.areOrderIndependent(project.getExpressions());
+                case FilterPlan filter -> isEffectiveOrderObserved || !LogicalPlans.isOrderIndependent(filter.getPredicate());
+                case WindowPlan window -> isEffectiveOrderObserved || !LogicalPlans.isInputOrderIgnored(window);
+                case JoinPlan _, DistinctPlan _, SetOperationPlan _ -> isEffectiveOrderObserved;
                 default -> true;
             };
-            final LogicalPlan rewritten = visit(child, isChildTimestampRequired);
+            final LogicalPlan rewritten = visit(child, isChildTimestampRequired, isChildOrderObserved);
             if (rewritten != child) {
                 plan.replaceInput(i, rewritten);
             }
         }
         LogicalPlans.deriveNodeTimestamp(plan);
-        return rewrite(plan, isEffectiveRequired);
+        return rewrite(plan, isEffectiveRequired, isEffectiveOrderObserved);
     }
 }

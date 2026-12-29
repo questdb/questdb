@@ -189,6 +189,11 @@ final class CorrelationKeys implements Mutable {
      * expression of the body reads.
      */
     private boolean canCarryType(ColumnExpression column, OuterColumnExpression outer, boolean isDomainKey) {
+        if (LogicalPlans.isFloatingPoint(column.getDataType()) || LogicalPlans.isFloatingPoint(outer.getDataType())) {
+            return column.getDataType() == outer.getDataType()
+                    && context.isNormalizedFloatKey(column.getColumnId())
+                    && context.isNormalizedFloatKey(outer.getColumnId());
+        }
         return column.getDataType() == outer.getDataType()
                 || (isDomainKey || ctx.isReadOnce(outer.getColumnId())) && LogicalPlans.isJoinKeyTypeCompatible(outer.getDataType(), column.getDataType());
     }
@@ -213,6 +218,10 @@ final class CorrelationKeys implements Mutable {
         if (column == null || outer == null || column.getDataType() != outer.getDataType() || ctx.hasOuterAlias(outer.getColumnId())) {
             return;
         }
+        if (LogicalPlans.isFloatingPoint(column.getDataType())
+                && (!context.isNormalizedFloatKey(column.getColumnId()) || !context.isNormalizedFloatKey(outer.getColumnId()))) {
+            return;
+        }
         for (int i = 0; i < index; i++) {
             if (join.getInputs().getQuick(i).getSourceOutput().getColumnIndexById(column.getColumnId()) > -1) {
                 ctx.putOuterAlias(outer.getColumnId(), column.getColumnId());
@@ -229,6 +238,12 @@ final class CorrelationKeys implements Mutable {
         if (!(condition instanceof FunctionExpression call) || !call.isEquality()
                 || !(call.argumentAt(0) instanceof ColumnExpression left) || !(call.argumentAt(1) instanceof ColumnExpression right)
                 || left.isCast() || right.isCast() || !LogicalPlans.isJoinKeyTypeCompatible(left.getDataType(), right.getDataType())) {
+            return false;
+        }
+        if ((LogicalPlans.isFloatingPoint(left.getDataType()) || LogicalPlans.isFloatingPoint(right.getDataType()))
+                && (left.getDataType() != right.getDataType()
+                || !context.isNormalizedFloatKey(left.getColumnId())
+                || !context.isNormalizedFloatKey(right.getColumnId()))) {
             return false;
         }
         final OutputSchema slaveOutput = input.getSourceOutput();

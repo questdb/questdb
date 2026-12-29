@@ -120,6 +120,9 @@ final class FilterPushdown implements OptimiserPass {
     private final ObjList<BoundExpression> equivalentTargetFacts = new ObjList<>();
     private final IntList equivalentTargetIds = new IntList();
     private final ObjList<JoinInput> equivalentTargets = new ObjList<>();
+    private final ObjList<BoundExpression> existingFilterConjuncts = new ObjList<>();
+    private final ObjList<BoundExpression> inputFactConjuncts = new ObjList<>();
+    private final ObjList<ProjectPlan> inputFactProjects = new ObjList<>();
     private final ObjectPool<FilterPlan> filters;
     // the conjuncts under the guard of a guarded filter a split reads, and where each goes, see splitGuardedConjunctions()
     private final IntList guardedConjunctTargets = new IntList();
@@ -348,10 +351,13 @@ final class FilterPushdown implements OptimiserPass {
         batchConjuncts.clear();
         conjunctScope = null;
         conjunctSplit.clear();
+        existingFilterConjuncts.clear();
         guardedConjuncts.clear();
         guardedConjunctTargets.clear();
         guardedPartIndexes.clear();
         guardedParts.clear();
+        inputFactConjuncts.clear();
+        inputFactProjects.clear();
         splitConjuncts.clear();
         splitJoin = null;
         splitMinBarrier = -1;
@@ -420,6 +426,90 @@ final class FilterPushdown implements OptimiserPass {
             }
             reduceFilteredSteps(join, firstReducible);
         }
+    }
+
+    private static boolean isEquatableBatchStep(JoinInput step) {
+        return step.getJoinType() == JoinKind.INNER || step.getJoinType() == JoinKind.SEMI;
+    }
+
+    private static boolean isNonNullExtendedSource(JoinPlan join, JoinInput source) {
+        return source == join.getOrderedInputs().getQuick(0) || !source.getJoinType().isSlaveNulling();
+    }
+
+    /**
+     * Whether {@code a} (on {@code colIdA}) and {@code b} (on {@code colIdB}) state the same predicate on their
+     * respective column, including mirrored binary comparisons such as {@code col > 5} vs {@code 5 < col}.
+     */
+    private static boolean isSameColumnFact(FunctionExpression a, int colIdA, FunctionExpression b, int colIdB) {
+        final int count = a.getArgumentCount();
+        if (count != b.getArgumentCount()) {
+            return false;
+        }
+        if (LogicalPlans.isSameFunction(a, b)) {
+            boolean isAllMatched = true;
+            for (int i = 0; i < count; i++) {
+                final BoundExpression argA = a.argumentAt(i);
+                final BoundExpression argB = b.argumentAt(i);
+                if (argA instanceof ColumnExpression ca && ca.isDirectReference() && ca.getColumnId() == colIdA
+                        && argB instanceof ColumnExpression cb && cb.isDirectReference() && cb.getColumnId() == colIdB) {
+                    continue;
+                }
+                if (!LogicalPlans.isSameExpression(argA, argB)) {
+                    isAllMatched = false;
+                    break;
+                }
+            }
+            if (isAllMatched) {
+                return true;
+            }
+        }
+        if (count == 2) {
+            final ComparisonOperator opA = a.getComparisonOperator();
+            final ComparisonOperator opB = b.getComparisonOperator();
+            if (opA != null && opB != null && opA.mirror() == opB) {
+                final BoundExpression a0 = a.argumentAt(0);
+                final BoundExpression a1 = a.argumentAt(1);
+                final BoundExpression b0 = b.argumentAt(0);
+                final BoundExpression b1 = b.argumentAt(1);
+                if (a0 instanceof ColumnExpression ca && ca.isDirectReference() && ca.getColumnId() == colIdA
+                        && b1 instanceof ColumnExpression cb && cb.isDirectReference() && cb.getColumnId() == colIdB
+                        && LogicalPlans.isSameExpression(a1, b0)) {
+                    return true;
+                }
+                return a1 instanceof ColumnExpression ca && ca.isDirectReference() && ca.getColumnId() == colIdA
+                        && b0 instanceof ColumnExpression cb && cb.isDirectReference() && cb.getColumnId() == colIdB
+                        && LogicalPlans.isSameExpression(a0, b1);
+            }
+        }
+        return false;
+    }
+
+    private static boolean isSlaveTargetedBarrierStep(JoinInput step) {
+        return switch (step.getJoinType()) {
+            case LEFT_OUTER, ASOF, LT -> true;
+            default -> false;
+        };
+    }
+
+    private static int mapColumnUpThroughProjects(ObjList<ProjectPlan> projects, int columnId) {
+        int curId = columnId;
+        for (int i = projects.size() - 1; i >= 0; i--) {
+            final ProjectPlan project = projects.getQuick(i);
+            final ObjList<BoundExpression> expressions = project.getExpressions();
+            int mapped = -1;
+            for (int k = 0, m = expressions.size(); k < m; k++) {
+                if (expressions.getQuick(k) instanceof ColumnExpression col
+                        && col.isDirectReference() && !col.isCast() && col.getColumnId() == curId) {
+                    mapped = project.getOutput().getColumnId(k);
+                    break;
+                }
+            }
+            if (mapped < 0) {
+                return -1;
+            }
+            curId = mapped;
+        }
+        return curId;
     }
 
     private static boolean canPushThroughProjection(BoundExpression expression, ProjectPlan project) {
@@ -1207,18 +1297,138 @@ final class FilterPushdown implements OptimiserPass {
         equivalentTargetIds.setPos(base);
     }
 
+    private boolean isEquivalentFilterPlanningEnabled(JoinPlan join) {
+        return context.isBatch() ? LogicalPlans.lastMasterNullingStep(join) < 0 : !LogicalPlans.hasBarrierInput(join);
+    }
+
     /**
-     * Derives the filters of the facts on the pushed predicate, a filter over a join of INNER and CROSS steps alone,
-     * over the columns of their equivalence classes, see {@link #planEquivalentFilters}.
+     * Pulls transitive range/equality/IN facts out of filtered inputs (derived tables, CTEs, and SEMI sub-queries)
+     * so equivalence-class propagation can apply them across join keys to sibling inputs.
+     */
+    private void collectInputFacts(JoinPlan join, int factBase, int directFactEnd) {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        for (int i = 0, n = ordered.size(); i < n; i++) {
+            final JoinInput step = ordered.getQuick(i);
+            if (!isNonNullExtendedSource(join, step) || step.getJoinType() == JoinKind.ANTI || step.getInput() == null) {
+                continue;
+            }
+            inputFactProjects.clear();
+            LogicalPlan cur = step.getInput();
+            while (cur != null) {
+                if (cur instanceof ProjectPlan project) {
+                    inputFactProjects.add(project);
+                    cur = project.getChild();
+                } else if (cur instanceof FilterPlan filter) {
+                    inputFactConjuncts.clear();
+                    LogicalPlans.collectConjuncts(filter.getPredicate(), inputFactConjuncts);
+                    for (int c = 0, m = inputFactConjuncts.size(); c < m; c++) {
+                        final BoundExpression conjunct = inputFactConjuncts.getQuick(c);
+                        if (isBatchObserved(conjunct)) {
+                            break;
+                        }
+                        if (!(conjunct instanceof FunctionExpression call)
+                                || !isTransitiveFact(call)
+                                || Fallibility.mayFailOnColumnValue(call)
+                                || LogicalPlans.hasSubquery(call)) {
+                            continue;
+                        }
+                        final ColumnExpression column = transitiveFilterColumn(call);
+                        if (column == null) {
+                            continue;
+                        }
+                        final int mappedId = mapColumnUpThroughProjects(inputFactProjects, column.getColumnId());
+                        if (mappedId < 0) {
+                            continue;
+                        }
+                        boolean isAlreadyCollected = false;
+                        for (int f = factBase; f < directFactEnd; f++) {
+                            final BoundExpression existing = equivalentFacts.getQuick(f);
+                            if (existing instanceof FunctionExpression existCall
+                                    && factColumnId(existCall) == mappedId
+                                    && isSameColumnFact(existCall, mappedId, call, column.getColumnId())) {
+                                isAlreadyCollected = true;
+                                break;
+                            }
+                        }
+                        if (isAlreadyCollected) {
+                            continue;
+                        }
+                        if (mappedId == column.getColumnId()) {
+                            equivalentFacts.add(call);
+                        } else {
+                            columnMap.clear();
+                            columnMap.put(column.getColumnId(), mappedId);
+                            equivalentFacts.add(context.getRewriter().copyRemappedColumns(call, columnMap));
+                        }
+                    }
+                    inputFactConjuncts.clear();
+                    cur = filter.getChild();
+                } else {
+                    break;
+                }
+            }
+            inputFactProjects.clear();
+        }
+    }
+
+    private boolean hasExistingFilterConjunct(LogicalPlan plan, BoundExpression predicate) {
+        if (!(predicate instanceof FunctionExpression predCall)) {
+            return false;
+        }
+        final ColumnExpression predCol = transitiveFilterColumn(predCall);
+        int predColId = predCol != null ? predCol.getColumnId() : -1;
+        LogicalPlan cur = plan;
+        while (true) {
+            if (cur instanceof FilterPlan filter) {
+                existingFilterConjuncts.clear();
+                LogicalPlans.collectConjuncts(filter.getPredicate(), existingFilterConjuncts);
+                for (int i = 0, n = existingFilterConjuncts.size(); i < n; i++) {
+                    final BoundExpression existing = existingFilterConjuncts.getQuick(i);
+                    if (LogicalPlans.isSameExpression(existing, predicate)) {
+                        existingFilterConjuncts.clear();
+                        return true;
+                    }
+                    if (predColId >= 0 && existing instanceof FunctionExpression existCall) {
+                        final ColumnExpression existCol = transitiveFilterColumn(existCall);
+                        if (existCol != null && existCol.getColumnId() == predColId
+                                && isSameColumnFact(existCall, predColId, predCall, predCol.getColumnId())) {
+                            existingFilterConjuncts.clear();
+                            return true;
+                        }
+                    }
+                }
+                existingFilterConjuncts.clear();
+                cur = filter.getChild();
+            } else if (cur instanceof ProjectPlan project && predColId >= 0) {
+                final int outIdx = project.getOutput().getColumnIndexById(predColId);
+                if (outIdx < 0) {
+                    return false;
+                }
+                final BoundExpression expr = project.getExpressions().getQuick(outIdx);
+                if (!(expr instanceof ColumnExpression col) || !col.isDirectReference() || col.isCast()) {
+                    return false;
+                }
+                predColId = col.getColumnId();
+                cur = project.getChild();
+            } else {
+                return false;
+            }
+        }
+    }
+
+    /**
+     * Derives the filters of the facts on the pushed predicate over the columns of their equivalence classes, see
+     * {@link #planEquivalentFilters}.
      */
     private void deriveEquivalentPushedFilters(JoinPlan join, BoundExpression predicate, int minBarrier) throws SqlException {
-        if (LogicalPlans.hasBarrierInput(join)) {
+        if (!isEquivalentFilterPlanningEnabled(join)) {
             return;
         }
         final int factBase = equivalentFacts.size();
         collectPushedFacts(join, predicate);
+        final int directFactEnd = equivalentFacts.size();
         final int targetBase = equivalentTargets.size();
-        planEquivalentFilters(join, factBase, minBarrier);
+        planEquivalentFilters(join, factBase, directFactEnd, minBarrier, targetBase);
         equivalentFacts.setPos(factBase);
         deriveEquivalentFilters(targetBase);
     }
@@ -1239,21 +1449,23 @@ final class FilterPushdown implements OptimiserPass {
             return false;
         }
         if (predicate instanceof FunctionExpression call && (context.isBatch() || call.getArgumentCount() == 2)
-                && isTransitiveFact(call) && joinSourceOrdinal(call, join) >= 0) {
-            equivalentFacts.add(call);
+                && isTransitiveFact(call)) {
+            final int src = joinSourceOrdinal(call, join);
+            if (src >= 0 && (!context.isBatch() || isNonNullExtendedSource(join, join.getInputs().getQuick(src)))) {
+                equivalentFacts.add(call);
+            }
         }
         return true;
     }
 
     /**
-     * Plans the filters that the facts from position {@code factBase} of {@link #equivalentFacts} derive over a join of
-     * INNER and CROSS steps alone, where every row holds every fact and the equality of every key: the keys whose
-     * columns match as {@code =} pairs them, see {@link LogicalPlans#isKeyEqualityType}, join their columns into
-     * equivalence classes, and each key column of a class with a fact that holds no fact of its own, and takes none
-     * from the master column of its key, see {@link #deriveTransitiveFilters}, takes the first fact of its class, on
-     * either side of a key and through any chain of keys. Reads each step twice.
+     * Plans the filters that the facts from position {@code factBase} of {@link #equivalentFacts} derive over the
+     * non-null-extended equivalence classes of {@code join}, where every row holds every fact and the equality of every
+     * INNER/SEMI key: the keys whose columns match as {@code =} pairs them, see {@link LogicalPlans#isKeyEqualityType},
+     * join their columns into equivalence classes, and each key column of a class takes non-duplicate facts of its
+     * class, on either side of a key and through any chain of keys. Reads each step twice.
      */
-    private void planEquivalentFilters(JoinPlan join, int factBase, int minBarrier) {
+    private void planEquivalentFilters(JoinPlan join, int factBase, int directFactEnd, int minBarrier, int targetBase) {
         final int factCount = equivalentFacts.size();
         if (factCount == factBase) {
             return;
@@ -1268,12 +1480,18 @@ final class FilterPushdown implements OptimiserPass {
         if (context.isBatch()) {
             for (int i = 1, n = ordered.size(); i < n; i++) {
                 transitiveJoinStepCount++;
-                final ObjList<JoinKey> keys = ordered.getQuick(i).getKeys();
+                final JoinInput step = ordered.getQuick(i);
+                if (!isEquatableBatchStep(step)) {
+                    continue;
+                }
+                final ObjList<JoinKey> keys = step.getKeys();
                 for (int k = 0, count = keys.size(); k < count; k++) {
                     final JoinKey key = keys.getQuick(k);
                     final int masterId = key.getMasterColumnId();
                     final int slaveId = key.getSlaveColumnId();
-                    if (LogicalPlans.isKeyEqualityType(output.getColumnType(output.getColumnIndexById(masterId)),
+                    final JoinInput masterSource = join.getInputs().getQuick(LogicalPlans.joinColumnSource(join, masterId));
+                    if (isNonNullExtendedSource(join, masterSource)
+                            && LogicalPlans.isKeyEqualityType(output.getColumnType(output.getColumnIndexById(masterId)),
                             output.getColumnType(output.getColumnIndexById(slaveId)))) {
                         keyColumns.equate(masterId, slaveId);
                     }
@@ -1302,10 +1520,46 @@ final class FilterPushdown implements OptimiserPass {
                 transitiveJoinStepCount++;
                 final JoinInput step = ordered.getQuick(i);
                 final ObjList<JoinKey> keys = step.getKeys();
-                for (int k = 0, count = keys.size(); k < count; k++) {
-                    final JoinKey key = keys.getQuick(k);
-                    planBatchEquivalentFilters(join, key.getMasterColumnId(), null, factBase, minBarrier);
-                    planBatchEquivalentFilters(join, key.getSlaveColumnId(), step, factBase, minBarrier);
+                if (isEquatableBatchStep(step)) {
+                    for (int k = 0, count = keys.size(); k < count; k++) {
+                        final JoinKey key = keys.getQuick(k);
+                        final int masterId = key.getMasterColumnId();
+                        final JoinInput masterSource = join.getInputs().getQuick(LogicalPlans.joinColumnSource(join, masterId));
+                        if (isNonNullExtendedSource(join, masterSource)) {
+                            planBatchEquivalentFilters(join, masterId, null, factBase, directFactEnd, minBarrier, targetBase);
+                            planBatchEquivalentFilters(join, key.getSlaveColumnId(), step, factBase, directFactEnd, minBarrier, targetBase);
+                        }
+                    }
+                } else if (isSlaveTargetedBarrierStep(step)) {
+                    if (minBarrier >= 0 && i <= minBarrier) {
+                        continue;
+                    }
+                    final boolean isNullRejectRequired = PlanToFactoryRules.isMasterNullKeyChecked(step);
+                    for (int k = 0, count = keys.size(); k < count; k++) {
+                        final JoinKey key = keys.getQuick(k);
+                        final int masterId = key.getMasterColumnId();
+                        final int slaveId = key.getSlaveColumnId();
+                        final JoinInput masterSource = join.getInputs().getQuick(LogicalPlans.joinColumnSource(join, masterId));
+                        if (!isNonNullExtendedSource(join, masterSource)) {
+                            continue;
+                        }
+                        final int head = classFacts.get(keyColumns.classOf(masterId));
+                        if (head < 0) {
+                            continue;
+                        }
+                        for (int f = head; f > -1; f = classFactNext.getQuick(f - factBase)) {
+                            final BoundExpression fact = equivalentFacts.getQuick(f);
+                            final int factCol = factColumnId(fact);
+                            if (f < directFactEnd && factCol == masterId || factCol == slaveId
+                                    || isNullRejectRequired && !isNullRejectingFact(fact, -1)
+                                    || isAlreadyPlannedForColumn(targetBase, slaveId, (FunctionExpression) fact, factCol)) {
+                                continue;
+                            }
+                            equivalentTargets.add(step);
+                            equivalentTargetFacts.add(fact);
+                            equivalentTargetIds.add(slaveId);
+                        }
+                    }
                 }
             }
             return;
@@ -1348,7 +1602,19 @@ final class FilterPushdown implements OptimiserPass {
         }
     }
 
-    private void planBatchEquivalentFilters(JoinPlan join, int columnId, @Nullable JoinInput step, int factBase, int minBarrier) {
+    private boolean isAlreadyPlannedForColumn(int targetBase, int columnId, FunctionExpression fact, int factCol) {
+        for (int i = targetBase, n = equivalentTargetIds.size(); i < n; i++) {
+            if (equivalentTargetIds.getQuick(i) == columnId) {
+                final FunctionExpression queued = (FunctionExpression) equivalentTargetFacts.getQuick(i);
+                if (isSameColumnFact(queued, factColumnId(queued), fact, factCol)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void planBatchEquivalentFilters(JoinPlan join, int columnId, @Nullable JoinInput step, int factBase, int directFactEnd, int minBarrier, int targetBase) {
         if (!visitedEquivalentColumns.add(columnId)) {
             return;
         }
@@ -1363,7 +1629,19 @@ final class FilterPushdown implements OptimiserPass {
         for (int f = head; f > -1; f = classFactNext.getQuick(f - factBase)) {
             final BoundExpression fact = equivalentFacts.getQuick(f);
             final int factCol = factColumnId(fact);
-            if (factCol == columnId || step != null && hasMasterKeyForSlave(step, factCol, columnId)) {
+            if (factCol == columnId || f < directFactEnd && step != null && hasMasterKeyForSlave(step, factCol, columnId)) {
+                continue;
+            }
+            final FunctionExpression factCall = (FunctionExpression) fact;
+            boolean isRedundant = false;
+            for (int e = head; e > -1; e = classFactNext.getQuick(e - factBase)) {
+                final BoundExpression own = equivalentFacts.getQuick(e);
+                if (factColumnId(own) == columnId && isSameColumnFact((FunctionExpression) own, columnId, factCall, factCol)) {
+                    isRedundant = true;
+                    break;
+                }
+            }
+            if (isRedundant || isAlreadyPlannedForColumn(targetBase, columnId, factCall, factCol)) {
                 continue;
             }
             equivalentTargets.add(target);
@@ -1424,16 +1702,30 @@ final class FilterPushdown implements OptimiserPass {
 
     private void deriveTransitiveFilters(JoinPlan join, BoundExpression pushedPredicate, int minBarrier) throws SqlException {
         final boolean isInnerRegion = !LogicalPlans.hasBarrierInput(join);
+        final boolean isEquivalentPlanningEnabled = isEquivalentFilterPlanningEnabled(join);
         final boolean isMasterNulled = !isInnerRegion && pushedPredicate == null && LogicalPlans.lastMasterNullingStep(join) >= 0;
         final int targetBase = equivalentTargets.size();
         if (pushedPredicate == null) {
             collectTransitiveFacts(join, isInnerRegion);
-            if (isInnerRegion) {
+            if (isEquivalentPlanningEnabled) {
                 final int factBase = equivalentFacts.size();
                 for (int f = 0, n = transitiveFacts.size(); f < n; f++) {
-                    equivalentFacts.add(transitiveFacts.getQuick(f));
+                    final BoundExpression fact = transitiveFacts.getQuick(f);
+                    final int origin = transitiveFactOrigins.getQuick(f);
+                    if (isInnerRegion) {
+                        equivalentFacts.add(fact);
+                    } else if (origin < 0 || join.getInputs().getQuick(origin).getJoinType() == JoinKind.INNER) {
+                        final int src = joinSourceOrdinal(transitiveFilterColumn(fact), join);
+                        if (src >= 0 && isNonNullExtendedSource(join, join.getInputs().getQuick(src))) {
+                            equivalentFacts.add(fact);
+                        }
+                    }
                 }
-                planEquivalentFilters(join, factBase, minBarrier);
+                final int directFactEnd = equivalentFacts.size();
+                if (context.isBatch()) {
+                    collectInputFacts(join, factBase, directFactEnd);
+                }
+                planEquivalentFilters(join, factBase, directFactEnd, minBarrier, targetBase);
                 equivalentFacts.setPos(factBase);
             }
         }
@@ -2378,7 +2670,7 @@ final class FilterPushdown implements OptimiserPass {
             return pushDownFilter(filter);
         }
         if (plan instanceof AggregatePlan aggregate) {
-            aggregateInputOrder.removeInputOrder(aggregate);
+            aggregateInputOrder.removeInputOrder(aggregate, context.isBatch());
         }
         return plan;
     }
@@ -2590,6 +2882,9 @@ final class FilterPushdown implements OptimiserPass {
         }
         final LogicalPlan input = occurrence.getInput();
         assert input != null;
+        if (context.isBatch() && hasExistingFilterConjunct(input, predicate)) {
+            return false;
+        }
         final FilterPlan filter = filters.next().of(input, predicate, predicate.getPosition());
         final LogicalPlan pushed = pushDownScopedFilter(filter);
         occurrence.setInput(pushed);

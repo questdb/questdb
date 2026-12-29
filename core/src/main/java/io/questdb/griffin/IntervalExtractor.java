@@ -495,7 +495,10 @@ public final class IntervalExtractor implements Mutable {
         if (call.isOr()) {
             // A union must not widen bounds already extracted from another conjunct.
             if (!intervals.hasIntervalFilters() && isTimestampUnion(call, timestampColumnId, timestampType)) {
-                unionTimestampPredicates(call, input, executionContext);
+                unionTimestampPredicates(call, timestampColumnId, input, executionContext);
+                if (!intervals.hasIntervalFilters()) {
+                    intersectEmpty();
+                }
                 isIntrinsicFalse |= intervals.isEmptySet();
                 return null;
             }
@@ -1197,6 +1200,75 @@ public final class IntervalExtractor implements Mutable {
         return isRuntimePoint(bound);
     }
 
+    private boolean isStaticTimestampBound(ColumnExpression column, BoundExpression bound, int timestampType) {
+        if (!(bound instanceof ConstantExpression constant)) {
+            return false;
+        }
+        if (constant.getSource() == null && constant.getLiteralText() != null) {
+            return false;
+        }
+        final int type = constant.getDataType();
+        final int tag = ColumnType.tagOf(type);
+        final boolean isSupported = type == timestampType
+                || tag == ColumnType.INT
+                || tag == ColumnType.LONG
+                || isLosslessPrecisionBound(column, constant, timestampType);
+        if (!isSupported) {
+            return false;
+        }
+        final long value = staticTimestampBoundValue(column, constant, timestampType);
+        return value != Numbers.LONG_NULL;
+    }
+
+    private long staticTimestampBoundValue(ColumnExpression column, ConstantExpression constant, int timestampType) {
+        if (isLosslessPrecisionBound(column, constant, timestampType)) {
+            return ColumnType.getTimestampDriver(timestampType).from(
+                    constant.getLongValue(),
+                    ColumnType.getTimestampType(constant.getDataType())
+            );
+        }
+        return pointValue(constant);
+    }
+
+    private boolean isStaticTimestampRangeComparison(FunctionExpression call, int timestampColumnId, int timestampType) {
+        if (call.getArgumentCount() != 2 || !FunctionResolver.isOrderingOperator(call.getIntrinsicName())) {
+            return false;
+        }
+        final BoundExpression left = call.argumentAt(0);
+        final BoundExpression right = call.argumentAt(1);
+        if (left instanceof ColumnExpression col && col.isDirectReference()
+                && col.getColumnId() == timestampColumnId && col.getDataType() == timestampType) {
+            return isStaticTimestampBound(col, right, timestampType);
+        }
+        return right instanceof ColumnExpression col && col.isDirectReference()
+                && col.getColumnId() == timestampColumnId && col.getDataType() == timestampType
+                && isStaticTimestampBound(col, left, timestampType);
+    }
+
+    private boolean isStaticTimestampBetween(FunctionExpression call, int timestampColumnId, int timestampType) {
+        if (!"between".equals(call.getIntrinsicName()) || call.getArgumentCount() != 3) {
+            return false;
+        }
+        if (!(call.argumentAt(0) instanceof ColumnExpression col) || !col.isDirectReference()
+                || col.getColumnId() != timestampColumnId || col.getDataType() != timestampType) {
+            return false;
+        }
+        return isStaticTimestampBound(col, call.argumentAt(1), timestampType)
+                && isStaticTimestampBound(col, call.argumentAt(2), timestampType);
+    }
+
+    private boolean isStaticTimestampRangeBranch(BoundExpression expression, int timestampColumnId, int timestampType) {
+        if (!(expression instanceof FunctionExpression call)) {
+            return false;
+        }
+        if (call.isAnd() && call.getArgumentCount() == 2) {
+            return isStaticTimestampRangeBranch(call.argumentAt(0), timestampColumnId, timestampType)
+                    && isStaticTimestampRangeBranch(call.argumentAt(1), timestampColumnId, timestampType);
+        }
+        return isStaticTimestampRangeComparison(call, timestampColumnId, timestampType)
+                || isStaticTimestampBetween(call, timestampColumnId, timestampType);
+    }
+
     private boolean isTimestampUnion(BoundExpression expression, int timestampColumnId, int timestampType) {
         if (!(expression instanceof FunctionExpression call)) {
             return false;
@@ -1204,6 +1276,13 @@ public final class IntervalExtractor implements Mutable {
         if (call.isOr() && call.getArgumentCount() == 2) {
             return isTimestampUnion(call.argumentAt(0), timestampColumnId, timestampType)
                     && isTimestampUnion(call.argumentAt(1), timestampColumnId, timestampType);
+        }
+        if (call.isAnd() && call.getArgumentCount() == 2) {
+            return isStaticTimestampRangeBranch(call, timestampColumnId, timestampType);
+        }
+        if (isStaticTimestampBetween(call, timestampColumnId, timestampType)
+                || isStaticTimestampRangeComparison(call, timestampColumnId, timestampType)) {
+            return true;
         }
         if (call.isMembershipTest() && call.getArgumentCount() >= 2) {
             if (!(call.argumentAt(0) instanceof ColumnExpression column) || !column.isDirectReference()
@@ -1354,10 +1433,76 @@ public final class IntervalExtractor implements Mutable {
         }
     }
 
-    private void unionTimestampPredicates(FunctionExpression call, OutputSchema input, SqlExecutionContext executionContext) throws SqlException {
+    private boolean narrowStaticRangeBranch(FunctionExpression call, int timestampColumnId, Interval target) {
+        if (call.isAnd() && call.getArgumentCount() == 2) {
+            return narrowStaticRangeBranch((FunctionExpression) call.argumentAt(0), timestampColumnId, target)
+                    && narrowStaticRangeBranch((FunctionExpression) call.argumentAt(1), timestampColumnId, target);
+        }
+        if ("between".equals(call.getIntrinsicName()) && call.getArgumentCount() == 3) {
+            final ColumnExpression col = (ColumnExpression) call.argumentAt(0);
+            final long a = staticTimestampBoundValue(col, (ConstantExpression) call.argumentAt(1), timestampType);
+            final long b = staticTimestampBoundValue(col, (ConstantExpression) call.argumentAt(2), timestampType);
+            final long lo = Math.min(a, b);
+            final long hi = Math.max(a, b);
+            final long newLo = Math.max(target.getLo(), lo);
+            final long newHi = Math.min(target.getHi(), hi);
+            if (newLo > newHi) {
+                return false;
+            }
+            target.of(newLo, newHi);
+            return true;
+        }
+        final String op = call.getIntrinsicName();
+        final BoundExpression left = call.argumentAt(0);
+        final BoundExpression right = call.argumentAt(1);
+        final boolean isReversed = !(left instanceof ColumnExpression l && l.getColumnId() == timestampColumnId);
+        final ColumnExpression col = (ColumnExpression) (isReversed ? right : left);
+        final long value = staticTimestampBoundValue(col, (ConstantExpression) (isReversed ? left : right), timestampType);
+        final boolean isLower;
+        final boolean isStrict;
+        switch (op) {
+            case "<", "<=" -> {
+                isLower = isReversed;
+                isStrict = "<".equals(op);
+            }
+            case ">", ">=" -> {
+                isLower = !isReversed;
+                isStrict = ">".equals(op);
+            }
+            default -> {
+                return false;
+            }
+        }
+        final long lo;
+        final long hi;
+        if (isLower) {
+            if (isStrict && value == Long.MAX_VALUE) {
+                return false;
+            }
+            lo = isStrict ? value + 1 : value;
+            hi = Long.MAX_VALUE;
+        } else {
+            lo = Long.MIN_VALUE;
+            hi = isStrict ? value - 1 : value;
+        }
+        final long newLo = Math.max(target.getLo(), lo);
+        final long newHi = Math.min(target.getHi(), hi);
+        if (newLo > newHi) {
+            return false;
+        }
+        target.of(newLo, newHi);
+        return true;
+    }
+
+    private void unionTimestampPredicates(FunctionExpression call, int timestampColumnId, OutputSchema input, SqlExecutionContext executionContext) throws SqlException {
         if (call.isOr()) {
-            unionTimestampPredicates((FunctionExpression) call.argumentAt(0), input, executionContext);
-            unionTimestampPredicates((FunctionExpression) call.argumentAt(1), input, executionContext);
+            unionTimestampPredicates((FunctionExpression) call.argumentAt(0), timestampColumnId, input, executionContext);
+            unionTimestampPredicates((FunctionExpression) call.argumentAt(1), timestampColumnId, input, executionContext);
+        } else if (call.isAnd() || "between".equals(call.getIntrinsicName()) || FunctionResolver.isOrderingOperator(call.getIntrinsicName())) {
+            interval.of(Long.MIN_VALUE, Long.MAX_VALUE);
+            if (narrowStaticRangeBranch(call, timestampColumnId, interval)) {
+                intervals.union(interval.getLo(), interval.getHi());
+            }
         } else if (call.isMembershipTest()) {
             if (call.argumentAt(1) instanceof ConstantExpression constant
                     && IntervalSearch.isSingleIntervalText(call.getArgumentCount(), constant.getDataType())) {

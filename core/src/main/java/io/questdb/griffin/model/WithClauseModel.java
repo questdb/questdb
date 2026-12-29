@@ -34,6 +34,7 @@ public class WithClauseModel implements Mutable {
     public static final ObjectFactory<WithClauseModel> FACTORY = WithClauseModel::new;
     // the column alias list of the definition, WITH name (c1, c2) AS (...): names for the first columns of the body
     private final ObjList<ExpressionNode> columnAliases = new ObjList<>();
+    private int cteId;
     private boolean isMaterialized;
     private boolean isNotMaterialized;
     private boolean isViewReadOverridden;
@@ -48,6 +49,7 @@ public class WithClauseModel implements Mutable {
 
     @Override
     public void clear() {
+        cteId = 0;
         isMaterialized = false;
         isNotMaterialized = false;
         isViewReadOverridden = false;
@@ -59,6 +61,14 @@ public class WithClauseModel implements Mutable {
 
     public ObjList<ExpressionNode> getColumnAliases() {
         return columnAliases;
+    }
+
+    public int getCteId() {
+        return cteId;
+    }
+
+    public void setCteId(int cteId) {
+        this.cteId = cteId;
     }
 
     public int getPosition() {

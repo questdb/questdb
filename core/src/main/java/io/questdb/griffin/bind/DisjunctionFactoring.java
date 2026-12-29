@@ -57,8 +57,12 @@ import org.jetbrains.annotations.Nullable;
  * </ul>
  */
 final class DisjunctionFactoring {
+    // the most branches combineDisjunction() chains before splitting in halves to bound tree depth
+    private static final int MAX_DISJUNCTION_CHAIN = 16;
     // the end of the terms of each branch in branchTerms
     private final IntList branchEnds = new IntList();
+    // non-common terms of a single branch while building rest()
+    private final ObjList<ExpressionNode> branchRest = new ObjList<>();
     // the terms of each branch of the disjunction being factored, branch after branch
     private final ObjList<ExpressionNode> branchTerms = new ObjList<>();
     // the conjuncts every branch holds
@@ -66,9 +70,15 @@ final class DisjunctionFactoring {
     // the conjuncts of the WHERE clause being rewritten
     private final ObjList<ExpressionNode> conjuncts = new ObjList<>();
     private final BindContext ctx;
+    // terms of the factored conjunction for a single disjunction
+    private final ObjList<ExpressionNode> factoredTerms = new ObjList<>();
     // the common conjuncts that key the join while the branches keep them
     private final ObjList<ExpressionNode> implied = new ObjList<>();
     private final JoinBinder joinBinder;
+    // reduced branches for rest()
+    private final ObjList<ExpressionNode> restBranches = new ObjList<>();
+    // explicit traversal stack so deep AND/OR chains never overflow the JVM stack
+    private final ObjList<ExpressionNode> workStack = new ObjList<>();
 
     DisjunctionFactoring(BindContext ctx, JoinBinder joinBinder) {
         this.ctx = ctx;
@@ -86,47 +96,20 @@ final class DisjunctionFactoring {
         }
         try {
             collectConjuncts(where, conjuncts);
-            ExpressionNode rewritten = null;
             boolean isChanged = false;
             for (int i = 0, n = conjuncts.size(); i < n; i++) {
                 final ExpressionNode conjunct = conjuncts.getQuick(i);
                 final ExpressionNode factored = isOr(conjunct) ? factor(conjunct, join, inputAlias, executionContext) : null;
-                isChanged |= factored != null;
-                rewritten = ctx.combinePredicates(rewritten, factored != null ? factored : conjunct);
+                if (factored != null) {
+                    isChanged = true;
+                    conjuncts.setQuick(i, factored);
+                }
             }
-            return isChanged ? rewritten : where;
+            return isChanged ? ctx.combinePredicates(conjuncts, 0) : where;
         } finally {
             conjuncts.clear();
             clearBranches();
         }
-    }
-
-    private static void collectConjuncts(ExpressionNode node, ObjList<ExpressionNode> conjuncts) {
-        if (node.isAnd()) {
-            collectConjuncts(node.lhs, conjuncts);
-            collectConjuncts(node.rhs, conjuncts);
-        } else {
-            conjuncts.add(node);
-        }
-    }
-
-    /**
-     * Whether every bind variable {@code node} reads has a type, so that binding the node gives none of them one.
-     */
-    private static boolean hasTypedVariables(ExpressionNode node, @Nullable BindVariableService variables) throws SqlException {
-        if (node == null) {
-            return true;
-        }
-        if (node.type == ExpressionNode.BIND_VARIABLE) {
-            return variables != null && (node.token.charAt(0) == ':' ? variables.getFunction(node.token)
-                    : variables.getFunction(FunctionResolver.bindVariableIndex(node.position, node.token))) != null;
-        }
-        for (int i = 0, n = node.operandCount(); i < n; i++) {
-            if (!hasTypedVariables(node.operandAt(i), variables)) {
-                return false;
-            }
-        }
-        return true;
     }
 
     private static boolean isOr(ExpressionNode node) {
@@ -142,6 +125,58 @@ final class DisjunctionFactoring {
         return false;
     }
 
+    private void collectConjuncts(ExpressionNode node, ObjList<ExpressionNode> out) {
+        final int base = workStack.size();
+        workStack.add(node);
+        while (workStack.size() > base) {
+            final ExpressionNode cur = workStack.getQuick(workStack.size() - 1);
+            workStack.setPos(workStack.size() - 1);
+            if (cur.isAnd()) {
+                workStack.add(cur.rhs);
+                workStack.add(cur.lhs);
+            } else {
+                out.add(cur);
+            }
+        }
+    }
+
+    /**
+     * Whether every bind variable {@code node} reads has a type, so that binding the node gives none of them one.
+     */
+    private boolean hasTypedVariables(ExpressionNode node, @Nullable BindVariableService variables) throws SqlException {
+        if (node == null) {
+            return true;
+        }
+        final int base = workStack.size();
+        workStack.add(node);
+        try {
+            while (workStack.size() > base) {
+                final ExpressionNode cur = workStack.getQuick(workStack.size() - 1);
+                workStack.setPos(workStack.size() - 1);
+                if (cur == null) {
+                    continue;
+                }
+                if (cur.type == ExpressionNode.BIND_VARIABLE) {
+                    final boolean isTyped = variables != null && (cur.token.charAt(0) == ':' ? variables.getFunction(cur.token)
+                            : variables.getFunction(FunctionResolver.bindVariableIndex(cur.position, cur.token))) != null;
+                    if (!isTyped) {
+                        return false;
+                    }
+                } else {
+                    for (int i = cur.operandCount() - 1; i >= 0; i--) {
+                        final ExpressionNode op = cur.operandAt(i);
+                        if (op != null) {
+                            workStack.add(op);
+                        }
+                    }
+                }
+            }
+            return true;
+        } finally {
+            workStack.setPos(base);
+        }
+    }
+
     private int branchStart(int branch) {
         return branch == 0 ? 0 : branchEnds.getQuick(branch - 1);
     }
@@ -153,32 +188,56 @@ final class DisjunctionFactoring {
         if (node == null) {
             return true;
         }
-        if (node.type == ExpressionNode.QUERY || node.windowExpression != null
-                || (node.type == ExpressionNode.FUNCTION || node.type == ExpressionNode.OPERATION) && ctx.functionFactoryCache.isVolatile(node.token)) {
-            return false;
-        }
-        for (int i = 0, n = node.operandCount(); i < n; i++) {
-            if (!canMove(node.operandAt(i))) {
-                return false;
+        final int base = workStack.size();
+        workStack.add(node);
+        try {
+            while (workStack.size() > base) {
+                final ExpressionNode cur = workStack.getQuick(workStack.size() - 1);
+                workStack.setPos(workStack.size() - 1);
+                if (cur == null) {
+                    continue;
+                }
+                if (cur.type == ExpressionNode.QUERY || cur.windowExpression != null
+                        || (cur.type == ExpressionNode.FUNCTION || cur.type == ExpressionNode.OPERATION) && ctx.functionFactoryCache.isVolatile(cur.token)) {
+                    return false;
+                }
+                for (int i = cur.operandCount() - 1; i >= 0; i--) {
+                    final ExpressionNode op = cur.operandAt(i);
+                    if (op != null) {
+                        workStack.add(op);
+                    }
+                }
             }
+            return true;
+        } finally {
+            workStack.setPos(base);
         }
-        return true;
     }
 
     private void clearBranches() {
         branchTerms.clear();
         branchEnds.clear();
+        branchRest.clear();
         common.clear();
+        factoredTerms.clear();
         implied.clear();
+        restBranches.clear();
+        workStack.clear();
     }
 
     private void collectBranches(ExpressionNode node) {
-        if (isOr(node)) {
-            collectBranches(node.lhs);
-            collectBranches(node.rhs);
-        } else {
-            collectConjuncts(node, branchTerms);
-            branchEnds.add(branchTerms.size());
+        final int base = workStack.size();
+        workStack.add(node);
+        while (workStack.size() > base) {
+            final ExpressionNode cur = workStack.getQuick(workStack.size() - 1);
+            workStack.setPos(workStack.size() - 1);
+            if (isOr(cur)) {
+                workStack.add(cur.rhs);
+                workStack.add(cur.lhs);
+            } else {
+                collectConjuncts(cur, branchTerms);
+                branchEnds.add(branchTerms.size());
+            }
         }
     }
 
@@ -199,17 +258,21 @@ final class DisjunctionFactoring {
             return null;
         }
         keepGuards(join, inputAlias, executionContext);
-        ExpressionNode factored = null;
+        factoredTerms.clear();
         // C OR (C AND B) is C: the disjunction stays whole after its factors, which still bind B
         final boolean isWhole = common.size() == 0 || hasCommonBranch();
         for (int i = 0, n = common.size(); i < n; i++) {
             final ExpressionNode term = common.getQuick(i);
-            factored = ctx.combinePredicates(factored, isWhole ? ExpressionNode.deepClone(ctx.bindingExpressions, term) : term);
+            factoredTerms.add(isWhole ? ExpressionNode.deepClone(ctx.bindingExpressions, term) : term);
         }
         for (int i = 0, n = implied.size(); i < n; i++) {
-            factored = ctx.combinePredicates(factored, ExpressionNode.deepClone(ctx.bindingExpressions, implied.getQuick(i)));
+            factoredTerms.add(ExpressionNode.deepClone(ctx.bindingExpressions, implied.getQuick(i)));
         }
-        return factored == null ? null : ctx.combinePredicates(factored, isWhole ? disjunction : rest(disjunction));
+        if (factoredTerms.size() == 0) {
+            return null;
+        }
+        factoredTerms.add(isWhole ? disjunction : rest(disjunction));
+        return ctx.combinePredicates(factoredTerms, 0);
     }
 
     /**
@@ -290,22 +353,35 @@ final class DisjunctionFactoring {
         }
     }
 
+    private ExpressionNode combineDisjunction(ObjList<ExpressionNode> branches, int lo, int hi, ExpressionNode template) {
+        if (hi - lo > MAX_DISJUNCTION_CHAIN) {
+            final int mid = (lo + hi) >>> 1;
+            final ExpressionNode left = combineDisjunction(branches, lo, mid, template);
+            final ExpressionNode right = combineDisjunction(branches, mid, hi, template);
+            return ctx.binaryNode(ExpressionNode.OPERATION, template.token, template.precedence, left, right, template.position);
+        }
+        ExpressionNode chain = branches.getQuick(lo);
+        for (int i = lo + 1; i < hi; i++) {
+            chain = ctx.binaryNode(ExpressionNode.OPERATION, template.token, template.precedence, chain, branches.getQuick(i), template.position);
+        }
+        return chain;
+    }
+
     /**
-     * The disjunction of the terms of each branch that are not common.
+     * The disjunction of the terms of each branch that are not common, balanced to O(log n) depth.
      */
     private ExpressionNode rest(ExpressionNode disjunction) {
-        ExpressionNode rest = null;
+        restBranches.clear();
         for (int b = 0, n = branchEnds.size(); b < n; b++) {
-            ExpressionNode conjunction = null;
+            branchRest.clear();
             for (int i = branchStart(b), end = branchEnds.getQuick(b); i < end; i++) {
                 final ExpressionNode term = branchTerms.getQuick(i);
                 if (!isPresent(common, 0, common.size(), term)) {
-                    conjunction = ctx.combinePredicates(conjunction, term);
+                    branchRest.add(term);
                 }
             }
-            rest = rest == null ? conjunction
-                    : ctx.binaryNode(ExpressionNode.OPERATION, disjunction.token, disjunction.precedence, rest, conjunction, disjunction.position);
+            restBranches.add(ctx.combinePredicates(branchRest, 0));
         }
-        return rest;
+        return combineDisjunction(restBranches, 0, restBranches.size(), disjunction);
     }
 }

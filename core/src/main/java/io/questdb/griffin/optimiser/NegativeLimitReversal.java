@@ -236,7 +236,7 @@ final class NegativeLimitReversal implements OptimiserPass {
         }
         if (plan instanceof AggregatePlan aggregate && context.isBatch()) {
             // it may read the last rows in any order
-            aggregateInputOrder.removeInputOrder(aggregate);
+            aggregateInputOrder.removeInputOrder(aggregate, true);
             return plan;
         }
         if (!(plan instanceof LimitPlan limit)) {

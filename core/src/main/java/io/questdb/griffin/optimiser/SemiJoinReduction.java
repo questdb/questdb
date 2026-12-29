@@ -29,6 +29,7 @@ import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
@@ -89,6 +90,7 @@ final class SemiJoinReduction implements OptimiserPass {
      * The columns that hold equal values in every row of the join's result.
      */
     private final EqualColumns equalColumns = new EqualColumns();
+    private final PlanMatcher matcher;
     private final ObservedFinder observedFinder = new ObservedFinder();
     private final PlanNodePools planNodes;
     private final ObjList<JoinInput> readSources = new ObjList<>();
@@ -99,6 +101,7 @@ final class SemiJoinReduction implements OptimiserPass {
 
     SemiJoinReduction(OptimiserContext context, PlanNodePools planNodes) {
         this.context = context;
+        this.matcher = new PlanMatcher(context.getFunctionSources(), context.getPlanHints(), new EqualColumns());
         this.planNodes = planNodes;
     }
 
@@ -122,12 +125,23 @@ final class SemiJoinReduction implements OptimiserPass {
         aggregate = null;
         classColumns.clear();
         equalColumns.clear();
+        matcher.clear();
         readSources.clear();
     }
 
     @Override
     public String getName() {
         return "semi-join reduction";
+    }
+
+    private static boolean hasFallibleProjection(ProjectPlan project) {
+        final ObjList<BoundExpression> expressions = project.getExpressions();
+        for (int i = 0, n = expressions.size(); i < n; i++) {
+            if (Fallibility.mayFailOnColumnValue(expressions.getQuick(i))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -139,13 +153,14 @@ final class SemiJoinReduction implements OptimiserPass {
         while (true) {
             switch (plan) {
                 case ProjectPlan project -> {
-                    if (observedFinder.hasObservedNode(project)) {
+                    if (observedFinder.hasObservedNode(project) || hasFallibleProjection(project)) {
                         return false;
                     }
                     plan = project.getChild();
                 }
                 case FilterPlan filter -> {
-                    if (SqlExecutionRequirements.isObserved(filter.getPredicate())) {
+                    if (SqlExecutionRequirements.isObserved(filter.getPredicate())
+                            || Fallibility.mayFailOnColumnValue(filter.getPredicate())) {
                         return false;
                     }
                     isFiltered = true;
@@ -415,6 +430,10 @@ final class SemiJoinReduction implements OptimiserPass {
             final JoinInput keySource = inputJoin.getInputs().getQuick(LogicalPlans.joinColumnSource(inputJoin, inputKeyId));
             restrict(inputJoin, inputJoin.getOrderedInputs().indexOf(keySource) + 1, inputKeyId, source, sourceColumnId, step.getPosition());
         } else {
+            matcher.clear();
+            if (matcher.isSame(grouping.getChild(), source.getInput()) && matcher.twinOf(sourceColumnId) == keyColumnId) {
+                return;
+            }
             final JoinPlan inputJoin = context.joinOf(grouping.getChild(), step.getPosition());
             inputJoin.setRuntimeFilterHint(join.getRuntimeFilterHint());
             grouping.replaceInput(0, inputJoin);

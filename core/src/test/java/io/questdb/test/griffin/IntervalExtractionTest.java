@@ -355,6 +355,18 @@ public class IntervalExtractionTest extends AbstractCairoTest {
             assertInterval(
                     "SELECT ts,id FROM lp_interval WHERE ts < '2020-01-02T00:00:00.000000000Z'"
                             + " OR ts > '2020-01-02T00:00:00.000000001Z'",
+                    "Interval forward scan",
+                    false,
+                    "PageFrame > Row forward scan > Interval forward scan on: lp_interval",
+                    """
+                            ts	id
+                            2020-01-01T23:59:59.999999998Z	1
+                            2020-01-01T23:59:59.999999999Z	2
+                            2020-01-03T00:00:00.000000000Z	5
+                            """
+            );
+            assertInterval(
+                    "SELECT ts,id FROM lp_interval WHERE ts < '2020-01-02T00:00:00.000000000Z' OR id = 5",
                     "Frame forward scan",
                     true,
                     "Async JIT Filter workers: 1 > PageFrame > Row forward scan > Frame forward scan on: lp_interval",

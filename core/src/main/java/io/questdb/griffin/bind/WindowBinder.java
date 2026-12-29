@@ -61,6 +61,7 @@ import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.griffin.bind.BindContext.*;
 
@@ -521,7 +522,8 @@ final class WindowBinder implements Mutable {
         if (expression == null) {
             return -1;
         }
-        if (expression.type == ExpressionNode.FUNCTION && ctx.functionFactoryCache.isGroupBy(expression.token)) {
+        if (expression.type == ExpressionNode.FUNCTION && expression.windowExpression == null
+                && ctx.functionFactoryCache.isGroupBy(expression.token)) {
             return findWindowPosition(expression) >= 0 ? expression.position : -1;
         }
         int position = findAggregateOverWindowPosition(expression.lhs);
@@ -532,6 +534,136 @@ final class WindowBinder implements Mutable {
             position = findAggregateOverWindowPosition(expression.args.getQuick(i));
         }
         return position;
+    }
+
+    int findAggregateOverWindowPosition(QueryModel model, QueryModel source) {
+        for (int i = 0, n = model.getColumns().size(); i < n; i++) {
+            final int pos = findAggregateOverWindowPosition(ctx.selectAst(model, i));
+            if (pos >= 0) {
+                return pos;
+            }
+        }
+        for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
+            final int pos = findAggregateOverWindowPosition(source.getOrderBy().getQuick(i));
+            if (pos >= 0) {
+                return pos;
+            }
+        }
+        return -1;
+    }
+
+    private boolean hasAggregateOrGrouping(ExpressionNode node, QueryModel model, int selectLimit) {
+        if (node == null || node.type == ExpressionNode.QUERY) {
+            return false;
+        }
+        if (node.windowExpression == null && (ctx.isAggregate(node) || isGroupingCall(node))) {
+            return true;
+        }
+        if (node.type == ExpressionNode.LITERAL && selectLimit > 0 && !node.isWildcard()) {
+            final CharSequence name = GenericLexer.unquote(node.token);
+            for (int i = 0; i < selectLimit; i++) {
+                final CharSequence alias = ctx.selectAlias(model, i);
+                if (alias != null && Chars.equalsIgnoreCase(alias, name)) {
+                    return hasAggregateOrGrouping(ctx.selectAst(model, i), model, i);
+                }
+            }
+        }
+        for (int i = 0, n = node.operandCount(); i < n; i++) {
+            if (hasAggregateOrGrouping(node.operandAt(i), model, selectLimit)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasAggregateInsideWindowNode(ExpressionNode node, QueryModel model, int selectLimit) {
+        if (node == null || node.type == ExpressionNode.QUERY) {
+            return false;
+        }
+        if (node.windowExpression != null) {
+            for (int i = 0, n = node.operandCount(); i < n; i++) {
+                if (hasAggregateOrGrouping(node.operandAt(i), model, selectLimit)) {
+                    return true;
+                }
+            }
+            if (hasAggregateInsideWindowSpec(node.windowExpression, model, selectLimit)) {
+                return true;
+            }
+        }
+        for (int i = 0, n = node.operandCount(); i < n; i++) {
+            if (hasAggregateInsideWindowNode(node.operandAt(i), model, selectLimit)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasAggregateInsideWindowSpec(WindowExpression spec, QueryModel model, int selectLimit) {
+        final ObjList<ExpressionNode> partitionBy = spec.getPartitionBy();
+        for (int i = 0, n = partitionBy.size(); i < n; i++) {
+            if (hasAggregateOrGrouping(partitionBy.getQuick(i), model, selectLimit)) {
+                return true;
+            }
+        }
+        final ObjList<ExpressionNode> orderBy = spec.getOrderBy();
+        for (int i = 0, n = orderBy.size(); i < n; i++) {
+            if (hasAggregateOrGrouping(orderBy.getQuick(i), model, selectLimit)) {
+                return true;
+            }
+        }
+        if (spec.isNamedWindowReference()) {
+            final int pos = spec.getWindowNamePosition();
+            if (windowInheritancePositions.add(pos)) {
+                try {
+                    final QueryModel definer = lookupWindowDefiner(model, spec.getWindowName());
+                    if (definer != null) {
+                        final WindowExpression named = definer.getNamedWindows().get(spec.getWindowName());
+                        if (named != null && hasAggregateInsideWindowSpec(named, model, selectLimit)) {
+                            return true;
+                        }
+                    }
+                } finally {
+                    windowInheritancePositions.remove(pos);
+                }
+            }
+        }
+        if (spec.hasBaseWindow()) {
+            final int pos = spec.getBaseWindowNamePosition();
+            if (windowInheritancePositions.add(pos)) {
+                try {
+                    final QueryModel definer = lookupWindowDefiner(model, spec.getBaseWindowName());
+                    if (definer != null) {
+                        final WindowExpression base = definer.getNamedWindows().get(spec.getBaseWindowName());
+                        if (base != null && hasAggregateInsideWindowSpec(base, model, selectLimit)) {
+                            return true;
+                        }
+                    }
+                } finally {
+                    windowInheritancePositions.remove(pos);
+                }
+            }
+        }
+        return false;
+    }
+
+    boolean hasAggregateInsideWindow(QueryModel model, QueryModel source) {
+        windowInheritancePositions.clear();
+        try {
+            final int colCount = model.getColumns().size();
+            for (int i = 0; i < colCount; i++) {
+                if (hasAggregateInsideWindowNode(ctx.selectAst(model, i), model, i)) {
+                    return true;
+                }
+            }
+            for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
+                if (hasAggregateInsideWindowNode(source.getOrderBy().getQuick(i), model, colCount)) {
+                    return true;
+                }
+            }
+            return false;
+        } finally {
+            windowInheritancePositions.clear();
+        }
     }
 
     private int findAggregatePosition(ExpressionNode expression) {
@@ -1210,6 +1342,16 @@ final class WindowBinder implements Mutable {
     }
 
     LogicalPlan bindWindows(QueryModel model, QueryModel source, LogicalPlan input, SqlExecutionContext executionContext) throws SqlException {
+        return bindWindows(model, source, input, null, executionContext);
+    }
+
+    LogicalPlan bindWindows(
+            QueryModel model,
+            QueryModel source,
+            LogicalPlan input,
+            @Nullable ObjList<ExpressionNode> orderOverrides,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
         final BindScope bindScope = ctx.scope();
         final BindScope.WindowScope windowScope = bindScope.window();
         windowScope.input = input;
@@ -1226,7 +1368,7 @@ final class WindowBinder implements Mutable {
         windowScope.aliasIds.setAll(model.getColumns().size(), -1);
         bindScope.resetAliases();
         ProjectPlan innerProject = null;
-        if (hasPureComputedColumn(model) && model.getNamedWindows().size() == 0
+        if (orderOverrides == null && hasPureComputedColumn(model) && model.getNamedWindows().size() == 0
                 && !bindScope.hasOuterScopes() && !ctx.hasAggregation(model, source)
                 && !hasProjectionReferences(model, input.getOutput())) {
             innerProject = bindWindowInnerProjection(model, source, input, executionContext);
@@ -1246,8 +1388,9 @@ final class WindowBinder implements Mutable {
             windowScope.selectExpressions.add(expression);
             collectWindowNodes(expression);
         }
-        for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
-            final ExpressionNode order = source.getOrderBy().getQuick(i);
+        final ObjList<ExpressionNode> orderList = orderOverrides != null ? orderOverrides : source.getOrderBy();
+        for (int i = 0, n = orderList.size(); i < n; i++) {
+            final ExpressionNode order = orderList.getQuick(i);
             final ExpressionNode expression = rewriteOrderWindowAliases(copyWindowSyntax(order, selectedOrderExpression(model, order)),
                     model, source, executionContext);
             windowScope.orderExpressions.add(expression);

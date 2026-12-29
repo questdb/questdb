@@ -291,6 +291,7 @@ public class SqlParser {
     private final ObjList<LowerCaseCharSequenceObjHashMap<ExpressionNode>> withDecls = new ObjList<>();
     private final IntList withDigits = new IntList();
     private final ObjList<WithClauseModel> withModels = new ObjList<>();
+    private int nextCteId;
     // Number of audited views whose bodies are being expanded at the current parse position.
     private int auditedViewDepth;
     // Where the SQL text of a materialized view starts and ends in the statement, and whether parentheses enclose
@@ -7850,9 +7851,26 @@ public class SqlParser {
                     // ExpressionParser already parsed the window function with its OVER clause
                     col = expr.windowExpression;
                 } else {
-                    // Regular expression (non-window function)
+                    // Regular expression (non-window function).
+                    // Reject a query node substituted from a DECLARE variable or followed by a
+                    // table-level timestamp(col) clause (e.g. redundant "from select (select ...) timestamp(x)").
                     if (expr.type == ExpressionNode.QUERY) {
-                        throw SqlException.$(expr.position, "query is not expected, did you mean column?");
+                        if (expr.position < exprLo) {
+                            throw SqlException.$(expr.position, "query is not expected, did you mean column?");
+                        }
+                        if (tok != null && isTimestampKeyword(tok)) {
+                            final int tokPos = lexer.lastTokenPosition();
+                            final CharSequence nextTok = optTok(lexer);
+                            if (nextTok != null && Chars.equals(nextTok, '(')) {
+                                throw SqlException.$(expr.position, "query is not expected, did you mean column?");
+                            }
+                            while (lexer.hasUnparsed()) {
+                                lexer.next();
+                            }
+                            lexer.backTo(tokPos, null);
+                            tok = SqlUtil.fetchNext(lexer);
+                            assert tok != null && isTimestampKeyword(tok) && lexer.lastTokenPosition() == tokPos;
+                        }
                     }
                     col = queryColumnPool.next().of(null, expr);
                 }
@@ -7888,7 +7906,7 @@ public class SqlParser {
 
                 // correlated sub-queries do not have expr.token values (they are null)
                 if (expr.type == ExpressionNode.QUERY) {
-                    expr.token = alias;
+                    expr.token = alias != null ? alias : "column";
                 }
 
                 if (alias != null) {
@@ -8008,6 +8026,7 @@ public class SqlParser {
                     QueryModel cteModel = parseWith(lexer, withClause, sqlParserCallback, referencePosition);
                     cteModel.setIsCteModel(true);
                     cteModel.setCteName(unquote(tableName));
+                    cteModel.setCteId(withClause.getCteId());
                     if (withClause.isMaterialized()) {
                         cteModel.setMaterialized(true);
                     }
@@ -8688,6 +8707,7 @@ public class SqlParser {
                 visibleCtes.putAll(model);
             }
             wcm.of(lo + 1, visibleCtes, definitionModel, isDefinitionViewReadOverridden, isMaterialized, isNotMaterialized);
+            wcm.setCteId(++nextCteId);
             // For every later reference, see parseWith(). The declarations stay as the definition's
             // parse saw them: they belong to the query that holds this WITH, whose DECLARE block
             // comes ahead of the WITH. A statement's top-level WITH has only the variables a client
@@ -10099,6 +10119,7 @@ public class SqlParser {
         withDecls.clear();
         withDigits.clear();
         withModels.clear();
+        nextCteId = 0;
         queryModelPool.clear();
         queryColumnPool.clear();
         expressionNodePool.clear();

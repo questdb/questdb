@@ -176,6 +176,36 @@ final class CorrelationKeyProjection implements OptimiserPass {
     }
 
     /**
+     * The column that holds {@code side + 0.0} / {@code + 0.0f} in the rows the condition reads.
+     */
+    private int bodyNormalizedFloatColumnOf(BoundExpression side, int type) throws SqlException {
+        if (side instanceof ColumnExpression col && context.isNormalizedFloatKey(col.getColumnId())
+                && KeyColumns.isColumn(side, body.getOutput(), type)) {
+            return col.getColumnId();
+        }
+        if (hasStepNormalizedFloatColumn(side)) {
+            final JoinPlan joined = (JoinPlan) body;
+            return keyColumns.normalizedFloatColumnOf(joined, joined.getInputs().getQuick(columnSource(joined, side)), side, type);
+        }
+        if (bodyKeys == null) {
+            bodyKeys = context.firstColumns(body, body.getOutput().getColumnCount());
+        }
+        return keyColumns.projectNormalizedFloat(bodyKeys, side, type);
+    }
+
+    private boolean hasNormalizedBodyFloatColumn(BoundExpression side) {
+        return hasStepNormalizedFloatColumn(side) || (isFilter ? isOverBody : canLift);
+    }
+
+    private boolean hasStepNormalizedFloatColumn(BoundExpression side) {
+        if (!(body instanceof JoinPlan joined) || isFilter && bodyKeys != null) {
+            return false;
+        }
+        final int input = columnSource(joined, side);
+        return input > -1 && keyColumns.hasNormalizedFloatColumn(joined, input, KeyColumns.NO_SOURCE);
+    }
+
+    /**
      * The column that holds the side as {@code type} in the rows the condition reads.
      */
     private int bodyColumnOf(BoundExpression side, int type) throws SqlException {
@@ -234,6 +264,47 @@ final class CorrelationKeyProjection implements OptimiserPass {
         final boolean isLeftInner = sourceOf(call.argumentAt(0)) == BODY;
         final BoundExpression inner = call.argumentAt(isLeftInner ? 0 : 1);
         final BoundExpression outer = call.argumentAt(isLeftInner ? 1 : 0);
+        final boolean isPlainFloatPair = KeyColumns.isPlainColumn(inner)
+                && outer instanceof OuterColumnExpression outerCol
+                && KeyColumns.isFloatPair(inner.getDataType(), outer.getDataType())
+                && !(context.isNormalizedFloatKey(((ColumnExpression) inner).getColumnId())
+                && context.isNormalizedFloatKey(outerCol.getColumnId()));
+        if (isPlainFloatPair) {
+            final int floatType = inner.getDataType();
+            if (sourceOf(inner) != BODY || !hasNormalizedBodyFloatColumn(inner)) {
+                return conjunct;
+            }
+            columnIds.clear();
+            outerIds.clear();
+            final int outerSource = sourceOf(outer);
+            if (outerSource < 0 && outerSource != MANY) {
+                return conjunct;
+            }
+            final BoundExpression value = context.getRewriter().remapColumns(outer, columnIds);
+            final JoinInput input = outerSource > -1 && keyColumns.hasNormalizedFloatColumn(join, outerSource, join.getInputs().indexOf(step))
+                    ? join.getInputs().getQuick(outerSource)
+                    : nestInputs();
+            if (input == null) {
+                return conjunct;
+            }
+            final int outerId = keyColumns.normalizedFloatColumnOf(join, input, value, floatType);
+            final OutputSchema outerOutput = input.getSourceOutput();
+            final int outerColumnType = outerOutput.getColumnType(outerOutput.getColumnIndexById(outerId));
+            final int position = conjunct.getPosition();
+            final int innerId = bodyNormalizedFloatColumnOf(inner, floatType);
+            final boolean isBodyColumn = body.getOutput().getColumnIndexById(innerId) > -1;
+            final OutputSchema output = isBodyColumn ? body.getOutput() : bodyKeys.getOutput();
+            final ColumnExpression innerColumn = context.columnAt(output, output.getColumnIndexById(innerId), position);
+            final BoundExpression equality = context.bindCall("=", position,
+                    innerColumn, planNodes.outerColumns.next().of(outerId, outerColumnType, position), output);
+            if (isFilter || isBodyColumn) {
+                hasRewritten = true;
+                return equality;
+            }
+            assert canLift;
+            joinedEqualities.add(equality);
+            return null;
+        }
         final int innerType = KeyColumns.keyType(inner.getDataType(), outer.getDataType());
         final int outerType = KeyColumns.keyType(outer.getDataType(), inner.getDataType());
         if (sourceOf(inner) != BODY || innerType < 0 || !hasBodyColumn(inner, innerType)) {

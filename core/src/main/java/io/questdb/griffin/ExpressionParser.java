@@ -1053,6 +1053,34 @@ public class ExpressionParser {
         return scope == Scope.SUBSTRING || scope == Scope.SUBSTRING_FROM || scope == Scope.SUBSTRING_FOR;
     }
 
+    private boolean isSubstringKeywordPeekRequired(int prevBranch, int paramCount) {
+        final Scope scope = scopeStack.peek(1);
+        // Once commas have separated arguments, or after an operator/prefix token, FROM/FOR in operand position is a column name.
+        if (scope == Scope.SUBSTRING) {
+            return paramCount == 0 && prevBranch == BRANCH_LEFT_PARENTHESIS;
+        }
+        return prevBranch == BRANCH_COMMA;
+    }
+
+    private boolean isSubstringKeywordSeparatorAhead(GenericLexer lexer, CharSequence savedTok) throws SqlException {
+        // Peek the next token to distinguish a column named "from"/"for" (e.g. substring(for, 1, 2) or substring(v FROM for))
+        // from a misplaced keyword separator missing its preceding argument (e.g. substring(from 2) or substring(s from for 2)).
+        final int lastTokenPosition = lexer.lastTokenPosition();
+        final CharSequence nextToken = SqlUtil.fetchNext(lexer);
+        lexer.backTo(lastTokenPosition + savedTok.length(), savedTok);
+        if (nextToken == null || nextToken.isEmpty()) {
+            return false;
+        }
+        final char c = nextToken.charAt(0);
+        if (c == ')' || c == ',' || c == '.' || c == '[' || c == '(' || c == ':') {
+            return false;
+        }
+        if (SqlKeywords.isFromKeyword(nextToken) || SqlKeywords.isForKeyword(nextToken)) {
+            return false;
+        }
+        return activeRegistry.map.get(nextToken) == null;
+    }
+
     /**
      * Separates the arguments of a substring call written as SQL writes it: {@code substring(s FROM start FOR count)}
      * reads as {@code substring(s, start, count)}, {@code substring(s FROM start)} as {@code substring(s, start)} and
@@ -2088,11 +2116,23 @@ public class ExpressionParser {
 
                 if (processDefaultBranch && scopeStack.peek() == Scope.PAREN && isSubstringScope(scopeStack.peek(1))
                         && (SqlKeywords.isFromKeyword(tok) || SqlKeywords.isForKeyword(tok))) {
-                    argStackDepth = processSubstringKeyword(listener, tok, lastPos, argStackDepth, prevBranch, paramCount);
-                    // the string and the start precede FOR, the string alone precedes FROM
-                    paramCount = scopeStack.peek(1) == Scope.SUBSTRING_FROM ? 1 : 2;
-                    thisBranch = BRANCH_COMMA;
-                    continue;
+                    final boolean isSeparator;
+                    if (isCompletedOperand(prevBranch)) {
+                        isSeparator = true;
+                    } else if (isSubstringKeywordPeekRequired(prevBranch, paramCount)) {
+                        final CharSequence savedTok = GenericLexer.immutableOf(tok);
+                        isSeparator = isSubstringKeywordSeparatorAhead(lexer, savedTok);
+                        tok = savedTok;
+                    } else {
+                        isSeparator = false;
+                    }
+                    if (isSeparator) {
+                        argStackDepth = processSubstringKeyword(listener, tok, lastPos, argStackDepth, prevBranch, paramCount);
+                        // the string and the start precede FOR, the string alone precedes FROM
+                        paramCount = scopeStack.peek(1) == Scope.SUBSTRING_FROM ? 1 : 2;
+                        thisBranch = BRANCH_COMMA;
+                        continue;
+                    }
                 }
 
                 if (processDefaultBranch) {

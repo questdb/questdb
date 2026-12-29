@@ -91,6 +91,9 @@ final class JoinOperatorPlanning implements Mutable {
     private final BoundExpressionRewriter.ConjunctTest keepResidualConjunct;
     private final IntHashSet keyColumnIds = new IntHashSet();
     private final SymbolKeyTranslationPlanning keyTranslations = new SymbolKeyTranslationPlanning();
+    private final IntList outerLightInputIndexes = new IntList();
+    private final ObjList<JoinPlan> outerLightJoins = new ObjList<>();
+    private final ObjList<JoinInput> outerLightSteps = new ObjList<>();
     private final OrderProof proof;
     // The outer hash join steps NULL-extended by their ON residual, whose key table and NULL key gate settleJoinSteps()
     // plans once the build sides of the later steps are settled.
@@ -146,6 +149,9 @@ final class JoinOperatorPlanning implements Mutable {
         undecidedInputIndexes.clear();
         undecidedJoins.clear();
         undecidedSteps.clear();
+        outerLightInputIndexes.clear();
+        outerLightJoins.clear();
+        outerLightSteps.clear();
         residualInputIndexes.clear();
         residualJoins.clear();
         residualSteps.clear();
@@ -945,7 +951,16 @@ final class JoinOperatorPlanning implements Mutable {
             }
             case FULL_OUTER, RIGHT_OUTER -> {
                 if (PlanToFactoryRules.isOuterMasterHashable(step)) {
-                    step.setBuildSide(isMasterRandomAccess == PhysicalProperties.Capability.YES && step.getHintedBuildSide() == null ? BuildSide.SMALLER : BuildSide.SLAVE);
+                    if (isMasterRandomAccess == PhysicalProperties.Capability.YES && step.getHintedBuildSide() == null) {
+                        step.setBuildSide(BuildSide.SMALLER);
+                    } else {
+                        step.setBuildSide(BuildSide.SLAVE);
+                        if (step.getHintedBuildSide() == null) {
+                            outerLightJoins.add(join);
+                            outerLightInputIndexes.add(inputIndex);
+                            outerLightSteps.add(step);
+                        }
+                    }
                 }
             }
             case CROSS, LEFT_OUTER, SEMI, ANTI, OUTER_CROSS, OUTER_LEFT, ASOF, LT, SPLICE, UNNEST -> {
@@ -1108,6 +1123,22 @@ final class JoinOperatorPlanning implements Mutable {
         undecidedInputIndexes.clear();
         undecidedJoins.clear();
         undecidedSteps.clear();
+        for (int i = 0, n = outerLightSteps.size(); i < n; i++) {
+            final JoinPlan join = outerLightJoins.getQuick(i);
+            final int inputIndex = outerLightInputIndexes.getQuick(i);
+            final JoinInput step = outerLightSteps.getQuick(i);
+            if (PhysicalProperties.masterSupportsRandomAccess(join, inputIndex) == PhysicalProperties.Capability.YES) {
+                step.setBuildSide(BuildSide.SMALLER);
+                step.setSlaveNullKeyCheck(PlanToFactoryRules.isSlaveNullKeyChecked(step) ? nullKeyCheck(step, step.getInput().getOutput()) : null);
+                step.setMatchFilterScope(PlanToFactoryRules.matchFilterScope(join, inputIndex));
+                if (step.getDeferredNullKeyBatchRows() != 0 && !PlanToFactoryRules.isNullKeyMatchDeferrable(join, inputIndex)) {
+                    step.setDeferredNullKeyBatchRows(0);
+                }
+            }
+        }
+        outerLightInputIndexes.clear();
+        outerLightJoins.clear();
+        outerLightSteps.clear();
         for (int i = 0, n = residualSteps.size(); i < n; i++) {
             final JoinPlan join = residualJoins.getQuick(i);
             final int inputIndex = residualInputIndexes.getQuick(i);

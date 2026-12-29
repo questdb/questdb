@@ -240,6 +240,17 @@ final class JoinKeyProjection implements OptimiserPass {
         if (leftSource < 0 || rightSource < 0 || leftSource == rightSource || step != NO_SOURCE && Math.max(leftSource, rightSource) != step) {
             return false;
         }
+        if (step != NO_SOURCE && join.getInputs().getQuick(step).getJoinType().isFiltering()
+                && KeyColumns.isPlainColumn(left) && KeyColumns.isPlainColumn(right)
+                && KeyColumns.isFloatPair(left.getDataType(), right.getDataType())) {
+            if (!keyColumns.hasNormalizedFloatColumn(join, leftSource, step)
+                    || !keyColumns.hasNormalizedFloatColumn(join, rightSource, step)) {
+                return false;
+            }
+            leftId = keyColumns.normalizedFloatColumnOf(join, join.getInputs().getQuick(leftSource), left, left.getDataType());
+            rightId = keyColumns.normalizedFloatColumnOf(join, join.getInputs().getQuick(rightSource), right, right.getDataType());
+            return true;
+        }
         final int leftType = KeyColumns.keyType(left.getDataType(), right.getDataType());
         final int rightType = KeyColumns.keyType(right.getDataType(), left.getDataType());
         if (leftType < 0 || KeyColumns.isPlainColumn(left) && KeyColumns.isPlainColumn(right)
