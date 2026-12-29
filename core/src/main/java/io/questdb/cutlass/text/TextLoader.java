@@ -257,6 +257,10 @@ public class TextLoader implements Closeable, Mutable {
         lexer.restart(header);
     }
 
+    final void restartWithFieldCount(int fieldCount) {
+        lexer.restartWithFieldCount(fieldCount);
+    }
+
     public void setCreate(boolean create) {
         textWriter.setCreate(create);
     }

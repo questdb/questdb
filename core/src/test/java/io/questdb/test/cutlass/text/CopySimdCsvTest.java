@@ -1409,6 +1409,176 @@ public class CopySimdCsvTest extends AbstractCairoTest {
         }
     }
 
+    @Test
+    public void testSkipRowNamedTzInIrregularTileAndGmtZonesR2H1M1() throws Exception {
+        final File dir = temp.newFolder("r2_h1_m1_" + System.nanoTime());
+        TestUtils.writeStringToFile(
+                new File(dir, "skip_named_tz.csv"),
+                "id,ts,sym\n"
+                        + "bad_int,2024-01-01T00:00:00.000000Z,drop_me\n"
+                        + "1,2024-01-01T00:01:00.000000Z\n"
+                        + "2,2024-01-01T12:00:00.000000EST,est_kept\n"
+                        + "3,2024-01-01T13:00:00.000000GMT0,gmt0_kept\n"
+                        + "4,2024-01-01T14:00:00.000000GMT+0,gmtp0_kept\n"
+                        + "5,2024-01-01T15:00:00.000000GMT-0,gmtm0_kept\n"
+        );
+        final String oldInputRoot = inputRoot;
+        inputRoot = dir.getAbsolutePath();
+        try {
+            assertMemoryLeak(() -> {
+                execute("CREATE TABLE r2h1_leg (id INT, ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("CREATE TABLE r2h1_nat (id INT, ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("CREATE TABLE r2h1_pq (id INT, ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY FORMAT PARQUET WAL");
+
+                CopySimdCsvImporter.setEnabledForTesting(false);
+                runCopy("COPY r2h1_leg FROM 'skip_named_tz.csv' WITH HEADER true TIMESTAMP 'ts' FORMAT 'yyyy-MM-ddTHH:mm:ss.SSSUUUz' ON ERROR SKIP_ROW");
+
+                CopySimdCsvImporter.setEnabledForTesting(true);
+                runCopy("COPY r2h1_nat FROM 'skip_named_tz.csv' WITH HEADER true TIMESTAMP 'ts' FORMAT 'yyyy-MM-ddTHH:mm:ss.SSSUUUz' ON ERROR SKIP_ROW");
+                runCopy("COPY r2h1_pq FROM 'skip_named_tz.csv' WITH HEADER true TIMESTAMP 'ts' FORMAT 'yyyy-MM-ddTHH:mm:ss.SSSUUUz' ON ERROR SKIP_ROW");
+
+                final String expected = queryToString("SELECT * FROM r2h1_leg");
+                Assert.assertEquals(expected, queryToString("SELECT * FROM r2h1_nat"));
+                Assert.assertEquals(expected, queryToString("SELECT * FROM r2h1_pq"));
+                TestUtils.assertContains(expected, "est_kept");
+                TestUtils.assertContains(expected, "gmt0_kept");
+            });
+        } finally {
+            inputRoot = oldInputRoot;
+        }
+    }
+
+    @Test
+    public void testSerialOmittedColExtraFieldAndShortTailFallbackR2H2() throws Exception {
+        final File dir = temp.newFolder("r2_h2_" + System.nanoTime());
+
+        // (a) Serial table with omitted column + extra trailing CSV field after maxUncommittedRows=10.
+        final StringBuilder extraSb = new StringBuilder("id,ts,sym\n");
+        for (int i = 0; i < 50; i++) {
+            extraSb.append(i)
+                    .append(",2024-08-01T00:00:")
+                    .append(String.format("%02d", i))
+                    .append(".000000Z,s")
+                    .append(i % 5);
+            if (i == 40) {
+                extraSb.append(",extra_ignored");
+            }
+            extraSb.append('\n');
+        }
+        TestUtils.writeStringToFile(new File(dir, "serial_extra_omitted.csv"), extraSb.toString());
+
+        // (b) Serial mid-file named-TZ fallback after maxUncommittedRows=10 where the first tail row
+        //     is short (2 fields) followed by full 3-field rows (exact parity with legacy).
+        final StringBuilder shortTailSb = new StringBuilder("id,ts,sym\n");
+        for (int i = 0; i < 50; i++) {
+            if (i == 39) {
+                shortTailSb.append("39,2024-08-01T00:00:39.000000Z,\n");
+            } else if (i == 40) {
+                // First tail row triggering COPY_ERR_FALLBACK is short (omits 3rd column).
+                shortTailSb.append("40,2024-08-01T00:00:40.000000EST\n");
+            } else {
+                shortTailSb.append(i)
+                        .append(",2024-08-01T00:00:")
+                        .append(String.format("%02d", i))
+                        .append(".000000Z,s")
+                        .append(i % 5)
+                        .append('\n');
+            }
+        }
+        TestUtils.writeStringToFile(new File(dir, "serial_short_tail.csv"), shortTailSb.toString());
+
+        // (c) Serial mid-file named-TZ fallback where a tail row ALSO has an extra trailing column:
+        //     restartWithFieldCount locks fieldMax = csvColCount - 1 so extra fields are safely ignored.
+        final StringBuilder extraTailSb = new StringBuilder("id,ts,sym\n");
+        for (int i = 0; i < 50; i++) {
+            if (i == 39) {
+                extraTailSb.append("39,2024-08-01T00:00:39.000000Z,\n");
+            } else if (i == 40) {
+                extraTailSb.append("40,2024-08-01T00:00:40.000000EST\n");
+            } else if (i == 45) {
+                extraTailSb.append("45,2024-08-01T00:00:45.000000Z,s5,extra_col\n");
+            } else {
+                extraTailSb.append(i)
+                        .append(",2024-08-01T00:00:")
+                        .append(String.format("%02d", i))
+                        .append(".000000Z,s")
+                        .append(i % 5)
+                        .append('\n');
+            }
+        }
+        TestUtils.writeStringToFile(new File(dir, "serial_short_extra_tail.csv"), extraTailSb.toString());
+
+        final String oldInputRoot = inputRoot;
+        inputRoot = dir.getAbsolutePath();
+        try {
+            setProperty(PropertyKey.CAIRO_MAX_UNCOMMITTED_ROWS, 10);
+            assertMemoryLeak(() -> {
+                // (a) Omitted column + extra trailing CSV field after intermediate ic() (no fallback crash).
+                execute("CREATE TABLE r2h2_omit_simd (id INT, ts TIMESTAMP, sym SYMBOL, omitted INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("INSERT INTO r2h2_omit_simd VALUES (-1, '2024-07-31T00:00:00.000000Z', 'seed', 7)");
+
+                CopySimdCsvImporter.setEnabledForTesting(true);
+                runSerialImport("r2h2_omit_simd", "serial_extra_omitted.csv", "ts", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", Atomicity.SKIP_ALL);
+
+                assertQuery("SELECT count() FROM r2h2_omit_simd WHERE omitted IS NULL")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n50\n");
+                assertQuery("SELECT id, sym, omitted FROM r2h2_omit_simd WHERE id = 40")
+                        .noLeakCheck()
+                        .returns("id\tsym\tomitted\n40\ts0\tnull\n");
+
+                // (b) Short first tail row + full subsequent rows after intermediate ic(): exact parity with legacy!
+                execute("CREATE TABLE r2h2_tail_leg (id INT, ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("CREATE TABLE r2h2_tail_simd (id INT, ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("INSERT INTO r2h2_tail_leg VALUES (-1, '2024-07-31T00:00:00.000000Z', 'seed')");
+                execute("INSERT INTO r2h2_tail_simd VALUES (-1, '2024-07-31T00:00:00.000000Z', 'seed')");
+
+                CopySimdCsvImporter.setEnabledForTesting(false);
+                runSerialImport("r2h2_tail_leg", "serial_short_tail.csv", "ts", "yyyy-MM-ddTHH:mm:ss.SSSUUUz", Atomicity.SKIP_ALL);
+
+                CopySimdCsvImporter.setEnabledForTesting(true);
+                runSerialImport("r2h2_tail_simd", "serial_short_tail.csv", "ts", "yyyy-MM-ddTHH:mm:ss.SSSUUUz", Atomicity.SKIP_ALL);
+
+                final String expected = queryToString("SELECT * FROM r2h2_tail_leg");
+                Assert.assertEquals(expected, queryToString("SELECT * FROM r2h2_tail_simd"));
+                // Verify row 41..49 symbols were NOT silently dropped!
+                assertQuery("SELECT id, sym FROM r2h2_tail_simd WHERE id >= 40 ORDER BY id")
+                        .noLeakCheck()
+                        .returns("""
+                                id\tsym
+                                40\t
+                                41\ts1
+                                42\ts2
+                                43\ts3
+                                44\ts4
+                                45\ts0
+                                46\ts1
+                                47\ts2
+                                48\ts3
+                                49\ts4
+                                """);
+
+                // (c) Short first tail row + extra-field tail row after intermediate ic(): zero IOOBE!
+                execute("CREATE TABLE r2h2_tail_extra_simd (id INT, ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("INSERT INTO r2h2_tail_extra_simd VALUES (-1, '2024-07-31T00:00:00.000000Z', 'seed')");
+                runSerialImport("r2h2_tail_extra_simd", "serial_short_extra_tail.csv", "ts", "yyyy-MM-ddTHH:mm:ss.SSSUUUz", Atomicity.SKIP_ALL);
+                assertQuery("SELECT id, sym FROM r2h2_tail_extra_simd WHERE id IN (40, 41, 45, 49) ORDER BY id")
+                        .noLeakCheck()
+                        .returns("""
+                                id\tsym
+                                40\t
+                                41\ts1
+                                45\ts5
+                                49\ts4
+                                """);
+            });
+        } finally {
+            inputRoot = oldInputRoot;
+        }
+    }
+
     private void assertNoDirectStagingDirs(String tableName) {
         final TableToken token = engine.verifyTableName(tableName);
         try (Path p = new Path()) {

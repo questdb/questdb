@@ -2298,18 +2298,37 @@ mod tests {
             -9_223_372_036_000_000_001
         );
 
-        // H8b: Named timezone triggers clean fallback error (both adjacent and space-prefixed)
+        // H8b + R2-M1: Named timezone (including IANA GMT0/GMT+0/GMT-0 and malformed GMT* suffixes)
+        // triggers clean fallback error while bare invalid offsets remain parse errors.
         for sample in [
             b"2024-01-01T00:00:00.000000EST".as_slice(),
             b"2024-01-01T00:00:00.000000 EST".as_slice(),
             b"2024-01-01T00:00:00.000000America/New_York".as_slice(),
             b"2024-01-01T00:00:00.000000 America/New_York".as_slice(),
+            b"2024-01-01T00:00:00.000000GMT0".as_slice(),
+            b"2024-01-01T00:00:00.000000GMT+0".as_slice(),
+            b"2024-01-01T00:00:00.000000GMT-0".as_slice(),
+            b"2024-01-01T00:00:00.000000GMTxyz".as_slice(),
+            b"2024-01-01T00:00:00.000000UTC+0".as_slice(),
         ] {
             let tz_err = parse_timestamp_us_copy(sample, TS_FMT_ISO_T_MICROS_Z).unwrap_err();
             assert!(
                 tz_err.is_fallback,
                 "named TZ must request fallback for {:?}",
                 std::str::from_utf8(sample)
+            );
+        }
+        for bad_bare in [
+            b"2024-01-01T00:00:00.000000+0".as_slice(),
+            b"2024-01-01T00:00:00.000000+25:00".as_slice(),
+            b"2024-01-01T00:00:00.000000-99".as_slice(),
+            b"2024-01-01T00:00:00.0000000".as_slice(),
+        ] {
+            let err = parse_timestamp_us_copy(bad_bare, TS_FMT_ISO_T_MICROS_Z).unwrap_err();
+            assert!(
+                !err.is_fallback,
+                "bare invalid offset must not request fallback for {:?}",
+                std::str::from_utf8(bad_bare)
             );
         }
 
@@ -2473,5 +2492,63 @@ mod tests {
         .expect("tight memory limit must trigger COPY_ERR_OOM");
         assert_eq!(oom_err.error_kind, COPY_ERR_OOM);
         assert_eq!(tight.rss_mem_used(), 0, "OOM stage leaked memory");
+    }
+
+    #[test]
+    fn r2_h1_skip_row_recover_tile_propagates_named_tz_fallback() {
+        use super::batch::CsvCopyOptions;
+        use super::parsers::TS_FMT_ISO_T_MICROS_Z;
+
+        let tas = TestAllocatorState::new();
+        let tier = Tier::detect();
+        let specs = [
+            CsvColumnSpec {
+                file_col_idx: 0,
+                col_type: ColumnType::new(ColumnTypeTag::Int, 0),
+            },
+            CsvColumnSpec {
+                file_col_idx: 1,
+                col_type: ColumnType::new(ColumnTypeTag::Timestamp, 0),
+            },
+            CsvColumnSpec {
+                file_col_idx: 2,
+                col_type: ColumnType::new(ColumnTypeTag::Symbol, 0),
+            },
+        ];
+        let mut bufs = CsvBatchBuffers::new_for_copy(tas.allocator(), &specs).unwrap();
+        let modes = [0u8, TS_FMT_ISO_T_MICROS_Z, 0u8];
+        // Short row forces recover_tile_copy in SKIP_ROW mode; named TZ row in same tile must
+        // propagate is_fallback instead of being silently dropped!
+        let csv = concat!(
+            "bad_int,2024-01-01T00:00:00.000000Z,a\n",
+            "2,2024-01-01T00:01:00.000000Z\n",
+            "3,2024-01-01T12:00:00.000000EST,c\n",
+        );
+        let mut cur = 0usize;
+        let err = bufs
+            .parse_batch_copy(
+                csv.as_bytes(),
+                &mut cur,
+                csv.len(),
+                true,
+                b',',
+                false,
+                3,
+                64,
+                CsvCopyOptions {
+                    skip_bad_rows: true,
+                    designated_ts_proj_idx: Some(1),
+                    designated_ts_is_nano: false,
+                    col_ts_modes: &modes,
+                    start_line_num: 0,
+                    has_omitted_cols: false,
+                },
+                tier,
+            )
+            .unwrap_err();
+        assert!(
+            err.is_fallback,
+            "recover_tile_copy must propagate named-TZ fallback in SKIP_ROW mode"
+        );
     }
 }

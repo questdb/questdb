@@ -1646,6 +1646,7 @@ fn parse_iso_tz_suffix(s: &[u8], mut pos: usize, mut epoch_secs: i64) -> IsoTzRe
         return IsoTzResult::Invalid;
     }
     let ptr = s.as_ptr();
+    let mut had_named_prefix = false;
     match s[pos] {
         b'Z' | b'z' => {
             pos += 1;
@@ -1660,6 +1661,7 @@ fn parse_iso_tz_suffix(s: &[u8], mut pos: usize, mut epoch_secs: i64) -> IsoTzRe
                 if pos == len {
                     return IsoTzResult::Ok(epoch_secs);
                 }
+                had_named_prefix = true;
             } else {
                 return IsoTzResult::FallbackNamedTz;
             }
@@ -1670,6 +1672,7 @@ fn parse_iso_tz_suffix(s: &[u8], mut pos: usize, mut epoch_secs: i64) -> IsoTzRe
                 if pos == len {
                     return IsoTzResult::Ok(epoch_secs);
                 }
+                had_named_prefix = true;
             } else {
                 return IsoTzResult::FallbackNamedTz;
             }
@@ -1681,35 +1684,40 @@ fn parse_iso_tz_suffix(s: &[u8], mut pos: usize, mut epoch_secs: i64) -> IsoTzRe
         b if b.is_ascii_alphabetic() => return IsoTzResult::FallbackNamedTz,
         _ => return IsoTzResult::Invalid,
     }
+    let bad_offset = if had_named_prefix {
+        IsoTzResult::FallbackNamedTz
+    } else {
+        IsoTzResult::Invalid
+    };
     let tz_sign: i64 = match s[pos] {
         b'+' => 1,
         b'-' => -1,
-        _ => return IsoTzResult::Invalid,
+        _ => return bad_offset,
     };
     pos += 1;
     if pos + 2 > len {
-        return IsoTzResult::Invalid;
+        return bad_offset;
     }
     // SAFETY: `pos + 2 <= len`.
     let Some(tz_h) = (unsafe { parse_2_digits(ptr.add(pos)) }) else {
-        return IsoTzResult::Invalid;
+        return bad_offset;
     };
     pos += 2;
     let tz_m = if pos < len && s[pos] == b':' {
         pos += 1;
         if pos + 2 > len {
-            return IsoTzResult::Invalid;
+            return bad_offset;
         }
         // SAFETY: `pos + 2 <= len`.
         let Some(m) = (unsafe { parse_2_digits(ptr.add(pos)) }) else {
-            return IsoTzResult::Invalid;
+            return bad_offset;
         };
         pos += 2;
         m
     } else if pos + 2 <= len && s[pos].is_ascii_digit() {
         // SAFETY: `pos + 2 <= len`.
         let Some(m) = (unsafe { parse_2_digits(ptr.add(pos)) }) else {
-            return IsoTzResult::Invalid;
+            return bad_offset;
         };
         pos += 2;
         m
@@ -1717,7 +1725,7 @@ fn parse_iso_tz_suffix(s: &[u8], mut pos: usize, mut epoch_secs: i64) -> IsoTzRe
         0
     };
     if tz_h > 23 || tz_m > 59 || pos != len {
-        return IsoTzResult::Invalid;
+        return bad_offset;
     }
     let tz_offset = tz_sign * (tz_h as i64 * 3600 + tz_m as i64 * 60);
     match epoch_secs.checked_sub(tz_offset) {

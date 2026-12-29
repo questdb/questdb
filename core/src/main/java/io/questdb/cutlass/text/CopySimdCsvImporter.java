@@ -1113,7 +1113,6 @@ public final class CopySimdCsvImporter {
                 return false;
             }
             final boolean hasQuotes = preflight > 0;
-            final boolean hasOmittedCols = omittedTargetCols.size() > 0;
             final CairoEngine engine = textWriter.getEngine();
             final int maxUncommittedRows = textWriter.getMaxUncommittedRows();
             final long o3MaxLag = textWriter.getO3MaxLag();
@@ -1176,7 +1175,7 @@ public final class CopySimdCsvImporter {
                             designatedTsProjIdx,
                             isNanoTs,
                             totalRowsSeen,
-                            hasOmittedCols,
+                            false,
                             outDescAddr
                     );
 
@@ -1192,6 +1191,7 @@ public final class CopySimdCsvImporter {
                             resumeSerialLegacyTail(
                                     engine,
                                     textLoader,
+                                    csvColCount,
                                     mappedAddr + cursor,
                                     mappedAddr + fileLength,
                                     circuitBreaker,
@@ -1444,6 +1444,7 @@ public final class CopySimdCsvImporter {
     private static void resumeSerialLegacyTail(
             CairoEngine engine,
             TextLoader textLoader,
+            int csvColCount,
             long lo,
             long hi,
             @Nullable ExecutionCircuitBreaker circuitBreaker,
@@ -1452,7 +1453,7 @@ public final class CopySimdCsvImporter {
             long priorErrors,
             long[] outStats
     ) throws TextImportException {
-        textLoader.restart(false);
+        textLoader.restartWithFieldCount(csvColCount);
         textLoader.setState(TextLoader.LOAD_DATA);
         final long chunkBytes = 64L * 1024L;
         long pos = lo;

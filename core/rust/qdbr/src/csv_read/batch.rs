@@ -1225,7 +1225,7 @@ impl CsvBatchBuffers {
                         };
                         is_valid_designated_ts(ts, opts.designated_ts_is_nano)
                     }
-                    Err(e) if e.is_oom => return Err(e.into()),
+                    Err(e) if e.is_oom || e.is_fallback => return Err(e.into()),
                     Err(_) => false,
                 };
                 if !ts_ok {

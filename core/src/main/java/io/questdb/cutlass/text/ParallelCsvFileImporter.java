@@ -169,8 +169,8 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
     private long initialSeqTxn = -1;
     // name of file to process in inputRoot dir
     private CharSequence inputFileName;
+    private boolean isSkipTruncateOnCleanUp;
     private boolean isTableNameLocked;
-    private boolean skipTruncateOnCleanUp;
     // incremented in phase 2
     private long linesIndexed;
     private RecordMetadata metadata;
@@ -356,7 +356,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         metadata = null;
         importId = -1;
         initialSeqTxn = -1;
-        skipTruncateOnCleanUp = false;
+        isSkipTruncateOnCleanUp = false;
         Misc.clear(chunkStats);
         Misc.clear(indexChunkStats);
         Misc.clear(partitionKeysAndSizes);
@@ -820,7 +820,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
     }
 
     private void cleanUp() {
-        if (targetTableStatus == TableUtils.TABLE_EXISTS && writer != null && !skipTruncateOnCleanUp) {
+        if (targetTableStatus == TableUtils.TABLE_EXISTS && writer != null && !isSkipTruncateOnCleanUp) {
             final boolean isConcurrentWalAdvance = tableToken != null
                     && tableToken.isWal()
                     && initialSeqTxn >= 0
@@ -1874,8 +1874,8 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         flushImportedTable();
     }
 
-    void setSkipTruncateOnCleanUp(boolean skipTruncateOnCleanUp) {
-        this.skipTruncateOnCleanUp = skipTruncateOnCleanUp;
+    void setSkipTruncateOnCleanUp(boolean isSkipTruncateOnCleanUp) {
+        this.isSkipTruncateOnCleanUp = isSkipTruncateOnCleanUp;
     }
 
     void runSimdPhaseEpilogue(byte phase, long errorsInPhase) {
