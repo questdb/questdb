@@ -25,11 +25,21 @@
 package io.questdb.test.cairo.read;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.AbstractPartitionFrameCursorFactory;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.FullPartitionFrameCursorFactory;
 import io.questdb.cairo.ParquetMetaFileReader;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.read.IoFdCache;
+import io.questdb.cairo.read.IoPartition;
+import io.questdb.cairo.read.IoTableReader;
 import io.questdb.cairo.read.ParquetFile;
+import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.IntList;
+import io.questdb.std.Misc;
+import io.questdb.std.Os;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
@@ -38,7 +48,9 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
@@ -222,6 +234,76 @@ public class ParquetFileTest extends AbstractCairoTest {
                     Assert.assertEquals(50, largeFile.getMetadata().getRowGroupCount());
                 } finally {
                     Assert.assertNull(largeFile.close());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testParquetFileOpenCacheHitLengthFailureReleasesCachedFd() throws Exception {
+        if (Os.isWindows()) {
+            return;
+        }
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE pq_trunc_hit (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO pq_trunc_hit SELECT x, ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP FROM long_sequence(500)");
+            execute("INSERT INTO pq_trunc_hit VALUES (0, '2024-01-02T00:00:00.000000Z')");
+            execute("ALTER TABLE pq_trunc_hit CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+
+            final java.nio.file.Path tableDir = java.nio.file.Path.of(root, engine.verifyTableName("pq_trunc_hit").getDirName());
+            final java.nio.file.Path pqPath;
+            try (Stream<java.nio.file.Path> walk = Files.walk(tableDir)) {
+                pqPath = walk.filter(p -> p.getFileName().toString().equals(PARQUET_PARTITION_NAME)).findFirst().orElseThrow();
+            }
+
+            final IntList cols = new IntList();
+            cols.add(0);
+            cols.add(1);
+            try (IoFdCache fdCache = new IoFdCache(8);
+                 TableReader metaReader = getReader("pq_trunc_hit");
+                 FullPartitionFrameCursorFactory frames = new FullPartitionFrameCursorFactory(
+                         metaReader.getTableToken(),
+                         metaReader.getMetadataVersion(),
+                         TestUtils.tableDescriptor(metaReader.getMetadata()),
+                         PartitionFrameCursorFactory.ORDER_ASC,
+                         null,
+                         false
+                 );
+                 IoTableReader ioReader = new IoTableReader(configuration)) {
+                final AbstractPartitionFrameCursorFactory.Snapshot snapshot = new AbstractPartitionFrameCursorFactory.Snapshot();
+                frames.setSnapshotColumns(cols, true);
+                frames.setSnapshot(snapshot);
+                final TableReader tr = frames.openReader(sqlExecutionContext, cols);
+                try {
+                    ioReader.setFdCache(fdCache);
+                    ioReader.of(tr, cols, false, false, null);
+
+                    // 1. Warm open populates IoFdCache with data.parquet FD.
+                    final IoPartition p1 = ioReader.acquirePartition(0);
+                    p1.checkFiles();
+                    p1.release();
+                    Assert.assertEquals(1, fdCache.getSize());
+                    Assert.assertEquals(1, fdCache.getMisses());
+
+                    // 2. Truncate data.parquet IN PLACE (same dev/ino -> cache HIT!) below committed parquetFileSize.
+                    try (FileChannel ch = FileChannel.open(pqPath, StandardOpenOption.WRITE)) {
+                        ch.truncate(16);
+                    }
+
+                    // 3. Second open hits IoFdCache, detects actualSize < expected size, throws, and releases hit cleanly!
+                    final long hitsBefore = fdCache.getHits();
+                    final IoPartition p2 = ioReader.acquirePartition(0);
+                    try {
+                        final CairoException err = Assert.assertThrows(CairoException.class, p2::checkFiles);
+                        TestUtils.assertContains(err.getFlyweightMessage(), "parquet partition file too short");
+                        Assert.assertEquals("truncated same-inode file must hit cache before length check", hitsBefore + 1, fdCache.getHits());
+                    } finally {
+                        p2.release();
+                    }
+                    ioReader.clear();
+                } finally {
+                    tr.releaseFrameCursor();
+                    Misc.free(snapshot);
                 }
             }
         });

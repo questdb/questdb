@@ -396,9 +396,46 @@ public final class FileReadPool implements QuietCloseable {
 
     private static native long preadNowait0(int fd, long buf, long len, long offset);
 
-    private long preadNowait(int fd, long buf, long len, long offset) {
+    private long preadNowait(long fd, long buf, long len, long offset) {
         final NowaitReader hook = nowaitReader;
-        return hook != null ? hook.preadNowait(fd, buf, len, offset) : preadNowait0(fd, buf, len, offset);
+        return hook != null ? hook.preadNowait(fd, buf, len, offset) : preadNowait0(Files.toOsFd(fd), buf, len, offset);
+    }
+
+    /**
+     * Reads {@code read} non-blockingly via {@code preadv2(..., RWF_NOWAIT)}. On Linux,
+     * {@code filemap_read()} returns a short positive count ({@code 0 < res < len}) when a prefix
+     * is page-cache resident and a subsequent page is cold or EOF is reached; re-probing the tail
+     * completes multi-folio warm hits inline and distinguishes warm EOF ({@code 0}) from a cold
+     * page ({@link #NOWAIT_EAGAIN}).
+     */
+    private long preadNowaitFull(FileRead read) {
+        final long fd = read.getFd();
+        final long buf = read.getAddress();
+        final long len = read.getLength();
+        final long offset = read.getOffset();
+        final long res = preadNowait(fd, buf, len, offset);
+        if (res == len || res <= 0) {
+            return res;
+        }
+        long total = res;
+        while (total < len) {
+            final long remaining = len - total;
+            final long next = preadNowait(fd, buf + total, remaining, offset + total);
+            if (next > 0) {
+                if (next > remaining) {
+                    return -1;
+                }
+                total += next;
+                continue;
+            }
+            if (next == 0) {
+                // Proven warm EOF at offset + total.
+                return total;
+            }
+            // NOWAIT_EAGAIN (cold tail page), NOWAIT_UNSUPPORTED, or negative I/O error.
+            return next;
+        }
+        return total;
     }
 
     /**
@@ -412,7 +449,7 @@ public final class FileReadPool implements QuietCloseable {
         }
         if (isNowaitSupported) {
             final long len = read.getLength();
-            final long res = preadNowait(Files.toOsFd(read.getFd()), read.getAddress(), len, read.getOffset());
+            final long res = preadNowaitFull(read);
             if (res == len) {
                 read.setOutcome(res, 0);
                 return true;
@@ -424,12 +461,13 @@ public final class FileReadPool implements QuietCloseable {
             if (res == NOWAIT_UNSUPPORTED) {
                 isNowaitSupported = false;
             } else {
-                // Short read (EOF) or error: let the normal FilesFacade path report exact length/errno
+                // Proven warm EOF short read or error: let FilesFacade report exact length/errno
                 // without marking a warm EOF read as cold.
                 return false;
             }
         }
         if (read.getLength() > INLINE_WARM_MAX_BATCH_BYTES) {
+            queue.onColdReadDetected();
             return false;
         }
         final long startNs = System.nanoTime();
@@ -456,7 +494,7 @@ public final class FileReadPool implements QuietCloseable {
             FileRead current = head;
             while (current != null) {
                 final long len = current.getLength();
-                final long res = preadNowait(Files.toOsFd(current.getFd()), current.getAddress(), len, current.getOffset());
+                final long res = preadNowaitFull(current);
                 if (res == len) {
                     final FileRead next = current.next;
                     current.prev = null;
@@ -485,7 +523,7 @@ public final class FileReadPool implements QuietCloseable {
                     head = current;
                     break;
                 }
-                // Short EOF read or error: submit the remaining suffix asynchronously without marking cold.
+                // Proven warm EOF short read or error: submit the remaining suffix asynchronously without marking cold.
                 return current;
             }
             if (current == null) {
@@ -496,6 +534,7 @@ public final class FileReadPool implements QuietCloseable {
         for (FileRead r = head; r != null; r = r.next) {
             totalBytes += r.getLength();
             if (totalBytes > INLINE_WARM_MAX_BATCH_BYTES) {
+                queue.onColdReadDetected();
                 return head;
             }
         }
@@ -740,7 +779,7 @@ public final class FileReadPool implements QuietCloseable {
     @TestOnly
     @FunctionalInterface
     public interface NowaitReader {
-        long preadNowait(int osFd, long buf, long len, long offset);
+        long preadNowait(long fd, long buf, long len, long offset);
     }
 
     /**

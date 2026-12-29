@@ -569,7 +569,13 @@ public final class ParquetFile {
         if (fdCache != null && fdCache.isEnabled(ff)) {
             final IoFdCache.CachedFd hit = fdCache.tryAcquire(ff, file, isDirect, statBuf);
             if (hit != null) {
-                final long actualSize = ff.length(hit.getFd());
+                final long actualSize;
+                try {
+                    actualSize = ff.length(hit.getFd());
+                } catch (Throwable th) {
+                    CairoException.rethrowCleanupFailure(hit.release(th));
+                    return;
+                }
                 if (actualSize < 0) {
                     final CairoException err = CairoException.critical(ff.errno()).put("parquet partition data file missing [path=").put(file).put(']');
                     CairoException.rethrowCleanupFailure(hit.release(err));

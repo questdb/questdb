@@ -490,7 +490,11 @@ public class CairoEngine implements Closeable, WriterSource {
             this.ffCache = new FunctionFactoryCache(configuration, getFunctionFactories());
             this.tableFlagResolver = newTableFlagResolver(configuration);
             this.configuration = configuration;
-            this.ioFdCache = new IoFdCache(configuration.getBatchReadFdCacheSize());
+            this.ioFdCache = new IoFdCache(
+                    configuration.getBatchReadFdCacheSize(),
+                    configuration.getMicrosecondClock(),
+                    configuration.getInactiveReaderTTL()
+            );
             this.consoleActivity = new ConsoleActivity(configuration.getMicrosecondClock());
             LIVE_ENGINES.add(this);
             this.copyImportContext = new CopyImportContext(this, configuration);

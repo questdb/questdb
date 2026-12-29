@@ -311,37 +311,51 @@ public final class IoPartition implements ChunkSource {
      * through {@code queue}, or runs it on this thread without one. False when the last release handed an open in
      * progress the close of the files, which keeps the partition: the owner then takes another.
      */
-    synchronized boolean acquire(int partitionIndex, @Nullable FileReadQueue queue) {
-        if (references > 0) {
-            references++;
-            return true;
-        }
-        if (isHandedOff || openQueue != null) {
-            return false;
-        }
-        owner.bind(this, partitionIndex);
-        references = 1;
-        if (queue == null) {
-            open.execute();
-            open.complete();
-        } else {
+    boolean acquire(int partitionIndex, @Nullable FileReadQueue queue) {
+        TableReaderSnapshot snap = null;
+        Throwable failure = null;
+        synchronized (this) {
+            if (references > 0) {
+                references++;
+                return true;
+            }
+            if (isHandedOff || openQueue != null) {
+                return false;
+            }
+            owner.bind(this, partitionIndex);
+            references = 1;
+            if (queue == null) {
+                open.execute();
+                open.complete();
+                return true;
+            }
             try {
                 if (!owner.tryOpenFilesFromCache(this, queue)) {
                     openQueue = queue;
                     queue.submit(open);
                 }
+                return true;
             } catch (Throwable th) {
+                failure = th;
                 references = 0;
                 openQueue = null;
+                snap = detachPinnedSnapshot();
                 try {
                     closeFiles();
                 } catch (Throwable closeFailure) {
-                    Misc.foldCleanupFailure(th, closeFailure);
+                    failure = Misc.foldCleanupFailure(failure, closeFailure);
                 }
-                throw th;
             }
         }
-        return true;
+        if (snap != null) {
+            try {
+                snap.close();
+            } catch (Throwable closeFailure) {
+                failure = Misc.foldCleanupFailure(failure, closeFailure);
+            }
+        }
+        CairoException.rethrowCleanupFailure(failure);
+        return false;
     }
 
     /**

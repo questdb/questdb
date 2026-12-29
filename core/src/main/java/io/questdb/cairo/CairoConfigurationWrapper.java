@@ -146,6 +146,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public int getBatchReadFdCacheSize() {
+        return getDelegate().getBatchReadFdCacheSize();
+    }
+
+    @Override
     public double getBatchReadLateFractionLimit() {
         return getDelegate().getBatchReadLateFractionLimit();
     }

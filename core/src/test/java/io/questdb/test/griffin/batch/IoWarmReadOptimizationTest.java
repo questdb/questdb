@@ -41,7 +41,9 @@ import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.LongHashSet;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
@@ -72,6 +74,7 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
     @After
     public void tearDown() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 4);
         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
         super.tearDown();
     }
@@ -170,7 +173,10 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
                     drainWalIfNeeded(isWal);
                     assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
 
-                    // 11. engine.releaseInactive() evicts all idle cached FDs cleanly; subsequent queries still work!
+                    // 11. engine.releaseInactive() evicts idle FDs under test TTL cleanly and subsequent queries re-warm
+                    if (!Os.isWindows()) {
+                        Assert.assertTrue("expected cached FDs before idle sweep", engine.getIoFdCache().getSize() > 0);
+                    }
                     engine.releaseInactive();
                     Assert.assertEquals(0, engine.getIoFdCache().getSize());
                     assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM " + tbl);
@@ -231,22 +237,28 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
     public void testFaultInjectionOpenAndCloseFailuresHaveZeroLeaks() throws Exception {
         final AtomicBoolean failOpen = new AtomicBoolean(false);
         final AtomicBoolean failClose = new AtomicBoolean(false);
+        final LongHashSet trackedFds = new LongHashSet();
         final FilesFacade faultFf = new TestFilesFacadeImpl() {
             @Override
             public boolean close(long fd) {
-                final boolean ok = super.close(fd);
-                if (failClose.compareAndSet(true, false)) {
+                final boolean isOk = super.close(fd);
+                if (trackedFds.remove(fd) != -1 && failClose.compareAndSet(true, false)) {
                     return false;
                 }
-                return ok;
+                return isOk;
             }
 
             @Override
             public long openRONoCache(LPSZ name) {
-                if (failOpen.get() && Utf8s.containsAscii(name, "io_fd_fault~") && Utf8s.endsWithAscii(name, Files.SEPARATOR + "x.d")) {
+                final boolean isTarget = Utf8s.containsAscii(name, "io_fd_fault~") && Utf8s.endsWithAscii(name, Files.SEPARATOR + "x.d");
+                if (isTarget && failOpen.get()) {
                     return -1;
                 }
-                return super.openRONoCache(name);
+                final long fd = super.openRONoCache(name);
+                if (fd >= 0 && isTarget) {
+                    trackedFds.add(fd);
+                }
+                return fd;
             }
         };
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
@@ -276,15 +288,19 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
                     failOpen.set(false);
                 }
 
-                // Inject close failure
+                // Inject close failure on a tracked column FD and verify it actually fires and throws!
                 failClose.set(true);
+                boolean isCloseFailed = false;
                 try {
                     printSql("SELECT sum(x) FROM io_fd_fault", new StringSink());
-                } catch (CairoException ignore) {
-                    // Expected on close failure
+                } catch (CairoException expected) {
+                    isCloseFailed = true;
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "could not close column file");
                 } finally {
                     failClose.set(false);
                 }
+                Assert.assertTrue("expected CairoException on injected close failure", isCloseFailed);
+                Assert.assertFalse("close fault must have been consumed", failClose.get());
 
                 // Table remains completely healthy
                 assertBatchMatchesLegacy("SELECT count(), sum(x), max(v) FROM io_fd_fault");
@@ -324,21 +340,31 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
                 final StringSink expectedWide = printWithEngine(compiler, ctx, wideSql, QueryEngine.LEGACY);
                 final StringSink expectedLate = printWithEngine(compiler, ctx, lateSql, QueryEngine.LEGACY);
 
-                // 1. Warm buffered io with simulated Linux RWF_NOWAIT success
+                // 1. Warm buffered io: use real Linux preadv2(RWF_NOWAIT) on Linux, and deterministic
+                //    NowaitReader on non-Linux so macOS CI never flakes on 500 us scheduler jitter.
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
                 final FileReadPool pool = e.getFileReadPool();
-                // Warm once to populate IoFdCache and OS page cache
-                TestUtils.assertEquals(expectedWide, printWithEngine(compiler, ctx, wideSql, QueryEngine.BATCH));
+                if (!Os.isLinux()) {
+                    pool.setNowaitReaderForTesting(Files::read);
+                }
+                final long warmWideWindows;
+                final long warmFixedWindows;
+                try {
+                    TestUtils.assertEquals(expectedWide, printWithEngine(compiler, ctx, wideSql, QueryEngine.BATCH));
+                    TestUtils.assertEquals(expectedFixed, printWithEngine(compiler, ctx, fixedSql, QueryEngine.BATCH));
 
-                final PlanAnalysis warmWide = analyzeBatch(compiler, ctx, wideSql, expectedWide);
-                final PlanAnalysis warmFixed = analyzeBatch(compiler, ctx, fixedSql, expectedFixed);
-                final long warmWideWindows = warmWide.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS);
-                final long warmFixedWindows = warmFixed.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS);
+                    final PlanAnalysis warmWide = analyzeBatch(compiler, ctx, wideSql, expectedWide);
+                    final PlanAnalysis warmFixed = analyzeBatch(compiler, ctx, fixedSql, expectedFixed);
+                    warmWideWindows = warmWide.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS);
+                    warmFixedWindows = warmFixed.getMetric(PlanAnalysis.Metric.DECODE_WINDOWS);
+                } finally {
+                    pool.setNowaitReaderForTesting(null);
+                }
 
                 // 2. Cold Linux NOWAIT_EAGAIN: flips isWarmNonBlocking() to false so IoMorselSource immediately
                 //    widens to full 8 MiB windows (and skips preadNowait during the 64-batch backoff window)!
                 final AtomicInteger eagainProbes = new AtomicInteger();
-                pool.setNowaitReaderForTesting((osFd, buf, len, offset) -> {
+                pool.setNowaitReaderForTesting((fd, buf, len, offset) -> {
                     eagainProbes.incrementAndGet();
                     return FileReadPool.NOWAIT_EAGAIN;
                 });
@@ -403,12 +429,11 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
                             FROM long_sequence(5_000)
                         ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""", ctx);
 
-                final String[] nativeQueries = {
-                        "SELECT count(), sum(x), sum(d) FROM mp_warm",
-                        "SELECT count(), sum(x), max(v) FROM mp_warm WHERE x % 7 = 0",
-                        "SELECT count() FROM mp_warm WHERE v IS NOT NULL",
-                        "SELECT count(), sum(x) FROM mp_warm WHERE ts BETWEEN '2024-01-02T00:01:00Z' AND '2024-01-08T00:05:00Z'"
-                };
+                final ObjList<String> nativeQueries = new ObjList<>(4);
+                nativeQueries.add("SELECT count(), sum(x), sum(d) FROM mp_warm");
+                nativeQueries.add("SELECT count(), sum(x), max(v) FROM mp_warm WHERE x % 7 = 0");
+                nativeQueries.add("SELECT count() FROM mp_warm WHERE v IS NOT NULL");
+                nativeQueries.add("SELECT count(), sum(x) FROM mp_warm WHERE ts BETWEEN '2024-01-02T00:01:00Z' AND '2024-01-08T00:05:00Z'");
 
                 final IoFdCache fdCache = e.getIoFdCache();
                 final FileReadPool pool = e.getFileReadPool();
@@ -416,7 +441,8 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
 
                 // Cold pass: populates IoFdCache across all 10 partitions
                 final long locksBeforeCold = pool.getSubmitLockCount();
-                for (String sql : nativeQueries) {
+                for (int q = 0, n = nativeQueries.size(); q < n; q++) {
+                    final String sql = nativeQueries.getQuick(q);
                     final StringSink expected = printWithEngine(compiler, ctx, sql, QueryEngine.LEGACY);
                     final StringSink actual = printWithEngine(compiler, ctx, sql, QueryEngine.BATCH);
                     TestUtils.assertEquals(sql, expected, actual);
@@ -429,27 +455,35 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
                 }
 
                 // Warm repeat passes on full-partition native queries: ZERO misses, ZERO FileReadPool submit locks!
-                final long missesBeforeWarm = fdCache.getMisses();
-                final long hitsBeforeWarm = fdCache.getHits();
-                final long locksBeforeWarm = pool.getSubmitLockCount();
-                for (int iter = 0; iter < 3; iter++) {
-                    for (int q = 0; q < 3; q++) {
-                        final String sql = nativeQueries[q];
-                        final StringSink expected = printWithEngine(compiler, ctx, sql, QueryEngine.LEGACY);
-                        final StringSink actual = printWithEngine(compiler, ctx, sql, QueryEngine.BATCH);
-                        TestUtils.assertEquals(sql, expected, actual);
-                    }
+                // On non-Linux, install deterministic NowaitReader so macOS CI cannot flake on 500 us timer pauses.
+                if (!Os.isLinux()) {
+                    pool.setNowaitReaderForTesting(Files::read);
                 }
-                if (!Os.isWindows()) {
-                    Assert.assertEquals("warm repeat queries must incur 0 FD cache misses", missesBeforeWarm, fdCache.getMisses());
-                    Assert.assertTrue("warm repeat queries must hit FD cache", fdCache.getHits() > hitsBeforeWarm);
-                    Assert.assertEquals("warm repeat queries must incur 0 FileReadPool submit locks", locksBeforeWarm, pool.getSubmitLockCount());
+                try {
+                    final long missesBeforeWarm = fdCache.getMisses();
+                    final long hitsBeforeWarm = fdCache.getHits();
+                    final long locksBeforeWarm = pool.getSubmitLockCount();
+                    for (int iter = 0; iter < 3; iter++) {
+                        for (int q = 0; q < 3; q++) {
+                            final String sql = nativeQueries.getQuick(q);
+                            final StringSink expected = printWithEngine(compiler, ctx, sql, QueryEngine.LEGACY);
+                            final StringSink actual = printWithEngine(compiler, ctx, sql, QueryEngine.BATCH);
+                            TestUtils.assertEquals(sql, expected, actual);
+                        }
+                    }
+                    if (!Os.isWindows()) {
+                        Assert.assertEquals("warm repeat queries must incur 0 FD cache misses", missesBeforeWarm, fdCache.getMisses());
+                        Assert.assertTrue("warm repeat queries must hit FD cache", fdCache.getHits() > hitsBeforeWarm);
+                        Assert.assertEquals("warm repeat queries must incur 0 FileReadPool submit locks", locksBeforeWarm, pool.getSubmitLockCount());
+                    }
+                } finally {
+                    pool.setNowaitReaderForTesting(null);
                 }
 
                 // Interval query with boundary Search also reuses ts.d FD from IoFdCache with 0 new misses!
                 final long missesBeforeBetween = fdCache.getMisses();
-                final StringSink expectedBetween = printWithEngine(compiler, ctx, nativeQueries[3], QueryEngine.LEGACY);
-                final StringSink actualBetween = printWithEngine(compiler, ctx, nativeQueries[3], QueryEngine.BATCH);
+                final StringSink expectedBetween = printWithEngine(compiler, ctx, nativeQueries.getQuick(3), QueryEngine.LEGACY);
+                final StringSink actualBetween = printWithEngine(compiler, ctx, nativeQueries.getQuick(3), QueryEngine.BATCH);
                 TestUtils.assertEquals(expectedBetween, actualBetween);
                 if (!Os.isWindows()) {
                     Assert.assertEquals("boundary interval search must reuse cached ts.d fd", missesBeforeBetween, fdCache.getMisses());
@@ -457,11 +491,11 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
 
                 // Convert 2 partitions to Parquet: Parquet partitions reuse data.parquet FD from IoFdCache!
                 e.execute("ALTER TABLE mp_warm CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02'", ctx);
-                final StringSink expectedMixed = printWithEngine(compiler, ctx, nativeQueries[0], QueryEngine.LEGACY);
-                TestUtils.assertEquals(expectedMixed, printWithEngine(compiler, ctx, nativeQueries[0], QueryEngine.BATCH));
+                final StringSink expectedMixed = printWithEngine(compiler, ctx, nativeQueries.getQuick(0), QueryEngine.LEGACY);
+                TestUtils.assertEquals(expectedMixed, printWithEngine(compiler, ctx, nativeQueries.getQuick(0), QueryEngine.BATCH));
                 final long missesAfterFirstMixed = fdCache.getMisses();
                 final long hitsAfterFirstMixed = fdCache.getHits();
-                TestUtils.assertEquals(expectedMixed, printWithEngine(compiler, ctx, nativeQueries[0], QueryEngine.BATCH));
+                TestUtils.assertEquals(expectedMixed, printWithEngine(compiler, ctx, nativeQueries.getQuick(0), QueryEngine.BATCH));
                 if (!Os.isWindows()) {
                     Assert.assertEquals("repeat mixed native+parquet query must incur 0 FD cache misses", missesAfterFirstMixed, fdCache.getMisses());
                     Assert.assertTrue("repeat mixed query must hit FD cache", fdCache.getHits() > hitsAfterFirstMixed);

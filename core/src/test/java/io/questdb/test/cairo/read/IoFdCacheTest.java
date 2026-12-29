@@ -25,7 +25,9 @@
 package io.questdb.test.cairo.read;
 
 import io.questdb.cairo.AbstractPartitionFrameCursorFactory;
+import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.FullPartitionFrameCursorFactory;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.read.ColumnWindow;
@@ -41,6 +43,7 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.LPSZ;
@@ -48,6 +51,7 @@ import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -59,6 +63,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -71,13 +76,52 @@ public class IoFdCacheTest extends AbstractCairoTest {
     private static final FilesFacade FF = TestFilesFacadeImpl.INSTANCE;
 
     @Test
+    public void testCachedFdReleasePropagatesCloseFailure() throws Exception {
+        assertMemoryLeak(() -> {
+            final java.nio.file.Path file = java.nio.file.Path.of(root, "cached_fd_close_fail.d");
+            Files.writeString(file, "close_err", StandardCharsets.UTF_8);
+            final AtomicBoolean isCloseFailed = new AtomicBoolean(false);
+            final FilesFacade closeFailFf = new TestFilesFacadeImpl() {
+                @Override
+                public boolean close(long fd) {
+                    final boolean isClosed = super.close(fd);
+                    if (isCloseFailed.compareAndSet(false, true)) {
+                        return false;
+                    }
+                    return isClosed;
+                }
+            };
+            try (IoFdCache cache = new IoFdCache(8); Path p = new Path()) {
+                final IoFdCache.CachedFd cached = cache.openOrAcquire(closeFailFf, p.of(file.toString()).$(), false, "t");
+                final Throwable err = cached.release(null);
+                Assert.assertTrue("close failure hook must fire", isCloseFailed.get());
+                Assert.assertTrue("expected CairoException on close failure", err instanceof CairoException);
+                TestUtils.assertContains(((CairoException) err).getFlyweightMessage(), "could not close column file");
+            }
+        });
+    }
+
+    @Test
+    public void testCairoConfigurationWrapperForwardsBatchReadFdCacheSize() {
+        final DefaultCairoConfiguration delegate = new DefaultCairoConfiguration(root) {
+            @Override
+            public int getBatchReadFdCacheSize() {
+                return 123;
+            }
+        };
+        final CairoConfigurationWrapper wrapper = new CairoConfigurationWrapper(delegate);
+        Assert.assertEquals(123, wrapper.getBatchReadFdCacheSize());
+    }
+
+    @Test
     public void testConcurrentAcquireEvictAndCloseIsLeakFree() throws Exception {
         assertMemoryLeak(() -> {
             final int fileCount = 4;
-            final java.nio.file.Path[] files = new java.nio.file.Path[fileCount];
+            final ObjList<java.nio.file.Path> files = new ObjList<>(fileCount);
             for (int i = 0; i < fileCount; i++) {
-                files[i] = java.nio.file.Path.of(root, "conc_fd_" + i + ".d");
-                Files.writeString(files[i], "payload_" + i + "_0123456789abcdef", StandardCharsets.UTF_8);
+                final java.nio.file.Path f = java.nio.file.Path.of(root, "conc_fd_" + i + ".d");
+                Files.writeString(f, "payload_" + i + "_0123456789abcdef", StandardCharsets.UTF_8);
+                files.add(f);
             }
             final int threads = 8;
             final int iterations = 200;
@@ -94,7 +138,7 @@ public class IoFdCacheTest extends AbstractCairoTest {
                             Assert.assertTrue(start.await(10, TimeUnit.SECONDS));
                             for (int iter = 0; iter < iterations; iter++) {
                                 final int idx = (tid + iter) % fileCount;
-                                p.of(files[idx].toString());
+                                p.of(files.getQuick(idx).toString());
                                 final IoFdCache.CachedFd cached = cache.openOrAcquire(FF, p.$(), false, "t_" + (idx % 2), statBuf);
                                 try {
                                     final long read = FF.read(cached.getFd(), buf, 8, 0);
@@ -138,7 +182,8 @@ public class IoFdCacheTest extends AbstractCairoTest {
             Files.writeString(fA2, "a2", StandardCharsets.UTF_8);
             Files.writeString(fB1, "b1", StandardCharsets.UTF_8);
 
-            try (IoFdCache cache = new IoFdCache(8); Path p = new Path()) {
+            final AtomicLong nowUs = new AtomicLong(1_000_000L);
+            try (IoFdCache cache = new IoFdCache(8, nowUs::get, 60_000L); Path p = new Path()) {
                 final IoFdCache.CachedFd cA1 = cache.openOrAcquire(FF, p.of(fA1.toString()).$(), false, "tableA~1");
                 final IoFdCache.CachedFd cA2 = cache.openOrAcquire(FF, p.of(fA2.toString()).$(), false, "tableA~1");
                 final IoFdCache.CachedFd cB1 = cache.openOrAcquire(FF, p.of(fB1.toString()).$(), false, "tableB~2");
@@ -159,7 +204,22 @@ public class IoFdCacheTest extends AbstractCairoTest {
                     Assert.assertNotNull(bHit);
                     CairoException.rethrowCleanupFailure(bHit.release(null));
 
-                    Assert.assertTrue(cache.releaseInactive());
+                    // Hot entry accessed within the 60s TTL survives periodic releaseInactive() sweeps.
+                    nowUs.addAndGet(30_000_000L);
+                    Assert.assertFalse("hot entry within TTL must survive idle sweep", cache.releaseInactive());
+                    Assert.assertEquals(1, cache.getSize());
+
+                    // Re-accessing refreshes lastAccessUs, extending its lifetime past the original expiry.
+                    final IoFdCache.CachedFd bTouch = cache.tryAcquire(FF, p.of(fB1.toString()).$(), false);
+                    Assert.assertNotNull(bTouch);
+                    CairoException.rethrowCleanupFailure(bTouch.release(null));
+                    nowUs.addAndGet(45_000_000L);
+                    Assert.assertFalse("re-accessed entry must survive idle sweep", cache.releaseInactive());
+                    Assert.assertEquals(1, cache.getSize());
+
+                    // Once idle longer than the 60s TTL, releaseInactive() evicts it cleanly; a subsequent sweep is a no-op.
+                    nowUs.addAndGet(20_000_000L);
+                    Assert.assertTrue("expired entry must be evicted on idle sweep", cache.releaseInactive());
                     Assert.assertEquals(0, cache.getSize());
                     Assert.assertFalse(cache.releaseInactive());
                 }
@@ -171,6 +231,17 @@ public class IoFdCacheTest extends AbstractCairoTest {
                 final IoFdCache.CachedFd afterClose = cache.openOrAcquire(FF, p.of(fB1.toString()).$(), false, "tableB~2");
                 Assert.assertEquals(0, cache.getSize());
                 CairoException.rethrowCleanupFailure(afterClose.release(null));
+            }
+
+            // Default negative-TTL constructor (matching DefaultCairoConfiguration) evicts immediately on single sweep.
+            if (!Os.isWindows()) {
+                try (IoFdCache immediateCache = new IoFdCache(8); Path p = new Path()) {
+                    final IoFdCache.CachedFd c = immediateCache.openOrAcquire(FF, p.of(fB1.toString()).$(), false, "tableB~2");
+                    CairoException.rethrowCleanupFailure(c.release(null));
+                    Assert.assertEquals(1, immediateCache.getSize());
+                    Assert.assertTrue(immediateCache.releaseInactive());
+                    Assert.assertEquals(0, immediateCache.getSize());
+                }
             }
         });
     }
@@ -418,17 +489,15 @@ public class IoFdCacheTest extends AbstractCairoTest {
                         part.checkFiles();
                         final long fd0 = part.getDataFd(0);
                         final long fd1 = part.getDataFd(1);
-                        final int osFd0 = io.questdb.std.Files.toOsFd(fd0);
-                        final int osFd1 = io.questdb.std.Files.toOsFd(fd1);
 
                         final AtomicInteger nowaitCalls = new AtomicInteger();
                         final AtomicBoolean eagainOnCol1 = new AtomicBoolean(true);
-                        pool.setNowaitReaderForTesting((osFd, buf, len, offset) -> {
+                        pool.setNowaitReaderForTesting((fd, buf, len, offset) -> {
                             nowaitCalls.incrementAndGet();
-                            if (osFd == osFd0) {
+                            if (fd == fd0) {
                                 return FF.read(fd0, buf, len, offset);
                             }
-                            if (osFd == osFd1 && eagainOnCol1.get()) {
+                            if (fd == fd1 && eagainOnCol1.get()) {
                                 return FileReadPool.NOWAIT_EAGAIN;
                             }
                             return FF.read(fd1, buf, len, offset);
@@ -534,6 +603,106 @@ public class IoFdCacheTest extends AbstractCairoTest {
                 Assert.assertEquals(0, cache.getSize());
             } finally {
                 Unsafe.free(buf, 32, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
+    public void testTryAcquireStatExceptionReleasesRetainedFdWithoutLeak() throws Exception {
+        if (Os.isWindows()) {
+            return;
+        }
+        assertMemoryLeak(() -> {
+            final java.nio.file.Path file = java.nio.file.Path.of(root, "stat_throw.d");
+            Files.writeString(file, "stat_throw_data", StandardCharsets.UTF_8);
+            final AtomicInteger closeCount = new AtomicInteger();
+            final FilesFacade countingFf = new TestFilesFacadeImpl() {
+                @Override
+                public boolean close(long fd) {
+                    closeCount.incrementAndGet();
+                    return super.close(fd);
+                }
+
+                @Override
+                public boolean isCachingSafe() {
+                    return true;
+                }
+            };
+            final AtomicLong nowUs = new AtomicLong(1_000_000L);
+            try (IoFdCache cache = new IoFdCache(8, nowUs::get, 60_000L); Path realPath = new Path()) {
+                realPath.of(file.toString());
+                final IoFdCache.CachedFd initial = cache.openOrAcquire(countingFf, realPath.$(), false, "t");
+                CairoException.rethrowCleanupFailure(initial.release(null));
+                Assert.assertEquals(1, cache.getSize());
+
+                // Advance clock to 55s (still within initial 60s TTL).
+                nowUs.set(55_000_000L);
+
+                // Throwing LPSZ delegates all Utf8Sequence comparisons to realPath so map lookup succeeds,
+                // retain() runs and updates lastAccessUs to 55s, and only statMatchesIdentity() calls ptr().
+                final LPSZ throwingPath = new LPSZ() {
+                    @Override
+                    public @NotNull CharSequence asAsciiCharSequence() {
+                        return realPath.asAsciiCharSequence();
+                    }
+
+                    @Override
+                    public byte byteAt(int index) {
+                        return realPath.byteAt(index);
+                    }
+
+                    @Override
+                    public int intAt(int offset) {
+                        return realPath.intAt(offset);
+                    }
+
+                    @Override
+                    public boolean isAscii() {
+                        return realPath.isAscii();
+                    }
+
+                    @Override
+                    public long longAt(int offset) {
+                        return realPath.longAt(offset);
+                    }
+
+                    @Override
+                    public long ptr() {
+                        throw new RuntimeException("injected stat failure");
+                    }
+
+                    @Override
+                    public short shortAt(int offset) {
+                        return realPath.shortAt(offset);
+                    }
+
+                    @Override
+                    public int size() {
+                        return realPath.size();
+                    }
+
+                    @Override
+                    public long zeroPaddedSixPrefix() {
+                        return realPath.zeroPaddedSixPrefix();
+                    }
+                };
+                final RuntimeException err = Assert.assertThrows(
+                        RuntimeException.class,
+                        () -> cache.tryAcquire(countingFf, throwingPath, false)
+                );
+                Assert.assertEquals("injected stat failure", err.getMessage());
+
+                // At t=70s (past initial 1s + 60s, before 55s + 60s), surviving releaseInactive() proves
+                // map lookup matched and executed retain() + lastAccessUs update before ptr() threw.
+                nowUs.set(70_000_000L);
+                Assert.assertFalse(cache.releaseInactive());
+                Assert.assertEquals(1, cache.getSize());
+                Assert.assertEquals(0, closeCount.get());
+
+                // Proves the retained reference was released in catch: clear() drops the sole cache ref and closes FD.
+                cache.clear();
+                Assert.assertEquals(0, cache.getSize());
+                Assert.assertEquals(1, closeCount.get());
             }
         });
     }

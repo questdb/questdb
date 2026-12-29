@@ -1197,12 +1197,12 @@ public class FileReadPoolTest extends AbstractTest {
                 try (FileReadPool pool = new FileReadPool(FF, 2)) {
                     final AtomicInteger nowaitCalls = new AtomicInteger();
                     final AtomicBoolean returnEagain = new AtomicBoolean(true);
-                    pool.setNowaitReaderForTesting((osFd, buf, len, offset) -> {
+                    pool.setNowaitReaderForTesting((fd, buf, len, offset) -> {
                         nowaitCalls.incrementAndGet();
                         if (returnEagain.get()) {
                             return FileReadPool.NOWAIT_EAGAIN;
                         }
-                        return FF.read(file.fd, buf, len, offset);
+                        return FF.read(fd, buf, len, offset);
                     });
                     final FileReadQueue queue = pool.acquireQueue();
                     try {
@@ -1255,28 +1255,116 @@ public class FileReadPoolTest extends AbstractTest {
     }
 
     @Test
+    public void testNowaitMultiChunkPartialHitCompletesInline() throws Exception {
+        assertMemoryLeak(() -> {
+            try (DataFile file = new DataFile(); NativeBuffer buffer = new NativeBuffer(STRIDE)) {
+                try (FileReadPool pool = new FileReadPool(FF, 2)) {
+                    final AtomicInteger nowaitCalls = new AtomicInteger();
+                    pool.setNowaitReaderForTesting((fd, buf, len, offset) -> {
+                        nowaitCalls.incrementAndGet();
+                        // Simulate multi-folio kernel return delivering 16 bytes per non-blocking call.
+                        final long chunk = Math.min(16L, len);
+                        return FF.read(fd, buf, chunk, offset);
+                    });
+                    final FileReadQueue queue = pool.acquireQueue();
+                    try {
+                        queue.setTryNonBlocking(true);
+                        final long locksBefore = pool.getSubmitLockCount();
+                        final Recorder rec = new Recorder(new CountDownLatch(1));
+                        final FileRead read = new FileRead().of(file.fd, buffer.address, LENGTH, offsetOf(3), rec);
+                        queue.submit(read);
+                        Assert.assertEquals("multi-chunk warm hit must complete inline", 0, rec.done.getCount());
+                        Assert.assertSame(Thread.currentThread(), rec.thread);
+                        assertRead(read, file.fd, buffer.address, LENGTH, offsetOf(3), LENGTH, STRIDE);
+                        Assert.assertEquals(LENGTH / 16, nowaitCalls.get());
+                        Assert.assertEquals(locksBefore, pool.getSubmitLockCount());
+                        Assert.assertTrue("multi-chunk warm hit must keep queue warm", queue.isWarmNonBlocking());
+                    } finally {
+                        queue.close();
+                        pool.setNowaitReaderForTesting(null);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNowaitPartialHitThenEagainTriggersColdBackoff() throws Exception {
+        assertMemoryLeak(() -> {
+            try (DataFile file = new DataFile(); NativeBuffer buffer = new NativeBuffer(STRIDE)) {
+                try (FileReadPool pool = new FileReadPool(FF, 2)) {
+                    final AtomicInteger nowaitCalls = new AtomicInteger();
+                    final long firstOffset = offsetOf(2);
+                    pool.setNowaitReaderForTesting((fd, buf, len, offset) -> {
+                        nowaitCalls.incrementAndGet();
+                        if (offset == firstOffset) {
+                            // Prefix of 16 bytes resident in page cache.
+                            return FF.read(fd, buf, 16L, offset);
+                        }
+                        // Tail page is cold -> Linux IOCB_NOWAIT returns EAGAIN on re-probe.
+                        return FileReadPool.NOWAIT_EAGAIN;
+                    });
+                    final FileReadQueue queue = pool.acquireQueue();
+                    try {
+                        queue.setTryNonBlocking(true);
+                        final long locksBefore = pool.getSubmitLockCount();
+                        final Recorder rec = new Recorder(new CountDownLatch(1));
+                        final FileRead read = new FileRead().of(file.fd, buffer.address, LENGTH, firstOffset, rec);
+                        queue.submit(read);
+                        await(rec.done);
+                        assertCalledOnce(rec, 2);
+                        assertRead(read, file.fd, buffer.address, LENGTH, firstOffset, LENGTH, STRIDE);
+                        Assert.assertEquals("must probe prefix then re-probe tail", 2, nowaitCalls.get());
+                        Assert.assertEquals(locksBefore + 1, pool.getSubmitLockCount());
+                        Assert.assertFalse("partial hit followed by EAGAIN must mark queue cold", queue.isWarmNonBlocking());
+
+                        // Backoff suppresses preadNowait for the next 64 reads.
+                        for (int i = 0; i < 64; i++) {
+                            Unsafe.setMemory(buffer.address, STRIDE, SENTINEL);
+                            final Recorder r = new Recorder(new CountDownLatch(1));
+                            queue.submit(read.of(file.fd, buffer.address, LENGTH, offsetOf(i + 5), r));
+                            await(r.done);
+                            assertCalledOnce(r, 2);
+                            assertRead(read, file.fd, buffer.address, LENGTH, offsetOf(i + 5), LENGTH, STRIDE);
+                        }
+                        Assert.assertEquals(2, nowaitCalls.get());
+                        Assert.assertTrue(queue.isWarmNonBlocking());
+                    } finally {
+                        queue.close();
+                        pool.setNowaitReaderForTesting(null);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testNowaitShortEofReadDoesNotTriggerColdBackoff() throws Exception {
         assertMemoryLeak(() -> {
             try (DataFile file = new DataFile(); NativeBuffer buffer = new NativeBuffer(STRIDE)) {
                 try (FileReadPool pool = new FileReadPool(FF, 2)) {
                     final AtomicInteger nowaitCalls = new AtomicInteger();
-                    pool.setNowaitReaderForTesting((osFd, buf, len, offset) -> {
+                    final long eofOffset = FILE_SIZE - LENGTH + 4;
+                    pool.setNowaitReaderForTesting((fd, buf, len, offset) -> {
                         nowaitCalls.incrementAndGet();
-                        // Short EOF read: page was warm in cache, just hit EOF before aligned end.
-                        return len - 4;
+                        if (offset == eofOffset) {
+                            // Resident bytes up to EOF.
+                            return FF.read(fd, buf, LENGTH - 4, offset);
+                        }
+                        // Re-probe at EOF returns 0 -> proven warm EOF, not cold EAGAIN.
+                        return 0;
                     });
                     final FileReadQueue queue = pool.acquireQueue();
                     try {
                         queue.setTryNonBlocking(true);
                         final Recorder rec = new Recorder(new CountDownLatch(1));
-                        final long eofOffset = FILE_SIZE - LENGTH + 4;
                         final FileRead read = new FileRead().of(file.fd, buffer.address, LENGTH, eofOffset, rec);
                         queue.submit(read);
                         await(rec.done);
                         assertCalledOnce(rec, 2);
                         assertRead(read, file.fd, buffer.address, LENGTH, eofOffset, LENGTH - 4, STRIDE);
-                        Assert.assertEquals(1, nowaitCalls.get());
-                        Assert.assertTrue("short EOF read must keep queue warm", queue.isWarmNonBlocking());
+                        Assert.assertEquals("must probe prefix and verify EOF with 0-byte re-probe", 2, nowaitCalls.get());
+                        Assert.assertTrue("proven warm EOF short read must keep queue warm", queue.isWarmNonBlocking());
                     } finally {
                         queue.close();
                         pool.setNowaitReaderForTesting(null);
@@ -1292,7 +1380,7 @@ public class FileReadPoolTest extends AbstractTest {
             try (DataFile file = new DataFile(); NativeBuffer buffer = new NativeBuffer(STRIDE)) {
                 try (FileReadPool pool = new FileReadPool(FF, 2)) {
                     final AtomicInteger nowaitCalls = new AtomicInteger();
-                    pool.setNowaitReaderForTesting((osFd, buf, len, offset) -> {
+                    pool.setNowaitReaderForTesting((fd, buf, len, offset) -> {
                         nowaitCalls.incrementAndGet();
                         return FileReadPool.NOWAIT_UNSUPPORTED;
                     });

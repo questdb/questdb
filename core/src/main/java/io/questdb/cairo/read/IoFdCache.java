@@ -37,6 +37,8 @@ import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Utf8SequenceObjHashMap;
+import io.questdb.std.datetime.MicrosecondClock;
+import io.questdb.std.datetime.microtime.MicrosecondClockImpl;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Utf8String;
 import org.jetbrains.annotations.Nullable;
@@ -63,8 +65,10 @@ public final class IoFdCache implements QuietCloseable {
     public static final int DEFAULT_MAX_ENTRIES = 512;
     private static final Log LOG = LogFactory.getLog(IoFdCache.class);
     private final Utf8SequenceObjHashMap<Entry> bufferedEntries = new Utf8SequenceObjHashMap<>();
+    private final MicrosecondClock clock;
     private final Utf8SequenceObjHashMap<Entry> directEntries = new Utf8SequenceObjHashMap<>();
     private final AtomicLong hits = new AtomicLong();
+    private final long inactiveTtlUs;
     private final int maxEntries;
     private final AtomicLong misses = new AtomicLong();
     private final Object statLock = new Object();
@@ -80,7 +84,13 @@ public final class IoFdCache implements QuietCloseable {
     }
 
     public IoFdCache(int maxEntries) {
+        this(maxEntries, MicrosecondClockImpl.INSTANCE, -10_000L);
+    }
+
+    public IoFdCache(int maxEntries, MicrosecondClock clock, long inactiveTtlMillis) {
         this.maxEntries = Math.max(0, maxEntries);
+        this.clock = clock;
+        this.inactiveTtlUs = inactiveTtlMillis * 1000L;
     }
 
     /**
@@ -199,11 +209,50 @@ public final class IoFdCache implements QuietCloseable {
     }
 
     /**
-     * Evicts all cached descriptors so idle OS descriptors are returned promptly.
-     * Returns true when at least one entry was evicted.
+     * Evicts cached descriptors whose last access is older than the configured inactive TTL
+     * ({@code clock.getTicks() - inactiveTtlUs}), matching QuestDB's reader pool TTL semantics so
+     * hot descriptors stay warm across periodic idle checks in production while idle descriptors
+     * close promptly. Returns true when at least one entry was evicted.
      */
     public boolean releaseInactive() {
-        return evictAll(false);
+        final long deadline = clock.getTicks() - inactiveTtlUs;
+        ObjList<CachedFd> removed = null;
+        final boolean isNowEmpty;
+        synchronized (this) {
+            Entry cur = head;
+            while (cur != null) {
+                final Entry next = cur.next;
+                if (cur.lastAccessUs < deadline) {
+                    unlink(cur);
+                    entriesMap(cur.isDirect).remove(cur.key);
+                    if (removed == null) {
+                        removed = new ObjList<>(8);
+                    }
+                    removed.add(cur.cachedFd);
+                }
+                cur = next;
+            }
+            if (removed != null) {
+                entryCount = bufferedEntries.size() + directEntries.size();
+            }
+            isNowEmpty = entryCount == 0;
+        }
+        if (isNowEmpty) {
+            synchronized (statLock) {
+                if (statBuf != 0) {
+                    statBuf = Unsafe.free(statBuf, ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_DEFAULT);
+                }
+            }
+        }
+        if (removed == null) {
+            return false;
+        }
+        Throwable failure = null;
+        for (int i = 0, n = removed.size(); i < n; i++) {
+            failure = removed.getQuick(i).release(failure);
+        }
+        CairoException.rethrowCleanupFailure(failure);
+        return true;
     }
 
     /**
@@ -228,11 +277,19 @@ public final class IoFdCache implements QuietCloseable {
                 return null;
             }
             candidate.cachedFd.retain();
+            candidate.lastAccessUs = clock.getTicks();
             moveToHead(candidate);
             expectedDev = candidate.dev;
             expectedIno = candidate.ino;
         }
-        if (statMatchesIdentity(path, callerStatBuf, expectedDev, expectedIno)) {
+        final boolean isMatch;
+        try {
+            isMatch = statMatchesIdentity(path, callerStatBuf, expectedDev, expectedIno);
+        } catch (Throwable th) {
+            CairoException.rethrowCleanupFailure(candidate.cachedFd.release(th));
+            return null;
+        }
+        if (isMatch) {
             hits.incrementAndGet();
             return candidate.cachedFd;
         }
@@ -357,13 +414,14 @@ public final class IoFdCache implements QuietCloseable {
         CachedFd replaced = null;
         ObjList<CachedFd> evicted = null;
         final Utf8String key = Utf8String.newInstance(path);
+        final long nowUs = clock.getTicks();
         synchronized (this) {
             if (isClosed || maxEntries == 0) {
                 return;
             }
             final Utf8SequenceObjHashMap<Entry> map = entriesMap(isDirect);
             final Entry prior = map.get(key);
-            final Entry entry = new Entry(key, isDirect, tableDirName, fresh, fdDev, fdIno);
+            final Entry entry = new Entry(key, isDirect, tableDirName, fresh, fdDev, fdIno, nowUs);
             map.put(key, entry);
             if (prior != null) {
                 unlink(prior);
@@ -494,6 +552,7 @@ public final class IoFdCache implements QuietCloseable {
         private final Utf8String key;
         private final @Nullable String tableDirName;
         private boolean isLinked;
+        private long lastAccessUs;
         private @Nullable Entry next;
         private @Nullable Entry prev;
 
@@ -503,7 +562,8 @@ public final class IoFdCache implements QuietCloseable {
                 @Nullable String tableDirName,
                 CachedFd cachedFd,
                 long dev,
-                long ino
+                long ino,
+                long lastAccessUs
         ) {
             this.key = key;
             this.isDirect = isDirect;
@@ -511,6 +571,7 @@ public final class IoFdCache implements QuietCloseable {
             this.cachedFd = cachedFd;
             this.dev = dev;
             this.ino = ino;
+            this.lastAccessUs = lastAccessUs;
         }
     }
 }
