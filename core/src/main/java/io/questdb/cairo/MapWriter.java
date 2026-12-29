@@ -26,6 +26,7 @@ package io.questdb.cairo;
 
 import io.questdb.cairo.idx.BitmapIndexUtils;
 import io.questdb.cairo.idx.BitmapIndexWriter;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.vm.api.MemoryMA;
 import io.questdb.cairo.vm.api.MemoryR;
 import io.questdb.std.FilesFacade;
@@ -108,6 +109,15 @@ public interface MapWriter extends SymbolCountProvider {
     boolean isCacheAllocated();
 
     boolean isCached();
+
+    /**
+     * Looks up {@code symbol} without mutating the symbol map. Returns the existing key,
+     * {@link SymbolTable#VALUE_IS_NULL} when {@code symbol} is null, or
+     * {@link SymbolTable#VALUE_NOT_FOUND} when absent.
+     */
+    default int lookup(CharSequence symbol) {
+        return SymbolTable.VALUE_NOT_FOUND;
+    }
 
     int put(char c);
 

@@ -185,6 +185,39 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                 writer.rollback();
                 throw CairoException.readOnlyAccess();
             }
+            if (stagedDirectParquet != null) {
+                final ParquetPartitionSink.StagedDirectInsert staged = stagedDirectParquet;
+                stagedDirectParquet = null;
+                try {
+                    // Stage & encode Parquet files OUTSIDE roleSwitchReadLock so role flips never stall on encoding.
+                    final boolean isStaged = staged.stageParquetFiles();
+                    if (isStaged) {
+                        final Lock lock = engine.getRoleSwitchReadLock();
+                        lock.lock();
+                        try {
+                            if (engine.isReadOnlyMode()) {
+                                writer.rollback();
+                                throw CairoException.readOnlyAccess();
+                            }
+                            if (staged.publishStagedPartitions() >= 0) {
+                                return;
+                            }
+                        } finally {
+                            lock.unlock();
+                        }
+                    }
+                    // Direct publish declined (concurrent WAL txn, overlap, or contention): drain intact buffers
+                    // into walWriter OUTSIDE roleSwitchReadLock, then commit walWriter under the read lock.
+                    staged.cleanupStagingDir();
+                    if (engine.isReadOnlyMode()) {
+                        writer.rollback();
+                        throw CairoException.readOnlyAccess();
+                    }
+                    staged.drainToWriter(writer);
+                } finally {
+                    staged.close();
+                }
+            }
             final Lock lock = engine.getRoleSwitchReadLock();
             lock.lock();
             try {
@@ -194,17 +227,10 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                 // write acquire waits for this read hold to release). Concurrent commits on other
                 // tables/protocols share the read side and never serialize against each other.
                 if (engine.isReadOnlyMode()) {
-                    stagedDirectParquet = Misc.free(stagedDirectParquet);
                     writer.rollback();
                     throw CairoException.readOnlyAccess();
                 }
-                if (stagedDirectParquet != null) {
-                    final ParquetPartitionSink.StagedDirectInsert staged = stagedDirectParquet;
-                    stagedDirectParquet = null;
-                    staged.commit(writer);
-                } else {
-                    writer.commit();
-                }
+                writer.commit();
             } finally {
                 lock.unlock();
             }
@@ -281,6 +307,17 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
 
         @Override
         public TableWriterAPI popWriter() {
+            if (stagedDirectParquet != null) {
+                final ParquetPartitionSink.StagedDirectInsert staged = stagedDirectParquet;
+                stagedDirectParquet = null;
+                try {
+                    if (writer != null) {
+                        staged.drainToWriter(writer);
+                    }
+                } finally {
+                    staged.close();
+                }
+            }
             TableWriterAPI w = writer;
             this.writer = null;
             return w;

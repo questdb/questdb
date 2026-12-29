@@ -7,7 +7,7 @@ use crate::parquet_write::file::{
     ChunkedWriter, ParquetWriter, DEFAULT_BLOOM_FILTER_FPP, DEFAULT_ROW_GROUP_SIZE,
 };
 use crate::parquet_write::frames::{FrameAccumulator, PartitionFrameWriter};
-use crate::parquet_write::schema::{Column, Partition};
+use crate::parquet_write::schema::{build_column_infos_from_partition, Column, Partition};
 use crate::parquet_write::update::ParquetUpdater;
 use qdb_core::col_type::ColumnType;
 use std::collections::HashSet;
@@ -1091,75 +1091,6 @@ fn take_partition_updater_fds(
             reader_fd
         )),
     }
-}
-
-pub(crate) fn build_column_infos_from_partition<'a>(
-    partition: &'a crate::parquet_write::schema::Partition,
-    schema_columns: &[parquet2::metadata::ColumnDescriptor],
-    sorting_columns: Option<&[parquet2::metadata::SortingColumn]>,
-) -> Vec<crate::parquet_metadata::ParquetMetaColumnInfo<'a>> {
-    partition
-        .columns
-        .iter()
-        .enumerate()
-        .map(|(i, col)| {
-            let col_type = if col.designated_timestamp {
-                col.data_type
-                    .into_designated_with_order(col.designated_timestamp_ascending)
-                    .unwrap_or(col.data_type)
-            } else {
-                col.data_type
-            };
-
-            let mut flags = crate::parquet_metadata::types::ColumnFlags::new();
-            let repetition = if col.not_null_hint {
-                crate::parquet_metadata::types::FieldRepetition::Required
-            } else {
-                crate::parquet_metadata::types::FieldRepetition::Optional
-            };
-            flags = flags.with_repetition(repetition);
-
-            if col.data_type.tag() == qdb_core::col_type::ColumnTypeTag::Symbol {
-                flags = flags.with_local_key_is_global();
-            }
-
-            if let Some(scs) = sorting_columns {
-                if let Some(sc) = scs.iter().find(|sc| sc.column_idx == i as i32) {
-                    if sc.descending {
-                        flags = flags.with_descending();
-                    }
-                }
-            }
-
-            let (physical_type, fixed_byte_len, max_rep_level, max_def_level) =
-                if let Some(col_desc) = schema_columns.get(i) {
-                    let phys_type = col_desc.descriptor.primitive_type.physical_type;
-                    let fbl = match phys_type {
-                        parquet2::schema::types::PhysicalType::FixedLenByteArray(len) => len as i32,
-                        _ => 0,
-                    };
-                    (
-                        crate::parquet_metadata::physical_type_to_u8(phys_type),
-                        fbl,
-                        col_desc.descriptor.max_rep_level as u8,
-                        col_desc.descriptor.max_def_level as u8,
-                    )
-                } else {
-                    (0, 0, 0, 0)
-                };
-
-            crate::parquet_metadata::ParquetMetaColumnInfo {
-                name: col.name,
-                col_type_code: col_type.code(),
-                id: col.id,
-                flags,
-                fixed_byte_len,
-                physical_type,
-                max_rep_level,
-                max_def_level,
-            }
-        })
-        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]

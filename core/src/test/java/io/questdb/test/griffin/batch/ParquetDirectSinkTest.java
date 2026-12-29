@@ -27,8 +27,14 @@ package io.questdb.test.griffin.batch;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.TableWriterAPI;
+import io.questdb.cairo.wal.WalUtils;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.InsertMethod;
 import io.questdb.cairo.sql.InsertOperation;
@@ -36,6 +42,9 @@ import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.cairo.wal.DefaultWalListener;
+import io.questdb.cairo.wal.WalListener;
 import io.questdb.cutlass.text.CopyImportRequestJob;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
@@ -45,11 +54,19 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.batch.ParquetPartitionSink;
+import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
+import io.questdb.std.BitSet;
+import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.DefaultTestCairoConfiguration;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -58,6 +75,7 @@ import org.junit.Test;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -72,6 +90,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
 
     @After
     public void resetDirectSinkFlags() {
+        ParquetPartitionSink.setAfterStageBeforePublishHookForTesting(null);
         ParquetPartitionSink.setEnabledForTesting(true);
         ParquetPartitionSink.setMinInsertRowsForTesting(ParquetPartitionSink.DEFAULT_MIN_INSERT_ROWS);
     }
@@ -135,6 +154,75 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                 cancelBreaker.close();
             }
             Assert.assertNull("cancelled CTAS table must be dropped", engine.getTableTokenIfExists("ctas_cancelled"));
+            assertNoStagingDirsUnderDbRoot();
+
+            // 1b. Cancellation inside nativeEncodeAll (JNI checkIfTripped() polling): let ingest & pre-checks pass, trip inside nativeEncodeAll!
+            final AtomicBoolean tripOnNativeCheck = new AtomicBoolean(false);
+            final AtomicBoolean nativeCheckCalled = new AtomicBoolean(false);
+            final NetworkSqlExecutionCircuitBreaker encodeCancelBreaker = new NetworkSqlExecutionCircuitBreaker(engine, cbConfig) {
+                @Override
+                public boolean checkIfTripped() {
+                    if (tripOnNativeCheck.get()) {
+                        nativeCheckCalled.set(true);
+                        return true;
+                    }
+                    return super.checkIfTripped();
+                }
+
+                @Override
+                public boolean isThreadSafe() {
+                    return true;
+                }
+
+                @Override
+                public void statefulThrowExceptionIfTripped() {
+                    if (nativeCheckCalled.get()) {
+                        throw CairoException.queryCancelled();
+                    }
+                    super.statefulThrowExceptionIfTripped();
+                }
+
+                @Override
+                protected boolean testConnection(long fd) {
+                    return false;
+                }
+            };
+            final SqlExecutionContextImpl encodeCancelCtx = new SqlExecutionContextImpl(engine, 1) {
+                @Override
+                public @org.jetbrains.annotations.NotNull io.questdb.cairo.sql.SqlExecutionCircuitBreaker getCircuitBreaker() {
+                    return encodeCancelBreaker;
+                }
+            };
+            encodeCancelCtx.with(AllowAllSecurityContext.INSTANCE, null, null, 1, encodeCancelBreaker);
+            encodeCancelCtx.setQueryEngine(QueryEngine.BATCH);
+            try {
+                execute("CREATE TABLE enc_cancel_dst (id LONG, vc STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+                ParquetPartitionSink.setMinInsertRowsForTesting(1);
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    final CompiledQuery cq = compiler.compile(
+                            "INSERT INTO enc_cancel_dst SELECT * FROM oom_src WHERE id <= 2_000",
+                            encodeCancelCtx
+                    );
+                    try (InsertOperation op = cq.popInsertOperation();
+                         InsertMethod method = op.createMethod(encodeCancelCtx)) {
+                        Assert.assertEquals(2_000L, method.execute(encodeCancelCtx));
+                        // Now arm checkIfTripped() ONLY after execute() succeeded so nativeEncodeAll itself catches cancellation!
+                        tripOnNativeCheck.set(true);
+                        try {
+                            method.commit();
+                            Assert.fail("expected cancellation inside nativeEncodeAll");
+                        } catch (CairoException e) {
+                            Assert.assertTrue("expected interruption/cancellation: " + e.getMessage(),
+                                    e.isInterruption() || e.isCancellation());
+                        }
+                    }
+                }
+            } finally {
+                encodeCancelCtx.close();
+                encodeCancelBreaker.close();
+            }
+            Assert.assertTrue("nativeEncodeAll must have polled circuitBreaker.checkIfTripped()", nativeCheckCalled.get());
+            assertQuery("SELECT count() FROM enc_cancel_dst").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
             assertNoStagingDirsUnderDbRoot();
 
             // 2. Tight per-query MemoryTracker limit must trip cleanly on Rust QdbAllocator with zero leaks.
@@ -676,6 +764,947 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
             assertWalTableHealthy("trunc_direct", 1, 1);
             assertQuery("SELECT count() FROM trunc_direct").noLeakCheck().noRandomAccess().expectSize().returns("count\n48\n");
         });
+    }
+
+    /**
+     * CRITICAL-1 & CRITICAL-2: When a concurrent WAL commit races between {@code nativeEncodeAll}
+     * and {@code publishStagedPartitions}, the sequencer write-lock gate declines direct publish,
+     * cleans up staging, and drains 100% of intact buffered rows (with un-remapped original local
+     * symbol IDs!) into {@code WalWriter} with zero data loss.
+     */
+    @Test
+    public void testPostEncodeFallbackRaceZeroDataLossAndSymbolIntegrity() throws Exception {
+        assertMemoryLeak(() -> {
+            ParquetPartitionSink.setMinInsertRowsForTesting(1);
+            execute("""
+                    CREATE TABLE race_src AS (
+                        SELECT
+                            x AS id,
+                            CASE x % 4 WHEN 0 THEN NULL WHEN 1 THEN 'pre_a' WHEN 2 THEN 'new_x' ELSE 'new_y' END::SYMBOL AS sym,
+                            CASE x % 3 WHEN 0 THEN NULL ELSE 'vc_' || x END::VARCHAR AS vc,
+                            CASE x % 3 WHEN 0 THEN NULL ELSE 'str_' || x END::STRING AS s,
+                            timestamp_sequence('2024-07-02T00:00:00.000000Z', 3_600_000_000L) AS ts
+                        FROM long_sequence(72)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+
+            execute("CREATE TABLE race_ref (id LONG, sym SYMBOL, vc VARCHAR, s STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+            execute("CREATE TABLE race_dir (id LONG, sym SYMBOL, vc VARCHAR, s STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+
+            // Seed day 1 with existing symbols so local-to-global remap is non-identity.
+            execute("INSERT INTO race_ref VALUES (-1, 'pre_b', 'seed_vc', 'seed_s', '2024-07-01T00:00:00.000000Z'), (-2, 'pre_a', 'seed_vc2', 'seed_s2', '2024-07-01T01:00:00.000000Z')");
+            execute("INSERT INTO race_dir VALUES (-1, 'pre_b', 'seed_vc', 'seed_s', '2024-07-01T00:00:00.000000Z'), (-2, 'pre_a', 'seed_vc2', 'seed_s2', '2024-07-01T01:00:00.000000Z')");
+            drainWalQueue();
+
+            // Inject a concurrent WAL commit AFTER nativeEncodeAll finishes and BEFORE publishStagedPartitions!
+            final AtomicBoolean fired = new AtomicBoolean(false);
+            ParquetPartitionSink.setAfterStageBeforePublishHookForTesting(() -> {
+                if (fired.compareAndSet(false, true)) {
+                    try {
+                        execute("INSERT INTO race_dir VALUES (-3, 'concurrent_sym', 'conc_vc', 'conc_s', '2024-07-01T02:00:00.000000Z')");
+                    } catch (SqlException e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+            });
+            try {
+                executeWithEngine(QueryEngine.BATCH, "INSERT INTO race_dir SELECT * FROM race_src");
+            } finally {
+                ParquetPartitionSink.setAfterStageBeforePublishHookForTesting(null);
+            }
+            Assert.assertTrue("post-encode race hook must have fired", fired.get());
+            drainWalQueue();
+
+            // Apply the exact same transactions to reference table.
+            execute("INSERT INTO race_ref VALUES (-3, 'concurrent_sym', 'conc_vc', 'conc_s', '2024-07-01T02:00:00.000000Z')");
+            executeWithEngine(QueryEngine.LEGACY, "INSERT INTO race_ref SELECT * FROM race_src");
+            drainWalQueue();
+
+            assertTableParityBothEngines("race_ref", "race_dir");
+            assertQuery("SELECT count() FROM race_dir").noLeakCheck().noRandomAccess().expectSize().returns("count\n75\n");
+            assertWalTableHealthy("race_dir", 3, 3);
+            assertNoStagingDirsUnderDbRoot();
+        });
+    }
+
+    /**
+     * CRITICAL-2: Custom {@link WalListener} (HA replication / WAL shipping / PITR) disables direct
+     * WAL bypass so every transaction reaches the listener; existing and concurrently created
+     * materialized views never miss rows.
+     */
+    @Test
+    public void testCustomWalListenerReplicationGateAndMatViewGate() throws Exception {
+        assertMemoryLeak(() -> {
+            ParquetPartitionSink.setMinInsertRowsForTesting(1);
+            execute("""
+                    CREATE TABLE rep_src AS (
+                        SELECT
+                            x AS id,
+                            ('s_' || (x % 4))::SYMBOL AS sym,
+                            timestamp_sequence('2024-08-01T00:00:00.000000Z', 3_600_000_000L) AS ts
+                        FROM long_sequence(48)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+
+            // 1. Custom WalListener installed on engine -> direct bypass must decline and emit WAL txns.
+            final AtomicInteger dataTxnsSeen = new AtomicInteger(0);
+            final WalListener prevListener = engine.getWalListener();
+            engine.setWalListener(new DefaultWalListener() {
+                @Override
+                public void dataTxnCommitted(TableToken tableToken, long txn, long timestamp, int walId, int segmentId, int segmentTxn) {
+                    if (tableToken.getTableName().startsWith("rep_")) {
+                        dataTxnsSeen.incrementAndGet();
+                    }
+                }
+            });
+            try {
+                executeWithEngine(
+                        QueryEngine.BATCH,
+                        "CREATE TABLE rep_ctas AS (SELECT * FROM rep_src) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET"
+                );
+                execute("CREATE TABLE rep_ins (id LONG, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+                executeWithEngine(QueryEngine.BATCH, "INSERT INTO rep_ins SELECT * FROM rep_src");
+                drainWalQueue();
+            } finally {
+                engine.setWalListener(prevListener);
+            }
+            Assert.assertEquals("custom WalListener must receive both CTAS and INSERT WAL transactions", 2, dataTxnsSeen.get());
+            assertWalTableHealthy("rep_ctas", 1, 1);
+            assertWalTableHealthy("rep_ins", 1, 1);
+            assertQuery("SELECT count() FROM rep_ctas").noLeakCheck().noRandomAccess().expectSize().returns("count\n48\n");
+            assertQuery("SELECT count() FROM rep_ins").noLeakCheck().noRandomAccess().expectSize().returns("count\n48\n");
+
+            // 2. Concurrent CREATE MATERIALIZED VIEW fired between nativeEncodeAll and publishStagedPartitions!
+            execute("CREATE TABLE mv_base (id LONG, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+            final AtomicBoolean mvCreated = new AtomicBoolean(false);
+            ParquetPartitionSink.setAfterStageBeforePublishHookForTesting(() -> {
+                if (mvCreated.compareAndSet(false, true)) {
+                    try {
+                        execute("CREATE MATERIALIZED VIEW mv_race AS (SELECT ts, count() AS cnt FROM mv_base SAMPLE BY 1d) PARTITION BY DAY");
+                    } catch (SqlException e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+            });
+            try {
+                executeWithEngine(QueryEngine.BATCH, "INSERT INTO mv_base SELECT * FROM rep_src");
+            } finally {
+                ParquetPartitionSink.setAfterStageBeforePublishHookForTesting(null);
+            }
+            Assert.assertTrue("MV race hook must have fired", mvCreated.get());
+            drainWalQueue();
+            drainMatViewQueue(engine);
+            drainWalQueue();
+
+            // MV must see ALL 48 rows (2 days x 24 rows), never frozen at 0!
+            assertQuery("SELECT sum(cnt) FROM mv_race")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("sum\n48\n");
+            assertNoStagingDirsUnderDbRoot();
+        });
+    }
+
+    /**
+     * CRITICAL-3: Abandoned {@code .pq_direct_*} directories left behind by a hard crash (including
+     * oversized garbage {@code _pm}) are purged on {@link TableWriter} open and never corrupt a
+     * subsequent direct commit's fresh {@code _pm}.
+     */
+    @Test
+    public void testCrashRecoveryStaleStagingDirCleanupAndFreshPm() throws Exception {
+        assertMemoryLeak(() -> {
+            ParquetPartitionSink.setMinInsertRowsForTesting(1);
+            execute("CREATE TABLE crash_pq (id LONG, vc VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+            engine.releaseAllWriters();
+
+            // Plant abandoned staging dirs with oversized garbage _pm files inside the table folder.
+            final TableToken token = engine.verifyTableName("crash_pq");
+            final File tableDir = new File(root.toString(), token.getDirName());
+            final File staleDir1 = new File(tableDir, ".pq_direct_1/p0");
+            final File staleDir2 = new File(tableDir, ".pq_direct_0_999999_99/p0");
+            Assert.assertTrue(staleDir1.mkdirs());
+            Assert.assertTrue(staleDir2.mkdirs());
+            final byte[] garbage = new byte[64 * 1024];
+            for (int i = 0; i < garbage.length; i++) {
+                garbage[i] = (byte) (i ^ 0x5A);
+            }
+            try (FileOutputStream fos1 = new FileOutputStream(new File(staleDir1, "_pm"));
+                 FileOutputStream fos2 = new FileOutputStream(new File(staleDir2, "_pm"))) {
+                fos1.write(garbage);
+                fos2.write(garbage);
+            }
+            Assert.assertTrue(new File(tableDir, ".pq_direct_1").exists());
+            Assert.assertTrue(new File(tableDir, ".pq_direct_0_999999_99").exists());
+
+            // Seed source table so batch engine reads columnar ResultBatch directly.
+            execute("""
+                    CREATE TABLE crash_src AS (
+                        SELECT x AS id, ('row_' || x)::VARCHAR AS vc, timestamp_sequence('2024-09-01T00:00:00.000000Z', 3_600_000_000L) AS ts
+                        FROM long_sequence(48)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+
+            // Fresh direct INSERT opens TableWriter -> purges stale .pq_direct_* and writes fresh _pm via openRWFresh.
+            executeWithEngine(QueryEngine.BATCH, "INSERT INTO crash_pq SELECT * FROM crash_src");
+            assertZeroWalTransactions("crash_pq");
+            assertAllPartitionsParquet("crash_pq", 2);
+            assertNoStagingDirsUnderDbRoot();
+            Assert.assertFalse(new File(tableDir, ".pq_direct_1").exists());
+            Assert.assertFalse(new File(tableDir, ".pq_direct_0_999999_99").exists());
+
+            // Restart and read under both engines to verify _pm integrity.
+            engine.releaseAllWriters();
+            engine.releaseAllReaders();
+            try (CairoEngine reopened = new CairoEngine(configuration);
+                 SqlExecutionContextImpl reopenCtx = new SqlExecutionContextImpl(reopened, 1)) {
+                reopenCtx.with(AllowAllSecurityContext.INSTANCE);
+                reopenCtx.setQueryEngine(QueryEngine.LEGACY);
+                TestUtils.assertEquals("count\tmin\tmax\n48\t1\t48\n", dumpQuery(reopened, reopenCtx, "SELECT count(), min(id), max(id) FROM crash_pq"));
+                reopenCtx.setQueryEngine(QueryEngine.BATCH);
+                TestUtils.assertEquals("count\tmin\tmax\n48\t1\t48\n", dumpQuery(reopened, reopenCtx, "SELECT count(), min(id), max(id) FROM crash_pq"));
+            }
+        });
+    }
+
+    /**
+     * CRITICAL-4: Concurrent {@code ALTER TABLE ADD COLUMN} (including {@code SYMBOL}) or
+     * {@code RENAME TABLE} between {@link InsertMethod#execute} and {@link InsertMethod#commit}
+     * throws {@link TableReferenceOutOfDateException} with zero partial commits and zero staging leaks.
+     */
+    @Test
+    public void testAlterAddColumnAndRenameBetweenExecuteAndCommit() throws Exception {
+        assertMemoryLeak(() -> {
+            ParquetPartitionSink.setMinInsertRowsForTesting(1);
+            execute("""
+                    CREATE TABLE ddl_src AS (
+                        SELECT x AS id, timestamp_sequence('2024-10-01T00:00:00.000000Z', 3_600_000_000L) AS ts
+                        FROM long_sequence(24)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+
+            // 1. ALTER TABLE ADD COLUMN (SYMBOL) BEFORE drainWalQueue (only sequencer structureVersion bumped)
+            execute("CREATE TABLE ddl_alter_unapplied (id LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final CompiledQuery cq = compiler.compile("INSERT INTO ddl_alter_unapplied SELECT * FROM ddl_src", sqlExecutionContext);
+                try (InsertOperation op = cq.popInsertOperation();
+                     InsertMethod method = op.createMethod(sqlExecutionContext)) {
+                    Assert.assertEquals(24L, method.execute(sqlExecutionContext));
+                    execute("ALTER TABLE ddl_alter_unapplied ADD COLUMN extra_sym SYMBOL");
+                    try {
+                        method.commit();
+                        Assert.fail("expected TableReferenceOutOfDateException after unapplied ALTER TABLE ADD COLUMN");
+                    } catch (TableReferenceOutOfDateException expected) {
+                        // expected
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+            drainWalQueue();
+            assertQuery("SELECT count() FROM ddl_alter_unapplied").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+            assertNoStagingDirsUnderDbRoot();
+
+            // 2. ALTER TABLE ADD COLUMN (SYMBOL) AFTER drainWalQueue (both sequencer and TableWriter metadataVersion bumped)
+            execute("CREATE TABLE ddl_alter_applied (id LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final CompiledQuery cq = compiler.compile("INSERT INTO ddl_alter_applied SELECT * FROM ddl_src", sqlExecutionContext);
+                try (InsertOperation op = cq.popInsertOperation();
+                     InsertMethod method = op.createMethod(sqlExecutionContext)) {
+                    Assert.assertEquals(24L, method.execute(sqlExecutionContext));
+                    execute("ALTER TABLE ddl_alter_applied ADD COLUMN extra_sym SYMBOL");
+                    drainWalQueue();
+                    try {
+                        method.commit();
+                        Assert.fail("expected TableReferenceOutOfDateException after applied ALTER TABLE ADD COLUMN");
+                    } catch (TableReferenceOutOfDateException expected) {
+                        // expected
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+            assertQuery("SELECT count() FROM ddl_alter_applied").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+            assertNoStagingDirsUnderDbRoot();
+
+            // 3. RENAME TABLE between execute() and commit()
+            execute("CREATE TABLE ddl_rename_old (id LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final CompiledQuery cq = compiler.compile("INSERT INTO ddl_rename_old SELECT * FROM ddl_src", sqlExecutionContext);
+                try (InsertOperation op = cq.popInsertOperation();
+                     InsertMethod method = op.createMethod(sqlExecutionContext)) {
+                    Assert.assertEquals(24L, method.execute(sqlExecutionContext));
+                    execute("RENAME TABLE ddl_rename_old TO ddl_rename_new");
+                    drainWalQueue();
+                    try {
+                        method.commit();
+                        Assert.fail("expected TableReferenceOutOfDateException after RENAME TABLE");
+                    } catch (TableReferenceOutOfDateException expected) {
+                        // expected
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+            assertQuery("SELECT count() FROM ddl_rename_new").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+            assertNoStagingDirsUnderDbRoot();
+        });
+    }
+
+    /**
+     * CRITICAL-5, HIGH-2 & LOW-1: TTL tables cleanly route through WAL; split-partition overlap
+     * (when lower half was dropped leaving a mid-day split partition) is detected and falls back to
+     * WAL; and {@code 5|15|30 MINUTES} partition granularities work on direct Parquet CTAS.
+     */
+    @Test
+    public void testTtlTableSplitPartitionOverlapAndMinuteGranularities() throws Exception {
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 10);
+        assertMemoryLeak(() -> {
+            ParquetPartitionSink.setMinInsertRowsForTesting(1);
+
+            // 1. HIGH-2: TTL table must NOT bypass WAL (ApplyWal2TableJob enforces TTL).
+            execute("CREATE TABLE ttl_pq (id LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY TTL 2 DAYS WAL FORMAT PARQUET");
+            executeWithEngine(
+                    QueryEngine.BATCH,
+                    "INSERT INTO ttl_pq SELECT x, timestamp_sequence('2024-01-01T00:00:00.000000Z', 43_200_000_000L) FROM long_sequence(10)"
+            );
+            drainWalQueue();
+            assertWalTableHealthy("ttl_pq", 1, 1);
+            // 10 rows spanning 5 days with TTL 2 DAYS -> oldest days evicted by WAL apply!
+            assertQuery("SELECT count() < 10 FROM ttl_pq").noLeakCheck().noRandomAccess().expectSize().returns("column\ntrue\n");
+
+            // 2. CRITICAL-5: Split-partition overlap when lower half of 2024-04-01 was dropped leaving ONLY a mid-day split!
+            execute("CREATE TABLE split_pq (id LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+            execute("INSERT INTO split_pq SELECT x, timestamp_sequence('2024-04-01T00:00:00.000000Z', 60_000_000L) FROM long_sequence(600)");
+            drainWalQueue();
+            // Convert partition to NATIVE and O3-insert near the upper 10% so 2024-04-01 splits into 2024-04-01 and 2024-04-01T090000-000001.
+            execute("ALTER TABLE split_pq CONVERT PARTITION TO NATIVE LIST '2024-04-01'");
+            drainWalQueue();
+            execute("INSERT INTO split_pq VALUES (-1, '2024-04-01T09:00:00.000001Z')");
+            drainWalQueue();
+            final String partsBeforeDrop = dumpQuery(QueryEngine.LEGACY, "SELECT name FROM table_partitions('split_pq') ORDER BY name");
+            Assert.assertTrue("expected split partition in table_partitions: " + partsBeforeDrop, partsBeforeDrop.contains("2024-04-01T09"));
+
+            // Remove ONLY the lower half [00:00 .. 09:00:00.000001) via WAL replace-range, leaving ONLY the mid-day split!
+            try (WalWriter ww = engine.getWalWriter(engine.verifyTableName("split_pq"))) {
+                ww.commitWithParams(
+                        MicrosTimestampDriver.floor("2024-04-01T00:00:00.000000Z"),
+                        MicrosTimestampDriver.floor("2024-04-01T09:00:00.000001Z"),
+                        WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE
+                );
+            }
+            drainWalQueue();
+
+            final String partsAfterAttach = dumpQuery(QueryEngine.LEGACY, "SELECT name FROM table_partitions('split_pq') ORDER BY name");
+            Assert.assertTrue("expected only mid-day split partition to exist: " + partsAfterAttach, partsAfterAttach.contains("2024-04-01T09"));
+            Assert.assertFalse("lower half 2024-04-01 must have been dropped: " + partsAfterAttach, partsAfterAttach.contains("\n2024-04-01\n"));
+            final String remainingBefore = dumpQuery(QueryEngine.LEGACY, "SELECT count() FROM split_pq");
+            final long beforeCount = Long.parseLong(remainingBefore.split("\n")[1].trim());
+            Assert.assertTrue("split upper half must hold rows", beforeCount > 0);
+
+            // Create source table on day 2024-04-01T01:00:00Z so batch engine streams ResultBatch into direct sink.
+            execute("""
+                    CREATE TABLE split_in_src AS (
+                        SELECT 10000 + x AS id, timestamp_sequence('2024-04-01T01:00:00.000000Z', 60_000_000L) AS ts
+                        FROM long_sequence(20)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+
+            // Now bulk-insert rows at 2024-04-01T01:00:00Z (same logical DAY as remaining mid-day split!).
+            // Must detect split-partition overlap (via floored partition timestamps + getLogicalPartitionFirstIndex)
+            // and fall back cleanly to WAL instead of colliding with the mid-day split!
+            executeWithEngine(QueryEngine.BATCH, "INSERT INTO split_pq SELECT * FROM split_in_src");
+            drainWalQueue();
+            assertQuery("SELECT count() FROM split_pq")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n" + (beforeCount + 20) + "\n");
+            assertQuery("SELECT count() FROM split_pq WHERE id > 10000")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n20\n");
+
+            // 3. 5, 15, and 30 MINUTES partition granularities via direct Parquet CTAS.
+            execute("""
+                    CREATE TABLE min_src AS (
+                        SELECT x AS id, 'm_' || x AS tag, timestamp_sequence('2024-05-01T00:00:00.000000Z', 60_000_000L) AS ts
+                        FROM long_sequence(90)
+                    )""");
+            final ObjList<String> minGrans = new ObjList<>(3);
+            minGrans.add("5 MINUTES");
+            minGrans.add("15 MINUTES");
+            minGrans.add("30 MINUTES");
+            for (int g = 0; g < minGrans.size(); g++) {
+                final String gran = minGrans.getQuick(g);
+                final String suffix = gran.replace(" ", "_").toLowerCase();
+                final String refTbl = "min_ref_" + suffix;
+                final String dirTbl = "min_dir_" + suffix;
+                executeWithEngine(
+                        QueryEngine.LEGACY,
+                        "CREATE TABLE " + refTbl + " AS (SELECT * FROM min_src ORDER BY id DESC) TIMESTAMP(ts) PARTITION BY " + gran + " WAL FORMAT PARQUET"
+                );
+                drainWalQueue();
+                executeWithEngine(
+                        QueryEngine.BATCH,
+                        "CREATE TABLE " + dirTbl + " AS (SELECT * FROM min_src ORDER BY id DESC) TIMESTAMP(ts) PARTITION BY " + gran + " WAL FORMAT PARQUET"
+                );
+                assertNoWalSegments(dirTbl);
+                assertWalTableHealthy(dirTbl, 0, 0);
+                assertTableParityBothEngines(refTbl, dirTbl);
+                TestUtils.assertEquals(
+                        dumpQuery(QueryEngine.LEGACY, "SELECT name, numRows, isParquet FROM table_partitions('" + refTbl + "') ORDER BY name"),
+                        dumpQuery(QueryEngine.LEGACY, "SELECT name, numRows, isParquet FROM table_partitions('" + dirTbl + "') ORDER BY name")
+                );
+            }
+        });
+    }
+
+    /**
+     * HIGH-1 & MEDIUM-3: Verifies direct Parquet commit under {@link CommitMode#SYNC},
+     * {@link CommitMode#ADAPTIVE}, and {@link CommitMode#ASYNC} across engine restarts, tests
+     * {@link TestFilesFacadeImpl} fault injection rollback on {@code rename} failure, and verifies
+     * explicit runtime validation in {@link TableWriter#commitDirectParquetPartitions} (works under {@code -da}).
+     */
+    @Test
+    public void testCommitModesSyncAdaptiveAsyncAndFaultInjectionRollback() throws Exception {
+        // 1. Test SYNC, ADAPTIVE, and ASYNC durability + cold engine restart recovery.
+        final int[] modes = {CommitMode.SYNC, CommitMode.ADAPTIVE, CommitMode.ASYNC};
+        for (int mode : modes) {
+            final String modeStr = CommitMode.toString(mode);
+            final File modeRoot = temp.newFolder("pq_dur_" + modeStr.toLowerCase() + "_" + System.nanoTime());
+            final DefaultTestCairoConfiguration modeCfg = new DefaultTestCairoConfiguration(modeRoot.getAbsolutePath()) {
+                @Override
+                public int getCommitMode() {
+                    return mode;
+                }
+            };
+            TestUtils.assertMemoryLeak(() -> {
+                ParquetPartitionSink.setMinInsertRowsForTesting(1);
+                final String srcTbl = "dur_src_" + modeStr.toLowerCase();
+                final String tbl = "dur_" + modeStr.toLowerCase();
+                final String before;
+                try (CairoEngine firstEngine = new CairoEngine(modeCfg);
+                     SqlExecutionContextImpl firstCtx = new SqlExecutionContextImpl(firstEngine, 1)) {
+                    firstCtx.with(AllowAllSecurityContext.INSTANCE);
+                    firstEngine.execute(
+                            "CREATE TABLE " + srcTbl + " AS (SELECT x AS id, ('s_' || (x % 5))::SYMBOL AS sym, ('v_' || x)::VARCHAR AS vc, timestamp_sequence('2024-11-01T00:00:00.000000Z', 3_600_000_000L) AS ts FROM long_sequence(72)) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                            firstCtx
+                    );
+                    firstCtx.setQueryEngine(QueryEngine.BATCH);
+                    firstEngine.execute(
+                            "CREATE TABLE " + tbl + " AS (SELECT * FROM " + srcTbl + ") TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET",
+                            firstCtx
+                    );
+                    firstCtx.setQueryEngine(QueryEngine.LEGACY);
+                    final TableToken tok = firstEngine.verifyTableName(tbl);
+                    try (Path walPath = new Path().of(modeCfg.getDbRoot()).concat(tok).concat("wal1")) {
+                        Assert.assertFalse("expected 0 WAL segments for " + tbl, modeCfg.getFilesFacade().exists(walPath.$()));
+                    }
+                    TestUtils.assertEquals(
+                            "total\tpq\n3\t3\n",
+                            dumpQuery(firstEngine, firstCtx, "SELECT count() AS total, sum(CASE WHEN isParquet THEN 1 ELSE 0 END) AS pq FROM table_partitions('" + tbl + "')")
+                    );
+                    before = dumpQuery(firstEngine, firstCtx, "SELECT * FROM " + tbl + " ORDER BY ts, id");
+                }
+
+                // Cold restart a fresh CairoEngine against the exact same root directory!
+                try (CairoEngine reopened = new CairoEngine(modeCfg);
+                     SqlExecutionContextImpl reopenCtx = new SqlExecutionContextImpl(reopened, 1)) {
+                    reopenCtx.with(AllowAllSecurityContext.INSTANCE);
+                    reopenCtx.setQueryEngine(QueryEngine.BATCH);
+                    TestUtils.assertEquals(before, dumpQuery(reopened, reopenCtx, "SELECT * FROM " + tbl + " ORDER BY ts, id"));
+                    reopenCtx.setQueryEngine(QueryEngine.LEGACY);
+                    TestUtils.assertEquals(
+                            "suspended\tbufferedTxnSize\nfalse\t0\n",
+                            dumpQuery(reopened, reopenCtx, "SELECT suspended, bufferedTxnSize FROM wal_tables() WHERE name = '" + tbl + "'")
+                    );
+                }
+            });
+        }
+
+        // 2. Fault injection: fail rename on the 2nd partition move -> 1st moved partition is rolled back cleanly!
+        final AtomicInteger renameHits = new AtomicInteger(0);
+        final FilesFacade failSecondRenameFf = new TestFilesFacadeImpl() {
+            @Override
+            public int rename(LPSZ from, LPSZ to) {
+                if (Utf8s.containsAscii(from, ".pq_direct_") && renameHits.incrementAndGet() == 2) {
+                    return Files.FILES_RENAME_ERR_OTHER;
+                }
+                return super.rename(from, to);
+            }
+        };
+        assertMemoryLeak(failSecondRenameFf, () -> {
+            ParquetPartitionSink.setMinInsertRowsForTesting(1);
+            execute("""
+                    CREATE TABLE fi_src AS (
+                        SELECT x AS id, ('s_' || (x % 3))::SYMBOL AS sym, timestamp_sequence('2024-12-01T00:00:00.000000Z', 43_200_000_000L) AS ts
+                        FROM long_sequence(6)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+            execute("CREATE TABLE fi_pq (id LONG, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+            try {
+                executeWithEngine(QueryEngine.BATCH, "INSERT INTO fi_pq SELECT * FROM fi_src");
+                Assert.fail("expected rename failure");
+            } catch (CairoException expected) {
+                Assert.assertTrue(expected.getMessage().contains("could not move staged direct parquet partition"));
+            }
+            Assert.assertEquals(2, renameHits.get());
+            assertQuery("SELECT count() FROM fi_pq").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+            assertQuery("SELECT count() FROM table_partitions('fi_pq')").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+            assertNoStagingDirsUnderDbRoot();
+
+            // Table must remain completely usable after rollback!
+            renameHits.set(100);
+            executeWithEngine(QueryEngine.BATCH, "INSERT INTO fi_pq SELECT * FROM fi_src");
+            assertAllPartitionsParquet("fi_pq", 3);
+            assertZeroWalTransactions("fi_pq");
+            assertQuery("SELECT count() FROM fi_pq").noLeakCheck().noRandomAccess().expectSize().returns("count\n6\n");
+        });
+
+        // 2b. Fault injection: fail fsync under SYNC during staging durability sync -> zero rows published, zero staging dirs left.
+        final File fsyncRoot = temp.newFolder("pq_fsync_fi_" + System.nanoTime());
+        final AtomicBoolean failFsync = new AtomicBoolean(false);
+        final FilesFacade failFsyncFf = new TestFilesFacadeImpl() {
+            @Override
+            public void fsyncAndClose(long fd) {
+                if (failFsync.get()) {
+                    close(fd);
+                    throw CairoException.critical(5).put("injected fsync failure");
+                }
+                super.fsyncAndClose(fd);
+            }
+        };
+        final DefaultTestCairoConfiguration fsyncCfg = new DefaultTestCairoConfiguration(fsyncRoot.getAbsolutePath()) {
+            @Override
+            public int getCommitMode() {
+                return CommitMode.SYNC;
+            }
+
+            @Override
+            public FilesFacade getFilesFacade() {
+                return failFsyncFf;
+            }
+        };
+        TestUtils.assertMemoryLeak(() -> {
+            ParquetPartitionSink.setMinInsertRowsForTesting(1);
+            try (CairoEngine fiEngine = new CairoEngine(fsyncCfg);
+                 SqlExecutionContextImpl fiCtx = new SqlExecutionContextImpl(fiEngine, 1)) {
+                fiCtx.with(AllowAllSecurityContext.INSTANCE);
+                fiEngine.execute(
+                        "CREATE TABLE fs_src AS (SELECT x AS id, timestamp_sequence('2024-12-01T00:00:00.000000Z', 43_200_000_000L) AS ts FROM long_sequence(6)) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        fiCtx
+                );
+                fiEngine.execute("CREATE TABLE fs_pq (id LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET", fiCtx);
+                fiCtx.setQueryEngine(QueryEngine.BATCH);
+                failFsync.set(true);
+                try {
+                    fiEngine.execute("INSERT INTO fs_pq SELECT * FROM fs_src", fiCtx);
+                    Assert.fail("expected fsync failure under SYNC commit mode");
+                } catch (CairoException expected) {
+                    // expected
+                } finally {
+                    failFsync.set(false);
+                }
+                fiCtx.setQueryEngine(QueryEngine.LEGACY);
+                TestUtils.assertEquals("count\n0\n", dumpQuery(fiEngine, fiCtx, "SELECT count() FROM fs_pq"));
+                final TableToken fsTok = fiEngine.verifyTableName("fs_pq");
+                final File[] entries = new File(fsyncRoot, fsTok.getDirName()).listFiles();
+                if (entries != null) {
+                    for (File e : entries) {
+                        Assert.assertFalse("orphan staging dir after fsync error: " + e.getName(), e.getName().startsWith(".pq_direct_"));
+                    }
+                }
+            }
+        });
+
+        // 3. MEDIUM-3: Explicit runtime validation in commitDirectParquetPartitions (works under both -ea and -da!).
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE val_pq (id LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+            final TableToken token = engine.verifyTableName("val_pq");
+            try (TableWriter writer = engine.getWriter(token, "validation test");
+                 Path dummyRoot = new Path().of(configuration.getDbRoot()).concat(token)) {
+                final BitSet nullFlags = new BitSet();
+                final LongList badSize = new LongList();
+                badSize.add(0L);
+                try {
+                    writer.commitDirectParquetPartitions(dummyRoot, badSize, nullFlags, 0, 0, 0, "val_pq", null, null, false);
+                    Assert.fail("expected bad size rejection");
+                } catch (CairoException expected) {
+                    Assert.assertTrue(expected.getMessage().contains("invalid direct parquet partition metadata size"));
+                }
+
+                final LongList badBounds = new LongList();
+                badBounds.add(86_400_000_000L);
+                badBounds.add(1L);
+                badBounds.add(86_400_000_000L + 100);
+                badBounds.add(86_400_000_000L + 50); // minTs > maxTs!
+                badBounds.add(128L);
+                try {
+                    writer.commitDirectParquetPartitions(dummyRoot, badBounds, nullFlags, 0, 0, 0, "val_pq", null, null, false);
+                    Assert.fail("expected minTs > maxTs rejection");
+                } catch (CairoException expected) {
+                    Assert.assertTrue(expected.getMessage().contains("invalid direct parquet partition metadata"));
+                }
+
+                final LongList dupPart = new LongList();
+                for (int i = 0; i < 2; i++) {
+                    dupPart.add(86_400_000_000L);
+                    dupPart.add(1L);
+                    dupPart.add(86_400_000_000L);
+                    dupPart.add(86_400_000_000L + 10);
+                    dupPart.add(128L);
+                }
+                try {
+                    writer.commitDirectParquetPartitions(dummyRoot, dupPart, nullFlags, 0, 0, 0, "val_pq", null, null, false);
+                    Assert.fail("expected duplicate partition timestamp rejection");
+                } catch (CairoException expected) {
+                    Assert.assertTrue(expected.getMessage().contains("duplicate direct parquet partition timestamp"));
+                }
+            }
+        });
+    }
+
+    /**
+     * LOW-1 Dimension 5: Non-empty target table SYMBOL dictionary merge ({@code LocalKeyIsGlobal}
+     * alignment across pre-existing + new + empty + NULL symbols) with restart and follow-up O3 WAL insert.
+     */
+    @Test
+    public void testNonEmptyTableSymbolMergeLocalKeyIsGlobal() throws Exception {
+        assertMemoryLeak(() -> {
+            ParquetPartitionSink.setMinInsertRowsForTesting(1);
+            execute("CREATE TABLE sym_ref (id LONG, s1 SYMBOL, s2 SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+            execute("CREATE TABLE sym_dir (id LONG, s1 SYMBOL, s2 SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+
+            // Seed day 1 with pre-existing symbols in reverse order vs incoming batch.
+            final String seedSql = """
+                    INSERT INTO %s VALUES
+                        (1, 'alpha', 'x1', '2024-03-01T01:00:00.000000Z'),
+                        (2, 'beta', NULL, '2024-03-01T02:00:00.000000Z'),
+                        (3, 'gamma', 'x2', '2024-03-01T03:00:00.000000Z')""";
+            execute(String.format(seedSql, "sym_ref"));
+            execute(String.format(seedSql, "sym_dir"));
+            drainWalQueue();
+
+            // Incoming source on days 2-3 mixes pre-existing ('gamma', 'alpha'), brand-new ('delta', 'epsilon', ''), and NULL!
+            execute("""
+                    CREATE TABLE sym_in AS (
+                        SELECT
+                            100 + x AS id,
+                            CASE x % 6
+                                WHEN 0 THEN NULL
+                                WHEN 1 THEN 'delta'
+                                WHEN 2 THEN 'gamma'
+                                WHEN 3 THEN 'epsilon'
+                                WHEN 4 THEN 'alpha'
+                                ELSE ''
+                            END::SYMBOL AS s1,
+                            CASE x % 4
+                                WHEN 0 THEN 'x2'
+                                WHEN 1 THEN 'x3_new'
+                                WHEN 2 THEN NULL
+                                ELSE 'x1'
+                            END::SYMBOL AS s2,
+                            timestamp_sequence('2024-03-02T00:00:00.000000Z', 3_600_000_000L) AS ts
+                        FROM long_sequence(48)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+
+            executeWithEngine(QueryEngine.LEGACY, "INSERT INTO sym_ref SELECT * FROM sym_in");
+            drainWalQueue();
+            executeWithEngine(QueryEngine.BATCH, "INSERT INTO sym_dir SELECT * FROM sym_in");
+            // Committed directly with zero additional WAL txn (seqTxn stays at 1 from seed)!
+            assertWalTableHealthy("sym_dir", 1, 1);
+            assertAllPartitionsParquet("sym_dir", 3);
+            assertTableParityBothEngines("sym_ref", "sym_dir");
+
+            // Follow-up O3 WAL insert referencing both pre-existing and newly merged direct symbols + restart!
+            execute("INSERT INTO sym_ref VALUES (999, 'delta', 'x3_new', '2024-03-02T12:30:00.000000Z')");
+            execute("INSERT INTO sym_dir VALUES (999, 'delta', 'x3_new', '2024-03-02T12:30:00.000000Z')");
+            drainWalQueue();
+            assertTableParityBothEngines("sym_ref", "sym_dir");
+        });
+    }
+
+    /**
+     * HIGH-3, HIGH-4 & LOW-1 Dimensions 6-7: Filtered ({@code index_ptr != 0}), reverse-scanned
+     * ({@code identity_step == -1}), constant ({@code identity_step == 0}) ColumnViews, empty vs
+     * NULL BINARY, negative/NULL timestamps hitting clean fallback, {@code INSERT BATCH ... O3MAXLAG},
+     * {@link InsertMethod#popWriter()} draining staged rows, and repeated prepared statement execution.
+     */
+    @Test
+    public void testFilteredReverseConstantEdgeCasesPopWriterAndRepeatedPrepared() throws Exception {
+        assertMemoryLeak(() -> {
+            ParquetPartitionSink.setMinInsertRowsForTesting(1);
+            createRichSourceTable("edge_src", 120);
+
+            // 1. Filtered (index_ptr != 0) + constant (identity_step == 0) + reverse-scanned (ORDER BY ts DESC) views.
+            final String complexSelect = """
+                    SELECT
+                        id,
+                        'const_vc'::VARCHAR AS c_vc,
+                        42::INT AS c_int,
+                        s_sym,
+                        s_var,
+                        s_str,
+                        CASE WHEN id % 3 = 0 THEN NULL WHEN id % 3 = 1 THEN from_base64('') ELSE v_bin END AS v_bin,
+                        v_uuid,
+                        v_l256,
+                        d64,
+                        d128,
+                        d256,
+                        ts
+                    FROM edge_src
+                    WHERE id % 2 = 1
+                    ORDER BY ts DESC""";
+            executeWithEngine(
+                    QueryEngine.LEGACY,
+                    "CREATE TABLE edge_ref AS (" + complexSelect + ") TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET"
+            );
+            drainWalQueue();
+            executeWithEngine(
+                    QueryEngine.BATCH,
+                    "CREATE TABLE edge_dir AS (" + complexSelect + ") TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET"
+            );
+            assertNoWalSegments("edge_dir");
+            assertAllPartitionsParquet("edge_dir", 5);
+            assertTableParityBothEngines("edge_ref", "edge_dir");
+
+            // 1b. Filtered native VARCHAR with aux-only predicate (`s_var IS NOT NULL` / `length(s_var) > 0`).
+            executeWithEngine(
+                    QueryEngine.LEGACY,
+                    "CREATE TABLE aux_vc_ref AS (SELECT id, s_var, ts FROM edge_src WHERE s_var IS NOT NULL AND length(s_var) > 0) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET"
+            );
+            drainWalQueue();
+            executeWithEngine(
+                    QueryEngine.BATCH,
+                    "CREATE TABLE aux_vc_dir AS (SELECT id, s_var, ts FROM edge_src WHERE s_var IS NOT NULL AND length(s_var) > 0) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET"
+            );
+            drainWalQueue();
+            assertTableParityBothEngines("aux_vc_ref", "aux_vc_dir");
+
+            // 2. Negative (pre-1970) and NULL designated timestamps hit clean fallback and throw QuestDB's canonical error.
+            execute("""
+                    CREATE TABLE neg_src AS (
+                        SELECT 1 AS id, '1969-12-31T23:00:00.000000Z'::TIMESTAMP AS ts
+                        UNION ALL
+                        SELECT 2 AS id, '2024-01-01T00:00:00.000000Z'::TIMESTAMP AS ts
+                    )""");
+            try {
+                executeWithEngine(
+                        QueryEngine.BATCH,
+                        "CREATE TABLE neg_pq AS (SELECT * FROM neg_src) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET"
+                );
+                Assert.fail("expected negative designated timestamp error");
+            } catch (CairoException expected) {
+                Assert.assertTrue("unexpected error: " + expected.getMessage(), expected.getMessage().contains("before 1970-01-01"));
+            }
+            Assert.assertNull(engine.getTableTokenIfExists("neg_pq"));
+
+            execute("""
+                    CREATE TABLE null_ts_src AS (
+                        SELECT 1 AS id, '2024-01-01T00:00:00.000000Z'::TIMESTAMP AS ts
+                        UNION ALL
+                        SELECT 2 AS id, NULL::TIMESTAMP AS ts
+                    )""");
+            try {
+                executeWithEngine(
+                        QueryEngine.BATCH,
+                        "CREATE TABLE null_ts_pq AS (SELECT * FROM null_ts_src) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET"
+                );
+                Assert.fail("expected null designated timestamp error");
+            } catch (CairoException expected) {
+                Assert.assertTrue("unexpected error: " + expected.getMessage(), expected.getMessage().contains("cannot be NULL"));
+            }
+            Assert.assertNull(engine.getTableTokenIfExists("null_ts_pq"));
+            assertNoStagingDirsUnderDbRoot();
+
+            // 3. INSERT BATCH ... O3MAXLAG ... honors batchSize/o3MaxLag cleanly on fallback.
+            execute("CREATE TABLE batch_pq (id LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+            execute("INSERT INTO batch_pq VALUES (0, '2024-01-01T00:00:00.000000Z')");
+            drainWalQueue();
+            executeWithEngine(
+                    QueryEngine.BATCH,
+                    "INSERT BATCH 25 O3MAXLAG 1000000us INTO batch_pq SELECT id, ts FROM edge_src"
+            );
+            drainWalQueue();
+            assertQuery("SELECT count(), min(id), max(id) FROM batch_pq")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\tmin\tmax\n121\t0\t120\n");
+
+            // 4. HIGH-4: InsertMethod.popWriter() MUST drain staged direct Parquet rows before returning writer!
+            execute("CREATE TABLE pop_pq (id LONG, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final CompiledQuery cq = compiler.compile("INSERT INTO pop_pq SELECT id, s_sym, ts FROM edge_src WHERE id <= 30", sqlExecutionContext);
+                try (InsertOperation op = cq.popInsertOperation();
+                     InsertMethod method = op.createMethod(sqlExecutionContext)) {
+                    Assert.assertEquals(30L, method.execute(sqlExecutionContext));
+                    try (TableWriterAPI popped = method.popWriter()) {
+                        Assert.assertNotNull(popped);
+                        popped.commit();
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+            drainWalQueue();
+            assertQuery("SELECT count(), min(id), max(id) FROM pop_pq")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\tmin\tmax\n30\t1\t30\n");
+
+            // 5. Repeated prepared InsertOperation execution with bind variables (PGWire-style reuse).
+            execute("CREATE TABLE prep_pq (id LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+            final BindVariableServiceImpl bvs = new BindVariableServiceImpl(configuration);
+            try (SqlExecutionContextImpl prepCtx = new SqlExecutionContextImpl(engine, 1);
+                 SqlCompiler compiler = engine.getSqlCompiler()) {
+                prepCtx.with(AllowAllSecurityContext.INSTANCE, bvs, null);
+                prepCtx.setQueryEngine(QueryEngine.BATCH);
+                bvs.setLong(0, 1L);
+                bvs.setLong(1, 24L);
+                final CompiledQuery cq = compiler.compile("INSERT INTO prep_pq SELECT id, ts FROM edge_src WHERE id >= $1 AND id <= $2", prepCtx);
+                try (InsertOperation op = cq.popInsertOperation()) {
+                    // Execution 1: Day 1 (ids 1..24) -> direct Parquet fast path
+                    try (InsertMethod m1 = op.createMethod(prepCtx)) {
+                        Assert.assertEquals(24L, m1.execute(prepCtx));
+                        m1.commit();
+                    }
+                    // Execution 2: Day 2 (ids 25..48) -> direct Parquet fast path again on same compiled InsertOperation!
+                    bvs.setLong(0, 25L);
+                    bvs.setLong(1, 48L);
+                    try (InsertMethod m2 = op.createMethod(prepCtx)) {
+                        Assert.assertEquals(24L, m2.execute(prepCtx));
+                        m2.commit();
+                    }
+                }
+            }
+            assertZeroWalTransactions("prep_pq");
+            assertAllPartitionsParquet("prep_pq", 2);
+            assertQuery("SELECT count(), min(id), max(id) FROM prep_pq")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\tmin\tmax\n48\t1\t48\n");
+        });
+    }
+
+    /**
+     * HIGH-5: {@code COPY ... FROM} into {@code FORMAT PARQUET WAL} with all-inlined {@code VARCHAR}
+     * (no {@code .d} file), {@code STRING}, {@code DECIMAL}, and {@code TIMESTAMP_NS}; plus failure
+     * cleanup during Parquet conversion leaving zero {@code .attachable} dirs in the table folder.
+     */
+    @Test
+    public void testCopyCsvAllTypesAllInlinedVarcharAndFailureCleanup() throws Exception {
+        final String oldInputRoot = inputRoot;
+        final String oldInputWorkRoot = inputWorkRoot;
+        final File dir = temp.newFolder("pq_copy_edge_" + System.nanoTime());
+        final File workDir = temp.newFolder("pq_copy_edge_work_" + System.nanoTime());
+        inputRoot = dir.getAbsolutePath();
+        inputWorkRoot = workDir.getAbsolutePath();
+        try {
+            // 1. All-inlined VARCHAR (<= 9 bytes -> .d absent/empty!), STRING, DECIMAL, TIMESTAMP_NS.
+            assertMemoryLeak(() -> {
+                final StringBuilder csv = new StringBuilder();
+                csv.append("id,short_vc,s_str,dec_v,ts\n");
+                for (int d = 0; d < 2; d++) {
+                    for (int i = 0; i < 20; i++) {
+                        final int id = d * 100 + i;
+                        csv.append(id).append(',')
+                                .append("v").append(i).append(',') // <= 3 bytes: 100% inlined in .i!
+                                .append("str_").append(id).append(',')
+                                .append(id).append(".25,")
+                                .append("2024-06-0").append(d + 1)
+                                .append("T00:").append(String.format("%02d", i)).append(":00.000000000Z\n");
+                    }
+                }
+                final File csvFile = new File(dir, "inlined_types.csv");
+                try (FileOutputStream fos = new FileOutputStream(csvFile)) {
+                    fos.write(csv.toString().getBytes(StandardCharsets.UTF_8));
+                }
+
+                execute("""
+                        CREATE TABLE copy_inlined (
+                            id INT,
+                            short_vc VARCHAR,
+                            s_str STRING,
+                            dec_v DECIMAL(10, 2),
+                            ts TIMESTAMP_NS
+                        ) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET""");
+
+                try (CopyImportRequestJob copyJob = new CopyImportRequestJob(engine, 1)) {
+                    try (RecordCursorFactory factory = select("COPY copy_inlined FROM 'inlined_types.csv' WITH HEADER true");
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        while (cursor.hasNext()) {
+                            // consume import id row
+                        }
+                    }
+                    copyJob.drain(0);
+                }
+
+                assertAllPartitionsParquet("copy_inlined", 2);
+                assertQuery("SELECT count() FROM copy_inlined WHERE short_vc IS NOT NULL")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n40\n");
+                assertQuery("SELECT short_vc, s_str, dec_v FROM copy_inlined WHERE id = 105")
+                        .noLeakCheck()
+                        .returns("short_vc\ts_str\tdec_v\nv5\tstr_105\t105.25\n");
+            });
+
+            // 2. Failure during convertStagedPartitionsToParquet (before movePartitions!) leaves ZERO .attachable dirs in table dir!
+            final AtomicBoolean failPmOpen = new AtomicBoolean(true);
+            final FilesFacade failPmFf = new TestFilesFacadeImpl() {
+                @Override
+                public long openRW(LPSZ name, int opts) {
+                    if (failPmOpen.get() && Utf8s.endsWithAscii(name, "_pm")) {
+                        return -1L;
+                    }
+                    return super.openRW(name, opts);
+                }
+            };
+            assertMemoryLeak(failPmFf, () -> {
+                execute("""
+                        CREATE TABLE copy_fail_clean (
+                            id INT,
+                            short_vc VARCHAR,
+                            s_str STRING,
+                            dec_v DECIMAL(10, 2),
+                            ts TIMESTAMP_NS
+                        ) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET""");
+
+                try (CopyImportRequestJob copyJob = new CopyImportRequestJob(engine, 1)) {
+                    try (RecordCursorFactory factory = select("COPY copy_fail_clean FROM 'inlined_types.csv' WITH HEADER true");
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        while (cursor.hasNext()) {
+                            // consume import id row
+                        }
+                    }
+                    copyJob.drain(0);
+                }
+
+                // Table must have 0 rows and ZERO orphan .attachable directories!
+                assertQuery("SELECT count() FROM copy_fail_clean").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+                final TableToken token = engine.verifyTableName("copy_fail_clean");
+                final File tableDir = new File(root.toString(), token.getDirName());
+                final File[] entries = tableDir.listFiles();
+                if (entries != null) {
+                    for (File entry : entries) {
+                        Assert.assertFalse(
+                                "orphan .attachable directory left after Parquet conversion failure: " + entry.getName(),
+                                entry.getName().endsWith(configuration.getAttachPartitionSuffix())
+                        );
+                    }
+                }
+            });
+        } finally {
+            inputRoot = oldInputRoot;
+            inputWorkRoot = oldInputWorkRoot;
+        }
     }
 
     private void assertAllPartitionsParquet(String tableName, int expectedPartitionCount) throws SqlException {

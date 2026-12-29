@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::parquet::error::fmt_err;
@@ -335,6 +336,15 @@ impl<W: Write> ChunkedWriter<W> {
 
     /// Write a chunk to the parquet writer.
     pub fn write_chunk(&mut self, partition: &Partition) -> ParquetResult<()> {
+        self.write_chunk_cancellable(partition, None)
+    }
+
+    /// Write a chunk to the parquet writer, checking `cancel_flag` before each row group.
+    pub fn write_chunk_cancellable(
+        &mut self,
+        partition: &Partition,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> ParquetResult<()> {
         let row_group_size = self
             .options
             .row_group_size
@@ -352,6 +362,11 @@ impl<W: Write> ChunkedWriter<W> {
             });
         let schema = &self.parquet_schema;
         for (offset, length) in row_group_range {
+            if let Some(flag) = cancel_flag {
+                if flag.load(Ordering::Relaxed) {
+                    return Err(fmt_err!(Unsupported, "parquet write cancelled"));
+                }
+            }
             let (row_group, bloom_hashes, is_chunk_ascii) = create_row_group(
                 partition,
                 offset,

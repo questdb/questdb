@@ -69,6 +69,7 @@ import io.questdb.cairo.vm.api.MemoryMAT;
 import io.questdb.cairo.vm.api.MemoryMR;
 import io.questdb.cairo.vm.api.MemoryR;
 import io.questdb.cairo.vm.api.NullMemory;
+import io.questdb.cairo.wal.DefaultWalListener;
 import io.questdb.cairo.wal.LocalDurabilityPolicy;
 import io.questdb.cairo.wal.MetadataService;
 import io.questdb.cairo.wal.SymbolMapDiff;
@@ -2516,9 +2517,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 || metadata.getTableFormat() != TableUtils.TABLE_FORMAT_PARQUET
                 || !PartitionBy.isPartitioned(partitionBy)
                 || metadata.getTimestampIndex() < 0
+                || metadata.getTtlHoursOrMonths() != 0
                 || txWriter.getLagRowCount() != 0
                 || txWriter.getLagTxnCount() != 0
-                || isDeduplicationEnabled()) {
+                || isDeduplicationEnabled()
+                || engine.getWalListener() != DefaultWalListener.INSTANCE
+                || engine.isWalPurgeJobLocked()
+                || isCheckpointInProgress()) {
             return false;
         }
         if (tableToken.isWal()) {
@@ -2542,47 +2547,189 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     /**
-     * Appends all currently committed partition timestamps to {@code out}.
+     * Appends all currently committed logical partition floor timestamps (sorted, deduplicated)
+     * to {@code out}. Flooring every attached partition timestamp ensures split partitions whose
+     * lower half was dropped are still detected as overlapping their logical period.
      */
     public void copyPartitionTimestamps(LongList out) {
         out.clear();
+        long prevFloor = Long.MIN_VALUE;
         for (int i = 0, n = txWriter.getPartitionCount(); i < n; i++) {
-            out.add(txWriter.getPartitionTimestampByIndex(i));
-        }
-    }
-
-    /**
-     * Rolls back uncommitted symbol additions made before a failed direct Parquet encode.
-     */
-    public void rollbackDirectParquetSymbolTables() {
-        if (!distressed) {
-            rollbackSymbolTables(true);
+            final long floor = txWriter.getPartitionFloor(txWriter.getPartitionTimestampByIndex(i));
+            if (floor != prevFloor) {
+                out.add(floor);
+                prevFloor = floor;
+            }
         }
     }
 
     /**
      * Atomically publishes a batch of freshly encoded Parquet partitions from {@code stagingRoot}
      * (subdirectories {@code p0}, {@code p1}, ..., each containing {@code data.parquet} and {@code _pm})
-     * in a single {@code _txn} commit.
+     * in a single {@code _txn} commit, serialized against concurrent WAL transactions via the
+     * sequencer write lock on WAL tables.
      *
-     * @param stagingRoot     parent directory holding {@code p<i>} partition directories
-     * @param partitionMeta   5 longs per partition: {@code [partitionTs, rowCount, minTs, maxTs, parquetFileSize]}
-     * @param symbolNullFlags bit set indexed by writer column index marking SYMBOL columns with NULL values
+     * @param stagingRoot             parent directory holding {@code p<i>} partition directories
+     * @param partitionMeta           5 longs per partition: {@code [partitionTs, rowCount, minTs, maxTs, parquetFileSize]}
+     * @param symbolNullFlags         bit set indexed by writer column index marking SYMBOL columns with NULL values
+     * @param expectedSeqTxn          expected WAL sequencer txn captured during staging
+     * @param expectedTxn             expected writer txn captured during staging
+     * @param expectedMetadataVersion expected metadata/structure version captured at query start
+     * @param expectedTableName       expected table name captured at query start
+     * @param expectedSymbolCounts    per-column expected symbol counts before adding {@code newSymbolsToAdd}
+     * @param newSymbolsToAdd         per-column ordered list of new symbols to register atomically during commit
+     * @param isStagingFilesSynced    true when {@code data.parquet} and {@code _pm} were already durably fsynced
      * @return total committed rows across all partitions, or {@code -1} if a precondition failed before publishing
      */
     public long commitDirectParquetPartitions(
             Path stagingRoot,
             LongList partitionMeta,
-            BitSet symbolNullFlags
+            BitSet symbolNullFlags,
+            long expectedSeqTxn,
+            long expectedTxn,
+            long expectedMetadataVersion,
+            CharSequence expectedTableName,
+            @Nullable IntList expectedSymbolCounts,
+            @Nullable ObjList<ObjList<String>> newSymbolsToAdd,
+            boolean isStagingFilesSynced
     ) {
         checkDistressed();
+        if (partitionMeta.size() <= 0 || (partitionMeta.size() % 5) != 0) {
+            throw CairoException.nonCritical()
+                    .put("invalid direct parquet partition metadata size [size=").put(partitionMeta.size()).put(']');
+        }
         final int partCount = partitionMeta.size() / 5;
-        if (partCount <= 0 || !isEligibleForDirectParquetCommit()) {
+        final LongHashSet seenPartTs = new LongHashSet(partCount);
+        for (int i = 0; i < partCount; i++) {
+            final int base = i * 5;
+            final long partTs = partitionMeta.getQuick(base);
+            final long rowCount = partitionMeta.getQuick(base + 1);
+            final long minTs = partitionMeta.getQuick(base + 2);
+            final long maxTs = partitionMeta.getQuick(base + 3);
+            if (rowCount <= 0 || partTs > minTs || minTs > maxTs) {
+                throw CairoException.nonCritical()
+                        .put("invalid direct parquet partition metadata [index=").put(i)
+                        .put(", partTs=").put(partTs)
+                        .put(", rowCount=").put(rowCount)
+                        .put(", minTs=").put(minTs)
+                        .put(", maxTs=").put(maxTs).put(']');
+            }
+            if (!seenPartTs.add(partTs)) {
+                throw CairoException.nonCritical()
+                        .put("duplicate direct parquet partition timestamp [partTs=").put(partTs).put(']');
+            }
+        }
+
+        if (getMetadataVersion() != expectedMetadataVersion
+                || !Chars.equals(tableToken.getTableName(), expectedTableName)) {
+            throw TableReferenceOutOfDateException.of(expectedTableName);
+        }
+
+        final long sizeBefore = size();
+        final long prevMaxTimestamp = txWriter.getMaxTimestamp();
+        final long totalRows;
+        if (tableToken.isWal()) {
+            totalRows = engine.getTableSequencerAPI().runDirectParquetCommitUnderWriteLock(
+                    tableToken,
+                    expectedSeqTxn,
+                    expectedMetadataVersion,
+                    expectedTableName,
+                    sequencer -> commitDirectParquetPartitionsLocked(
+                            stagingRoot,
+                            partitionMeta,
+                            partCount,
+                            symbolNullFlags,
+                            expectedSeqTxn,
+                            expectedTxn,
+                            expectedMetadataVersion,
+                            expectedTableName,
+                            expectedSymbolCounts,
+                            newSymbolsToAdd,
+                            isStagingFilesSynced
+                    )
+            );
+        } else {
+            totalRows = commitDirectParquetPartitionsLocked(
+                    stagingRoot,
+                    partitionMeta,
+                    partCount,
+                    symbolNullFlags,
+                    expectedSeqTxn,
+                    expectedTxn,
+                    expectedMetadataVersion,
+                    expectedTableName,
+                    expectedSymbolCounts,
+                    newSymbolsToAdd,
+                    isStagingFilesSynced
+            );
+        }
+
+        if (totalRows < 0) {
             return -1;
+        }
+
+        try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
+            metadataRW.setHasParquetPartitions(tableToken, true);
+        }
+
+        // Close the microsecond race window where a new materialized view registered after our
+        // pre-commit check: invalidate any dependent view so it does not freeze at the old seqTxn.
+        final ObjList<TableToken> postDepViews = new ObjList<>(0);
+        engine.getDependentViewGraph().getDependentViews(tableToken, postDepViews);
+        if (postDepViews.size() > 0) {
+            engine.getMatViewStateStore().enqueueInvalidateDependentViews(tableToken, "direct parquet partition commit");
+        }
+
+        final boolean isAppendPartitionAttached = sizeBefore == 0
+                || txWriter.getNextPartitionTimestamp(txWriter.getMaxTimestamp()) > txWriter.getNextPartitionTimestamp(prevMaxTimestamp);
+        if (isAppendPartitionAttached) {
+            freeColumns(true);
+            configureAppendPosition();
+        }
+        if (enrolledAdaptive && !distressed) {
+            completeDurableEpochAfter("direct parquet sink");
+        }
+        tableWriterMetrics().addCommittedRows(totalRows);
+        checkDebugInvariants("directParquetCommit");
+        return totalRows;
+    }
+
+    private long commitDirectParquetPartitionsLocked(
+            Path stagingRoot,
+            LongList partitionMeta,
+            int partCount,
+            BitSet symbolNullFlags,
+            long expectedSeqTxn,
+            long expectedTxn,
+            long expectedMetadataVersion,
+            CharSequence expectedTableName,
+            @Nullable IntList expectedSymbolCounts,
+            @Nullable ObjList<ObjList<String>> newSymbolsToAdd,
+            boolean isStagingFilesSynced
+    ) {
+        if (getMetadataVersion() != expectedMetadataVersion
+                || !Chars.equals(tableToken.getTableName(), expectedTableName)) {
+            throw TableReferenceOutOfDateException.of(expectedTableName);
+        }
+        if (!isEligibleForDirectParquetCommit()
+                || txWriter.getSeqTxn() != expectedSeqTxn
+                || txWriter.getTxn() != expectedTxn) {
+            return -1;
+        }
+        final int colCount = metadata.getColumnCount();
+        if (expectedSymbolCounts != null) {
+            for (int col = 0; col < colCount; col++) {
+                if (ColumnType.isSymbol(metadata.getColumnType(col))) {
+                    final int expectedSymCount = col < expectedSymbolCounts.size() ? expectedSymbolCounts.getQuick(col) : -1;
+                    if (expectedSymCount < 0 || symbolMapWriters.getQuick(col).getSymbolCount() != expectedSymCount) {
+                        return -1;
+                    }
+                }
+            }
         }
         for (int i = 0; i < partCount; i++) {
             final long partTs = partitionMeta.getQuick(i * 5);
-            if (txWriter.findAttachedPartitionRawIndexByLoTimestamp(partTs) >= 0) {
+            if (txWriter.getLogicalPartitionFirstIndex(partTs) >= 0) {
                 return -1;
             }
         }
@@ -2601,16 +2748,48 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         final long committedTxnBefore = txWriter.getCommittedTxn();
 
         try {
-            // 1. Sync data.parquet before _pm and move each staged directory into its final txn-versioned slot.
+            // 1. Register new symbols atomically and verify projected global IDs match Parquet LocalKeyIsGlobal.
+            for (int col = 0; col < colCount; col++) {
+                if (ColumnType.isSymbol(metadata.getColumnType(col))) {
+                    final MapWriter mapWriter = symbolMapWriters.getQuick(col);
+                    if (newSymbolsToAdd != null && col < newSymbolsToAdd.size()) {
+                        final ObjList<String> added = newSymbolsToAdd.getQuick(col);
+                        if (added != null) {
+                            int expectedKey = mapWriter.getSymbolCount();
+                            for (int s = 0, sn = added.size(); s < sn; s++) {
+                                final int actualKey = mapWriter.put(added.getQuick(s));
+                                if (actualKey != expectedKey) {
+                                    throw CairoException.critical(0)
+                                            .put("direct parquet symbol key mismatch [table=").put(tableToken)
+                                            .put(", col=").put(col)
+                                            .put(", expectedKey=").put(expectedKey)
+                                            .put(", actualKey=").put(actualKey).put(']');
+                                }
+                                expectedKey++;
+                            }
+                        }
+                    }
+                    if (symbolNullFlags.get(col) && !mapWriter.getNullFlag()) {
+                        mapWriter.updateNullFlag(true);
+                    }
+                    if (isSync) {
+                        mapWriter.sync(flushMode == CommitMode.ASYNC);
+                        if (isPowerLossDurable) {
+                            mapWriter.fsyncFiles();
+                        }
+                    }
+                }
+            }
+
+            // 2. Sync data.parquet before _pm (when power-loss durable and not pre-synced), move each staged
+            //    directory into its final txn-versioned slot, and fsync each new partition dir + table root.
             for (int i = 0; i < partCount; i++) {
                 final long partTs = partitionMeta.getQuick(i * 5);
                 srcPath.trimTo(stagingLen).concat("p").put(i);
                 final int partSrcLen = srcPath.size();
-                if (isPowerLossDurable) {
+                if (isPowerLossDurable && !isStagingFilesSynced) {
                     TableUtils.fsyncFileDurable(ff, srcPath.concat(PARQUET_PARTITION_NAME).$());
                     srcPath.trimTo(partSrcLen);
-                }
-                if (isSync) {
                     TableUtils.fsyncFileDurable(ff, srcPath.concat(PARQUET_METADATA_FILE_NAME).$());
                     srcPath.trimTo(partSrcLen);
                 }
@@ -2625,30 +2804,16 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                             .put(", to=").put(path).put(']');
                 }
                 movedCount++;
+                if (!Os.isWindows() && isPowerLossDurable) {
+                    DurableEpochManifest.fsyncDirectory(configuration, path, path.size());
+                }
             }
 
             if (!Os.isWindows() && isPowerLossDurable) {
                 DurableEpochManifest.fsyncDirectory(configuration, path.trimTo(pathSize), pathSize);
             }
 
-            // 2. Update symbol map null flags and sync symbol files before committing _txn.
-            for (int col = 0, n = metadata.getColumnCount(); col < n; col++) {
-                if (ColumnType.isSymbol(metadata.getColumnType(col))) {
-                    final MapWriter mapWriter = symbolMapWriters.getQuick(col);
-                    if (symbolNullFlags.get(col) && !mapWriter.getNullFlag()) {
-                        mapWriter.updateNullFlag(true);
-                    }
-                    if (isSync) {
-                        mapWriter.sync(flushMode == CommitMode.ASYNC);
-                        if (isPowerLossDurable) {
-                            mapWriter.fsyncFiles();
-                        }
-                    }
-                }
-            }
-
             // 3. Publish all partitions in a single atomic _cv + _txn commit.
-            final long sizeBefore = size();
             final long prevMaxTimestamp = txWriter.getMaxTimestamp();
             long nextMinTimestamp = txWriter.getMinTimestamp();
             long nextMaxTimestamp = prevMaxTimestamp;
@@ -2665,7 +2830,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 final long maxTs = partitionMeta.getQuick(base + 3);
                 final long pqFileSize = partitionMeta.getQuick(base + 4);
 
-                assert partTs <= minTs && minTs <= maxTs;
                 if (minTs < nextMinTimestamp) {
                     nextMinTimestamp = minTs;
                 }
@@ -2701,22 +2865,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     recordCommittedChangedPartitionTimestamps(changedMinPartTs, changedMaxPartTs);
                 }
             }
-
-            try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
-                metadataRW.setHasParquetPartitions(tableToken, true);
-            }
-
-            final boolean isAppendPartitionAttached = sizeBefore == 0
-                    || txWriter.getNextPartitionTimestamp(nextMaxTimestamp) > txWriter.getNextPartitionTimestamp(prevMaxTimestamp);
-            if (isAppendPartitionAttached) {
-                freeColumns(true);
-                configureAppendPosition();
-            }
-            if (enrolledAdaptive && !distressed) {
-                completeDurableEpochAfter("direct parquet sink");
-            }
-            tableWriterMetrics().addCommittedRows(totalRows);
-            checkDebugInvariants("directParquetCommit");
             return totalRows;
         } catch (Throwable e) {
             if (txWriter.getCommittedTxn() == committedTxnBefore) {
@@ -2726,8 +2874,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     ff.rmdir(path);
                 }
                 path.trimTo(pathSize);
-                columnVersionWriter.readUnsafe();
                 txWriter.unsafeLoadAll();
+                columnVersionWriter.readUnsafe();
+                rollbackColumnVersionToTxn();
                 rollbackSymbolTables(true);
             }
             if (engine.isDataSyncFailureFatal(e)) {
@@ -21330,7 +21479,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             utf8Sink.clear();
             Utf8s.utf8ZCopy(pUtf8NameZ, utf8Sink);
             if ((Utf8s.endsWithAscii(utf8Sink, configuration.getAttachPartitionSuffix())
-                    || Utf8s.endsWithAscii(utf8Sink, DETACHING_DIR_MARKER))
+                    || Utf8s.endsWithAscii(utf8Sink, DETACHING_DIR_MARKER)
+                    || Utf8s.startsWithAscii(utf8Sink, DIRECT_PARQUET_STAGING_PREFIX))
                     && ff.isDirOrSoftLinkDir(path.trimTo(pathSize).concat(pUtf8NameZ).$())) {
                 checkedType = Files.DT_DIR;
             }
@@ -21385,6 +21535,19 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
         if (Utf8s.endsWithAscii(utf8Sink, TableUtils.GENERATING_DIR_MARKER)) {
             removeGeneratingPartitionDirIfStale(pUtf8NameZ);
+            return;
+        }
+        if (Utf8s.startsWithAscii(utf8Sink, TableUtils.DIRECT_PARQUET_STAGING_PREFIX)) {
+            if (!TableUtils.isActiveDirectParquetStagingDir(utf8Sink)) {
+                path.trimTo(pathSize);
+                path.concat(pUtf8NameZ);
+                LOG.info().$("removing abandoned direct parquet staging directory [path=").$substr(pathRootSize, path.$()).I$();
+                if (!ff.rmdir(path, false)) {
+                    LOG.error().$("could not remove abandoned direct parquet staging directory [path=").$substr(pathRootSize, path.$())
+                            .$(", errno=").$(ff.errno()).I$();
+                }
+                path.trimTo(pathSize);
+            }
             return;
         }
         if (!CairoKeywords.isDetachedDirMarker(pUtf8NameZ) &&

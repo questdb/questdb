@@ -29,6 +29,8 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CairoTable;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CommitMode;
+import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.MapWriter;
 import io.questdb.cairo.MetadataCacheReader;
@@ -48,31 +50,39 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TableRecordMetadata;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.api.MemoryR;
 import io.questdb.griffin.CopyDataProgressReporter;
 import io.questdb.griffin.RecordToRowCopier;
+import io.questdb.griffin.RecordToRowCopierUtils;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.kernel.NativeExpressions;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.BitSet;
+import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.CharSequenceIntHashMap;
 import io.questdb.std.Chars;
+import io.questdb.std.Decimal128;
+import io.questdb.std.Decimal256;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
+import io.questdb.std.Vect;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.str.DirectString;
 import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8SplitString;
 import org.jetbrains.annotations.Nullable;
@@ -111,6 +121,7 @@ public final class ParquetPartitionSink {
     private static final int TS_SCALE_NANO_TO_MICRO = 2;
     private static final int UNMAPPED_SYMBOL = -2;
 
+    private static volatile @Nullable Runnable afterStageBeforePublishHook;
     private static volatile boolean isDirectSinkEnabled = true;
     private static volatile long minInsertRows = DEFAULT_MIN_INSERT_ROWS;
 
@@ -123,6 +134,11 @@ public final class ParquetPartitionSink {
 
     public static boolean isEnabled() {
         return isDirectSinkEnabled;
+    }
+
+    @TestOnly
+    public static void setAfterStageBeforePublishHookForTesting(@Nullable Runnable hook) {
+        afterStageBeforePublishHook = hook;
     }
 
     @TestOnly
@@ -149,6 +165,10 @@ public final class ParquetPartitionSink {
             TableToken tableToken,
             RecordCursor cursor,
             RecordMetadata sourceMetadata,
+            BytecodeAssembler asm,
+            EntityColumnFilter entityColumnFilter,
+            long batchSize,
+            long o3MaxLag,
             CopyDataProgressReporter reporter,
             int reportFrequency
     ) {
@@ -170,11 +190,14 @@ public final class ParquetPartitionSink {
         final DirectPlan plan;
         final LongList existingPartitions = new LongList();
         try {
-            if (!writer.isEligibleForDirectParquetCommit()) {
+            final long writerMetaVersion = writer.getMetadataVersion();
+            if (!writer.isEligibleForDirectParquetCommit()
+                    || engine.getTableSequencerAPI().getStructureVersion(tableToken) != writerMetaVersion) {
                 return -1;
             }
             plan = buildPlan(
                     writer.getMetadata(),
+                    writerMetaVersion,
                     writer.getPartitionBy(),
                     sourceMetadata,
                     null,
@@ -194,7 +217,9 @@ public final class ParquetPartitionSink {
                 context,
                 tableToken,
                 plan,
-                existingPartitions
+                existingPartitions,
+                batchSize,
+                o3MaxLag
         );
         boolean isTransferredToFallback = false;
         try {
@@ -209,12 +234,15 @@ public final class ParquetPartitionSink {
                     reporter.onProgress(CopyDataProgressReporter.Stage.Finish, 0);
                     return 0;
                 }
-                final long committed = staged.tryCommitDirectOnly();
-                if (committed >= 0) {
-                    reporter.onProgress(CopyDataProgressReporter.Stage.Finish, committed);
-                    return committed;
+                if (staged.stageParquetFiles()) {
+                    final long committed = staged.publishStagedPartitions();
+                    if (committed >= 0) {
+                        reporter.onProgress(CopyDataProgressReporter.Stage.Finish, committed);
+                        return committed;
+                    }
                 }
-                // Writer became contended or ineligible before commit; drain cleanly into WalWriter.
+                // Writer became contended or ineligible before commit; drain intact buffers cleanly into WalWriter.
+                staged.cleanupStagingDir();
                 isTransferredToFallback = true;
                 return drainAndFinishCreateTableFallback(
                         engine,
@@ -224,6 +252,10 @@ public final class ParquetPartitionSink {
                         batch,
                         cursor,
                         sourceMetadata,
+                        asm,
+                        entityColumnFilter,
+                        batchSize,
+                        o3MaxLag,
                         reporter,
                         reportFrequency
                 );
@@ -241,6 +273,10 @@ public final class ParquetPartitionSink {
                     batch,
                     cursor,
                     sourceMetadata,
+                    asm,
+                    entityColumnFilter,
+                    batchSize,
+                    o3MaxLag,
                     reporter,
                     reportFrequency
             );
@@ -255,15 +291,15 @@ public final class ParquetPartitionSink {
      * Attempts to stage a bulk {@code INSERT INTO <format_parquet_table> SELECT ...} directly into
      * native Parquet partition buffers without writing to {@code walWriter}.
      * <p>
-     * On success, populates {@code outHandle[0]} with a {@link StagedDirectInsert} (to be committed
-     * inside {@code InsertMethod.commit()} under the role-switch read lock) and returns the staged
-     * row count ({@code >= 0}).
+     * On success, populates {@code outStaged[0]} with a {@link StagedDirectInsert} (whose Parquet
+     * files are encoded outside the role-switch read lock and published atomically inside
+     * {@code InsertMethod.commit()}) and returns the staged row count ({@code >= 0}).
      * <p>
-     * If ineligible before consuming any rows, returns {@code -1} with {@code outHandle[0] = null} so
+     * If ineligible before consuming any rows, returns {@code -1} with {@code outStaged[0] = null} so
      * the caller runs its standard copy path. If fallback triggers mid-stream (e.g., overlapping
      * partition on batch N, or unknown-size cursor with fewer than {@link #minInsertRows} rows), drains
      * buffered rows into {@code walWriter}, finishes the remaining rows on the SAME {@link ResultBatch},
-     * leaves {@code outHandle[0] = null}, and returns total rows written to {@code walWriter} so the
+     * leaves {@code outStaged[0] = null}, and returns total rows written to {@code walWriter} so the
      * caller commits {@code walWriter} normally.
      */
     public static long tryStageInsertAsSelect(
@@ -309,11 +345,16 @@ public final class ParquetPartitionSink {
         final DirectPlan plan;
         final LongList existingPartitions = new LongList();
         try {
-            if (!writer.isEligibleForDirectParquetCommit()) {
+            final long writerMetaVersion = writer.getMetadataVersion();
+            if (!writer.isEligibleForDirectParquetCommit()
+                    || writerMetaVersion != walWriter.getMetadataVersion()
+                    || !Chars.equals(writer.getTableToken().getTableName(), walWriter.getTableToken().getTableName())
+                    || engine.getTableSequencerAPI().getStructureVersion(tableToken) != writerMetaVersion) {
                 return -1;
             }
             plan = buildPlan(
                     writer.getMetadata(),
+                    writerMetaVersion,
                     writer.getPartitionBy(),
                     sourceMetadata,
                     sourceToTarget,
@@ -332,7 +373,9 @@ public final class ParquetPartitionSink {
                 context,
                 tableToken,
                 plan,
-                existingPartitions
+                existingPartitions,
+                batchSize,
+                o3MaxLag
         );
         boolean isKept = false;
         try {
@@ -348,8 +391,7 @@ public final class ParquetPartitionSink {
                     return totalRows;
                 }
                 // Unknown-size cursor turned out smaller than minInsertRows: drain cleanly to walWriter.
-                final long drained = staged.drainToWriter(walWriter, batchSize, o3MaxLag);
-                return drained;
+                return staged.drainToWriter(walWriter, batchSize, o3MaxLag);
             }
 
             // Mid-stream overlap, invalid timestamp, or unsupported layout:
@@ -371,7 +413,8 @@ public final class ParquetPartitionSink {
                     batchSize,
                     o3MaxLag,
                     CopyDataProgressReporter.NOOP,
-                    -1
+                    -1,
+                    0L
             );
             return drained + remaining;
         } finally {
@@ -383,6 +426,7 @@ public final class ParquetPartitionSink {
 
     private static @Nullable DirectPlan buildPlan(
             TableRecordMetadata targetMetadata,
+            long metadataVersion,
             int partitionBy,
             RecordMetadata sourceMetadata,
             @Nullable IntList sourceToTarget,
@@ -469,6 +513,7 @@ public final class ParquetPartitionSink {
 
         return new DirectPlan(
                 targetMetadata.getTableToken().getTableName(),
+                metadataVersion,
                 partitionBy,
                 targetTsIdx,
                 sourceTimestampIndex,
@@ -493,15 +538,28 @@ public final class ParquetPartitionSink {
             ResultBatch batch,
             RecordCursor cursor,
             RecordMetadata sourceMetadata,
+            BytecodeAssembler asm,
+            EntityColumnFilter entityColumnFilter,
+            long batchSize,
+            long o3MaxLag,
             CopyDataProgressReporter reporter,
             int reportFrequency
     ) {
         try (TableWriterAPI walWriter = engine.getTableWriterAPI(tableToken, "create as select")) {
-            final long drained = staged.drainToWriter(walWriter, Long.MAX_VALUE, 0);
+            final long effectiveCommitInterval = batchSize > 0 ? batchSize : Long.MAX_VALUE;
+            final long drained = staged.drainToWriter(walWriter, effectiveCommitInterval, o3MaxLag);
             final DirectPlan plan = staged.plan;
             staged.close();
 
             final RecordMetadata writerMetadata = walWriter.getMetadata();
+            entityColumnFilter.of(writerMetadata.getColumnCount());
+            final RecordToRowCopier copier = RecordToRowCopierUtils.generateCopier(
+                    asm,
+                    sourceMetadata,
+                    writerMetadata,
+                    entityColumnFilter,
+                    engine.getConfiguration()
+            );
             final long remaining = finishRemainingBatchesToWriter(
                     context,
                     walWriter,
@@ -509,15 +567,15 @@ public final class ParquetPartitionSink {
                     null,
                     batch,
                     cursor,
-                    null,
+                    copier,
                     plan.sourceTsIdx,
                     plan,
-                    Long.MAX_VALUE,
-                    0,
+                    effectiveCommitInterval,
+                    o3MaxLag,
                     reporter,
-                    reportFrequency
+                    reportFrequency,
+                    drained
             );
-            // If there were no remaining rows or ColumnarTableSink finished them, commit WAL.
             if (remaining < 0) {
                 throw CairoException.nonCritical().put("could not finish direct parquet create table fallback [table=")
                         .put(tableToken.getTableName()).put(']');
@@ -541,7 +599,8 @@ public final class ParquetPartitionSink {
             long commitInterval,
             long o3MaxLag,
             CopyDataProgressReporter reporter,
-            int reportFrequency
+            int reportFrequency,
+            long initialProgressCount
     ) {
         final Record record = cursor.getRecord();
         final CommonUtils.TimestampUnitConverter tsConverter = plan.tsConverter;
@@ -551,7 +610,7 @@ public final class ParquetPartitionSink {
         final long effectiveCommitInterval = commitInterval > 0 ? commitInterval : Long.MAX_VALUE;
 
         if (copier != null) {
-            final long columnarCount = ColumnarTableSink.tryCopy(
+            final long columnarCount = ColumnarTableSink.tryCopyContinuation(
                     context,
                     writer,
                     sourceMetadata,
@@ -566,7 +625,8 @@ public final class ParquetPartitionSink {
                     effectiveCommitInterval,
                     o3MaxLag,
                     reporter,
-                    reportFrequency
+                    reportFrequency,
+                    initialProgressCount
             );
             if (columnarCount >= 0) {
                 return columnarCount;
@@ -575,6 +635,8 @@ public final class ParquetPartitionSink {
 
         // Row-by-row fallback on the SAME ResultBatch (covers BINARY or null copier).
         final SqlExecutionCircuitBreaker breaker = context.getCircuitBreaker();
+        final Decimal128 scratchDec128 = new Decimal128();
+        final Decimal256 scratchDec256 = new Decimal256();
         long count = 0;
         long commitTarget = effectiveCommitInterval;
         while (batch.ensureRows()) {
@@ -586,7 +648,7 @@ public final class ParquetPartitionSink {
                 if (copier != null) {
                     copier.copy(context, record, row);
                 } else {
-                    copyRecordDirectToRow(record, row, plan);
+                    copyRecordDirectToRow(record, row, plan, scratchDec128, scratchDec256);
                 }
                 row.append();
                 if (++count == commitTarget) {
@@ -594,15 +656,21 @@ public final class ParquetPartitionSink {
                     commitTarget += effectiveCommitInterval;
                     breaker.statefulThrowExceptionIfTrippedOrYield();
                 }
-                if (reportFrequency > 0 && count % reportFrequency == 0) {
-                    reporter.onProgress(CopyDataProgressReporter.Stage.Inserting, count);
+                if (reportFrequency > 0 && (initialProgressCount + count) % reportFrequency == 0) {
+                    reporter.onProgress(CopyDataProgressReporter.Stage.Inserting, initialProgressCount + count);
                 }
             }
         }
         return count;
     }
 
-    private static void copyRecordDirectToRow(Record record, TableWriter.Row row, DirectPlan plan) {
+    private static void copyRecordDirectToRow(
+            Record record,
+            TableWriter.Row row,
+            DirectPlan plan,
+            Decimal128 scratchDec128,
+            Decimal256 scratchDec256
+    ) {
         final int targetCols = plan.targetColTypes.size();
         for (int dstCol = 0; dstCol < targetCols; dstCol++) {
             if (dstCol == plan.targetTsIdx) {
@@ -637,14 +705,12 @@ public final class ParquetPartitionSink {
                 case ColumnType.DECIMAL32 -> row.putInt(dstCol, record.getDecimal32(srcCol));
                 case ColumnType.DECIMAL64 -> row.putLong(dstCol, record.getDecimal64(srcCol));
                 case ColumnType.DECIMAL128 -> {
-                    final io.questdb.std.Decimal128 d128 = new io.questdb.std.Decimal128();
-                    record.getDecimal128(srcCol, d128);
-                    row.putDecimal128(dstCol, d128.getHigh(), d128.getLow());
+                    record.getDecimal128(srcCol, scratchDec128);
+                    row.putDecimal128(dstCol, scratchDec128.getHigh(), scratchDec128.getLow());
                 }
                 case ColumnType.DECIMAL256 -> {
-                    final io.questdb.std.Decimal256 d256 = new io.questdb.std.Decimal256();
-                    record.getDecimal256(srcCol, d256);
-                    row.putDecimal256(dstCol, d256.getHh(), d256.getHl(), d256.getLh(), d256.getLl());
+                    record.getDecimal256(srcCol, scratchDec256);
+                    row.putDecimal256(dstCol, scratchDec256.getHh(), scratchDec256.getHl(), scratchDec256.getLh(), scratchDec256.getLl());
                 }
                 case ColumnType.SYMBOL -> row.putSym(dstCol, record.getSymA(srcCol));
                 case ColumnType.VARCHAR -> row.putVarchar(dstCol, record.getVarcharA(srcCol));
@@ -725,7 +791,7 @@ public final class ParquetPartitionSink {
 
     private static native void nativeDestroy(long sinkPtr);
 
-    private static native void nativeEncodeAll(
+    private static native boolean nativeEncodeAll(
             long sinkPtr,
             long targetsPtr,
             int targetCount,
@@ -740,6 +806,7 @@ public final class ParquetPartitionSink {
             double bloomFilterFpp,
             double minCompressionRatio,
             long seqTxn,
+            @Nullable SqlExecutionCircuitBreaker circuitBreaker,
             long resultsOutPtr
     ) throws CairoException;
 
@@ -793,6 +860,7 @@ public final class ParquetPartitionSink {
     private static final class DirectPlan {
         final BitSet bloomCols;
         final boolean isNanoTarget;
+        final long metadataVersion;
         final int partitionBy;
         final int sourceTsIdx;
         final String tableName;
@@ -808,6 +876,7 @@ public final class ParquetPartitionSink {
 
         DirectPlan(
                 String tableName,
+                long metadataVersion,
                 int partitionBy,
                 int targetTsIdx,
                 int sourceTsIdx,
@@ -823,6 +892,7 @@ public final class ParquetPartitionSink {
                 BitSet bloomCols
         ) {
             this.tableName = tableName;
+            this.metadataVersion = metadataVersion;
             this.partitionBy = partitionBy;
             this.targetTsIdx = targetTsIdx;
             this.sourceTsIdx = sourceTsIdx;
@@ -844,33 +914,50 @@ public final class ParquetPartitionSink {
      * staged direct-to-Parquet load until committed or rolled back on {@link #close()}.
      */
     public static final class StagedDirectInsert implements QuietCloseable {
+        private final long batchSize;
         private final SqlExecutionContext context;
         private final CairoEngine engine;
+        private final IntList expectedSymbolCounts;
         private final ObjList<CharSequenceIntHashMap> localSymMaps;
         private final ObjList<DirectIntList> localSymScratch;
         private final ObjList<ObjList<String>> localSymValues;
+        private final ObjList<ObjList<String>> newSymbolsToAdd;
+        private final long o3MaxLag;
         private final DirectPlan plan;
+        private final LongList stagedPartitionMeta;
+        private final Path stagedRoot;
         private final LongList symLastGens;
         private final ObjList<SymbolTable> symLastTables;
         private final ObjList<IntList> symSrcToLocal;
         private final BitSet symbolNullFlags;
         private final TableToken tableToken;
-        private long batchesPolled;
         private long descBufAddr;
         private long descBufSize;
+        private boolean isParquetStaged;
+        private boolean isStagingCreated;
+        private boolean isStagingFilesSynced;
+        private @Nullable MemoryTracker retainedMemoryTracker;
         private long sinkPtr;
+        private long snapshotMetadataVersion;
+        private long snapshotSeqTxn;
+        private long snapshotTxn;
+        private @Nullable String stagedDirName;
 
         StagedDirectInsert(
                 CairoEngine engine,
                 SqlExecutionContext context,
                 TableToken tableToken,
                 DirectPlan plan,
-                LongList existingPartitions
+                LongList existingPartitions,
+                long batchSize,
+                long o3MaxLag
         ) {
             this.engine = engine;
             this.context = context;
             this.tableToken = tableToken;
             this.plan = plan;
+            this.batchSize = batchSize;
+            this.o3MaxLag = o3MaxLag;
 
             final int colCount = plan.targetColTypes.size();
             this.symbolNullFlags = new BitSet(colCount);
@@ -880,6 +967,10 @@ public final class ParquetPartitionSink {
             this.symSrcToLocal = new ObjList<>(colCount);
             this.symLastTables = new ObjList<>(colCount);
             this.symLastGens = new LongList(colCount);
+            this.expectedSymbolCounts = new IntList(colCount);
+            this.newSymbolsToAdd = new ObjList<>(colCount);
+            this.stagedPartitionMeta = new LongList();
+            this.stagedRoot = new Path();
 
             for (int c = 0; c < colCount; c++) {
                 final boolean isSym = ColumnType.isSymbol(plan.targetColTypes.getQuick(c));
@@ -889,6 +980,8 @@ public final class ParquetPartitionSink {
                 symSrcToLocal.add(isSym ? new IntList() : null);
                 symLastTables.add(null);
                 symLastGens.add(StaticSymbolTable.NO_SYMBOL_TABLE_GENERATION);
+                expectedSymbolCounts.add(-1);
+                newSymbolsToAdd.add(null);
             }
 
             // Allocate descriptor scratch buffer and initialize Rust DirectParquetSink.
@@ -923,7 +1016,11 @@ public final class ParquetPartitionSink {
                     }
                 }
 
-                final long allocator = Unsafe.getNativeAllocator(MemoryTag.NATIVE_PARQUET_EXPORTER, context.getMemoryTracker());
+                final MemoryTracker rawTracker = context.getMemoryTracker();
+                if (rawTracker != null && rawTracker.tryRetain()) {
+                    this.retainedMemoryTracker = rawTracker;
+                }
+                final long allocator = Unsafe.getNativeAllocator(MemoryTag.NATIVE_PARQUET_EXPORTER, this.retainedMemoryTracker);
                 this.sinkPtr = nativeCreate(
                         allocator,
                         tableNameSink.ptr(),
@@ -952,11 +1049,32 @@ public final class ParquetPartitionSink {
             }
         }
 
+        public void cleanupStagingDir() {
+            if (isStagingCreated) {
+                final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+                ff.rmdir(stagedRoot);
+                isStagingCreated = false;
+            }
+            if (stagedDirName != null) {
+                TableUtils.unregisterDirectParquetStagingDir(stagedDirName);
+                stagedDirName = null;
+            }
+            isParquetStaged = false;
+            isStagingFilesSynced = false;
+        }
+
         @Override
         public void close() {
+            cleanupStagingDir();
+            stagedRoot.close();
             if (sinkPtr != 0) {
                 nativeDestroy(sinkPtr);
                 sinkPtr = 0;
+            }
+            if (retainedMemoryTracker != null) {
+                final MemoryTracker tracker = retainedMemoryTracker;
+                retainedMemoryTracker = null;
+                tracker.releaseRetained();
             }
             if (descBufAddr != 0) {
                 Unsafe.free(descBufAddr, descBufSize, MemoryTag.NATIVE_PARQUET_EXPORTER);
@@ -973,29 +1091,430 @@ public final class ParquetPartitionSink {
         }
 
         /**
-         * Commits the staged Parquet partitions atomically to {@code TableWriter}, or falls back
-         * cleanly by draining to {@code fallbackWalWriter} and committing it if the table became
-         * contended, ineligible, or gained an overlapping partition before commit.
+         * Drains all intact buffered partitions from Rust into {@code writer} honoring this insert's
+         * {@code batchSize} and {@code o3MaxLag}.
          */
-        public void commit(TableWriterAPI fallbackWalWriter) {
-            try {
-                final long committed = tryCommitDirectOnly();
-                if (committed >= 0) {
-                    return;
-                }
-                drainToWriter(fallbackWalWriter, Long.MAX_VALUE, 0);
-                fallbackWalWriter.commit();
-            } finally {
-                close();
-            }
+        public long drainToWriter(TableWriterAPI writer) {
+            final long effectiveCommitInterval = batchSize > 0 ? batchSize : Long.MAX_VALUE;
+            return drainToWriter(writer, effectiveCommitInterval, o3MaxLag);
         }
 
         public long getRowCount() {
             return sinkPtr != 0 ? nativeGetTotalRows(sinkPtr) : 0;
         }
 
-        long getBatchesPolled() {
-            return batchesPolled;
+        /**
+         * Publishes previously staged Parquet partitions atomically via
+         * {@link TableWriter#commitDirectParquetPartitions}. Callers on the {@code INSERT} path hold
+         * the engine role-switch read lock strictly around this fast metadata publish.
+         * <p>
+         * Returns committed row count ({@code >= 0}) on success, or {@code -1} if a concurrent writer,
+         * WAL txn, overlap, or symbol addition requires falling back to {@link #drainToWriter}.
+         * Throws {@link TableReferenceOutOfDateException} if schema or table name changed.
+         */
+        public long publishStagedPartitions() {
+            if (!isParquetStaged) {
+                return -1;
+            }
+            final TableToken liveToken = engine.getTableTokenIfExists(plan.tableName);
+            if (liveToken == null || !liveToken.equals(tableToken)) {
+                cleanupStagingDir();
+                throw TableReferenceOutOfDateException.of(plan.tableName);
+            }
+            final TableWriter writer;
+            try {
+                writer = engine.getWriter(tableToken, "direct parquet commit");
+            } catch (EntryUnavailableException e) {
+                cleanupStagingDir();
+                return -1;
+            }
+            try {
+                return writer.commitDirectParquetPartitions(
+                        stagedRoot,
+                        stagedPartitionMeta,
+                        symbolNullFlags,
+                        snapshotSeqTxn,
+                        snapshotTxn,
+                        snapshotMetadataVersion,
+                        plan.tableName,
+                        expectedSymbolCounts,
+                        newSymbolsToAdd,
+                        isStagingFilesSynced
+                );
+            } finally {
+                cleanupStagingDir();
+                writer.close();
+            }
+        }
+
+        /**
+         * Snapshots eligibility and symbol dictionaries without mutating {@link TableWriter}, then
+         * sorts and encodes all Parquet partitions in parallel into a unique staging directory
+         * outside both the {@link TableWriter} lock and the engine role-switch read lock.
+         * <p>
+         * Leaves Rust partition buffers and local symbol IDs 100% intact so fallback draining never
+         * loses data if {@link #publishStagedPartitions()} later returns {@code -1}.
+         *
+         * @return {@code true} if Parquet files are staged and ready for {@link #publishStagedPartitions()},
+         * or {@code false} if ineligible or overlapping (caller should fall back to {@code WalWriter})
+         */
+        public boolean stageParquetFiles() {
+            if (sinkPtr == 0) {
+                return false;
+            }
+            final int partCount = nativeGetPartitionCount(sinkPtr);
+            if (partCount <= 0) {
+                return false;
+            }
+            final SqlExecutionCircuitBreaker breaker = context.getCircuitBreaker();
+            breaker.statefulThrowExceptionIfTrippedOrYield();
+
+            final TableToken liveToken = engine.getTableTokenIfExists(plan.tableName);
+            if (liveToken == null || !liveToken.equals(tableToken)) {
+                throw TableReferenceOutOfDateException.of(plan.tableName);
+            }
+
+            final TableWriter writer;
+            try {
+                writer = engine.getWriter(tableToken, "direct parquet snapshot");
+            } catch (EntryUnavailableException e) {
+                return false;
+            }
+
+            final CairoConfiguration configuration = engine.getConfiguration();
+            final FilesFacade ff = configuration.getFilesFacade();
+            final int colCount = plan.targetColTypes.size();
+
+            final long summariesBytes = (long) partCount * 4L * Long.BYTES;
+            final long targetsBytes = (long) partCount * PARTITION_ENCODE_TARGET_BYTES;
+            final long resultsBytes = (long) partCount * PARTITION_ENCODE_RESULT_BYTES;
+            long summariesAddr = 0;
+            long targetsAddr = 0;
+            long resultsAddr = 0;
+            long symDescsAddr = 0;
+            long symDescsBytes = 0;
+            int symColCount = 0;
+            final int flushMode;
+
+            final LongList openedMetaFds = new LongList(partCount);
+            final ObjList<DirectUtf8Sink> pathSinks = new ObjList<>(partCount);
+            final ObjList<DirectIntList> symRemapLists = new ObjList<>();
+            final LongList projectedBufAddrs = new LongList();
+            final LongList projectedBufSizes = new LongList();
+
+            boolean isStagedSuccess = false;
+            try {
+                try {
+                    final long writerMetaVersion = writer.getMetadataVersion();
+                    if (writerMetaVersion != plan.metadataVersion
+                            || !Chars.equals(writer.getTableToken().getTableName(), plan.tableName)
+                            || engine.getTableSequencerAPI().getStructureVersion(tableToken) != plan.metadataVersion) {
+                        throw TableReferenceOutOfDateException.of(plan.tableName);
+                    }
+                    if (!writer.isEligibleForDirectParquetCommit()) {
+                        return false;
+                    }
+
+                    // Re-check every buffered partition against the writer's floored committed partitions in O(P log K).
+                    summariesAddr = Unsafe.malloc(summariesBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                    nativeGetPartitionSummaries(sinkPtr, summariesAddr, partCount);
+                    final LongList currentParts = new LongList();
+                    writer.copyPartitionTimestamps(currentParts);
+                    if (currentParts.size() > 0) {
+                        for (int p = 0; p < partCount; p++) {
+                            final long pts = Unsafe.getLong(summariesAddr + ((long) p * 4L) * Long.BYTES);
+                            if (currentParts.binarySearch(pts, Vect.BIN_SEARCH_SCAN_UP) >= 0) {
+                                return false;
+                            }
+                        }
+                    }
+
+                    snapshotSeqTxn = writer.getSeqTxn();
+                    snapshotTxn = writer.getTxn();
+                    snapshotMetadataVersion = writerMetaVersion;
+                    flushMode = writer.getFlushCommitMode();
+
+                    for (int c = 0; c < colCount; c++) {
+                        if (ColumnType.isSymbol(plan.targetColTypes.getQuick(c))) {
+                            symColCount++;
+                        }
+                    }
+
+                    // Build self-owned read-only projected symbol tables so TableWriter is neither
+                    // mutated nor held across parallel Parquet encoding.
+                    if (symColCount > 0) {
+                        symDescsBytes = (long) symColCount * SYMBOL_ENCODE_DESC_BYTES;
+                        symDescsAddr = Unsafe.malloc(symDescsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                        int symSlot = 0;
+                        for (int c = 0; c < colCount; c++) {
+                            if (!ColumnType.isSymbol(plan.targetColTypes.getQuick(c))) {
+                                continue;
+                            }
+                            final MapWriter mapWriter = writer.getSymbolMapWriter(c);
+                            final int existingCount = mapWriter.getSymbolCount();
+                            expectedSymbolCounts.setQuick(c, existingCount);
+
+                            final ObjList<String> localVals = localSymValues.getQuick(c);
+                            final ObjList<String> added = new ObjList<>();
+                            newSymbolsToAdd.setQuick(c, added);
+
+                            long remapPtr = 0;
+                            long remapLen = 0;
+                            if (localVals != null && localVals.size() > 0) {
+                                final DirectIntList remap = new DirectIntList(localVals.size(), MemoryTag.NATIVE_PARQUET_EXPORTER);
+                                symRemapLists.add(remap);
+                                for (int i = 0, n = localVals.size(); i < n; i++) {
+                                    final String sym = localVals.getQuick(i);
+                                    final int existingKey = existingCount > 0 ? mapWriter.lookup(sym) : SymbolTable.VALUE_NOT_FOUND;
+                                    if (existingKey >= 0) {
+                                        remap.add(existingKey);
+                                    } else {
+                                        remap.add(existingCount + added.size());
+                                        added.add(sym);
+                                    }
+                                }
+                                remapPtr = remap.getAddress();
+                                remapLen = remap.size();
+                            }
+
+                            final int projectedCount = existingCount + added.size();
+                            final long projectedValsPtr;
+                            final long projectedValsSize;
+                            final long projectedOffsPtr;
+                            if (projectedCount > 0) {
+                                long existingValsBytes = 0;
+                                long existingValsSrcAddr = 0;
+                                long existingOffsSrcAddr = 0;
+                                if (existingCount > 0) {
+                                    final MemoryR offsetsMem = mapWriter.getSymbolOffsetsMemory();
+                                    final MemoryR valuesMem = mapWriter.getSymbolValuesMemory();
+                                    existingValsBytes = offsetsMem.getLong(SymbolMapWriter.keyToOffset(existingCount));
+                                    existingValsSrcAddr = existingValsBytes > 0 ? valuesMem.addressOf(0) : 0;
+                                    existingOffsSrcAddr = offsetsMem.addressOf(SymbolMapWriter.HEADER_SIZE);
+                                }
+                                long addedValsBytes = 0;
+                                for (int i = 0, n = added.size(); i < n; i++) {
+                                    addedValsBytes += Integer.BYTES + ((long) added.getQuick(i).length() << 1);
+                                }
+                                projectedValsSize = existingValsBytes + addedValsBytes;
+                                final long offsBytes = (long) projectedCount << 3;
+                                projectedOffsPtr = Unsafe.malloc(offsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                                projectedBufAddrs.add(projectedOffsPtr);
+                                projectedBufSizes.add(offsBytes);
+                                if (projectedValsSize > 0) {
+                                    projectedValsPtr = Unsafe.malloc(projectedValsSize, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                                    projectedBufAddrs.add(projectedValsPtr);
+                                    projectedBufSizes.add(projectedValsSize);
+                                } else {
+                                    projectedValsPtr = 0;
+                                }
+
+                                if (existingCount > 0) {
+                                    Unsafe.getUnsafe().copyMemory(existingOffsSrcAddr, projectedOffsPtr, (long) existingCount << 3);
+                                    if (existingValsBytes > 0) {
+                                        Unsafe.getUnsafe().copyMemory(existingValsSrcAddr, projectedValsPtr, existingValsBytes);
+                                    }
+                                }
+                                long curValOff = existingValsBytes;
+                                for (int i = 0, n = added.size(); i < n; i++) {
+                                    final String sym = added.getQuick(i);
+                                    Unsafe.putLong(projectedOffsPtr + ((long) (existingCount + i) << 3), curValOff);
+                                    final int len = sym.length();
+                                    Unsafe.putInt(projectedValsPtr + curValOff, len);
+                                    curValOff += Integer.BYTES;
+                                    for (int ch = 0; ch < len; ch++) {
+                                        Unsafe.putChar(projectedValsPtr + curValOff, sym.charAt(ch));
+                                        curValOff += Character.BYTES;
+                                    }
+                                }
+                            } else {
+                                projectedValsPtr = 0;
+                                projectedValsSize = 0;
+                                projectedOffsPtr = 0;
+                            }
+
+                            final boolean isNotNull = !mapWriter.getNullFlag() && !symbolNullFlags.get(c);
+                            final long base = symDescsAddr + (long) symSlot * SYMBOL_ENCODE_DESC_BYTES;
+                            Unsafe.putInt(base, c);
+                            Unsafe.putInt(base + 4, isNotNull ? 1 : 0);
+                            Unsafe.putLong(base + 8, projectedValsPtr);
+                            Unsafe.putLong(base + 16, projectedValsSize);
+                            Unsafe.putLong(base + 24, projectedOffsPtr);
+                            Unsafe.putLong(base + 32, projectedCount);
+                            Unsafe.putLong(base + 40, remapPtr);
+                            Unsafe.putLong(base + 48, remapLen);
+                            symSlot++;
+                        }
+                    }
+                } finally {
+                    // Release TableWriter BEFORE parallel sorting & Parquet encoding!
+                    writer.close();
+                }
+
+                if (engine.isTableDropped(tableToken)) {
+                    throw TableReferenceOutOfDateException.of(plan.tableName);
+                }
+
+                // Create collision-resistant staging root under table directory via mkdir (never reusing a crashed dir).
+                final StringSink dirNameSink = new StringSink();
+                dirNameSink.put(TableUtils.DIRECT_PARQUET_STAGING_PREFIX)
+                        .put(snapshotTxn).put('_')
+                        .put(System.nanoTime()).put('_')
+                        .put(STAGING_ID.incrementAndGet());
+                stagedDirName = dirNameSink.toString();
+                TableUtils.registerDirectParquetStagingDir(stagedDirName);
+
+                stagedRoot.of(configuration.getDbRoot())
+                        .concat(tableToken)
+                        .concat(stagedDirName);
+                if (ff.mkdir(stagedRoot.$(), configuration.getMkDirMode()) != 0) {
+                    throw CairoException.critical(ff.errno())
+                            .put("could not create direct parquet staging directory [path=").put(stagedRoot).put(']');
+                }
+                isStagingCreated = true;
+                final int stagingLen = stagedRoot.size();
+
+                targetsAddr = Unsafe.malloc(targetsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                resultsAddr = Unsafe.malloc(resultsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                final Path partPath = new Path();
+                try {
+                    for (int p = 0; p < partCount; p++) {
+                        partPath.of(stagedRoot).trimTo(stagingLen).concat("p").put(p);
+                        if (ff.mkdir(partPath.$(), configuration.getMkDirMode()) != 0) {
+                            throw CairoException.critical(ff.errno())
+                                    .put("could not create staged partition directory [path=").put(partPath).put(']');
+                        }
+                        final int partDirLen = partPath.size();
+                        partPath.concat(TableUtils.PARQUET_METADATA_FILE_NAME);
+                        final long metaFd = TableUtils.openRWFresh(ff, partPath.$(), LOG, configuration.getWriterFileOpenOpts());
+                        openedMetaFds.add(metaFd);
+
+                        partPath.trimTo(partDirLen).concat(TableUtils.PARQUET_PARTITION_NAME);
+                        final DirectUtf8Sink dstSink = new DirectUtf8Sink(partPath.size(), true, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                        pathSinks.add(dstSink);
+                        dstSink.put(partPath);
+
+                        final long base = targetsAddr + (long) p * PARTITION_ENCODE_TARGET_BYTES;
+                        Unsafe.putInt(base, p);
+                        Unsafe.putInt(base + 4, Files.toOsFd(metaFd));
+                        Unsafe.putLong(base + 8, dstSink.ptr());
+                        Unsafe.putInt(base + 16, dstSink.size());
+                        Unsafe.putInt(base + 20, 0);
+                    }
+                } finally {
+                    partPath.close();
+                }
+
+                breaker.statefulThrowExceptionIfTrippedOrYield();
+
+                final long compressionCodec = ParquetCompression.packCompressionCodecLevel(
+                        configuration.getPartitionEncoderParquetCompressionCodec(),
+                        configuration.getPartitionEncoderParquetCompressionLevel()
+                );
+                final SqlExecutionCircuitBreaker encodeBreaker =
+                        breaker == SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER ? null : breaker;
+                final boolean isCompleted = nativeEncodeAll(
+                        sinkPtr,
+                        targetsAddr,
+                        partCount,
+                        symDescsAddr,
+                        symColCount,
+                        compressionCodec,
+                        configuration.isPartitionEncoderParquetStatisticsEnabled(),
+                        configuration.isPartitionEncoderParquetRawArrayEncoding(),
+                        configuration.getPartitionEncoderParquetRowGroupSize(),
+                        configuration.getPartitionEncoderParquetDataPageSize(),
+                        configuration.getPartitionEncoderParquetVersion(),
+                        configuration.getPartitionEncoderParquetBloomFilterFpp(),
+                        configuration.getPartitionEncoderParquetMinCompressionRatio(),
+                        snapshotSeqTxn,
+                        encodeBreaker,
+                        resultsAddr
+                );
+                if (!isCompleted) {
+                    breaker.statefulThrowExceptionIfTripped();
+                    throw CairoException.nonCritical().setInterruption(true).put("direct parquet encode cancelled");
+                }
+
+                // Close all _pm file descriptors before fsync / atomic move.
+                for (int i = 0, n = openedMetaFds.size(); i < n; i++) {
+                    final long fd = openedMetaFds.getQuick(i);
+                    if (fd != -1) {
+                        ff.close(fd);
+                        openedMetaFds.setQuick(i, -1);
+                    }
+                }
+
+                // Under power-loss durable modes, fsync data.parquet before _pm OUTSIDE locks.
+                if (CommitMode.isPowerLossDurable(flushMode)) {
+                    final Path syncPath = new Path();
+                    try {
+                        for (int p = 0; p < partCount; p++) {
+                            syncPath.of(stagedRoot).trimTo(stagingLen).concat("p").put(p);
+                            final int partSyncLen = syncPath.size();
+                            TableUtils.fsyncFileDurable(ff, syncPath.concat(TableUtils.PARQUET_PARTITION_NAME).$());
+                            syncPath.trimTo(partSyncLen);
+                            TableUtils.fsyncFileDurable(ff, syncPath.concat(TableUtils.PARQUET_METADATA_FILE_NAME).$());
+                        }
+                    } finally {
+                        syncPath.close();
+                    }
+                    isStagingFilesSynced = true;
+                } else {
+                    isStagingFilesSynced = false;
+                }
+
+                stagedPartitionMeta.clear();
+                for (int p = 0; p < partCount; p++) {
+                    final long base = resultsAddr + (long) p * PARTITION_ENCODE_RESULT_BYTES;
+                    stagedPartitionMeta.add(Unsafe.getLong(base));      // partition_ts
+                    stagedPartitionMeta.add(Unsafe.getLong(base + 8));  // row_count
+                    stagedPartitionMeta.add(Unsafe.getLong(base + 16)); // min_ts
+                    stagedPartitionMeta.add(Unsafe.getLong(base + 24)); // max_ts
+                    stagedPartitionMeta.add(Unsafe.getLong(base + 32)); // parquet_file_size
+                }
+
+                stagedRoot.trimTo(stagingLen);
+                isParquetStaged = true;
+                isStagedSuccess = true;
+
+                final Runnable hook = afterStageBeforePublishHook;
+                if (hook != null) {
+                    hook.run();
+                }
+                return true;
+            } finally {
+                for (int i = 0, n = openedMetaFds.size(); i < n; i++) {
+                    final long fd = openedMetaFds.getQuick(i);
+                    if (fd != -1) {
+                        ff.close(fd);
+                    }
+                }
+                for (int i = 0, n = pathSinks.size(); i < n; i++) {
+                    Misc.free(pathSinks.getQuick(i));
+                }
+                for (int i = 0, n = symRemapLists.size(); i < n; i++) {
+                    Misc.free(symRemapLists.getQuick(i));
+                }
+                for (int i = 0, n = projectedBufAddrs.size(); i < n; i++) {
+                    Unsafe.free(projectedBufAddrs.getQuick(i), projectedBufSizes.getQuick(i), MemoryTag.NATIVE_PARQUET_EXPORTER);
+                }
+                if (summariesAddr != 0) {
+                    Unsafe.free(summariesAddr, summariesBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                }
+                if (targetsAddr != 0) {
+                    Unsafe.free(targetsAddr, targetsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                }
+                if (resultsAddr != 0) {
+                    Unsafe.free(resultsAddr, resultsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                }
+                if (symDescsAddr != 0) {
+                    Unsafe.free(symDescsAddr, symDescsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                }
+                if (!isStagedSuccess) {
+                    cleanupStagingDir();
+                }
+            }
         }
 
         /**
@@ -1139,6 +1658,9 @@ public final class ParquetPartitionSink {
                         }
                         continue;
                     }
+                    if (col.isAuxOnlyVarchar()) {
+                        return APPEND_UNSUPPORTED_LAYOUT;
+                    }
                     if (ColumnType.isSymbol(dstType)) {
                         if (layout != ColumnView.LAYOUT_FIXED || col.getDataAddress() == 0 || col.getSymbolTable() == null) {
                             return APPEND_UNSUPPORTED_LAYOUT;
@@ -1163,7 +1685,6 @@ public final class ParquetPartitionSink {
                 if (status != APPEND_OK) {
                     return status;
                 }
-                batchesPolled++;
                 batch.skip(rows);
                 totalRows += rows;
                 if (reportFrequency > 0 && (totalRows % reportFrequency) < rows) {
@@ -1171,265 +1692,6 @@ public final class ParquetPartitionSink {
                 }
             }
             return APPEND_OK;
-        }
-
-        /**
-         * Acquires {@link TableWriter}, verifies eligibility and non-overlap, registers symbols,
-         * encodes all Parquet partitions in parallel into a temporary staging directory, and commits
-         * them atomically via {@link TableWriter#commitDirectParquetPartitions}.
-         * <p>
-         * Returns committed row count ({@code >= 0}) on success, or {@code -1} if the table became
-         * contended, ineligible, or gained an overlapping partition before commit (in which case no
-         * table state is modified and the caller can drain to {@code WalWriter}).
-         */
-        long tryCommitDirectOnly() {
-            if (sinkPtr == 0) {
-                return 0;
-            }
-            final int partCount = nativeGetPartitionCount(sinkPtr);
-            if (partCount <= 0) {
-                return 0;
-            }
-            final SqlExecutionCircuitBreaker breaker = context.getCircuitBreaker();
-            breaker.statefulThrowExceptionIfTrippedOrYield();
-
-            final TableWriter writer;
-            try {
-                writer = engine.getWriter(tableToken, "direct parquet commit");
-            } catch (EntryUnavailableException e) {
-                return -1;
-            }
-
-            final CairoConfiguration configuration = engine.getConfiguration();
-            final FilesFacade ff = configuration.getFilesFacade();
-            final Path stagingRoot = new Path();
-            boolean isStagingCreated = false;
-            boolean isSymbolsMutated = false;
-
-            final long summariesBytes = (long) partCount * 4L * Long.BYTES;
-            final long targetsBytes = (long) partCount * PARTITION_ENCODE_TARGET_BYTES;
-            final long resultsBytes = (long) partCount * PARTITION_ENCODE_RESULT_BYTES;
-            long summariesAddr = 0;
-            long targetsAddr = 0;
-            long resultsAddr = 0;
-            long symDescsAddr = 0;
-            long symDescsBytes = 0;
-
-            final LongList openedMetaFds = new LongList(partCount);
-            final ObjList<DirectUtf8Sink> pathSinks = new ObjList<>(partCount);
-            final ObjList<DirectIntList> symRemapLists = new ObjList<>();
-
-            try {
-                if (!writer.isEligibleForDirectParquetCommit()) {
-                    return -1;
-                }
-
-                // Re-check every buffered partition against the writer's current committed partitions.
-                summariesAddr = Unsafe.malloc(summariesBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                nativeGetPartitionSummaries(sinkPtr, summariesAddr, partCount);
-                final LongList currentParts = new LongList();
-                writer.copyPartitionTimestamps(currentParts);
-                for (int p = 0; p < partCount; p++) {
-                    final long pts = Unsafe.getLong(summariesAddr + ((long) p * 4L) * Long.BYTES);
-                    for (int k = 0, kn = currentParts.size(); k < kn; k++) {
-                        if (currentParts.getQuick(k) == pts) {
-                            return -1;
-                        }
-                    }
-                }
-
-                // Register local symbols into TableWriter's SymbolMapWriters and build SymbolEncodeDescs.
-                final int colCount = plan.targetColTypes.size();
-                int symColCount = 0;
-                for (int c = 0; c < colCount; c++) {
-                    if (ColumnType.isSymbol(plan.targetColTypes.getQuick(c))) {
-                        symColCount++;
-                    }
-                }
-                if (symColCount > 0) {
-                    symDescsBytes = (long) symColCount * SYMBOL_ENCODE_DESC_BYTES;
-                    symDescsAddr = Unsafe.malloc(symDescsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                    int symSlot = 0;
-                    for (int c = 0; c < colCount; c++) {
-                        if (!ColumnType.isSymbol(plan.targetColTypes.getQuick(c))) {
-                            continue;
-                        }
-                        final MapWriter mapWriter = writer.getSymbolMapWriter(c);
-                        final ObjList<String> values = localSymValues.getQuick(c);
-                        long remapPtr = 0;
-                        long remapLen = 0;
-                        if (values != null && values.size() > 0) {
-                            final DirectIntList remap = new DirectIntList(values.size(), MemoryTag.NATIVE_PARQUET_EXPORTER);
-                            symRemapLists.add(remap);
-                            for (int i = 0, n = values.size(); i < n; i++) {
-                                final int globalKey = mapWriter.put(values.getQuick(i));
-                                remap.add(globalKey);
-                                isSymbolsMutated = true;
-                            }
-                            remapPtr = remap.getAddress();
-                            remapLen = remap.size();
-                        }
-
-                        final int symbolCount = mapWriter.getSymbolCount();
-                        final long valuesPtr;
-                        final long valuesSize;
-                        final long offsetsPtr;
-                        if (symbolCount > 0) {
-                            final MemoryR offsetsMem = mapWriter.getSymbolOffsetsMemory();
-                            final MemoryR valuesMem = mapWriter.getSymbolValuesMemory();
-                            final long endOffset = SymbolMapWriter.keyToOffset(symbolCount);
-                            valuesSize = offsetsMem.getLong(endOffset);
-                            valuesPtr = valuesSize > 0 ? valuesMem.addressOf(0) : 0;
-                            offsetsPtr = offsetsMem.addressOf(SymbolMapWriter.HEADER_SIZE);
-                        } else {
-                            valuesPtr = 0;
-                            valuesSize = 0;
-                            offsetsPtr = 0;
-                        }
-                        final boolean isNotNull = !mapWriter.getNullFlag() && !symbolNullFlags.get(c);
-                        final long base = symDescsAddr + (long) symSlot * SYMBOL_ENCODE_DESC_BYTES;
-                        Unsafe.putInt(base, c);
-                        Unsafe.putInt(base + 4, isNotNull ? 1 : 0);
-                        Unsafe.putLong(base + 8, valuesPtr);
-                        Unsafe.putLong(base + 16, valuesSize);
-                        Unsafe.putLong(base + 24, offsetsPtr);
-                        Unsafe.putLong(base + 32, symbolCount);
-                        Unsafe.putLong(base + 40, remapPtr);
-                        Unsafe.putLong(base + 48, remapLen);
-                        symSlot++;
-                    }
-                }
-
-                // Create staging root under table directory so final renames are atomic same-FS moves.
-                stagingRoot.of(configuration.getDbRoot())
-                        .concat(tableToken)
-                        .concat(".pq_direct_").put(STAGING_ID.incrementAndGet());
-                if (ff.mkdirs(stagingRoot.slash(), configuration.getMkDirMode()) != 0) {
-                    throw CairoException.critical(ff.errno())
-                            .put("could not create direct parquet staging directory [path=").put(stagingRoot).put(']');
-                }
-                isStagingCreated = true;
-                final int stagingLen = stagingRoot.size();
-
-                targetsAddr = Unsafe.malloc(targetsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                resultsAddr = Unsafe.malloc(resultsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                final Path partPath = new Path();
-                try {
-                    for (int p = 0; p < partCount; p++) {
-                        partPath.of(stagingRoot).trimTo(stagingLen).concat("p").put(p);
-                        if (ff.mkdirs(partPath.slash(), configuration.getMkDirMode()) != 0) {
-                            throw CairoException.critical(ff.errno())
-                                    .put("could not create staged partition directory [path=").put(partPath).put(']');
-                        }
-                        final int partDirLen = partPath.size();
-                        partPath.concat(TableUtils.PARQUET_METADATA_FILE_NAME);
-                        final long metaFd = TableUtils.openRW(ff, partPath.$(), LOG, configuration.getWriterFileOpenOpts());
-                        openedMetaFds.add(metaFd);
-
-                        partPath.trimTo(partDirLen).concat(TableUtils.PARQUET_PARTITION_NAME);
-                        final DirectUtf8Sink dstSink = new DirectUtf8Sink(partPath.size(), true, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                        dstSink.put(partPath);
-                        pathSinks.add(dstSink);
-
-                        final long base = targetsAddr + (long) p * PARTITION_ENCODE_TARGET_BYTES;
-                        Unsafe.putInt(base, p);
-                        Unsafe.putInt(base + 4, Files.toOsFd(metaFd));
-                        Unsafe.putLong(base + 8, dstSink.ptr());
-                        Unsafe.putInt(base + 16, dstSink.size());
-                        Unsafe.putInt(base + 20, 0);
-                    }
-                } finally {
-                    partPath.close();
-                }
-
-                breaker.statefulThrowExceptionIfTrippedOrYield();
-
-                final long compressionCodec = ParquetCompression.packCompressionCodecLevel(
-                        configuration.getPartitionEncoderParquetCompressionCodec(),
-                        configuration.getPartitionEncoderParquetCompressionLevel()
-                );
-                nativeEncodeAll(
-                        sinkPtr,
-                        targetsAddr,
-                        partCount,
-                        symDescsAddr,
-                        symColCount,
-                        compressionCodec,
-                        configuration.isPartitionEncoderParquetStatisticsEnabled(),
-                        configuration.isPartitionEncoderParquetRawArrayEncoding(),
-                        configuration.getPartitionEncoderParquetRowGroupSize(),
-                        configuration.getPartitionEncoderParquetDataPageSize(),
-                        configuration.getPartitionEncoderParquetVersion(),
-                        configuration.getPartitionEncoderParquetBloomFilterFpp(),
-                        configuration.getPartitionEncoderParquetMinCompressionRatio(),
-                        writer.getSeqTxn(),
-                        resultsAddr
-                );
-
-                // Close all _pm file descriptors before committing/renaming.
-                for (int i = 0, n = openedMetaFds.size(); i < n; i++) {
-                    final long fd = openedMetaFds.getQuick(i);
-                    if (fd != -1) {
-                        ff.close(fd);
-                        openedMetaFds.setQuick(i, -1);
-                    }
-                }
-
-                final LongList partitionMeta = new LongList(partCount * 5);
-                for (int p = 0; p < partCount; p++) {
-                    final long base = resultsAddr + (long) p * PARTITION_ENCODE_RESULT_BYTES;
-                    partitionMeta.add(Unsafe.getLong(base));      // partition_ts
-                    partitionMeta.add(Unsafe.getLong(base + 8));  // row_count
-                    partitionMeta.add(Unsafe.getLong(base + 16)); // min_ts
-                    partitionMeta.add(Unsafe.getLong(base + 24)); // max_ts
-                    partitionMeta.add(Unsafe.getLong(base + 32)); // parquet_file_size
-                }
-
-                stagingRoot.trimTo(stagingLen);
-                final long committed = writer.commitDirectParquetPartitions(stagingRoot, partitionMeta, symbolNullFlags);
-                if (committed < 0 && isSymbolsMutated) {
-                    writer.rollbackDirectParquetSymbolTables();
-                    isSymbolsMutated = false;
-                } else {
-                    isSymbolsMutated = false;
-                }
-                return committed;
-            } catch (Throwable t) {
-                if (isSymbolsMutated) {
-                    writer.rollbackDirectParquetSymbolTables();
-                }
-                throw t;
-            } finally {
-                for (int i = 0, n = openedMetaFds.size(); i < n; i++) {
-                    final long fd = openedMetaFds.getQuick(i);
-                    if (fd != -1) {
-                        ff.close(fd);
-                    }
-                }
-                for (int i = 0, n = pathSinks.size(); i < n; i++) {
-                    Misc.free(pathSinks.getQuick(i));
-                }
-                for (int i = 0, n = symRemapLists.size(); i < n; i++) {
-                    Misc.free(symRemapLists.getQuick(i));
-                }
-                if (summariesAddr != 0) {
-                    Unsafe.free(summariesAddr, summariesBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                }
-                if (targetsAddr != 0) {
-                    Unsafe.free(targetsAddr, targetsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                }
-                if (resultsAddr != 0) {
-                    Unsafe.free(resultsAddr, resultsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                }
-                if (symDescsAddr != 0) {
-                    Unsafe.free(symDescsAddr, symDescsBytes, MemoryTag.NATIVE_PARQUET_EXPORTER);
-                }
-                if (isStagingCreated) {
-                    ff.rmdir(stagingRoot);
-                }
-                stagingRoot.close();
-                writer.close();
-            }
         }
 
         private DirectIntList translateSymbolsToLocal(int dstCol, ColumnView col, int rowOffset, int rows) {

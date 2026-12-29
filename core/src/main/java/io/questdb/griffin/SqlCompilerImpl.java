@@ -6853,6 +6853,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             tableToken,
                             cursor,
                             cursorMetadata,
+                            asm,
+                            entityColumnFilter,
+                            batchSize,
+                            o3MaxLag,
                             reporter,
                             configuration.getParquetExportCopyReportFrequencyLines()
                     );

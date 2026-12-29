@@ -95,6 +95,91 @@ public final class ColumnarTableSink {
             CopyDataProgressReporter reporter,
             int reportFrequency
     ) {
+        return tryCopy0(
+                context,
+                writer,
+                sourceMetadata,
+                sourceToTarget,
+                batch,
+                cursorSize,
+                record,
+                copier,
+                timestampFn,
+                sourceTimestampIndex,
+                timestampConverter,
+                commitInterval,
+                o3MaxLag,
+                reporter,
+                reportFrequency,
+                0L,
+                true
+        );
+    }
+
+    /**
+     * Continues copying remaining rows from {@code batch} after an earlier stage already emitted
+     * {@link CopyDataProgressReporter.Stage#Start} and reported {@code initialProgressCount} rows.
+     * Emits strictly monotonic {@link CopyDataProgressReporter.Stage#Inserting} callbacks and leaves
+     * {@link CopyDataProgressReporter.Stage#Finish} to the caller.
+     */
+    static long tryCopyContinuation(
+            SqlExecutionContext context,
+            TableWriterAPI writer,
+            RecordMetadata sourceMetadata,
+            @Nullable IntList sourceToTarget,
+            ResultBatch batch,
+            long cursorSize,
+            Record record,
+            RecordToRowCopier copier,
+            @Nullable ToLongFunction<Record> timestampFn,
+            int sourceTimestampIndex,
+            @Nullable CommonUtils.TimestampUnitConverter timestampConverter,
+            long commitInterval,
+            long o3MaxLag,
+            CopyDataProgressReporter reporter,
+            int reportFrequency,
+            long initialProgressCount
+    ) {
+        return tryCopy0(
+                context,
+                writer,
+                sourceMetadata,
+                sourceToTarget,
+                batch,
+                cursorSize,
+                record,
+                copier,
+                timestampFn,
+                sourceTimestampIndex,
+                timestampConverter,
+                commitInterval,
+                o3MaxLag,
+                reporter,
+                reportFrequency,
+                initialProgressCount,
+                false
+        );
+    }
+
+    private static long tryCopy0(
+            SqlExecutionContext context,
+            TableWriterAPI writer,
+            RecordMetadata sourceMetadata,
+            @Nullable IntList sourceToTarget,
+            ResultBatch batch,
+            long cursorSize,
+            Record record,
+            RecordToRowCopier copier,
+            @Nullable ToLongFunction<Record> timestampFn,
+            int sourceTimestampIndex,
+            @Nullable CommonUtils.TimestampUnitConverter timestampConverter,
+            long commitInterval,
+            long o3MaxLag,
+            CopyDataProgressReporter reporter,
+            int reportFrequency,
+            long initialProgressCount,
+            boolean isEmitStartFinish
+    ) {
         final TableWriter tableWriter = writer instanceof TableWriter tw ? tw : null;
         final WalWriter walWriter = writer instanceof WalWriter ww ? ww : null;
         if (tableWriter == null && walWriter == null) {
@@ -185,7 +270,7 @@ public final class ColumnarTableSink {
         long commitTarget = commitInterval;
         int lastWalSegmentId = walWriter != null ? walWriter.getColumnarSegmentId() : -1;
 
-        if (reporter != CopyDataProgressReporter.NOOP) {
+        if (isEmitStartFinish && reporter != CopyDataProgressReporter.NOOP) {
             reporter.onProgress(CopyDataProgressReporter.Stage.Start, cursorSize);
         }
 
@@ -270,8 +355,8 @@ public final class ColumnarTableSink {
                         }
                         breaker.statefulThrowExceptionIfTrippedOrYield();
                     }
-                    if (reportFrequency > 0 && count % reportFrequency == 0) {
-                        reporter.onProgress(CopyDataProgressReporter.Stage.Inserting, count);
+                    if (reportFrequency > 0 && (initialProgressCount + count) % reportFrequency == 0) {
+                        reporter.onProgress(CopyDataProgressReporter.Stage.Inserting, initialProgressCount + count);
                     }
                 } else {
                     // Fall back cleanly for 1 row (O3, invalid timestamp, read-only partition, or ineligible batch).
@@ -288,14 +373,16 @@ public final class ColumnarTableSink {
                         }
                         breaker.statefulThrowExceptionIfTrippedOrYield();
                     }
-                    if (reportFrequency > 0 && count % reportFrequency == 0) {
-                        reporter.onProgress(CopyDataProgressReporter.Stage.Inserting, count);
+                    if (reportFrequency > 0 && (initialProgressCount + count) % reportFrequency == 0) {
+                        reporter.onProgress(CopyDataProgressReporter.Stage.Inserting, initialProgressCount + count);
                     }
                 }
             }
         }
 
-        reporter.onProgress(CopyDataProgressReporter.Stage.Finish, count);
+        if (isEmitStartFinish) {
+            reporter.onProgress(CopyDataProgressReporter.Stage.Finish, count);
+        }
         return count;
     }
 

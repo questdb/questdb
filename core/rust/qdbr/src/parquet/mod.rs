@@ -22,7 +22,6 @@
  *
  ******************************************************************************/
 pub(crate) mod error;
-#[cfg(feature = "jni-exports")]
 pub(crate) mod io;
 pub mod qdb_metadata;
 

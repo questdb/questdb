@@ -124,6 +124,10 @@ public final class TableUtils {
     public static final String DETACHED_DIR_MARKER = ".detached";
     // A DETACH's temporary name, <partition>.<txn of its commit>.detaching, until the commit is final.
     public static final String DETACHING_DIR_MARKER = ".detaching";
+    /**
+     * Prefix of temporary staging directories created inside a table directory by {@code ParquetPartitionSink}.
+     */
+    public static final String DIRECT_PARQUET_STAGING_PREFIX = ".pq_direct_";
     public static final long ESTIMATED_VAR_COL_SIZE = 28;
     public static final String FILE_SUFFIX_D = ".d";
     public static final String FILE_SUFFIX_I = ".i";
@@ -433,6 +437,22 @@ public final class TableUtils {
                 checksumForMetaFormatMinorVersionField(metadataVersion, columnCount),
                 META_FORMAT_MINOR_VERSION_LATEST
         );
+    }
+
+    private static final java.util.Set<String> ACTIVE_DIRECT_PARQUET_STAGING_DIRS =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    public static boolean isActiveDirectParquetStagingDir(Utf8Sequence dirName) {
+        return !ACTIVE_DIRECT_PARQUET_STAGING_DIRS.isEmpty()
+                && ACTIVE_DIRECT_PARQUET_STAGING_DIRS.contains(dirName.toString());
+    }
+
+    public static void registerDirectParquetStagingDir(String dirName) {
+        ACTIVE_DIRECT_PARQUET_STAGING_DIRS.add(dirName);
+    }
+
+    public static void unregisterDirectParquetStagingDir(String dirName) {
+        ACTIVE_DIRECT_PARQUET_STAGING_DIRS.remove(dirName);
     }
 
     public static int calculateTxRecordSize(int bytesSymbols, int bytesPartitions) {

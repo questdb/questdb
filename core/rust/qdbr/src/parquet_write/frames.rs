@@ -335,7 +335,7 @@ impl PartitionFrameWriter {
                     parquet_file_size
                 )
             })? as u32;
-        let col_infos = crate::parquet_write::jni::build_column_infos_from_partition(
+        let col_infos = crate::parquet_write::schema::build_column_infos_from_partition(
             &self.template,
             self.chunked_writer.schema().columns(),
             self.sorting_columns.as_deref(),
