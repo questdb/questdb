@@ -1517,8 +1517,10 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         rfBloomCols.reopen();
         rfBloomCols.clear();
         for (int i = 0; i < count; i++) {
-            final int colIdx = (int) (filterList.get((long) i * ParquetRowGroupFilter.LONGS_PER_FILTER) & 0xFFFF_FFFFL);
-            addUniqueBloomCol(colIdx);
+            final long packed = filterList.get((long) i * ParquetRowGroupFilter.LONGS_PER_FILTER);
+            if (((packed >>> 56) & 0x7FL) == PushdownFilterCondition.OP_EQ) {
+                addUniqueBloomCol((int) (packed & 0xFFFF_FFFFL));
+            }
         }
     }
 
@@ -1578,7 +1580,10 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
             }
             final int staticCount = (int) (filterList.size() / ParquetRowGroupFilter.LONGS_PER_FILTER);
             for (int i = 0; i < staticCount; i++) {
-                addUniqueBloomCol((int) (filterList.get((long) i * ParquetRowGroupFilter.LONGS_PER_FILTER) & 0xFFFF_FFFFL));
+                final long packed = filterList.get((long) i * ParquetRowGroupFilter.LONGS_PER_FILTER);
+                if (((packed >>> 56) & 0x7FL) == PushdownFilterCondition.OP_EQ) {
+                    addUniqueBloomCol((int) (packed & 0xFFFF_FFFFL));
+                }
             }
         }
         rfPageInputCount = n;

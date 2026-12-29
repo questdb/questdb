@@ -404,10 +404,10 @@ pub fn testable<'a>(
         .iter()
         .enumerate()
         .take_while(move |&(at, conjunct)| {
-            // Infallible conjuncts that are either multi-column or read only scan columns
-            // (`< columns`, e.g. SYMBOL nullability checks or conjunct index >= 64) cannot
-            // surface single-column batch-computed errors, so a later dictionary test may proceed.
-            let is_safe = !conjunct.can_fail && conjunct.column.is_none_or(|(c, _)| c < columns);
+            // Infallible conjuncts that read only scan columns (`< columns`, e.g. multi-column
+            // scan comparisons, SYMBOL nullability checks, or conjunct index >= 64) cannot
+            // surface batch-computed cell errors, so a later dictionary test may proceed.
+            let is_safe = !conjunct.can_fail && conjunct.max_column.is_none_or(|c| c < columns);
             !is_ordered && !conjunct.is_volatile && (is_safe || find((at, conjunct)).is_some())
         })
         .filter_map(find)

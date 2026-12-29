@@ -423,17 +423,17 @@ public final class DictionaryConjuncts {
      */
     boolean test(ParquetColumnResolver resolver, MorselFrame frame, int rowLo, int rowHi, ParquetDecodeProgress progress,
                  @Nullable ChunkReads chunks) {
-        return test(resolver, frame, rowLo, rowHi, progress, chunks, consumedColumns, 0, -1);
+        return test(resolver, frame, rowLo, rowHi, progress, chunks, consumedColumns, 0, -1, true);
     }
 
     boolean test(ParquetColumnResolver resolver, MorselFrame frame, int rowLo, int rowHi, ParquetDecodeProgress progress,
                  @Nullable ChunkReads chunks, @Nullable IntHashSet effectiveConsumedColumns) {
-        return test(resolver, frame, rowLo, rowHi, progress, chunks, effectiveConsumedColumns, 0, -1);
+        return test(resolver, frame, rowLo, rowHi, progress, chunks, effectiveConsumedColumns, 0, -1, true);
     }
 
     boolean test(ParquetColumnResolver resolver, MorselFrame frame, int rowLo, int rowHi, ParquetDecodeProgress progress,
                  @Nullable ChunkReads chunks, @Nullable IntHashSet effectiveConsumedColumns,
-                 long initialKeptAddr, int initialKeptCount) {
+                 long initialKeptAddr, int initialKeptCount, boolean isRecordingMetrics) {
         if (filter == null) {
             filter = new ParquetDictionaryFilter(tracker);
         } else if (testedFrame != frame.getFrameIndex()) {
@@ -502,21 +502,31 @@ public final class DictionaryConjuncts {
         lastMorselDroppedRows = droppedRows;
         hasDroppedRows = droppedRows > 0;
         isApplied = hasDroppedRows || filter.getProvenConjuncts() != 0;
-        if (isApplied) {
-            droppedRowCount += droppedRows;
-            if (metrics != null && droppedRows > 0) {
-                metrics.addMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS, droppedRows);
-            }
-            if (kept == 0 && droppedRows > 0) {
-                // Entire morsel eliminated at dictionary level: execute() will not see these rows.
-                recordDictSkippedRows(droppedRows);
-                isMorselDroppedCounted = true;
-            }
-            if (isDecided() && metrics != null) {
-                metrics.addMetric(PlanAnalysis.Metric.DICTIONARY_DECIDED_MORSELS, 1);
-            }
+        if (isApplied && isRecordingMetrics) {
+            commitMetrics();
         }
         return isApplied;
+    }
+
+    /** Records deferred drop/decision metrics once a test result is accepted for the current morsel. */
+    void commitMetrics() {
+        if (!isApplied || filter == null) {
+            return;
+        }
+        final int droppedRows = lastMorselDroppedRows;
+        final int kept = filter.getKeptRowCount();
+        droppedRowCount += droppedRows;
+        if (metrics != null && droppedRows > 0) {
+            metrics.addMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS, droppedRows);
+        }
+        if (kept == 0 && droppedRows > 0) {
+            // Entire morsel eliminated at dictionary level: execute() will not see these rows.
+            recordDictSkippedRows(droppedRows);
+            isMorselDroppedCounted = true;
+        }
+        if (isDecided() && metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.DICTIONARY_DECIDED_MORSELS, 1);
+        }
     }
 
     private void recordDictSkippedRows(int droppedRows) {

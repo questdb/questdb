@@ -2303,6 +2303,35 @@ fn can_skip_bloom_by_rf(
     let phys = stats.physical_type;
     let is_decimal = ParquetDecoder::decimal_filter_size(stats.qdb_column_type).is_some();
 
+    // External non-QuestDB Int32 columns decoded into narrow BYTE/SHORT/CHAR types truncate
+    // out-of-range values during decode; decline Bloom pruning unless min/max prove every
+    // stored value fits losslessly inside the narrow type's range.
+    if !stats.is_written_by_questdb
+        && matches!(phys, PhysicalType::Int32)
+        && matches!(
+            probe_ty.tag(),
+            sql_tag::BYTE | sql_tag::SHORT | sql_tag::CHAR
+        )
+    {
+        let (Some(min_b), Some(max_b)) = (stats.min_bytes, stats.max_bytes) else {
+            return false;
+        };
+        if min_b.len() < 4 || max_b.len() < 4 {
+            return false;
+        }
+        let raw_min = i32::from_le_bytes(min_b[..4].try_into().unwrap());
+        let raw_max = i32::from_le_bytes(max_b[..4].try_into().unwrap());
+        let in_bounds = match probe_ty.tag() {
+            sql_tag::BYTE => raw_min >= i8::MIN as i32 && raw_max <= i8::MAX as i32,
+            sql_tag::SHORT => raw_min >= i16::MIN as i32 && raw_max <= i16::MAX as i32,
+            sql_tag::CHAR => raw_min >= 0 && raw_max <= u16::MAX as i32,
+            _ => false,
+        };
+        if !in_bounds || raw_min > raw_max {
+            return false;
+        }
+    }
+
     let probe_signed64 = |v_filter: i64| -> Option<bool> {
         let v_probe =
             if filter_ty == SqlType::TIMESTAMP_MICRO && probe_ty == SqlType::TIMESTAMP_NANO {
@@ -2393,26 +2422,34 @@ fn can_skip_bloom_by_rf(
 
     let probe_f32 = |v: f32| -> Option<bool> {
         match phys {
-            PhysicalType::Float => {
-                let norm = if v == 0.0 { 0.0f32 } else { v };
-                Some(parquet2::bloom_filter::is_in_set(
+            PhysicalType::Float => Some(if v == 0.0 {
+                parquet2::bloom_filter::is_in_set(
                     bitset,
-                    parquet2::bloom_filter::hash_native(norm),
-                ))
-            }
+                    parquet2::bloom_filter::hash_native(0.0f32),
+                ) || parquet2::bloom_filter::is_in_set(
+                    bitset,
+                    parquet2::bloom_filter::hash_native(-0.0f32),
+                )
+            } else {
+                parquet2::bloom_filter::is_in_set(bitset, parquet2::bloom_filter::hash_native(v))
+            }),
             _ => None,
         }
     };
 
     let probe_f64 = |v: f64| -> Option<bool> {
         match phys {
-            PhysicalType::Double => {
-                let norm = if v == 0.0 { 0.0f64 } else { v };
-                Some(parquet2::bloom_filter::is_in_set(
+            PhysicalType::Double => Some(if v == 0.0 {
+                parquet2::bloom_filter::is_in_set(
                     bitset,
-                    parquet2::bloom_filter::hash_native(norm),
-                ))
-            }
+                    parquet2::bloom_filter::hash_native(0.0f64),
+                ) || parquet2::bloom_filter::is_in_set(
+                    bitset,
+                    parquet2::bloom_filter::hash_native(-0.0f64),
+                )
+            } else {
+                parquet2::bloom_filter::is_in_set(bitset, parquet2::bloom_filter::hash_native(v))
+            }),
             _ => None,
         }
     };
@@ -2719,6 +2756,26 @@ fn can_skip_signed64_page(
     is_constant: bool,
 ) -> bool {
     let filter_ty = rf.spec().primary_type();
+    if !matches!(
+        filter_ty.tag(),
+        sql_tag::BOOLEAN
+            | sql_tag::BYTE
+            | sql_tag::SHORT
+            | sql_tag::INT
+            | sql_tag::LONG
+            | sql_tag::DATE
+            | sql_tag::TIMESTAMP
+            | sql_tag::DECIMAL8
+            | sql_tag::DECIMAL16
+            | sql_tag::DECIMAL32
+            | sql_tag::DECIMAL64
+            | sql_tag::GEOBYTE
+            | sql_tag::GEOSHORT
+            | sql_tag::GEOINT
+            | sql_tag::GEOLONG
+    ) {
+        return false;
+    }
     // Convert page range `[p_min, p_max]` into filter key's precision when TIMESTAMP_MICRO <-> TIMESTAMP_NANO.
     let (conv_min, conv_max, is_const_exact) =
         if filter_ty == SqlType::TIMESTAMP_MICRO && probe_ty == SqlType::TIMESTAMP_NANO {
@@ -4494,5 +4551,165 @@ pub(crate) mod tests {
             bloom_bitset: &[],
         };
         assert!(can_skip_stats_by_rf(&rf_geo, &stats_geo_gap));
+
+        // 9. C3: Float/Double Bloom filter containing ONLY -0.0 must NOT be skipped when RF has +0.0.
+        let pos_zero_f32 = [0.0f32];
+        let rf_pos_zero_f32 = make_raw_rf(
+            SqlType::FLOAT,
+            unsafe { std::slice::from_raw_parts(pos_zero_f32.as_ptr() as *const u8, 4) },
+            1,
+        );
+        let mut bloom_neg_zero_f32 = vec![0u8; 32];
+        parquet2::bloom_filter::insert(
+            &mut bloom_neg_zero_f32,
+            parquet2::bloom_filter::hash_native(-0.0f32),
+        );
+        let stats_neg_zero_f32 = StatsInput {
+            qdb_column_type: SqlType::FLOAT.code(),
+            physical_type: &PhysicalType::Float,
+            is_written_by_questdb: true,
+            is_unsigned_parquet_int: false,
+            is_all_null_page: false,
+            min_bytes: Some(&(-1.0f32).to_le_bytes()),
+            max_bytes: Some(&1.0f32.to_le_bytes()),
+            null_count: Some(0),
+            num_values: Some(10),
+            bloom_bitset: &bloom_neg_zero_f32,
+        };
+        assert!(!can_skip_stats_by_rf(&rf_pos_zero_f32, &stats_neg_zero_f32));
+        let neg_zero_f32 = [-0.0f32];
+        let rf_neg_zero_f32 = make_raw_rf(
+            SqlType::FLOAT,
+            unsafe { std::slice::from_raw_parts(neg_zero_f32.as_ptr() as *const u8, 4) },
+            1,
+        );
+        assert!(!can_skip_stats_by_rf(&rf_neg_zero_f32, &stats_neg_zero_f32));
+
+        let pos_zero_f64 = [0.0f64];
+        let rf_pos_zero_f64 = make_raw_rf(
+            SqlType::DOUBLE,
+            unsafe { std::slice::from_raw_parts(pos_zero_f64.as_ptr() as *const u8, 8) },
+            1,
+        );
+        let mut bloom_neg_zero_f64 = vec![0u8; 32];
+        parquet2::bloom_filter::insert(
+            &mut bloom_neg_zero_f64,
+            parquet2::bloom_filter::hash_native(-0.0f64),
+        );
+        let stats_neg_zero_f64 = StatsInput {
+            qdb_column_type: SqlType::DOUBLE.code(),
+            physical_type: &PhysicalType::Double,
+            is_written_by_questdb: true,
+            is_unsigned_parquet_int: false,
+            is_all_null_page: false,
+            min_bytes: Some(&(-1.0f64).to_le_bytes()),
+            max_bytes: Some(&1.0f64.to_le_bytes()),
+            null_count: Some(0),
+            num_values: Some(10),
+            bloom_bitset: &bloom_neg_zero_f64,
+        };
+        assert!(!can_skip_stats_by_rf(&rf_pos_zero_f64, &stats_neg_zero_f64));
+        let neg_zero_f64 = [-0.0f64];
+        let rf_neg_zero_f64_bloom = make_raw_rf(
+            SqlType::DOUBLE,
+            unsafe { std::slice::from_raw_parts(neg_zero_f64.as_ptr() as *const u8, 8) },
+            1,
+        );
+        assert!(!can_skip_stats_by_rf(
+            &rf_neg_zero_f64_bloom,
+            &stats_neg_zero_f64
+        ));
+
+        // 10. C4: DECIMAL128 / DECIMAL256 physically stored in Int32 / Int64 constant RG/page must NOT falsely skip.
+        let dec128_ty = SqlType::decimal(38, 2);
+        let dec128_val: [u8; 16] = 42i128.to_be_bytes();
+        let rf_dec128 = make_raw_rf(dec128_ty, &dec128_val, 1);
+        let stats_dec128_i32 = StatsInput {
+            qdb_column_type: dec128_ty.code(),
+            physical_type: &PhysicalType::Int32,
+            is_written_by_questdb: false,
+            is_unsigned_parquet_int: false,
+            is_all_null_page: false,
+            min_bytes: Some(&42i32.to_le_bytes()),
+            max_bytes: Some(&42i32.to_le_bytes()),
+            null_count: Some(0),
+            num_values: Some(10),
+            bloom_bitset: &[],
+        };
+        assert!(!can_skip_stats_by_rf(&rf_dec128, &stats_dec128_i32));
+        let stats_dec128_i64 = StatsInput {
+            physical_type: &PhysicalType::Int64,
+            min_bytes: Some(&42i64.to_le_bytes()),
+            max_bytes: Some(&42i64.to_le_bytes()),
+            ..stats_dec128_i32
+        };
+        assert!(!can_skip_stats_by_rf(&rf_dec128, &stats_dec128_i64));
+
+        let dec256_ty = SqlType::decimal(76, 2);
+        let mut dec256_val = [0u8; 32];
+        dec256_val[24..32].copy_from_slice(&42u64.to_be_bytes());
+        let rf_dec256 = make_raw_rf(dec256_ty, &dec256_val, 1);
+        let stats_dec256_i64 = StatsInput {
+            qdb_column_type: dec256_ty.code(),
+            physical_type: &PhysicalType::Int64,
+            is_written_by_questdb: false,
+            is_unsigned_parquet_int: false,
+            is_all_null_page: false,
+            min_bytes: Some(&42i64.to_le_bytes()),
+            max_bytes: Some(&42i64.to_le_bytes()),
+            null_count: Some(0),
+            num_values: Some(10),
+            bloom_bitset: &[],
+        };
+        assert!(!can_skip_stats_by_rf(&rf_dec256, &stats_dec256_i64));
+
+        // 11. C5: External !is_written_by_questdb Int32 column with out-of-range value 65_541
+        //     truncated to SHORT 5 must NOT be skipped by Bloom filter (even with missing or out-of-range stats).
+        let short5 = [5i16];
+        let rf_short5 = make_raw_rf(
+            SqlType::SHORT,
+            unsafe { std::slice::from_raw_parts(short5.as_ptr() as *const u8, 2) },
+            1,
+        );
+        let mut bloom_65541 = vec![0u8; 32];
+        parquet2::bloom_filter::insert(
+            &mut bloom_65541,
+            parquet2::bloom_filter::hash_native(65_541i32),
+        );
+        let stats_ext_short_oob = StatsInput {
+            qdb_column_type: SqlType::SHORT.code(),
+            physical_type: &PhysicalType::Int32,
+            is_written_by_questdb: false,
+            is_unsigned_parquet_int: false,
+            is_all_null_page: false,
+            min_bytes: Some(&65_541i32.to_le_bytes()),
+            max_bytes: Some(&65_541i32.to_le_bytes()),
+            null_count: Some(0),
+            num_values: Some(10),
+            bloom_bitset: &bloom_65541,
+        };
+        assert!(!can_skip_stats_by_rf(&rf_short5, &stats_ext_short_oob));
+        let stats_ext_short_no_minmax = StatsInput {
+            min_bytes: None,
+            max_bytes: None,
+            ..stats_ext_short_oob
+        };
+        assert!(!can_skip_stats_by_rf(
+            &rf_short5,
+            &stats_ext_short_no_minmax
+        ));
+        // When external Int32 min/max prove all stored values are in i16 range [0, 100], Bloom pruning is safe.
+        let mut bloom_in_range = vec![0u8; 32];
+        parquet2::bloom_filter::insert(
+            &mut bloom_in_range,
+            parquet2::bloom_filter::hash_native(7i32),
+        );
+        let stats_ext_short_in_range = StatsInput {
+            min_bytes: Some(&0i32.to_le_bytes()),
+            max_bytes: Some(&100i32.to_le_bytes()),
+            bloom_bitset: &bloom_in_range,
+            ..stats_ext_short_oob
+        };
+        assert!(can_skip_stats_by_rf(&rf_short5, &stats_ext_short_in_range));
     }
 }

@@ -165,7 +165,7 @@ final class ScanRuntimeFilters implements TablePageFrameCursor.DynamicRowGroupLi
         return true;
     }
 
-    private void populateRfPageFilters(RecordMetadata meta, boolean useWriterIndex) {
+    private void populateRfPageFilters(RecordMetadata meta, boolean isUsingWriterIndex) {
         final int rfCount = bindings.size();
         if (rfPageWriterIndexes == null) {
             rfPageWriterIndexes = new IntList(rfCount);
@@ -186,7 +186,7 @@ final class ScanRuntimeFilters implements TablePageFrameCursor.DynamicRowGroupLi
             if (tableColIdx < 0 || tableColIdx >= meta.getColumnCount()) {
                 continue;
             }
-            rfPageWriterIndexes.add(useWriterIndex ? meta.getWriterIndex(tableColIdx) : tableColIdx);
+            rfPageWriterIndexes.add(isUsingWriterIndex ? meta.getWriterIndex(tableColIdx) : tableColIdx);
             rfPageColumnTypes.add(meta.getColumnType(tableColIdx));
             rfPageHandles.add(rf.getNativeHandle());
             rfPageStats.add(binding.stats);

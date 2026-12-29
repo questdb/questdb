@@ -187,6 +187,11 @@ public final class ParquetFilterState implements QuietCloseable {
             if (evalRowGroupWithRf(rowGroup, metadata) != -2) {
                 return true;
             }
+            final boolean hasUnmatchedDynamic = filterBufEnd != -1
+                    && dynamicConditions != null && dynamicConditions.size() > 0
+                    && rfPageWriterIndexes != null
+                    && (rfPageSourceIndexes == null || rfPageSourceIndexes.size() < rfPageWriterIndexes.size());
+            return hasUnmatchedDynamic && ParquetRowGroupFilter.canSkipRowGroup(rowGroup, metadata, filterList, filterBufEnd);
         }
         return filterBufEnd != -1 && ParquetRowGroupFilter.canSkipRowGroup(rowGroup, metadata, filterList, filterBufEnd);
     }
@@ -198,11 +203,15 @@ public final class ParquetFilterState implements QuietCloseable {
             return true;
         }
         return switch (p) {
-            case ColumnType.BYTE -> t == ColumnType.SHORT || t == ColumnType.INT || t == ColumnType.LONG;
-            case ColumnType.SHORT -> t == ColumnType.INT || t == ColumnType.LONG;
+            // Only strictly lossless widenings with matching SQL NULL semantics:
+            // - BYTE -> SHORT: both non-nullable (def_level=0 decodes to 0)
+            // - INT -> LONG: both nullable via sentinel (def_level=0 decodes to SQL NULL)
+            // - DATE -> TIMESTAMP_MICRO | TIMESTAMP_NANO and TIMESTAMP_MICRO -> TIMESTAMP_NANO: lossless scaling
+            // - SYMBOL/VARCHAR/STRING: UTF-8 text family with matching nullability
+            case ColumnType.BYTE -> t == ColumnType.SHORT;
             case ColumnType.INT -> t == ColumnType.LONG;
-            case ColumnType.DATE, ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO ->
-                    t == ColumnType.DATE || t == ColumnType.TIMESTAMP_MICRO || t == ColumnType.TIMESTAMP_NANO;
+            case ColumnType.DATE -> t == ColumnType.TIMESTAMP_MICRO || t == ColumnType.TIMESTAMP_NANO;
+            case ColumnType.TIMESTAMP_MICRO -> t == ColumnType.TIMESTAMP_NANO;
             case ColumnType.SYMBOL, ColumnType.VARCHAR, ColumnType.STRING ->
                     t == ColumnType.SYMBOL || t == ColumnType.VARCHAR || t == ColumnType.STRING;
             default -> false;

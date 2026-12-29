@@ -1126,9 +1126,9 @@ impl Test {
                 return Ok(Told::Nothing);
             }
         };
+        self.discard_column = (!pages.is_consumed).then_some(pages.column);
         if pages.has_no_nulls {
             if let Some(outcome) = self.non_null {
-                self.discard_column = None;
                 return Ok(Told::All(outcome));
             }
         }
@@ -2948,7 +2948,12 @@ mod tests {
         assert_eq!(columns(&terms, COLUMNS), [5, -1, 1, 2, -1]);
         // the batch computes the column of the first, which ends the test
         assert_eq!(columns(&terms, MIXED), [-1; 5]);
-        assert_eq!(columns(&terms[1..], CHAR), [-1, 1, -1, -1]);
+        // multi-column conjunct Less(LONG, PLAIN) reads batch-computed PLAIN (4 >= CHAR=2), stopping testable()
+        assert_eq!(columns(&terms[1..], CHAR), [-1; 4]);
+        // when PLAIN is a scan column (< MIXED), multi-column Less(LONG, PLAIN) continues to Like & IsTrue
+        assert_eq!(columns(&terms[1..], MIXED), [-1, 1, 2, -1]);
+        // single-column Like (TEXT=1 < CHAR=2) runs, then IsTrue (CHAR=2 >= CHAR) stops
+        assert_eq!(columns(&terms[2..], CHAR), [1, -1, -1]);
         assert_eq!(
             columns(&[Term::Like("%a%"), Term::Random], COLUMNS),
             [-1; 3]
@@ -4284,6 +4289,26 @@ mod tests {
             [-1, -1],
             "single-column conjunct on batch-computed column >= scan columns must stop testable()"
         );
+
+        // 3. Multi-column conjunct touching a batch-computed column (index >= columns = 2) before
+        //    a scan-column conjunct MUST also stop `testable()` (H1 regression).
+        let mut w3 = Writer::default();
+        let scan_a3 = w3.column(0, SqlType::LONG);
+        let computed3 = w3.column(2, SqlType::LONG);
+        let multi_cmp = w3.call("LT_LONG", SqlType::BOOLEAN, &[scan_a3, computed3]);
+        let scan_b3 = w3.column(1, SqlType::LONG);
+        let five3 = w3.long(5);
+        let scan_cmp = w3.call("LT_LONG", SqlType::BOOLEAN, &[scan_b3, five3]);
+        let root3 = w3.call("AND", SqlType::BOOLEAN, &[multi_cmp, scan_cmp]);
+        w3.root(root3);
+        let s3 = state(&w3, &tas);
+        let mut cols3 = [-1i32; 2];
+        testable_columns(s3.program(), 2, &mut cols3).unwrap();
+        assert_eq!(
+            cols3,
+            [-1, -1],
+            "multi-column conjunct touching batch-computed column >= scan columns must stop testable()"
+        );
     }
 
     #[test]
@@ -4517,6 +4542,67 @@ mod tests {
                 "proven unprojected LONG column must be reported in discarded_columns"
             );
         }
+
+        drop((filter, progress, decoder, s));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn has_no_nulls_fast_path_marks_unprojected_column_discarded() {
+        let tas = TestAllocatorState::new();
+        let file = File::new(WriterVersion::PARQUET_1_0, Compression::SNAPPY, &[]);
+        // Conjunct 0: LONG IS NOT NULL (proven by has_no_nulls fast path without decompressing pages).
+        // Conjunct 1: multi-column NULL < PLAIN (unproven, does not read LONG).
+        let mut w = Writer::default();
+        let c_long = w.column(LONG, SqlType::LONG);
+        let null_long = w.long(i64::MIN);
+        let c_null = w.column(NULL, SqlType::LONG);
+        let c_plain = w.column(PLAIN, SqlType::LONG);
+        let not_null = w.call_flags(
+            "EQ_LONG",
+            crate::kernel::expr::program::flags::NEGATED,
+            SqlType::BOOLEAN,
+            &[c_long, null_long],
+        );
+        let cmp = w.call("LT_LONG", SqlType::BOOLEAN, &[c_null, c_plain]);
+        let root = w.call("AND", SqlType::BOOLEAN, &[not_null, cmp]);
+        w.root(root);
+        let mut s = state(&w, &tas);
+        let size = file.parquet.len() as u64;
+        let decoder =
+            ParquetDecoder::read(tas.allocator(), &mut Cursor::new(&file.parquet), size).unwrap();
+        let mut filter = DictionaryFilter::new(&tas.allocator());
+        let mut progress = DecodeProgress::default();
+        let mut missing = Vec::new();
+        let mut claim = Claim {
+            state: &mut s,
+            row_group: 0,
+            rows: 0..100,
+            share: 0,
+        };
+        let mut chunks = Chunks {
+            progress: &mut progress,
+            gap_bytes: 0,
+            missing: &mut missing,
+        };
+        filter
+            .apply(&mut claim, &mut chunks, COLUMNS, |column| {
+                Ok(decoder
+                    .filter_chunk(
+                        &file.parquet,
+                        column as i32,
+                        ColumnTypeTag::Long.into_type(),
+                        0,
+                        100,
+                    )?
+                    .with_consumed(column != LONG)
+                    .with_no_nulls(column == LONG))
+            })
+            .unwrap();
+        assert_eq!(filter.applied().proven, 1);
+        assert_eq!(filter.applied().is_decided, 0);
+        assert_eq!(filter.applied().discarded_columns, 1u64 << LONG);
+        assert_eq!(progress.decompressed_pages(), 0);
 
         drop((filter, progress, decoder, s));
         assert_eq!(tas.rss_mem_used(), 0);

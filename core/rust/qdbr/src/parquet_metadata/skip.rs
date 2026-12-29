@@ -204,7 +204,7 @@ pub fn can_skip_row_group_with_rf(
         } else {
             None
         };
-        let num_values = Some(chunk.num_values as i64);
+        let num_values = i64::try_from(chunk.num_values).ok();
         let qdb_column_type = packed_filter.qdb_column_type();
 
         let col_desc = reader.column_descriptor(column_idx)?;
@@ -273,7 +273,7 @@ pub fn can_skip_row_group_with_rf(
         } else {
             None
         };
-        let num_values = Some(chunk.num_values as i64);
+        let num_values = i64::try_from(chunk.num_values).ok();
         let col_desc = reader.column_descriptor(column_idx)?;
         let Some(physical_type) =
             decode_pm_physical_type(col_desc.physical_type, col_desc.fixed_byte_len)

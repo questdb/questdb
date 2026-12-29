@@ -87,6 +87,7 @@ import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
+import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
@@ -140,6 +141,7 @@ import static io.questdb.griffin.batch.plan.PlanRules.split;
 final class BatchSegmentPlanner {
     private static final int TEXT_SET_MAX_FEW = 4;
     private static final int VARCHAR_MAX_INLINED_BYTES = 9;
+    private final DictColumnCollector dictColumnCollector = new DictColumnCollector();
     private final BatchPlanGenerator generator;
     // Active enclosing JoinPlan single-key VARCHAR probe inputs and their key column IDs.
     private final IntList joinProbeColumnIds = new IntList();
@@ -1605,25 +1607,12 @@ final class BatchSegmentPlanner {
         return consumerResult;
     }
 
-    private static @Nullable IntHashSet collectReferencedDictColumns(
+    private @Nullable IntHashSet collectReferencedDictColumns(
             BoundExpression expr,
             IntIntHashMap columnIdToScanCol,
             @Nullable IntHashSet target
     ) {
-        final IntHashSet[] box = {target};
-        expr.walk(node -> {
-            if (node instanceof ColumnExpression col) {
-                final int scanCol = columnIdToScanCol.get(col.getColumnId());
-                if (scanCol >= 0) {
-                    if (box[0] == null) {
-                        box[0] = new IntHashSet();
-                    }
-                    box[0].add(scanCol);
-                }
-            }
-            return TreeWalk.CONTINUE;
-        });
-        return box[0];
+        return dictColumnCollector.collect(expr, columnIdToScanCol, target);
     }
 
     /**
@@ -2377,6 +2366,42 @@ final class BatchSegmentPlanner {
             }
         }
         return arguments;
+    }
+
+    private static final class DictColumnCollector implements ExpressionVisitor {
+        private @Nullable IntIntHashMap columnIdToScanCol;
+        private @Nullable IntHashSet target;
+
+        @Nullable IntHashSet collect(
+                BoundExpression expr,
+                IntIntHashMap columnIdToScanCol,
+                @Nullable IntHashSet target
+        ) {
+            this.columnIdToScanCol = columnIdToScanCol;
+            this.target = target;
+            try {
+                expr.walk(this);
+                return this.target;
+            } finally {
+                this.columnIdToScanCol = null;
+                this.target = null;
+            }
+        }
+
+        @Override
+        public TreeWalk visit(BoundExpression node) {
+            if (node instanceof ColumnExpression col) {
+                assert columnIdToScanCol != null;
+                final int scanCol = columnIdToScanCol.get(col.getColumnId());
+                if (scanCol >= 0) {
+                    if (target == null) {
+                        target = new IntHashSet();
+                    }
+                    target.add(scanCol);
+                }
+            }
+            return TreeWalk.CONTINUE;
+        }
     }
 
     /**

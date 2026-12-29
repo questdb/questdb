@@ -29,6 +29,8 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.RecordCursor;
@@ -37,17 +39,25 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.griffin.engine.table.ParquetFilterState;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
+import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.DirectIntList;
+import io.questdb.std.DirectLongList;
 import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -58,6 +68,8 @@ import org.junit.runners.Parameterized;
 import java.io.File;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -879,6 +891,432 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
                         + " FROM rf_types_fact f JOIN rf_types_dim d ON " + cond;
                 assertBatchMatchesLegacy(widenedSql, stripRfHint(widenedSql), compiler, context);
             }
+        });
+    }
+
+    @Test
+    public void testL3RegressionsTemporalNarrowingWidenedNullsAndNegZeroBloom() throws Exception {
+        // Direct contract checks for C1 (strictly lossless temporal widenings) and C2 (matching nullability).
+        Assert.assertTrue(ParquetFilterState.isRfStatsTypeCompatible(ColumnType.DATE, ColumnType.TIMESTAMP_MICRO));
+        Assert.assertTrue(ParquetFilterState.isRfStatsTypeCompatible(ColumnType.DATE, ColumnType.TIMESTAMP_NANO));
+        Assert.assertTrue(ParquetFilterState.isRfStatsTypeCompatible(ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO));
+        Assert.assertFalse(ParquetFilterState.isRfStatsTypeCompatible(ColumnType.TIMESTAMP_NANO, ColumnType.TIMESTAMP_MICRO));
+        Assert.assertFalse(ParquetFilterState.isRfStatsTypeCompatible(ColumnType.TIMESTAMP_NANO, ColumnType.DATE));
+        Assert.assertFalse(ParquetFilterState.isRfStatsTypeCompatible(ColumnType.TIMESTAMP_MICRO, ColumnType.DATE));
+        Assert.assertTrue(ParquetFilterState.isRfStatsTypeCompatible(ColumnType.BYTE, ColumnType.SHORT));
+        Assert.assertTrue(ParquetFilterState.isRfStatsTypeCompatible(ColumnType.INT, ColumnType.LONG));
+        Assert.assertFalse(ParquetFilterState.isRfStatsTypeCompatible(ColumnType.BYTE, ColumnType.INT));
+        Assert.assertFalse(ParquetFilterState.isRfStatsTypeCompatible(ColumnType.BYTE, ColumnType.LONG));
+        Assert.assertFalse(ParquetFilterState.isRfStatsTypeCompatible(ColumnType.SHORT, ColumnType.INT));
+        Assert.assertFalse(ParquetFilterState.isRfStatsTypeCompatible(ColumnType.SHORT, ColumnType.LONG));
+
+        assertOnWorkers((engine, compiler, context) -> {
+            // C1: Narrowing ALTER COLUMN (TIMESTAMP_NS -> TIMESTAMP, TIMESTAMP -> DATE) with sub-unit values
+            //     must NEVER falsely skip matching RGs/pages.
+            engine.execute(
+                    """
+                            CREATE TABLE l3_narrow_fact (
+                                id LONG,
+                                t_ns TIMESTAMP_NS,
+                                t_us TIMESTAMP,
+                                pad VARCHAR,
+                                ts TIMESTAMP
+                            ) TIMESTAMP(ts) PARTITION BY DAY""",
+                    context
+            );
+            engine.execute(
+                    """
+                            INSERT INTO l3_narrow_fact
+                            SELECT
+                                x,
+                                ('2024-07-01'::TIMESTAMP::TIMESTAMP_NS + ((x - 1) / 2_000) * 10_000_000L + 500L),
+                                ('2024-07-01'::TIMESTAMP + ((x - 1) / 2_000) * 86_400_000_000L + 500L),
+                                rpad('n_' || x, 64, '.'),
+                                timestamp_sequence('2024-07-01', 1_000_000L)
+                            FROM long_sequence(8_000)""",
+                    context
+            );
+            engine.execute("INSERT INTO l3_narrow_fact (id, ts) VALUES (999_999, '2024-07-02T00:00:00.000000Z')", context);
+            engine.execute("ALTER TABLE l3_narrow_fact CONVERT PARTITION TO PARQUET LIST '2024-07-01'", context);
+            engine.execute("ALTER TABLE l3_narrow_fact ALTER COLUMN t_ns TYPE TIMESTAMP", context);
+            engine.execute("ALTER TABLE l3_narrow_fact ALTER COLUMN t_us TYPE DATE", context);
+
+            engine.execute(
+                    """
+                            CREATE TABLE l3_narrow_dim (
+                                did INT,
+                                t_us TIMESTAMP,
+                                d_dt DATE
+                            )""",
+                    context
+            );
+            engine.execute(
+                    """
+                            INSERT INTO l3_narrow_dim VALUES
+                                (1, ('2024-07-01'::TIMESTAMP + 20_000L), ('2024-07-03'::TIMESTAMP)::DATE)""",
+                    context
+            );
+            final String narrowNsSql = "SELECT /*+ leading(f d) runtime_filter */ count() c, sum(f.id) s"
+                    + " FROM l3_narrow_fact f JOIN l3_narrow_dim d ON f.t_ns = d.t_us";
+            assertBatchMatchesLegacyBothParallelism(narrowNsSql, stripRfHint(narrowNsSql), compiler, context);
+            Assert.assertFalse(rows(narrowNsSql, QueryEngine.BATCH, compiler, context).contains("\n0\t"));
+
+            final String narrowUsSql = "SELECT /*+ leading(f d) runtime_filter */ count() c, sum(f.id) s"
+                    + " FROM l3_narrow_fact f JOIN l3_narrow_dim d ON f.t_us = d.d_dt";
+            assertBatchMatchesLegacyBothParallelism(narrowUsSql, stripRfHint(narrowUsSql), compiler, context);
+            Assert.assertFalse(rows(narrowUsSql, QueryEngine.BATCH, compiler, context).contains("\n0\t"));
+
+            // C2: Widening SHORT/BYTE -> LONG/INT on a Parquet partition with all-null column-top rows
+            //     must preserve NULL in NULL-equal (INTERSECT / IS NOT DISTINCT FROM) joins.
+            engine.execute(
+                    """
+                            CREATE TABLE l3_wide_null (
+                                id LONG,
+                                ts TIMESTAMP
+                            ) TIMESTAMP(ts) PARTITION BY DAY""",
+                    context
+            );
+            engine.execute(
+                    """
+                            INSERT INTO l3_wide_null
+                            SELECT x, timestamp_sequence('2024-07-10', 1_000_000L)
+                            FROM long_sequence(2_000)""",
+                    context
+            );
+            engine.execute(
+                    "INSERT INTO l3_wide_null VALUES (2_001, '2024-07-11T00:00:00.000000Z')",
+                    context
+            );
+            engine.execute("ALTER TABLE l3_wide_null CONVERT PARTITION TO PARQUET LIST '2024-07-10'", context);
+            engine.execute("ALTER TABLE l3_wide_null ADD COLUMN sh SHORT", context);
+            engine.execute("ALTER TABLE l3_wide_null ADD COLUMN by BYTE", context);
+            engine.execute(
+                    """
+                            INSERT INTO l3_wide_null
+                            SELECT 3_000 + x, timestamp_sequence('2024-07-12', 1_000_000L), 5::SHORT, 5::BYTE
+                            FROM long_sequence(2_000)""",
+                    context
+            );
+            engine.execute(
+                    "INSERT INTO l3_wide_null VALUES (9_999, '2024-07-13T00:00:00.000000Z', 7::SHORT, 7::BYTE)",
+                    context
+            );
+            engine.execute("ALTER TABLE l3_wide_null CONVERT PARTITION TO PARQUET LIST '2024-07-12'", context);
+            engine.execute("ALTER TABLE l3_wide_null ALTER COLUMN sh TYPE LONG", context);
+            engine.execute("ALTER TABLE l3_wide_null ALTER COLUMN by TYPE INT", context);
+
+            engine.execute("CREATE TABLE l3_wide_null_dim (sh LONG, by INT)", context);
+            engine.execute("INSERT INTO l3_wide_null_dim VALUES (NULL, NULL), (99L, 99)", context);
+
+            final String wideShortIntersect = "SELECT /*+ runtime_filter */ sh FROM l3_wide_null"
+                    + " INTERSECT SELECT sh FROM l3_wide_null_dim";
+            assertBatchMatchesLegacy(wideShortIntersect, stripRfHint(wideShortIntersect), compiler, context);
+
+            final String wideByteIntersect = "SELECT /*+ runtime_filter */ by FROM l3_wide_null"
+                    + " INTERSECT SELECT by FROM l3_wide_null_dim";
+            assertBatchMatchesLegacy(wideByteIntersect, stripRfHint(wideByteIntersect), compiler, context);
+
+            // C3: Float/Double Bloom filter containing ONLY -0.0 inside [-1.0, 1.0] RGs must NOT be skipped
+            //     when build side contains +0.0!
+            engine.execute(
+                    """
+                            CREATE TABLE l3_negzero_fact (
+                                id LONG,
+                                fl FLOAT PARQUET(BLOOM_FILTER),
+                                db DOUBLE PARQUET(BLOOM_FILTER),
+                                pad VARCHAR,
+                                ts TIMESTAMP
+                            ) TIMESTAMP(ts) PARTITION BY DAY""",
+                    context
+            );
+            engine.execute(
+                    """
+                            INSERT INTO l3_negzero_fact
+                            SELECT
+                                x,
+                                CASE
+                                    WHEN (x - 1) % 2_000 = 0 THEN (-1.0)::FLOAT
+                                    WHEN (x - 1) % 2_000 = 1 THEN (1.0)::FLOAT
+                                    WHEN x = 4_010 THEN (-0.0)::FLOAT
+                                    ELSE (0.25 + ((x % 10) * 0.05))::FLOAT
+                                END,
+                                CASE
+                                    WHEN (x - 1) % 2_000 = 0 THEN -1.0
+                                    WHEN (x - 1) % 2_000 = 1 THEN 1.0
+                                    WHEN x = 4_010 THEN -0.0
+                                    ELSE 0.25 + ((x % 10) * 0.05)
+                                END,
+                                rpad('nz_' || x, 96, '.'),
+                                timestamp_sequence('2024-07-20', 1_000_000L)
+                            FROM long_sequence(8_000)""",
+                    context
+            );
+            final String nzFile = "l3_negzero_" + readMode + "_" + isDirect + ".parquet";
+            exportTableToParquet(engine, "l3_negzero_fact", nzFile, 2_000, 4_096, 1, 2);
+            engine.execute("INSERT INTO l3_negzero_fact VALUES (999_999, 2.0::FLOAT, 2.0, 'tail', '2024-07-21T00:00:00.000000Z')", context);
+            engine.execute(
+                    "ALTER TABLE l3_negzero_fact CONVERT PARTITION TO PARQUET LIST '2024-07-20' WITH (bloom_filter_columns = 'fl,db')",
+                    context
+            );
+
+            engine.execute("CREATE TABLE l3_negzero_dim (did INT, fl FLOAT, db DOUBLE)", context);
+            engine.execute("INSERT INTO l3_negzero_dim VALUES (1, (-0.0)::FLOAT, -0.0)", context);
+            engine.execute("CREATE TABLE l3_poszero_dim (did INT, fl FLOAT, db DOUBLE)", context);
+            engine.execute("INSERT INTO l3_poszero_dim VALUES (1, 0.0::FLOAT, 0.0)", context);
+
+            for (String src : new String[]{"l3_negzero_fact", "read_parquet('" + nzFile + "')"}) {
+                // -0.0 build key probing RG whose Bloom filter hashed -0.0 must NEVER be falsely skipped!
+                final String f32NegSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
+                        + " FROM " + src + " f JOIN l3_negzero_dim d ON f.fl = d.fl";
+                assertBatchMatchesLegacyBothParallelism(f32NegSql, stripRfHint(f32NegSql), compiler, context);
+                TestUtils.assertEquals("id\tdid\n4010\t1\n", rows(f32NegSql, QueryEngine.BATCH, compiler, context));
+
+                final String f64NegSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
+                        + " FROM " + src + " f JOIN l3_negzero_dim d ON f.db = d.db";
+                assertBatchMatchesLegacyBothParallelism(f64NegSql, stripRfHint(f64NegSql), compiler, context);
+                TestUtils.assertEquals("id\tdid\n4010\t1\n", rows(f64NegSql, QueryEngine.BATCH, compiler, context));
+
+                // +0.0 build key against -0.0 RG must match LEGACY semantics cleanly.
+                final String f32PosSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
+                        + " FROM " + src + " f JOIN l3_poszero_dim d ON f.fl = d.fl";
+                assertBatchMatchesLegacyBothParallelism(f32PosSql, stripRfHint(f32PosSql), compiler, context);
+
+                final String f64PosSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
+                        + " FROM " + src + " f JOIN l3_poszero_dim d ON f.db = d.db";
+                assertBatchMatchesLegacyBothParallelism(f64PosSql, stripRfHint(f64PosSql), compiler, context);
+            }
+        });
+    }
+
+    @Test
+    public void testL3RegressionsStaticRangeNoBloomPreadSecondaryMetricsAndBloomOom() throws Exception {
+        final String isolatedRoot = temp.newFolder().getAbsolutePath();
+        final String bloomFileName = "l3_bloom_io_" + readMode + "_" + isDirect + ".parquet";
+        final LongList bloomRanges = new LongList();
+        final AtomicBoolean isTrackingBloomReads = new AtomicBoolean(false);
+        final AtomicLong bloomRangeReadHits = new AtomicLong(0);
+        final AtomicLong trackedFd = new AtomicLong(-1);
+
+        final FilesFacade spyFf = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                final long fd = super.openRO(name);
+                if (fd >= 0 && Utf8s.endsWithAscii(name, bloomFileName)) {
+                    trackedFd.set(fd);
+                }
+                return fd;
+            }
+
+            @Override
+            public long read(long fd, long buf, long len, long offset) {
+                if (isTrackingBloomReads.get() && fd == trackedFd.get() && len > 0) {
+                    final long end = offset + len;
+                    for (int i = 0, n = bloomRanges.size(); i < n; i += 2) {
+                        final long bLo = bloomRanges.getQuick(i);
+                        final long bHi = bloomRanges.getQuick(i + 1);
+                        if (offset < bHi && end > bLo) {
+                            bloomRangeReadHits.incrementAndGet();
+                            break;
+                        }
+                    }
+                }
+                return super.read(fd, buf, len, offset);
+            }
+        };
+
+        final CairoConfiguration isolatedConfig = new CairoConfigurationWrapper(configuration) {
+            @Override
+            public String getDbRoot() {
+                return isolatedRoot;
+            }
+
+            @Override
+            public FilesFacade getFilesFacade() {
+                return spyFf;
+            }
+
+            @Override
+            public CharSequence getSqlCopyInputRoot() {
+                return isolatedRoot;
+            }
+        };
+
+        assertMemoryLeak(() -> {
+            final TestWorkerPool pool = new TestWorkerPool("dict-rf-l3", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+            TestUtils.execute(
+                    pool,
+                    (engine, compiler, context) -> {
+                        engine.getBatchTestHooks().setSmallDataShared(true);
+
+                        // M2: Discarded secondary dictionary filter (Stage 0 non-dict + Stage 1 >50% kept dict)
+                        //     must NOT inflate DICTIONARY_DROPPED_ROWS or DICTIONARY_DECIDED_MORSELS!
+                        engine.execute(
+                                """
+                                        CREATE TABLE l3_m2 (
+                                            id LONG,
+                                            k INT PARQUET(PLAIN),
+                                            url VARCHAR PARQUET(RLE_DICTIONARY),
+                                            pad VARCHAR,
+                                            ts TIMESTAMP
+                                        ) TIMESTAMP(ts) PARTITION BY DAY""",
+                                context
+                        );
+                        engine.execute(
+                                """
+                                        INSERT INTO l3_m2
+                                        SELECT
+                                            x,
+                                            (x % 50)::INT,
+                                            CASE WHEN x % 10 = 0 THEN 'https://drop/rare' ELSE 'https://keep/' || (x % 5) END::VARCHAR,
+                                            rpad('m2_' || x, 64, '.'),
+                                            timestamp_sequence('2024-08-01', 1_000_000L)
+                                        FROM long_sequence(8_000)""",
+                                context
+                        );
+                        engine.execute("INSERT INTO l3_m2 VALUES (999_999, 99, 'https://keep/0', 'tail', '2024-08-02T00:00:00.000000Z')", context);
+                        engine.execute("ALTER TABLE l3_m2 CONVERT PARTITION TO PARQUET LIST '2024-08-01'", context);
+
+                        // url NOT LIKE '%rare%' keeps 90% (> 50% MAX_SECONDARY_LISTED_PERCENT) in scattered runs
+                        // while Stage 0 (k < 25) is non-dict -> secondary is forgotten and must not inflate metrics.
+                        final String m2Sql = "SELECT count() c, sum(id) s FROM l3_m2 WHERE k < 25 AND url NOT LIKE '%rare%'";
+                        assertBatchMatchesLegacy(m2Sql, m2Sql, compiler, context);
+                        final PlanAnalysis m2Ev = runWithEvidence(m2Sql, compiler, context);
+                        Assert.assertEquals(
+                                "discarded secondary dict filter must not inflate DICTIONARY_DROPPED_ROWS",
+                                0L,
+                                m2Ev.getMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS)
+                        );
+                        Assert.assertEquals(
+                                "discarded secondary dict filter must not inflate DICTIONARY_DECIDED_MORSELS",
+                                0L,
+                                m2Ev.getMetric(PlanAnalysis.Metric.DICTIONARY_DECIDED_MORSELS)
+                        );
+
+                        // H2 & L3-OOM: Large multi-RG Bloom-equipped Parquet file whose Bloom filters lie
+                        //              outside the 64 KiB cachedTail (forcing async submitBloom in io/direct_io).
+                        engine.execute(
+                                """
+                                        CREATE TABLE l3_bloom_src (
+                                            id LONG,
+                                            k_bloom LONG PARQUET(BLOOM_FILTER),
+                                            pad VARCHAR,
+                                            ts TIMESTAMP
+                                        ) TIMESTAMP(ts) PARTITION BY DAY""",
+                                context
+                        );
+                        engine.execute(
+                                """
+                                        INSERT INTO l3_bloom_src
+                                        SELECT
+                                            x,
+                                            CASE
+                                                WHEN (x - 1) % 2_000 = 0 THEN 0L
+                                                WHEN (x - 1) % 2_000 = 1 THEN 1_000_000L
+                                                ELSE ((x - 1) / 2_000) * 50_000L + 1_000L + ((x * 2654435761L) % 20_000L)
+                                            END,
+                                            ('bloom_' || (x * 2654435761L) || '_' || (x * 40503L) || '_' || (x * 6364136223846793005L) || '_' || x)::VARCHAR,
+                                            timestamp_sequence('2024-08-05', 1_000_000L)
+                                        FROM long_sequence(20_000)""",
+                                context
+                        );
+                        exportTableToParquet(engine, "l3_bloom_src", bloomFileName, 2_000, 4_096, 1);
+
+                        // Discover exact Bloom byte ranges of RG 0..9 in the exported file via ParquetFileDecoder.
+                        try (
+                                Path pqPath = new Path().of(isolatedRoot).concat(bloomFileName);
+                                ParquetFileDecoder dec = new ParquetFileDecoder();
+                                DirectIntList bCols = new DirectIntList(1, MemoryTag.NATIVE_DEFAULT);
+                                DirectLongList outRanges = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT)
+                        ) {
+                            final long fd = Files.openRO(pqPath.$());
+                            Assert.assertTrue(fd >= 0);
+                            final long fSize = Files.length(fd);
+                            final long addr = Files.mmap(fd, fSize, 0, Files.MAP_RO, MemoryTag.MMAP_DEFAULT);
+                            try {
+                                dec.of(addr, fSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                                Assert.assertTrue("exported file must contain Bloom filters", dec.hasBloomFilters());
+                                bCols.add(1);
+                                final long tailStart = Math.max(0L, fSize - 65_536L);
+                                for (int rg = 0, rgCount = dec.metadata().getRowGroupCount(); rg < rgCount; rg++) {
+                                    final int planned = dec.planRgBloomRanges(rg, bCols, fSize, 0, outRanges);
+                                    for (int r = 0; r < planned; r++) {
+                                        final long rLo = outRanges.get(2L * r);
+                                        final long rHi = outRanges.get(2L * r + 1);
+                                        if (rHi <= tailStart) {
+                                            bloomRanges.add(rLo);
+                                            bloomRanges.add(rHi);
+                                        }
+                                    }
+                                }
+                            } finally {
+                                Files.munmap(addr, fSize, MemoryTag.MMAP_DEFAULT);
+                                Files.close(fd);
+                            }
+                        }
+                        Assert.assertTrue("expected non-empty Bloom byte ranges", bloomRanges.size() > 0);
+
+                        // H2: Static range filter (WHERE k_bloom > 10) must NOT submit any Bloom filter preads in io/direct_io!
+                        if (!"mmap".equals(readMode)) {
+                            final String rangeSql = "SELECT count() c, sum(id) s FROM read_parquet('" + bloomFileName + "') WHERE k_bloom > 10";
+                            final String expectedRange = sortedRows(rangeSql, QueryEngine.LEGACY, compiler, context);
+                            bloomRangeReadHits.set(0);
+                            isTrackingBloomReads.set(true);
+                            try {
+                                final QueryEngine prev = context.getQueryEngine();
+                                context.setQueryEngine(QueryEngine.BATCH);
+                                try (
+                                        RecordCursorFactory factory = compiler.compile(rangeSql, context).getRecordCursorFactory();
+                                        RecordCursor cursor = factory.getCursor(context)
+                                ) {
+                                    TestUtils.assertEquals(rangeSql, expectedRange, sortedRows(cursor, factory));
+                                } finally {
+                                    context.setQueryEngine(prev);
+                                }
+                            } finally {
+                                isTrackingBloomReads.set(false);
+                            }
+                            Assert.assertEquals(
+                                    "non-OP_EQ static range filter must not read Bloom filter ranges in " + readMode,
+                                    0L,
+                                    bloomRangeReadHits.get()
+                            );
+                        }
+
+                        // L3: Deterministic MemoryTracker OOM during async IoParquetScan.submitBloom under assertMemoryLeak().
+                        engine.execute(
+                                "CREATE TABLE l3_bloom_dim AS (SELECT 1L did, k_bloom k FROM l3_bloom_src WHERE id IN (14_010, 14_020))",
+                                context
+                        );
+                        final String bloomJoinSql = "SELECT /*+ leading(f d) runtime_filter */ f.id, d.did"
+                                + " FROM read_parquet('" + bloomFileName + "') f JOIN l3_bloom_dim d ON f.k_bloom = d.k";
+                        final String expectedJoin = sortedRows(stripRfHint(bloomJoinSql), QueryEngine.LEGACY, compiler, context);
+                        final QueryEngine prev = context.getQueryEngine();
+                        context.setQueryEngine(QueryEngine.BATCH);
+                        try {
+                            // Tight limits force OOM paths (including submitBloom / loadRgBloomBuffers) and must either
+                            // degrade gracefully to exact rows or throw clean OOM with zero native leaks.
+                            for (long limit : new long[]{64L << 10, 256L << 10, 1L << 20}) {
+                                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
+                                try (
+                                        RecordCursorFactory factory = compiler.compile(bloomJoinSql, context).getRecordCursorFactory();
+                                        RecordCursor cursor = factory.getCursor(context)
+                                ) {
+                                    TestUtils.assertEquals("limit=" + limit, expectedJoin, sortedRows(cursor, factory));
+                                } catch (CairoException e) {
+                                    Assert.assertTrue("expected clean OOM, got: " + e.getMessage(), e.isOutOfMemory());
+                                }
+                            }
+                            // After OOM, unlimited execution on the same engine must succeed cleanly.
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                            assertBatchMatchesLegacy(bloomJoinSql, stripRfHint(bloomJoinSql), compiler, context);
+                        } finally {
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                            context.setQueryEngine(prev);
+                        }
+                    },
+                    isolatedConfig,
+                    LOG
+            );
         });
     }
 

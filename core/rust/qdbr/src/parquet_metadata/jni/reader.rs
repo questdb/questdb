@@ -246,16 +246,16 @@ pub extern "system" fn Java_io_questdb_cairo_ParquetMetaFileReader_canSkipRowGro
 ) -> bool {
     let env = &mut env;
     let res = (|| -> ParquetResult<bool> {
-        if ptr.is_null() {
+        if ptr.is_null() || !ptr.is_aligned() {
             return Err(fmt_err!(
                 InvalidLayout,
-                "JniParquetMetaReader pointer is null"
+                "JniParquetMetaReader pointer is null or misaligned"
             ));
         }
-        if filters_ptr.is_null() && filter_count > 0 {
+        if filter_count > 0 && (filters_ptr.is_null() || !filters_ptr.is_aligned()) {
             return Err(fmt_err!(
                 InvalidLayout,
-                "filters pointer is null with non-zero filter count"
+                "filters pointer is null or misaligned with non-zero filter count"
             ));
         }
         debug_assert!(
@@ -305,16 +305,16 @@ pub extern "system" fn Java_io_questdb_cairo_ParquetMetaFileReader_canSkipRowGro
 ) -> i32 {
     let env = &mut env;
     let res = (|| -> ParquetResult<i32> {
-        if ptr.is_null() {
+        if ptr.is_null() || !ptr.is_aligned() {
             return Err(fmt_err!(
                 InvalidLayout,
-                "JniParquetMetaReader pointer is null"
+                "JniParquetMetaReader pointer is null or misaligned"
             ));
         }
-        if filters_ptr.is_null() && filter_count > 0 {
+        if filter_count > 0 && (filters_ptr.is_null() || !filters_ptr.is_aligned()) {
             return Err(fmt_err!(
                 InvalidLayout,
-                "filters pointer is null with non-zero filter count"
+                "filters pointer is null or misaligned with non-zero filter count"
             ));
         }
         if rf_filter_count < 0 {

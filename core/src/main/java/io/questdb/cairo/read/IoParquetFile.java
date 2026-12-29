@@ -556,7 +556,7 @@ public final class IoParquetFile implements ChunkSource {
         if (extentCount == 0) {
             return 0;
         }
-        boolean keepMemory = false;
+        boolean isKeepingMemory = false;
         try {
             long dstAddr;
             synchronized (task.memLock) {
@@ -599,7 +599,7 @@ public final class IoParquetFile implements ChunkSource {
                 dstAddr += readLen;
             }
             if (validBufs > 0) {
-                keepMemory = true;
+                isKeepingMemory = true;
                 return validBufs;
             }
             return 0;
@@ -613,7 +613,7 @@ public final class IoParquetFile implements ChunkSource {
             }
             throw th;
         } finally {
-            if (!keepMemory) {
+            if (!isKeepingMemory) {
                 synchronized (task.memLock) {
                     readMemory.free();
                 }

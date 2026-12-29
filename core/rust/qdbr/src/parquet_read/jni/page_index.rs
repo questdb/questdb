@@ -60,8 +60,11 @@ unsafe fn decode_io_buffers<'a>(
     if buf_count <= 0 {
         return Ok(Vec::new());
     }
-    if buf_meta_ptr.is_null() {
-        return Err(fmt_err!(InvalidLayout, "io buffer meta pointer is null"));
+    if buf_meta_ptr.is_null() || !buf_meta_ptr.is_aligned() {
+        return Err(fmt_err!(
+            InvalidLayout,
+            "io buffer meta pointer is null or misaligned"
+        ));
     }
     let count = buf_count as usize;
     let metas = unsafe { slice::from_raw_parts(buf_meta_ptr, count) };
@@ -573,7 +576,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
     _class: JClass,
     decoder: *const ParquetDecoder,
 ) -> bool {
-    if decoder.is_null() {
+    if decoder.is_null() || !decoder.is_aligned() {
         return false;
     }
     unsafe { &*decoder }.has_bloom_filters()
@@ -593,13 +596,21 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
     out_ranges_ptr: *mut u64,
     out_max_ranges: i32,
 ) -> i32 {
-    if decoder.is_null() || row_group_index < 0 || cols_count <= 0 || file_size <= 0 {
+    if decoder.is_null()
+        || !decoder.is_aligned()
+        || row_group_index < 0
+        || cols_count <= 0
+        || file_size <= 0
+    {
         return 0;
     }
     let res = (|| -> ParquetResult<i32> {
         let decoder = unsafe { &*decoder };
-        if cols_ptr.is_null() {
-            return Err(fmt_err!(InvalidLayout, "cols pointer is null"));
+        if cols_ptr.is_null() || !cols_ptr.is_aligned() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "cols pointer is null or misaligned"
+            ));
         }
         let raw_cols = unsafe { slice::from_raw_parts(cols_ptr, cols_count as usize) };
         let mut cols = Vec::with_capacity(raw_cols.len());
@@ -627,8 +638,11 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
         if count > max_ranges {
             return Ok(-(i32::try_from(count).unwrap_or(i32::MAX)));
         }
-        if out_ranges_ptr.is_null() {
-            return Err(fmt_err!(InvalidLayout, "outRanges pointer is null"));
+        if out_ranges_ptr.is_null() || !out_ranges_ptr.is_aligned() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "outRanges pointer is null or misaligned"
+            ));
         }
         let dst = unsafe { slice::from_raw_parts_mut(out_ranges_ptr, count * 2) };
         for (i, r) in ranges.iter().enumerate() {
@@ -676,8 +690,11 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
                 "decoder pointer is null or misaligned"
             ));
         }
-        if filters_ptr.is_null() && filter_count > 0 {
-            return Err(fmt_err!(InvalidLayout, "filters pointer is null"));
+        if filter_count > 0 && (filters_ptr.is_null() || !filters_ptr.is_aligned()) {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "filters pointer is null or misaligned"
+            ));
         }
         if rf_filter_count < 0 {
             return Err(fmt_err!(

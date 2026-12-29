@@ -83,6 +83,8 @@ final class RangeSelection extends RowSelection {
     private final IntHashSet partialDecodedColumns = new IntHashSet();
     // reusable set holding secondary consumed columns unioned with Stage-0 columns when Stage 0 is undecided
     private final IntHashSet secondaryConsumedScratch = new IntHashSet();
+    // reusable set holding union of primary and secondary dictionary filter columns for page-byte probing
+    private final IntHashSet dictProbeColumns = new IntHashSet();
     // the frame rows the dictionaries left, in scan order, while isListed
     private final DirectIntList listedRows = new DirectIntList(0, MemoryTag.NATIVE_DEFAULT, true);
     // single-column prefilter key column and remaining payload columns for two-phase Parquet prefilter decoding
@@ -263,8 +265,9 @@ final class RangeSelection extends RowSelection {
             return 0;
         }
         final MorselSource source = this.source;
-        final DictionaryConjuncts dictionaries = source.dictionaries != null ? source.dictionaries : source.secondaryDictionaries;
-        if (dictionaries == null || !source.isWindowedMorsel()) {
+        final DictionaryConjuncts primary = source.dictionaries;
+        final DictionaryConjuncts secondary = source.secondaryDictionaries;
+        if ((primary == null && secondary == null) || !source.isWindowedMorsel()) {
             return 0;
         }
         final int lo = source.claimedRowLo;
@@ -272,7 +275,21 @@ final class RangeSelection extends RowSelection {
         if (lo >= hi) {
             return 0;
         }
-        final @Nullable IntHashSet filterColumns = dictionaries.getFilterColumns();
+        final @Nullable IntHashSet filterColumns;
+        if (primary != null && secondary != null) {
+            final @Nullable IntHashSet primaryCols = primary.getFilterColumns();
+            final @Nullable IntHashSet secondaryCols = secondary.getFilterColumns();
+            if (primaryCols == null || secondaryCols == null) {
+                filterColumns = null;
+            } else {
+                dictProbeColumns.clear();
+                dictProbeColumns.addAll(primaryCols);
+                dictProbeColumns.addAll(secondaryCols);
+                filterColumns = dictProbeColumns;
+            }
+        } else {
+            filterColumns = (primary != null ? primary : secondary).getFilterColumns();
+        }
         if (filterColumns != null && filterColumns.size() == 0) {
             return 0;
         }
@@ -1172,17 +1189,17 @@ final class RangeSelection extends RowSelection {
         final int rows = claimHi - rowLo;
         windows.beginProgress(source.scan.isBackward());
 
-        boolean primaryApplied = primary != null && primary.isApplied();
+        boolean isPrimaryApplied = primary != null && primary.isApplied();
         if (!isPrimaryTested) {
             if (primary != null) {
                 final @Nullable IntHashSet primaryConsumed = decidedConsumedColumns(primary);
                 // a wait for the pages of the dictionaries leaves the test for later
-                primaryApplied = windows.testDictionaries(primary, rowLo, claimHi, primaryConsumed, 0, -1);
+                isPrimaryApplied = windows.testDictionaries(primary, rowLo, claimHi, primaryConsumed, 0, -1, true);
             }
             isPrimaryTested = true;
         }
 
-        if (primaryApplied && primary.getKeptRowCount() == 0) {
+        if (isPrimaryApplied && primary.getKeptRowCount() == 0) {
             isTested = true;
             if (secondary != null) {
                 secondary.forget();
@@ -1194,20 +1211,21 @@ final class RangeSelection extends RowSelection {
             return;
         }
 
-        boolean secondaryApplied = false;
+        boolean isSecondaryApplied = false;
         if (secondary != null) {
             final boolean isPrimaryDecided = primary != null && primary.isDecided();
             final @Nullable IntHashSet secConsumed = isPrimaryDecided
                     ? decidedConsumedColumns(secondary)
                     : secondaryConsumedWithStage0(secondary);
-            final long initKeptAddr = primaryApplied && primary.hasDroppedRows() ? primary.getKeptRows() : 0;
+            final long initKeptAddr = isPrimaryApplied && primary.hasDroppedRows() ? primary.getKeptRows() : 0;
             final int initKeptCount = initKeptAddr != 0 ? primary.getKeptRowCount() : -1;
-            secondaryApplied = windows.testDictionaries(secondary, rowLo, claimHi, secConsumed, initKeptAddr, initKeptCount);
+            isSecondaryApplied = windows.testDictionaries(secondary, rowLo, claimHi, secConsumed, initKeptAddr, initKeptCount, false);
         }
         isTested = true;
 
-        if (secondaryApplied && secondary.getKeptRowCount() == 0) {
-            if (primaryApplied) {
+        if (isSecondaryApplied && secondary.getKeptRowCount() == 0) {
+            secondary.commitMetrics();
+            if (isPrimaryApplied) {
                 primary.setKeptBatch();
             }
             isListed = true;
@@ -1218,8 +1236,8 @@ final class RangeSelection extends RowSelection {
         }
 
         final boolean isAllDecided = secondary == null
-                ? (primaryApplied && primary.isAllBindingsDecided())
-                : (primaryApplied && primary.isAllBindingsDecided() && secondaryApplied && secondary.isAllBindingsDecided());
+                ? (isPrimaryApplied && primary.isAllBindingsDecided())
+                : (isPrimaryApplied && primary.isAllBindingsDecided() && isSecondaryApplied && secondary.isAllBindingsDecided());
         final @Nullable IntHashSet finalConsumed = secondary != null
                 ? decidedConsumedColumns(secondary)
                 : decidedConsumedColumns(primary);
@@ -1227,16 +1245,19 @@ final class RangeSelection extends RowSelection {
                 && finalConsumed != null
                 && finalConsumed.size() == 0
                 && source.scan.rowIds() == TableScan.RowIds.NONE) {
+            if (isSecondaryApplied) {
+                secondary.commitMetrics();
+            }
             isDecidedCount = true;
             row = 0;
-            rowHi = secondaryApplied ? secondary.getKeptRowCount() : primary.getKeptRowCount();
+            rowHi = isSecondaryApplied ? secondary.getKeptRowCount() : primary.getKeptRowCount();
             return;
         }
 
-        final DictionaryConjuncts keeper = secondaryApplied && secondary.hasDroppedRows()
+        final DictionaryConjuncts keeper = isSecondaryApplied && secondary.hasDroppedRows()
                 ? secondary
-                : (primaryApplied && primary.hasDroppedRows() ? primary : null);
-        final boolean isStage0PassThrough = primaryApplied && primary.isDecided() && !primary.hasDroppedRows();
+                : (isPrimaryApplied && primary.hasDroppedRows() ? primary : null);
+        final boolean isStage0PassThrough = isPrimaryApplied && primary.isDecided() && !primary.hasDroppedRows();
         final boolean isSecondaryOnlyListed = keeper != null
                 && keeper == secondary
                 && !isStage0PassThrough
@@ -1244,6 +1265,9 @@ final class RangeSelection extends RowSelection {
         if (keeper != null
                 && keeper.getKeptRowCount() * 100L <= rows * (long) MAX_LISTED_PERCENT
                 && (keeper.getKeptRunCount() * (long) ROWS_PER_LISTED_RUN <= rows || isSecondaryOnlyListed)) {
+            if (isSecondaryApplied) {
+                secondary.commitMetrics();
+            }
             isListed = true;
             keeper.listKeptRows(listedRows, rowLo, source.scan.isBackward());
             row = 0;
@@ -1251,8 +1275,10 @@ final class RangeSelection extends RowSelection {
             return;
         }
 
-        if (secondaryApplied && secondary.hasDroppedRows() && !isStage0PassThrough) {
+        if (isSecondaryApplied && secondary.hasDroppedRows() && !isStage0PassThrough) {
             secondary.forget();
+        } else if (isSecondaryApplied) {
+            secondary.commitMetrics();
         }
     }
 }
