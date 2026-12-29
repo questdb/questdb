@@ -593,15 +593,18 @@ public class ParquetTopKLateMaterializationTest extends AbstractBatchEngineTest 
                 try (RecordCursorFactory f = compiler.compile(cteSql, context).getRecordCursorFactory()) {
                     for (long limit : new long[]{4_096, 65_536}) {
                         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
+                        boolean isOomThrown = false;
                         try (RecordCursor c = f.getCursor(context)) {
                             while (c.hasNext()) {
                                 // drive execution under tight limit
                             }
                         } catch (CairoException e) {
                             Assert.assertTrue("expected OOM exception, got: " + e.getMessage(), e.isOutOfMemory());
+                            isOomThrown = true;
                         } finally {
                             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                         }
+                        Assert.assertTrue("expected OOM exception under tight memory limit=" + limit, isOomThrown);
                         Assert.assertNull("memory tracker must be released after query", context.getMemoryTracker());
                     }
                 }
@@ -612,6 +615,108 @@ public class ParquetTopKLateMaterializationTest extends AbstractBatchEngineTest 
                 ((SqlExecutionContextImpl) context).with(prevBreaker);
                 context.setQueryEngine(prev);
             }
+        });
+    }
+
+    @Test
+    public void testCoercedLossyAndScalingCastsDoNotPruneRowGroups() throws Exception {
+        runParallel(4, (engine, compiler, context) -> {
+            // Two row groups (3_000 rows each):
+            //   RG 0: k in [100..3_099], ts in [2_000_000_000..2_002_999_000] us (DATE in [2_000_000..2_002_999] ms)
+            //   RG 1: k in [4_294_967_296..4_294_970_295] (k::INT wraps to [0..2_999] < RG 0!),
+            //         ts in [1_000_000_000..1_002_999_000] us (DATE in [1_000_000..1_002_999] ms < RG 0,
+            //         while raw ts min = 1_000_000_000 >> RG 0 DATE bar = 2_000_004!)
+            // Top-K must NEVER treat lossy or scaling casts coerced back to 64-bit types as bit-identical
+            // order keys, or RG 1 would be falsely pruned.
+            engine.execute(
+                    "CREATE TABLE coerced_src AS ("
+                            + "SELECT "
+                            + "CASE WHEN x <= 3_000 THEN 99L + x ELSE 4_294_967_295L + (x - 3_000) END k, "
+                            + "(CASE WHEN x <= 3_000 THEN 2_000_000_000L + (x - 1) * 1_000L "
+                            + "ELSE 1_000_000_000L + (x - 3_001) * 1_000L END)::TIMESTAMP ts, "
+                            + "rpad('row_' || x::VARCHAR, 64, 'p')::VARCHAR p0 "
+                            + "FROM long_sequence(6_000))",
+                    context
+            );
+            writeCompressedParquet(engine, "coerced_src", "coerced.parquet", 3_000, 16_384);
+
+            // 1. Lossy LONG -> INT cast coerced back to LONG via CTE and via UNION ALL.
+            int skippedBefore = ParquetRowGroupFilter.getRowGroupsSkipped();
+            assertMatchesLegacyWithMetrics(
+                    compiler,
+                    context,
+                    "WITH s AS (SELECT k::INT c, p0 FROM read_parquet('coerced.parquet', true)) "
+                            + "SELECT c::LONG c, p0 FROM s ORDER BY c LIMIT 5"
+            );
+            Assert.assertEquals("lossy cast CTE must not prune row groups", skippedBefore, ParquetRowGroupFilter.getRowGroupsSkipped());
+
+            skippedBefore = ParquetRowGroupFilter.getRowGroupsSkipped();
+            assertMatchesLegacyWithMetrics(
+                    compiler,
+                    context,
+                    "SELECT * FROM ("
+                            + "SELECT k::INT c, p0 FROM read_parquet('coerced.parquet', true) "
+                            + "UNION ALL "
+                            + "SELECT 10_000_000_000L c, 'sentinel'::VARCHAR p0 FROM long_sequence(1)"
+                            + ") ORDER BY c LIMIT 5"
+            );
+            Assert.assertEquals("lossy cast UNION ALL must not prune row groups", skippedBefore, ParquetRowGroupFilter.getRowGroupsSkipped());
+
+            // 2. Scaling TIMESTAMP -> DATE cast coerced back to LONG via CTE and via UNION ALL.
+            skippedBefore = ParquetRowGroupFilter.getRowGroupsSkipped();
+            assertMatchesLegacyWithMetrics(
+                    compiler,
+                    context,
+                    "WITH s AS (SELECT ts::DATE c, p0 FROM read_parquet('coerced.parquet', true)) "
+                            + "SELECT c::LONG c, p0 FROM s ORDER BY c LIMIT 5"
+            );
+            Assert.assertEquals("scaling cast CTE must not prune row groups", skippedBefore, ParquetRowGroupFilter.getRowGroupsSkipped());
+
+            skippedBefore = ParquetRowGroupFilter.getRowGroupsSkipped();
+            assertMatchesLegacyWithMetrics(
+                    compiler,
+                    context,
+                    "SELECT * FROM ("
+                            + "SELECT ts::DATE c, p0 FROM read_parquet('coerced.parquet', true) "
+                            + "UNION ALL "
+                            + "SELECT 10_000_000_000_000L::TIMESTAMP c, 'sentinel'::VARCHAR p0 FROM long_sequence(1)"
+                            + ") ORDER BY c LIMIT 5"
+            );
+            Assert.assertEquals("scaling cast UNION ALL (TIMESTAMP) must not prune row groups", skippedBefore, ParquetRowGroupFilter.getRowGroupsSkipped());
+
+            // 3. Direct chained casts (LONG -> INT -> LONG and TIMESTAMP -> DATE -> LONG).
+            skippedBefore = ParquetRowGroupFilter.getRowGroupsSkipped();
+            assertMatchesLegacyWithMetrics(
+                    compiler,
+                    context,
+                    "SELECT k::INT::LONG c, p0 FROM read_parquet('coerced.parquet', true) ORDER BY c LIMIT 5"
+            );
+            Assert.assertEquals("chained lossy cast must not prune row groups", skippedBefore, ParquetRowGroupFilter.getRowGroupsSkipped());
+
+            skippedBefore = ParquetRowGroupFilter.getRowGroupsSkipped();
+            assertMatchesLegacyWithMetrics(
+                    compiler,
+                    context,
+                    "SELECT ts::DATE::LONG c, p0 FROM read_parquet('coerced.parquet', true) ORDER BY c LIMIT 5"
+            );
+            Assert.assertEquals("chained scaling cast must not prune row groups", skippedBefore, ParquetRowGroupFilter.getRowGroupsSkipped());
+
+            // 4. Multi-stage projection referencing an earlier lossy/scaling cast alias.
+            skippedBefore = ParquetRowGroupFilter.getRowGroupsSkipped();
+            assertMatchesLegacyWithMetrics(
+                    compiler,
+                    context,
+                    "SELECT k::INT a, a::LONG c, p0 FROM read_parquet('coerced.parquet', true) ORDER BY c LIMIT 5"
+            );
+            Assert.assertEquals("multi-stage lossy cast must not prune row groups", skippedBefore, ParquetRowGroupFilter.getRowGroupsSkipped());
+
+            skippedBefore = ParquetRowGroupFilter.getRowGroupsSkipped();
+            assertMatchesLegacyWithMetrics(
+                    compiler,
+                    context,
+                    "SELECT ts::DATE a, a::LONG c, p0 FROM read_parquet('coerced.parquet', true) ORDER BY c LIMIT 5"
+            );
+            Assert.assertEquals("multi-stage scaling cast must not prune row groups", skippedBefore, ParquetRowGroupFilter.getRowGroupsSkipped());
         });
     }
 }

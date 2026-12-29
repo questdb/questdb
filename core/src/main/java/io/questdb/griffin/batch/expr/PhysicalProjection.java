@@ -311,6 +311,11 @@ public final class PhysicalProjection extends PhysicalOperator<BatchOperator> {
                 return BatchTraits.COMPUTED;
             }
             final int inputType = input.getColumnType(inputIdx);
+            if (col.isCast()
+                    || ColumnType.setDesignatedTimestampBit(call.getDataType(), false) != ColumnType.setDesignatedTimestampBit(outputType, false)
+                    || ColumnType.setDesignatedTimestampBit(col.getDataType(), false) != ColumnType.setDesignatedTimestampBit(inputType, false)) {
+                return BatchTraits.COMPUTED;
+            }
             if (ColumnType.setDesignatedTimestampBit(inputType, false) == ColumnType.setDesignatedTimestampBit(outputType, false)) {
                 return inputIdx;
             }

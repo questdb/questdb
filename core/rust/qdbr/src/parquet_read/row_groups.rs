@@ -2563,10 +2563,17 @@ impl ParquetDecoder {
         let rg_row_count = self.row_group_sizes[row_group_index] as usize;
         let has_top = col_info.column_top > self.row_group_sizes_acc[row_group_index];
         let null_count = Self::chunk_null_count(column_metadata);
-        let max_def_level = column_metadata.descriptor().descriptor.max_def_level;
+        let desc = &column_metadata.descriptor().descriptor;
+        let num_values = column_metadata
+            .column_chunk()
+            .meta_data
+            .as_ref()
+            .map(|m| m.num_values);
         if !has_top
-            && max_def_level == 1
+            && desc.max_rep_level == 0
+            && desc.max_def_level == 1
             && rg_row_count > 0
+            && num_values == Some(rg_row_count as i64)
             && null_count == Some(rg_row_count as i64)
             && !Self::is_null_free_type(to_column_type.code())
             && !matches!(
@@ -2576,7 +2583,7 @@ impl ParquetDecoder {
         {
             return Ok(FilterChunk::Null);
         }
-        let effective_null_count = if max_def_level == 0 {
+        let effective_null_count = if desc.max_def_level == 0 {
             Some(0)
         } else {
             null_count

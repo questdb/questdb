@@ -513,7 +513,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
                 final int column = mapping.getQuick(k);
                 mapping.setQuick(k, column < 0 ? BatchTraits.COMPUTED : traits.inputColumn(column));
             }
-            final boolean isDecidedStage = decidedReadColumns != null && operator.hasDictionaryFilter();
+            final boolean isDecidedStage = i == 0 && decidedReadColumns != null && operator.hasDictionaryFilter();
             for (int k = 0, n = columns.size(); k < n; k++) {
                 final int column = scanColumn(columns.get(k), i);
                 // what an operator below computes the others from is among the columns it reads

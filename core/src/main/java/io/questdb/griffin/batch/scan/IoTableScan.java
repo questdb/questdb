@@ -595,7 +595,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
         if (retainer != null) {
             throw new IllegalStateException("table scan rows are retained already");
         }
-        retainer = new IoRetainedRows(this, configuration, columns, earlyColumns, decidedEarlyColumns, publishing == Publishing.SCAN_ORDER);
+        retainer = new IoRetainedRows(this, configuration, columns, earlyColumns, publishing == Publishing.SCAN_ORDER);
         return retainer;
     }
 

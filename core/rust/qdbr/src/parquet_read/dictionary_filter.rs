@@ -3522,4 +3522,202 @@ mod tests {
         drop((decoder, alloc));
         assert_eq!(tas.rss_mem_used(), 0);
     }
+
+    #[test]
+    fn metadata_null_proof_guards_sentinel_values_and_repeated_columns() {
+        use parquet::data_type::DoubleType;
+        use parquet2::metadata::{ColumnChunkMetaData, RowGroupMetaData};
+
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let long_type = ColumnTypeTag::Long.into_type();
+        let double_type = ColumnTypeTag::Double.into_type();
+
+        // Build an external (non-QuestDB) PLAIN-encoded Snappy Parquet file with 2 row groups:
+        //   RG 0: null_count == 0 for both columns, but i64_col contains i64::MIN and f64_col contains f64::NAN.
+        //   RG 1: all-null i64_col (null_count == rg_rows, num_values == rg_rows) to test FilterChunk::Null guards.
+        let i64_field = Type::primitive_type_builder("i64_col", PhysicalType::INT64)
+            .with_id(Some(0))
+            .with_repetition(Repetition::OPTIONAL)
+            .build()
+            .unwrap();
+        let f64_field = Type::primitive_type_builder("f64_col", PhysicalType::DOUBLE)
+            .with_id(Some(1))
+            .with_repetition(Repetition::OPTIONAL)
+            .build()
+            .unwrap();
+        let schema = Type::group_type_builder("schema")
+            .with_fields(vec![Arc::new(i64_field), Arc::new(f64_field)])
+            .build()
+            .unwrap();
+        let props = WriterProperties::builder()
+            .set_writer_version(WriterVersion::PARQUET_1_0)
+            .set_compression(Compression::SNAPPY)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut cursor = Cursor::new(Vec::new());
+        let mut writer =
+            SerializedFileWriter::new(&mut cursor, Arc::new(schema), Arc::new(props)).unwrap();
+        let rg_rows = 64usize;
+
+        // RG 0: all defined (null_count == 0), containing QuestDB NULL sentinels i64::MIN and f64::NAN.
+        {
+            let mut rg = writer.next_row_group().unwrap();
+            let defs = vec![1i16; rg_rows];
+            {
+                let mut col = rg.next_column().unwrap().unwrap();
+                let mut vals: Vec<i64> = (0..rg_rows as i64).collect();
+                vals[0] = i64::MIN;
+                col.typed::<Int64Type>()
+                    .write_batch(&vals, Some(&defs), None)
+                    .unwrap();
+                col.close().unwrap();
+            }
+            {
+                let mut col = rg.next_column().unwrap().unwrap();
+                let mut vals: Vec<f64> = (0..rg_rows).map(|i| i as f64).collect();
+                vals[0] = f64::NAN;
+                col.typed::<DoubleType>()
+                    .write_batch(&vals, Some(&defs), None)
+                    .unwrap();
+                col.close().unwrap();
+            }
+            rg.close().unwrap();
+        }
+
+        // RG 1: all-null rows (null_count == rg_rows, max_def_level == 1, max_rep_level == 0).
+        {
+            let mut rg = writer.next_row_group().unwrap();
+            let defs = vec![0i16; rg_rows];
+            {
+                let mut col = rg.next_column().unwrap().unwrap();
+                col.typed::<Int64Type>()
+                    .write_batch(&[], Some(&defs), None)
+                    .unwrap();
+                col.close().unwrap();
+            }
+            {
+                let mut col = rg.next_column().unwrap().unwrap();
+                col.typed::<DoubleType>()
+                    .write_batch(&[], Some(&defs), None)
+                    .unwrap();
+                col.close().unwrap();
+            }
+            rg.close().unwrap();
+        }
+        writer.close().unwrap();
+
+        let pq_bytes = cursor.into_inner();
+        let mut decoder = ParquetDecoder::read(
+            alloc.clone(),
+            &mut Cursor::new(&pq_bytes),
+            pq_bytes.len() as u64,
+        )
+        .unwrap();
+
+        // 1. External PLAIN INT64 with i64::MIN (null_count == 0) must NOT decide IS NOT NULL via metadata.
+        {
+            let mut w = Writer::default();
+            let col = w.column(0, SqlType::LONG);
+            let nul = w.long(i64::MIN);
+            let cmp = w.call_flags("EQ_LONG", flags::NEGATED, SqlType::BOOLEAN, &[col, nul]);
+            w.root(cmp);
+            let mut eval_state = state(&w, &tas);
+            let mut filter = DictionaryFilter::new(&alloc);
+            let mut progress = DecodeProgress::default();
+            let mut missing = Vec::new();
+            progress.begin(false);
+            let mut claim = Claim {
+                state: &mut eval_state,
+                row_group: 0,
+                rows: 0..rg_rows,
+                share: 1 << 20,
+            };
+            let mut chunks = Chunks {
+                progress: &mut progress,
+                gap_bytes: 0,
+                missing: &mut missing,
+            };
+            filter
+                .apply(&mut claim, &mut chunks, 2, |_| {
+                    decoder.filter_chunk(&pq_bytes, 0, long_type, 0, rg_rows as u32)
+                })
+                .unwrap();
+            assert_eq!(filter.applied().is_decided, 0);
+        }
+
+        // 2. External PLAIN DOUBLE with f64::NAN (null_count == 0) must NOT decide IS NOT NULL via metadata.
+        {
+            let mut w = Writer::default();
+            let col = w.column(1, SqlType::DOUBLE);
+            let nul = w.constant(SqlType::DOUBLE, &f64::NAN.to_le_bytes());
+            let cmp = w.call_flags("EQ_DOUBLE", flags::NEGATED, SqlType::BOOLEAN, &[col, nul]);
+            w.root(cmp);
+            let mut eval_state = state(&w, &tas);
+            let mut filter = DictionaryFilter::new(&alloc);
+            let mut progress = DecodeProgress::default();
+            let mut missing = Vec::new();
+            progress.begin(false);
+            let mut claim = Claim {
+                state: &mut eval_state,
+                row_group: 0,
+                rows: 0..rg_rows,
+                share: 1 << 20,
+            };
+            let mut chunks = Chunks {
+                progress: &mut progress,
+                gap_bytes: 0,
+                missing: &mut missing,
+            };
+            filter
+                .apply(&mut claim, &mut chunks, 2, |_| {
+                    decoder.filter_chunk(&pq_bytes, 1, double_type, 0, rg_rows as u32)
+                })
+                .unwrap();
+            assert_eq!(filter.applied().is_decided, 0);
+        }
+
+        // 3. Baseline all-null flat chunk (max_rep_level == 0, num_values == rg_rows) takes FilterChunk::Null.
+        assert!(matches!(
+            decoder
+                .filter_chunk(&pq_bytes, 0, long_type, 1, rg_rows as u32)
+                .unwrap(),
+            FilterChunk::Null
+        ));
+
+        let rewrite_rg1_col0 = |dec: &mut ParquetDecoder, num_values: i64, max_rep_level: i16| {
+            let rg = &mut dec.metadata.row_groups[1];
+            let num_rows = rg.num_rows();
+            let total_byte_size = rg.total_byte_size();
+            let mut columns = rg.take_columns();
+            let col = columns.remove(0);
+            let mut descriptor = col.descriptor().clone();
+            descriptor.descriptor.max_rep_level = max_rep_level;
+            let mut chunk = col.into_thrift();
+            chunk.meta_data.as_mut().unwrap().num_values = num_values;
+            columns.insert(0, ColumnChunkMetaData::new(chunk, descriptor));
+            *rg = RowGroupMetaData::_new(columns, num_rows, total_byte_size);
+        };
+
+        // 4. Mismatched num_values != rg_row_count must NOT take FilterChunk::Null.
+        rewrite_rg1_col0(&mut decoder, (rg_rows + 16) as i64, 0);
+        assert!(!matches!(
+            decoder
+                .filter_chunk(&pq_bytes, 0, long_type, 1, rg_rows as u32)
+                .unwrap(),
+            FilterChunk::Null
+        ));
+
+        // 5. Repeated column (max_rep_level > 0) must NOT take FilterChunk::Null even when null_count == rg_row_count.
+        rewrite_rg1_col0(&mut decoder, rg_rows as i64, 1);
+        assert!(!matches!(
+            decoder
+                .filter_chunk(&pq_bytes, 0, long_type, 1, rg_rows as u32)
+                .unwrap(),
+            FilterChunk::Null
+        ));
+
+        drop((decoder, alloc));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
 }

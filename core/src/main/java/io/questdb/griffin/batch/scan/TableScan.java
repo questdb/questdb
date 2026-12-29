@@ -169,7 +169,7 @@ public final class TableScan extends AbstractTableScan {
     private int lastTopKSkippedRowGroup = -1;
     private @Nullable DirectLongList topKBoundScratch;
     private @Nullable DirectLongList topKFilterList;
-    private long topKOrderBy;
+    private volatile long topKOrderBy;
     private int topKScanColumn = -1;
     private int topKScanColumnType;
 
@@ -861,15 +861,15 @@ public final class TableScan extends AbstractTableScan {
         isBriefDemand = isBrief;
     }
 
-    public void setTopKPruner(long orderBy, int scanColumn, int scanColumnType) {
-        topKOrderBy = orderBy;
+    public synchronized void setTopKPruner(long orderBy, int scanColumn, int scanColumnType) {
         topKScanColumn = scanColumn;
         topKScanColumnType = scanColumnType;
         lastTopKSkippedPartition = -1;
         lastTopKSkippedRowGroup = -1;
+        topKOrderBy = orderBy;
     }
 
-    public void clearTopKPruner() {
+    public synchronized void clearTopKPruner() {
         topKOrderBy = 0;
         topKScanColumn = -1;
         topKScanColumnType = ColumnType.UNDEFINED;
@@ -1702,8 +1702,11 @@ public final class TableScan extends AbstractTableScan {
     }
 
     private boolean canSkipByTopKBar(PageFrame next) {
-        if (tailCursor != null || index != null || skipLeft != 0 || rowLo != 0 || rowHi != Long.MAX_VALUE
-                || requestedRowIds == RowIds.ORDINAL || next.getPartitionFrameState() != 0) {
+        final long orderBy = topKOrderBy;
+        final int scanCol = topKScanColumn;
+        final int scanColType = topKScanColumnType;
+        if (orderBy == 0 || scanCol < 0 || tailCursor != null || index != null || skipLeft != 0 || rowLo != 0
+                || rowHi != Long.MAX_VALUE || requestedRowIds == RowIds.ORDINAL || next.getPartitionFrameState() != 0) {
             return false;
         }
         final int rg = next.getParquetRowGroup();
@@ -1722,7 +1725,7 @@ public final class TableScan extends AbstractTableScan {
             if (rg >= fileDecoder.metadata().getRowGroupCount()) {
                 return false;
             }
-            final int colIdx = openCursor.getColumnMapping().getColumnIndex(topKScanColumn);
+            final int colIdx = openCursor.getColumnMapping().getColumnIndex(scanCol);
             if (colIdx < 0 || colIdx >= fileDecoder.getColumnCount()) {
                 return false;
             }
@@ -1735,8 +1738,8 @@ public final class TableScan extends AbstractTableScan {
                 return false;
             }
             final ColumnMapping mapping = openCursor.getColumnMapping();
-            final int writerIdx = mapping.getWriterIndex(topKScanColumn);
-            final int origIdx = mapping.getOriginalWriterIndex(topKScanColumn);
+            final int writerIdx = mapping.getWriterIndex(scanCol);
+            final int origIdx = mapping.getOriginalWriterIndex(scanCol);
             int found = -1;
             for (int f = 0, metaCols = meta.getColumnCount(); f < metaCols; f++) {
                 final int colId = meta.getColumnId(f);
@@ -1754,7 +1757,7 @@ public final class TableScan extends AbstractTableScan {
         } else {
             return false;
         }
-        if (ColumnType.setDesignatedTimestampBit(pqColType, false) != ColumnType.setDesignatedTimestampBit(topKScanColumnType, false)) {
+        if (ColumnType.setDesignatedTimestampBit(pqColType, false) != ColumnType.setDesignatedTimestampBit(scanColType, false)) {
             return false;
         }
         try {
@@ -1771,9 +1774,9 @@ public final class TableScan extends AbstractTableScan {
             return false;
         }
         final boolean isSkipped = evalTopKBarSkip(
-                topKOrderBy,
+                orderBy,
                 pqColIdx,
-                topKScanColumnType,
+                scanColType,
                 rg,
                 skipper,
                 topKBoundScratch,

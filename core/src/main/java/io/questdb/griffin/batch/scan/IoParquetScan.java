@@ -292,13 +292,13 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         return metadata.getColumnType(columnIndex);
     }
 
-    public void setTopKPruner(long orderBy, int scanColumn, int scanColumnType) {
+    public synchronized void setTopKPruner(long orderBy, int scanColumn, int scanColumnType) {
         topKScanColumn = scanColumn;
         topKScanColumnType = scanColumnType;
         topKOrderBy = orderBy;
     }
 
-    public void clearTopKPruner() {
+    public synchronized void clearTopKPruner() {
         topKOrderBy = 0;
         topKScanColumn = -1;
         topKScanColumnType = ColumnType.UNDEFINED;
@@ -973,16 +973,18 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
 
     private boolean canSkipByTopKBar(int rowGroupIndex, ParquetFileDecoder decoder, boolean isCounted) {
         final long orderBy = topKOrderBy;
-        if (orderBy == 0 || skipLeft != 0 || rowLo != 0 || rowHi != Long.MAX_VALUE
+        final int scanCol = topKScanColumn;
+        final int scanColType = topKScanColumnType;
+        if (orderBy == 0 || scanCol < 0 || skipLeft != 0 || rowLo != 0 || rowHi != Long.MAX_VALUE
                 || rowGroupIndex < 0 || rowGroupIndex >= decoder.metadata().getRowGroupCount()) {
             return false;
         }
-        final int colIdx = columnMapping.getColumnIndex(topKScanColumn);
+        final int colIdx = columnMapping.getColumnIndex(scanCol);
         if (colIdx < 0 || colIdx >= decoder.getColumnCount()) {
             return false;
         }
         if (ColumnType.setDesignatedTimestampBit(decoder.getColumnType(colIdx), false)
-                != ColumnType.setDesignatedTimestampBit(topKScanColumnType, false)) {
+                != ColumnType.setDesignatedTimestampBit(scanColType, false)) {
             return false;
         }
         try {
@@ -998,7 +1000,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
         } catch (CairoException ignored) {
             return false;
         }
-        return TableScan.evalTopKBarSkip(orderBy, colIdx, topKScanColumnType, rowGroupIndex, decoder, topKBoundScratch, topKFilterList, isCounted);
+        return TableScan.evalTopKBarSkip(orderBy, colIdx, scanColType, rowGroupIndex, decoder, topKBoundScratch, topKFilterList, isCounted);
     }
 
     private int copyPrefetchColumns(IntHashSet target) {

@@ -95,7 +95,6 @@ final class IoRetainedRows implements RetainedRows {
     private final String dbRoot;
     private final PartitionFrameSource deltaSource = new PartitionFrameSource();
     private final @Nullable IntHashSet earlyColumns;
-    private final @Nullable IntHashSet decidedEarlyColumns;
     // an open or a read wakes them on another thread, also while the consumer takes one more
     private final CopyOnWriteArrayList<IoRowFetch> fetches = new CopyOnWriteArrayList<>();
     private final FilesFacade ff;
@@ -138,11 +137,9 @@ final class IoRetainedRows implements RetainedRows {
      * The rows of {@code scan} whose published columns read the scan columns {@code columns}, every column of the scan
      * when null; see {@link RowRetention#retainRows} for {@code earlyColumns} and {@code isScanOrder}.
      */
-    IoRetainedRows(IoTableScan scan, CairoConfiguration configuration, @Nullable IntList columns, @Nullable IntHashSet earlyColumns,
-                   @Nullable IntHashSet decidedEarlyColumns, boolean isScanOrder) {
+    IoRetainedRows(IoTableScan scan, CairoConfiguration configuration, @Nullable IntList columns, @Nullable IntHashSet earlyColumns, boolean isScanOrder) {
         this.scan = scan;
         this.earlyColumns = earlyColumns;
-        this.decidedEarlyColumns = decidedEarlyColumns;
         this.metadata = scan.getMetadata();
         this.ff = configuration.getFilesFacade();
         this.dbRoot = configuration.getDbRoot();
@@ -184,10 +181,6 @@ final class IoRetainedRows implements RetainedRows {
     @Override
     public @Nullable IntHashSet getEarlyColumns() {
         return earlyColumns;
-    }
-
-    @Nullable IntHashSet getDecidedEarlyColumns() {
-        return decidedEarlyColumns != null ? decidedEarlyColumns : earlyColumns;
     }
 
     /**

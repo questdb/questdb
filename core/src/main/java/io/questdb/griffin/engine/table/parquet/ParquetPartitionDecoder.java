@@ -1111,8 +1111,7 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
             decodeContextPtr = ParquetFileDecoder.createDecodeContext(parquetAddr, parquetSize);
             if (extentsAddr != 0) {
                 setExtents(decodeContextPtr, extentsAddr);
-            }
-            if (prefetchLookaheadRgs != DEFAULT_PREFETCH_LOOKAHEAD_RGS) {
+            } else if (prefetchLookaheadRgs != DEFAULT_PREFETCH_LOOKAHEAD_RGS) {
                 setPrefetchLookaheadRgs(decodeContextPtr, prefetchLookaheadRgs);
             }
             boundPageIndexPtr = 0;
@@ -1316,6 +1315,9 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
 
     @Override
     public void setPrefetchLookaheadRgs(int maxLookaheadRgs) {
+        if (extentsAddr != 0) {
+            return;
+        }
         if (prefetchLookaheadRgs != maxLookaheadRgs) {
             prefetchLookaheadRgs = maxLookaheadRgs;
             if (decodeContextPtr != 0) {
