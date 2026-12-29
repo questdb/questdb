@@ -26,7 +26,9 @@ package io.questdb.test.cutlass.qwp;
 
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
@@ -480,6 +482,189 @@ public class QwpIngressReadOnlyRefusalShapeTest extends AbstractCairoTest {
                 fakeEngine.close();
             }
         });
+    }
+
+    @Test
+    public void testPrepareStagedWritersAuthorizesAllTablesBeforePreparingContendedStaged() throws Exception {
+        // [Staged_ok (contended), Wal_deny] and [Staged_ok (contended), Staged_deny]:
+        // QwpTudCache.prepareStagedWriters() must authorize every active buffered table BEFORE
+        // calling prepareForStagedCommit() on any staged table, so an unauthorized sibling fails
+        // immediately with SECURITY_ERROR (0 prepareForStagedCommit calls, failedSchemaFeedback
+        // recorded for the denied table, 0 rows committed) instead of blocking on contention.
+        for (boolean denyIsStaged : new boolean[]{false, true}) {
+            assertMemoryLeak(() -> {
+                final String deniedTable = denyIsStaged ? "staged_deny" : "wal_deny";
+                final DefaultTestCairoConfiguration fakeConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
+                final LineHttpProcessorConfiguration lineConfig =
+                        new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(fakeConfig);
+                final AtomicInteger prepareCalls = new AtomicInteger();
+                final AtomicInteger acceptCalls = new AtomicInteger();
+                final CairoEngine fakeEngine = new CairoEngine(fakeConfig) {
+                    @Override
+                    public TableWriterAPI getTableWriterAPI(TableToken tableToken, String lockReason) {
+                        final TableWriterAPI delegate = super.getTableWriterAPI(tableToken, lockReason);
+                        if ("staged_ok".equals(tableToken.getTableName())) {
+                            return new StagedDelegateWriter(delegate, new AtomicBoolean(), new AtomicReference<>()) {
+                                @Override
+                                public void acceptAndPublishStagedCommit() {
+                                    acceptCalls.incrementAndGet();
+                                    delegate.commit();
+                                }
+
+                                @Override
+                                public TableToken prepareForStagedCommit() {
+                                    prepareCalls.incrementAndGet();
+                                    throw EntryUnavailableException.instance("contended Delta table");
+                                }
+                            };
+                        }
+                        if (denyIsStaged && deniedTable.equals(tableToken.getTableName())) {
+                            return new StagedDelegateWriter(delegate, new AtomicBoolean(), new AtomicReference<>()) {
+                                @Override
+                                public void acceptAndPublishStagedCommit() {
+                                    acceptCalls.incrementAndGet();
+                                    delegate.commit();
+                                }
+
+                                @Override
+                                public TableToken prepareForStagedCommit() {
+                                    prepareCalls.incrementAndGet();
+                                    return delegate.getTableToken();
+                                }
+                            };
+                        }
+                        return delegate;
+                    }
+                };
+                try {
+                    fakeEngine.execute("CREATE TABLE staged_ok (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                    fakeEngine.execute("CREATE TABLE " + deniedTable + " (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+
+                    final SecurityContext denySecond = new AllowAllSecurityContext() {
+                        @Override
+                        public void authorizeInsert(TableToken tableToken) {
+                            if (deniedTable.equals(tableToken.getTableName())) {
+                                throw CairoException.authorization().put("denied insert on ").put(deniedTable);
+                            }
+                        }
+                    };
+                    final LowerCaseCharSequenceObjHashMap<String> failedFeedback = new LowerCaseCharSequenceObjHashMap<>();
+                    try (QwpTudCache cache = new QwpTudCache(
+                            fakeEngine,
+                            true,
+                            true,
+                            new DefaultColumnTypes(lineConfig),
+                            PartitionBy.DAY
+                    )) {
+                        cache.setFailedSchemaFeedback(failedFeedback);
+                        // Insert staged_ok first so map iteration visits it ahead of the denied table.
+                        appendOneRow(cache, denySecond, "staged_ok", 10L);
+                        appendOneRow(cache, denySecond, deniedTable, 20L);
+
+                        try {
+                            cache.commitAll();
+                            Assert.fail("expected authorization error [denyIsStaged=" + denyIsStaged + ']');
+                        } catch (CairoException ce) {
+                            Assert.assertTrue("expected authorization error [denyIsStaged=" + denyIsStaged + "], got: " + ce, ce.isAuthorizationError());
+                        } catch (Throwable th) {
+                            throw new AssertionError("unexpected throwable [denyIsStaged=" + denyIsStaged + ']', th);
+                        }
+                        Assert.assertEquals("prepareForStagedCommit must never be entered before all tables are authorized [denyIsStaged=" + denyIsStaged + ']', 0, prepareCalls.get());
+                        Assert.assertEquals("no staged table may accept [denyIsStaged=" + denyIsStaged + ']', 0, acceptCalls.get());
+                        Assert.assertFalse("zero tables committed [denyIsStaged=" + denyIsStaged + ']', cache.hasCommittedNonDedupInLastBatch());
+                        Assert.assertEquals(
+                                "failedSchemaFeedback must record denied table [denyIsStaged=" + denyIsStaged + ']',
+                                deniedTable,
+                                failedFeedback.get(deniedTable)
+                        );
+                        Assert.assertEquals("failedSchemaFeedback must only record denied table", 1, failedFeedback.size());
+                    }
+
+                    drainWalApply(fakeEngine);
+                    assertRowCount(fakeEngine, "staged_ok", 0L);
+                    assertRowCount(fakeEngine, deniedTable, 0L);
+                } finally {
+                    fakeEngine.close();
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPrepareStagedWritersAuthorizesBeforeDroppedTableRefusal() throws Exception {
+        // [Staged_dropped (pre-dropped or dropped during prepare), Wal_deny]:
+        // Pass 1 must authorize active buffered tables before Pass 2 reports dropped tables,
+        // so an unauthorized client gets SECURITY_ERROR instead of drop-state leakage.
+        for (boolean preDropped : new boolean[]{false, true}) {
+            assertMemoryLeak(() -> {
+                final DefaultTestCairoConfiguration fakeConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
+                final LineHttpProcessorConfiguration lineConfig =
+                        new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(fakeConfig);
+                final AtomicInteger prepareCalls = new AtomicInteger();
+                final CairoEngine fakeEngine = new CairoEngine(fakeConfig) {
+                    @Override
+                    public TableWriterAPI getTableWriterAPI(TableToken tableToken, String lockReason) {
+                        final TableWriterAPI delegate = super.getTableWriterAPI(tableToken, lockReason);
+                        if ("staged_dropped".equals(tableToken.getTableName())) {
+                            return new StagedDelegateWriter(delegate, new AtomicBoolean(), new AtomicReference<>()) {
+                                @Override
+                                public TableToken prepareForStagedCommit() {
+                                    prepareCalls.incrementAndGet();
+                                    throw CairoException.tableDropped(delegate.getTableToken());
+                                }
+                            };
+                        }
+                        return delegate;
+                    }
+                };
+                try {
+                    fakeEngine.execute("CREATE TABLE staged_dropped (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                    fakeEngine.execute("CREATE TABLE wal_deny (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+
+                    final SecurityContext denyWal = new AllowAllSecurityContext() {
+                        @Override
+                        public void authorizeInsert(TableToken tableToken) {
+                            if ("wal_deny".equals(tableToken.getTableName())) {
+                                throw CairoException.authorization().put("denied insert on wal_deny");
+                            }
+                        }
+                    };
+                    final LowerCaseCharSequenceObjHashMap<String> failedFeedback = new LowerCaseCharSequenceObjHashMap<>();
+                    try (QwpTudCache cache = new QwpTudCache(
+                            fakeEngine,
+                            true,
+                            true,
+                            new DefaultColumnTypes(lineConfig),
+                            PartitionBy.DAY
+                    )) {
+                        cache.setFailedSchemaFeedback(failedFeedback);
+                        final WalTableUpdateDetails droppedTud = appendOneRow(cache, denyWal, "staged_dropped", 10L);
+                        appendOneRow(cache, denyWal, "wal_deny", 20L);
+                        if (preDropped) {
+                            droppedTud.setIsDropped();
+                        }
+
+                        try {
+                            cache.commitAll();
+                            Assert.fail("expected authorization error [preDropped=" + preDropped + ']');
+                        } catch (CairoException ce) {
+                            Assert.assertTrue("expected authorization error [preDropped=" + preDropped + "], got: " + ce, ce.isAuthorizationError());
+                        } catch (Throwable th) {
+                            throw new AssertionError("unexpected throwable [preDropped=" + preDropped + ']', th);
+                        }
+                        Assert.assertEquals("prepareForStagedCommit must not run [preDropped=" + preDropped + ']', 0, prepareCalls.get());
+                        Assert.assertEquals("wal_deny", failedFeedback.get("wal_deny"));
+                        Assert.assertNull("dropped table must not be reported before auth failure", failedFeedback.get("staged_dropped"));
+                    }
+
+                    drainWalApply(fakeEngine);
+                    assertRowCount(fakeEngine, "staged_dropped", 0L);
+                    assertRowCount(fakeEngine, "wal_deny", 0L);
+                } finally {
+                    fakeEngine.close();
+                }
+            });
+        }
     }
 
     @Test
@@ -1086,8 +1271,17 @@ public class QwpIngressReadOnlyRefusalShapeTest extends AbstractCairoTest {
     }
 
     private static WalTableUpdateDetails appendOneRow(QwpTudCache cache, String tableName, long value) {
+        return appendOneRow(cache, AllowAllSecurityContext.INSTANCE, tableName, value);
+    }
+
+    private static WalTableUpdateDetails appendOneRow(
+            QwpTudCache cache,
+            SecurityContext securityContext,
+            String tableName,
+            long value
+    ) {
         final WalTableUpdateDetails tud = cache.getTableUpdateDetails(
-                AllowAllSecurityContext.INSTANCE,
+                securityContext,
                 new Utf8String(tableName),
                 null,
                 null,

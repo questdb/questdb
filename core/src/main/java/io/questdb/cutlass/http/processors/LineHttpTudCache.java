@@ -491,10 +491,23 @@ public class LineHttpTudCache implements QuietCloseable {
     }
 
     private boolean prepareStagedWriters() {
-        boolean hasWalWriter = false;
         final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            final WalTableUpdateDetails tud = tableUpdateDetails.get(keys.getQuick(i));
+        final int n = keys.size();
+        // Pass 1: authorize every active buffered table before prepareForStagedCommit() runs.
+        for (int i = 0; i < n; i++) {
+            final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
+            if (tud.isDropped()) {
+                continue;
+            }
+            final TableWriterAPI writer = tud.getWriter();
+            if (writer != null && writer.getUncommittedRowCount() > 0) {
+                tud.authorizeCommit();
+            }
+        }
+        // Pass 2: collect dropped tables and prepare staged writers.
+        boolean hasWalWriter = false;
+        for (int i = 0; i < n; i++) {
+            final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
             if (tud.isDropped()) {
                 droppedTuds.add(tud);
                 continue;
@@ -504,7 +517,6 @@ public class LineHttpTudCache implements QuietCloseable {
                 continue;
             }
             if (writer instanceof StagedTableWriter dw) {
-                tud.authorizeCommit();
                 try {
                     final TableToken currentToken = dw.prepareForStagedCommit();
                     if (currentToken != null) {
@@ -517,7 +529,6 @@ public class LineHttpTudCache implements QuietCloseable {
                     droppedTuds.add(tud);
                 }
             } else if (writer instanceof WalWriter) {
-                tud.authorizeCommit();
                 hasWalWriter = true;
             }
         }

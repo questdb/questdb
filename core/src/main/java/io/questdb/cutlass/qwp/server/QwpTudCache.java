@@ -1588,7 +1588,22 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
 
     private void prepareStagedWriters() {
         final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
+        final int n = keys.size();
+        // Pass 1: authorize every active buffered table before prepareForStagedCommit() or drop checks run.
+        for (int i = 0; i < n; i++) {
+            final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
+            if (tud.isDropped() || tud.getWriter() == null || tud.isFirstRow()) {
+                continue;
+            }
+            try {
+                tud.authorizeCommit();
+            } catch (Throwable th) {
+                recordFailedSchemaFeedback(tud);
+                throw th;
+            }
+        }
+        // Pass 2: reject dropped tables and prepare staged writers.
+        for (int i = 0; i < n; i++) {
             final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
             if (tud.isFirstRow()) {
                 continue;
@@ -1600,7 +1615,6 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             final TableWriterAPI writer = tud.getWriter();
             if (writer instanceof StagedTableWriter dw) {
                 try {
-                    tud.authorizeCommit();
                     final TableToken currentToken = dw.prepareForStagedCommit();
                     if (currentToken != null) {
                         stagedBatch.addPrepared(dw, currentToken, tud);
@@ -1618,12 +1632,6 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     throw th;
                 }
             } else if (writer != null) {
-                try {
-                    tud.authorizeCommit();
-                } catch (Throwable th) {
-                    recordFailedSchemaFeedback(tud);
-                    throw th;
-                }
                 final TableToken token = tud.getTableToken();
                 if (engine.getUpdatedTableTokenIfSameTable(token) == null || engine.isTableDropped(token)) {
                     tud.setIsDropped();

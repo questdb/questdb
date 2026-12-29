@@ -25,12 +25,17 @@
 package io.questdb.test.cutlass.http.processors;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
 import io.questdb.cutlass.http.processors.LineHttpProcessorConfiguration;
@@ -42,6 +47,7 @@ import io.questdb.cutlass.line.tcp.LineTcpParser;
 import io.questdb.cutlass.line.tcp.LineWalAppender;
 import io.questdb.cutlass.line.tcp.SymbolCache;
 import io.questdb.cutlass.line.tcp.WalTableUpdateDetails;
+import io.questdb.mp.Job;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
@@ -50,6 +56,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.WeakClosableObjectPool;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
@@ -57,6 +64,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.lang.ref.WeakReference;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
@@ -71,6 +79,192 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
             + Files.PAGE_SIZE + ']';
     private static final String SERVER_TIMESTAMP_MESSAGE = "table: v; backfill row without a designated timestamp takes the server's time, "
             + "which falls in or past the managed zone of the materialized view";
+
+    @Test
+    public void testPrepareStagedWritersAuthorizesAllTablesBeforePreparingContendedStaged() throws Exception {
+        // [Staged_ok (contended), Wal_deny] and [Staged_ok (contended), Staged_deny]:
+        // LineHttpTudCache.prepareStagedWriters() must authorize every active buffered table BEFORE
+        // calling prepareForStagedCommit() on any staged table, so an unauthorized sibling fails
+        // immediately with SECURITY_ERROR (0 prepareForStagedCommit calls, 0 rows committed)
+        // instead of blocking on contention.
+        for (boolean denyIsStaged : new boolean[]{false, true}) {
+            assertMemoryLeak(() -> {
+                final String deniedTable = denyIsStaged ? "st_deny" : "wal_deny";
+                final DefaultTestCairoConfiguration fakeConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
+                final AtomicInteger prepareCalls = new AtomicInteger();
+                final AtomicInteger acceptCalls = new AtomicInteger();
+                final CairoEngine stagedEngine = new CairoEngine(fakeConfig) {
+                    @Override
+                    public TableWriterAPI getTableWriterAPI(TableToken tableToken, String lockReason) {
+                        final TableWriterAPI delegate = super.getTableWriterAPI(tableToken, lockReason);
+                        if ("st_ok".equals(tableToken.getTableName())) {
+                            return new TestStagedWriter(delegate, prepareCalls, acceptCalls, new AtomicBoolean(), new AtomicBoolean()) {
+                                @Override
+                                public boolean prefersStagedCommit() {
+                                    return true;
+                                }
+
+                                @Override
+                                public TableToken prepareForStagedCommit() {
+                                    prepareCalls.incrementAndGet();
+                                    throw EntryUnavailableException.instance("contended Delta table");
+                                }
+                            };
+                        }
+                        if (denyIsStaged && deniedTable.equals(tableToken.getTableName())) {
+                            return new TestStagedWriter(delegate, prepareCalls, acceptCalls, new AtomicBoolean(), new AtomicBoolean()) {
+                                @Override
+                                public boolean prefersStagedCommit() {
+                                    return true;
+                                }
+                            };
+                        }
+                        return delegate;
+                    }
+                };
+                final LineHttpProcessorConfiguration lineCfg =
+                        new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(fakeConfig);
+                try {
+                    stagedEngine.execute("CREATE TABLE st_ok (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    stagedEngine.execute("CREATE TABLE " + deniedTable + " (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+
+                    final InsertRefusingContext denySecond = new InsertRefusingContext(deniedTable);
+                    denySecond.isRefusing = true;
+                    try (LineHttpTudCache cache = new LineHttpTudCache(
+                            stagedEngine,
+                            true,
+                            true,
+                            new DefaultColumnTypes(lineCfg),
+                            PartitionBy.DAY
+                    );
+                         WeakClosableObjectPool<SymbolCache> symPool = new WeakClosableObjectPool<>(
+                                 () -> new SymbolCache(fakeConfig.getMicrosecondClock(), 100), 2);
+                         LineTcpParser parser = new LineTcpParser();
+                         LineWalAppender appender = new LineWalAppender(true, false, CommonUtils.TIMESTAMP_UNIT_NANOS, 127, 10)) {
+                        // Append st_ok first so map iteration visits it before the denied table.
+                        appendLine(cache, parser, appender, symPool, denySecond, "st_ok x=1i 1725926400000000000\n");
+                        appendLine(cache, parser, appender, symPool, denySecond, deniedTable + " x=2i 1725926400000000000\n");
+
+                        try {
+                            cache.commitAll();
+                            Assert.fail("expected authorization error [denyIsStaged=" + denyIsStaged + ']');
+                        } catch (CairoException ce) {
+                            Assert.assertTrue("expected authorization error [denyIsStaged=" + denyIsStaged + "], got: " + ce, ce.isAuthorizationError());
+                        } catch (Throwable th) {
+                            throw new AssertionError("unexpected throwable [denyIsStaged=" + denyIsStaged + ']', th);
+                        }
+                        Assert.assertEquals("prepareForStagedCommit must not run before all tables are authorized [denyIsStaged=" + denyIsStaged + ']', 0, prepareCalls.get());
+                        Assert.assertEquals("no staged table may accept [denyIsStaged=" + denyIsStaged + ']', 0, acceptCalls.get());
+                        Assert.assertFalse("zero rows committed [denyIsStaged=" + denyIsStaged + ']', cache.hasCommittedAny());
+                    }
+
+                    try (ApplyWal2TableJob job = new ApplyWal2TableJob(stagedEngine, 0)) {
+                        while (job.run(Job.RUNNING_STATUS)) {
+                            // drain WAL apply
+                        }
+                    }
+                    for (String tbl : new String[]{"st_ok", deniedTable}) {
+                        try (TableReader reader = stagedEngine.getReader(tbl)) {
+                            Assert.assertEquals("table must have 0 committed rows: " + tbl, 0L, reader.size());
+                        }
+                    }
+                } finally {
+                    stagedEngine.close();
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPrepareStagedWritersIgnoresDroppedStagedSiblingOnHttp() throws Exception {
+        // Healthy [Staged_ok, Staged_dropped] on HTTP must still ignore dropped tables
+        // (both pre-dropped TUDs and tables that throw tableDropped during prepareForStagedCommit)
+        // and commit Staged_ok cleanly.
+        for (boolean preDropped : new boolean[]{false, true}) {
+            assertMemoryLeak(() -> {
+                final DefaultTestCairoConfiguration fakeConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
+                final AtomicInteger prepareCalls = new AtomicInteger();
+                final AtomicInteger acceptCalls = new AtomicInteger();
+                final CairoEngine stagedEngine = new CairoEngine(fakeConfig) {
+                    @Override
+                    public TableWriterAPI getTableWriterAPI(TableToken tableToken, String lockReason) {
+                        final TableWriterAPI delegate = super.getTableWriterAPI(tableToken, lockReason);
+                        if ("st_ok".equals(tableToken.getTableName())) {
+                            return new TestStagedWriter(delegate, prepareCalls, acceptCalls, new AtomicBoolean(), new AtomicBoolean()) {
+                                @Override
+                                public boolean prefersStagedCommit() {
+                                    return true;
+                                }
+                            };
+                        }
+                        if ("st_dropped".equals(tableToken.getTableName())) {
+                            return new TestStagedWriter(delegate, prepareCalls, acceptCalls, new AtomicBoolean(), new AtomicBoolean()) {
+                                @Override
+                                public boolean prefersStagedCommit() {
+                                    return true;
+                                }
+
+                                @Override
+                                public TableToken prepareForStagedCommit() {
+                                    prepareCalls.incrementAndGet();
+                                    throw CairoException.tableDropped(delegate.getTableToken());
+                                }
+                            };
+                        }
+                        return delegate;
+                    }
+                };
+                final LineHttpProcessorConfiguration lineCfg =
+                        new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(fakeConfig);
+                try {
+                    stagedEngine.execute("CREATE TABLE st_ok (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    stagedEngine.execute("CREATE TABLE st_dropped (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+
+                    try (LineHttpTudCache cache = new LineHttpTudCache(
+                            stagedEngine,
+                            true,
+                            true,
+                            new DefaultColumnTypes(lineCfg),
+                            PartitionBy.DAY
+                    );
+                         WeakClosableObjectPool<SymbolCache> symPool = new WeakClosableObjectPool<>(
+                                 () -> new SymbolCache(fakeConfig.getMicrosecondClock(), 100), 2);
+                         LineTcpParser parser = new LineTcpParser();
+                         LineWalAppender appender = new LineWalAppender(true, false, CommonUtils.TIMESTAMP_UNIT_NANOS, 127, 10)) {
+                        appendLine(cache, parser, appender, symPool, AllowAllSecurityContext.INSTANCE, "st_ok x=1i 1725926400000000000\n");
+                        final WalTableUpdateDetails droppedTud = appendLine(
+                                cache, parser, appender, symPool, AllowAllSecurityContext.INSTANCE, "st_dropped x=2i 1725926400000000000\n"
+                        );
+                        if (preDropped) {
+                            droppedTud.setIsDropped();
+                        }
+
+                        try {
+                            cache.commitAll();
+                        } catch (Throwable th) {
+                            throw new AssertionError("HTTP must ignore dropped sibling [preDropped=" + preDropped + ']', th);
+                        }
+                        Assert.assertEquals("st_ok must accept [preDropped=" + preDropped + ']', 1, acceptCalls.get());
+                        Assert.assertTrue("st_ok committed [preDropped=" + preDropped + ']', cache.hasCommittedAny());
+                    }
+
+                    try (ApplyWal2TableJob job = new ApplyWal2TableJob(stagedEngine, 0)) {
+                        while (job.run(Job.RUNNING_STATUS)) {
+                            // drain WAL apply
+                        }
+                    }
+                    try (TableReader reader = stagedEngine.getReader("st_ok")) {
+                        Assert.assertEquals("st_ok must have 1 committed row [preDropped=" + preDropped + ']', 1L, reader.size());
+                    }
+                    try (TableReader reader = stagedEngine.getReader("st_dropped")) {
+                        Assert.assertEquals("st_dropped must have 0 committed rows [preDropped=" + preDropped + ']', 0L, reader.size());
+                    }
+                } finally {
+                    stagedEngine.close();
+                }
+            });
+        }
+    }
 
     @Test
     public void testStagedWriterMultiTableUsesStagedBatchAndTracksAcceptedCommit() throws Exception {
@@ -152,7 +346,26 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
         });
     }
 
-    private static final class TestStagedWriter implements io.questdb.cairo.TableWriterAPI, io.questdb.cairo.StagedTableWriter {
+    private static WalTableUpdateDetails appendLine(
+            LineHttpTudCache cache,
+            LineTcpParser parser,
+            LineWalAppender appender,
+            WeakClosableObjectPool<SymbolCache> symPool,
+            SecurityContext securityContext,
+            String line
+    ) throws Exception {
+        final long lo = TestUtils.toMemory(line);
+        try {
+            Assert.assertEquals(LineTcpParser.ParseResult.MEASUREMENT_COMPLETE, parser.of(lo).parseMeasurement(lo + line.length()));
+            final WalTableUpdateDetails tud = cache.getTableUpdateDetails(securityContext, parser, symPool);
+            appender.appendToWal(securityContext, parser, tud);
+            return tud;
+        } finally {
+            Unsafe.free(lo, line.length(), MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    private static class TestStagedWriter implements io.questdb.cairo.TableWriterAPI, io.questdb.cairo.StagedTableWriter {
         private final AtomicInteger acceptCalls;
         private final io.questdb.cairo.TableWriterAPI delegate;
         private final java.util.concurrent.atomic.AtomicBoolean failCommitAfterAccept;
