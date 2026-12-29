@@ -59,9 +59,9 @@ public final class ParquetFile {
     private final ParquetMetaFileReader metadata = new ParquetMetaFileReader();
     private @Nullable IoFdCache.CachedFd cachedFd;
     private @Nullable IoFdCache.CachedParquetMeta cachedMeta;
-    private long cachedTailAddr;
-    private long cachedTailLen;
-    private long cachedTailOffset;
+    private volatile long cachedTailAddr;
+    private volatile long cachedTailLen;
+    private volatile long cachedTailOffset;
     private long cachedTailRaw;
     private long cachedTailRawSize;
     private long fd = -1;
@@ -233,9 +233,9 @@ public final class ParquetFile {
                         freeCachedTail();
                         cachedTailRaw = raw;
                         cachedTailRawSize = rawSize;
-                        cachedTailAddr = bufAddr;
                         cachedTailOffset = alignedLo;
                         cachedTailLen = tailLen;
+                        cachedTailAddr = bufAddr;
                         cached = true;
                         if (sharedMeta != null) {
                             sharedMeta.publishPageIndex(metadata);
@@ -543,11 +543,11 @@ public final class ParquetFile {
 
     private void freeCachedTail() {
         if (cachedTailRaw != 0) {
-            cachedTailRaw = Unsafe.free(cachedTailRaw, cachedTailRawSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
-            cachedTailRawSize = 0;
             cachedTailAddr = 0;
             cachedTailOffset = 0;
             cachedTailLen = 0;
+            cachedTailRaw = Unsafe.free(cachedTailRaw, cachedTailRawSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            cachedTailRawSize = 0;
         }
     }
 
@@ -804,6 +804,8 @@ public final class ParquetFile {
                     final long metaFileSize = hasMetaIdentity ? Unsafe.getLong(statBuf + 2L * Long.BYTES) : 0;
                     final long metaMtimeSec = hasMetaIdentity ? Unsafe.getLong(statBuf + 3L * Long.BYTES) : 0;
                     final long metaMtimeNsec = hasMetaIdentity ? Unsafe.getLong(statBuf + 4L * Long.BYTES) : 0;
+                    final long metaCtimeSec = hasMetaIdentity ? Unsafe.getLong(statBuf + 5L * Long.BYTES) : 0;
+                    final long metaCtimeNsec = hasMetaIdentity ? Unsafe.getLong(statBuf + 6L * Long.BYTES) : 0;
                     if (actualSize < 0) {
                         final LPSZ dataPath = path.trimTo(partitionPathLen).concat(TableUtils.PARQUET_PARTITION_NAME).$();
                         throw CairoException.critical(ff.errno()).put("parquet partition data file missing [path=").put(dataPath).put(']');
@@ -826,6 +828,8 @@ public final class ParquetFile {
                                 metaFileSize,
                                 metaMtimeSec,
                                 metaMtimeNsec,
+                                metaCtimeSec,
+                                metaCtimeNsec,
                                 meta
                         );
                     }
@@ -869,6 +873,8 @@ public final class ParquetFile {
             final long metaFileSize = hasMetaIdentity ? Unsafe.getLong(statBuf + 2L * Long.BYTES) : 0;
             final long metaMtimeSec = hasMetaIdentity ? Unsafe.getLong(statBuf + 3L * Long.BYTES) : 0;
             final long metaMtimeNsec = hasMetaIdentity ? Unsafe.getLong(statBuf + 4L * Long.BYTES) : 0;
+            final long metaCtimeSec = hasMetaIdentity ? Unsafe.getLong(statBuf + 5L * Long.BYTES) : 0;
+            final long metaCtimeNsec = hasMetaIdentity ? Unsafe.getLong(statBuf + 6L * Long.BYTES) : 0;
 
             final LPSZ dataPath = path.trimTo(partitionPathLen).concat(TableUtils.PARQUET_PARTITION_NAME).$();
             final long actualSize = ff.length(dataPath);
@@ -894,6 +900,8 @@ public final class ParquetFile {
                         metaFileSize,
                         metaMtimeSec,
                         metaMtimeNsec,
+                        metaCtimeSec,
+                        metaCtimeNsec,
                         freshMeta
                 );
             }
@@ -929,6 +937,7 @@ public final class ParquetFile {
             if (fileLen < ParquetMetaFileReader.HEADER_FIXED_SIZE) {
                 throw CairoException.critical(0).put("invalid _pm file: size [path=").put(file).put(", size=").put(fileLen).put(']');
             }
+            long observedFileLen = fileLen;
             if (fileLen <= SMALL_METADATA_BYTES) {
                 bufSize = fileLen;
                 bufAddr = Unsafe.malloc(fileLen, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
@@ -951,6 +960,7 @@ public final class ParquetFile {
                     if (size > actualLen) {
                         throw CairoException.critical(0).put("invalid _pm file: size [path=").put(file).put(", size=").put(size).put(']');
                     }
+                    observedFileLen = actualLen;
                     bufAddr = Unsafe.free(bufAddr, bufSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
                     bufSize = 0;
                     bufSize = size;
@@ -976,6 +986,7 @@ public final class ParquetFile {
                     if (size > actualLen) {
                         throw CairoException.critical(0).put("invalid _pm file: size [path=").put(file).put(", size=").put(size).put(']');
                     }
+                    observedFileLen = actualLen;
                 }
                 bufSize = size;
                 bufAddr = Unsafe.malloc(size, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
@@ -987,8 +998,11 @@ public final class ParquetFile {
                             .put(']');
                 }
             }
-            if (metaIdentityBuf != 0 && ParquetFooterCache.fstatFileIdentity(Files.toOsFd(metadataFd), metaIdentityBuf) != 0) {
-                Unsafe.putLong(metaIdentityBuf + 2L * Long.BYTES, -1L);
+            if (metaIdentityBuf != 0) {
+                if (ParquetFooterCache.fstatFileIdentity(Files.toOsFd(metadataFd), metaIdentityBuf) != 0
+                        || IoFdCache.statSizeFromBuf(metaIdentityBuf) != observedFileLen) {
+                    Unsafe.putLong(metaIdentityBuf + 2L * Long.BYTES, -1L);
+                }
             }
         } catch (Throwable th) {
             if (bufAddr != 0) {
@@ -1004,6 +1018,7 @@ public final class ParquetFile {
             if (!proto.resolveFooter(committedSize)) {
                 throw CairoException.critical(0).put("invalid _pm file: failed to resolve footer [path=").put(file).put(']');
             }
+            proto.releaseNativeReader();
             return new IoFdCache.CachedParquetMeta(proto, bufAddr, bufSize);
         } catch (Throwable th) {
             proto.clear();

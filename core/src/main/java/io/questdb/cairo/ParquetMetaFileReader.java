@@ -682,6 +682,26 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         return isPageIndexAttempted;
     }
 
+    @TestOnly
+    public boolean hasNativeReader() {
+        return nativeReaderPtr != 0;
+    }
+
+    /**
+     * Destroys the cached native reader handle while keeping the resolved Java-side
+     * {@code _pm} metadata layout intact so cached prototype entries hold no idle
+     * Rust reader allocations.
+     */
+    public void releaseNativeReader() {
+        synchronized (this) {
+            if (nativeReaderPtr != 0) {
+                destroyNativeReader(nativeReaderPtr);
+                nativeReaderPtr = 0;
+                nativeReaderFileSize = 0;
+            }
+        }
+    }
+
     public synchronized void attachPageIndex(long ptr) {
         if (pageIndexPtr != 0) {
             if (ptr != 0) {

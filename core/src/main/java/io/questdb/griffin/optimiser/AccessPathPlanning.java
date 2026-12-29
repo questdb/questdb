@@ -1132,7 +1132,7 @@ final class AccessPathPlanning implements Mutable {
             case ForwardingPlan forwarding -> removePrunedFromSchema(forwarding.getOutput());
             case JoinPlan join -> {
                 boolean isRemoved = false;
-                final ObjList<JoinInput> ordered = join.getOrderedInputs();
+                final ObjList<JoinInput> ordered = LogicalPlans.orderedSteps(join);
                 for (int i = 0, n = ordered.size(); i < n; i++) {
                     isRemoved |= removePrunedFromSchema(ordered.getQuick(i).getOutput());
                 }
@@ -1141,8 +1141,17 @@ final class AccessPathPlanning implements Mutable {
                     LogicalPlans.deriveJoinTimestamps(join);
                 }
             }
+            case HorizonJoinPlan horizon -> removePrunedFromSchema(horizon.getOutput());
             case WindowPlan window -> removePrunedFromSchema(window.getOutput());
-            case WindowJoinPlan windowJoin -> removePrunedFromSchema(windowJoin.getOutput());
+            case WindowJoinPlan windowJoin -> {
+                final ObjList<WindowJoinStep> steps = windowJoin.getSteps();
+                for (int i = 0, n = steps.size(); i < n; i++) {
+                    final WindowJoinStep step = steps.getQuick(i);
+                    removePrunedFromSchema(step.getMasterScope());
+                    removePrunedFromSchema(step.getScope());
+                }
+                removePrunedFromSchema(windowJoin.getOutput());
+            }
             default -> {
             }
         }
@@ -1271,6 +1280,9 @@ final class AccessPathPlanning implements Mutable {
             }
         }
         walk(horizon.getMaster(), operatorPlanning.requiresInputTimestamp(horizon, 0, isTimestampRequired));
+        if (prunedTimestampIds.size() > 0) {
+            removePrunedFromSchema(horizon.getOutput());
+        }
     }
 
     private void walkJoin(JoinPlan join, boolean isTimestampRequired) throws SqlException {

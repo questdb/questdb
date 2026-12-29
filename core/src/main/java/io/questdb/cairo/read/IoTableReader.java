@@ -495,9 +495,11 @@ public final class IoTableReader implements QuietCloseable {
     }
 
     /**
-     * Attempts to satisfy every file of a native partition synchronously from {@link IoFdCache}
-     * without submitting a {@link FileTask} to {@link FileReadPool}. Any partial hits remain
-     * attached to {@code partition} so the async fallback opens only the missing descriptors.
+     * Attempts to satisfy a native or Parquet partition's file descriptors (and resolved Parquet
+     * {@code _pm} metadata) synchronously from {@link IoFdCache} without submitting a
+     * {@link FileTask} to {@link FileReadPool}. For native partitions, any partial hits remain
+     * attached to {@code partition} so the async fallback opens only the missing descriptors; for
+     * Parquet partitions, nothing remains attached on a miss so the async fallback opens normally.
      */
     boolean tryOpenFilesFromCache(IoPartition partition, FileReadQueue queue) {
         if (partition.isPendingDelta() || partition.isDeltaOnly() || queue.hasReleaseObservers()) {

@@ -339,7 +339,7 @@ public final class IoFdCache implements QuietCloseable {
      * Attempts a validated cache hit for the resolved {@code _pm} metadata (and attached
      * {@code FilePageIndex}) at {@code metaPath} matching {@code committedSize} and the paired
      * {@code data.parquet} {@code (dataDev, dataIno)}. Validates {@code _pm}'s full stat identity
-     * {@code (dev, ino, size, mtimeSec, mtimeNsec)} outside the cache lock.
+     * {@code (dev, ino, size, mtimeSec, mtimeNsec, ctimeSec, ctimeNsec)} outside the cache lock.
      */
     public @Nullable CachedParquetMeta tryAcquireParquetMeta(
             FilesFacade ff,
@@ -358,6 +358,8 @@ public final class IoFdCache implements QuietCloseable {
         final long expectedSize;
         final long expectedMtimeSec;
         final long expectedMtimeNsec;
+        final long expectedCtimeSec;
+        final long expectedCtimeNsec;
         synchronized (this) {
             if (isClosed) {
                 return null;
@@ -377,6 +379,8 @@ public final class IoFdCache implements QuietCloseable {
             expectedSize = candidate.metaFileSize;
             expectedMtimeSec = candidate.metaMtimeSec;
             expectedMtimeNsec = candidate.metaMtimeNsec;
+            expectedCtimeSec = candidate.metaCtimeSec;
+            expectedCtimeNsec = candidate.metaCtimeNsec;
         }
         final boolean isMatch;
         try {
@@ -387,7 +391,9 @@ public final class IoFdCache implements QuietCloseable {
                     expectedIno,
                     expectedSize,
                     expectedMtimeSec,
-                    expectedMtimeNsec
+                    expectedMtimeNsec,
+                    expectedCtimeSec,
+                    expectedCtimeNsec
             );
         } catch (Throwable th) {
             candidate.cachedMeta.release();
@@ -429,6 +435,8 @@ public final class IoFdCache implements QuietCloseable {
             long metaFileSize,
             long metaMtimeSec,
             long metaMtimeNsec,
+            long metaCtimeSec,
+            long metaCtimeNsec,
             CachedParquetMeta fresh
     ) {
         parquetMetaMisses.incrementAndGet();
@@ -457,6 +465,8 @@ public final class IoFdCache implements QuietCloseable {
                     metaFileSize,
                     metaMtimeSec,
                     metaMtimeNsec,
+                    metaCtimeSec,
+                    metaCtimeNsec,
                     entryBytes,
                     nowUs
             );
@@ -498,10 +508,14 @@ public final class IoFdCache implements QuietCloseable {
         final boolean isReserved;
         synchronized (this) {
             final ParquetMetaEntry entry = meta.cacheEntry;
-            if (isClosed || entry == null || !entry.isLinked || entry.accountedBytes + tailBytes > maxParquetMetaBytes) {
+            if (isClosed
+                    || entry == null
+                    || !entry.isLinked
+                    || entry.accountedBytes > maxParquetMetaBytes
+                    || tailBytes > maxParquetMetaBytes - entry.accountedBytes) {
                 return false;
             }
-            while (parquetMetaBytes + tailBytes > maxParquetMetaBytes && metaTail != null && metaTail != entry) {
+            while (parquetMetaBytes > maxParquetMetaBytes - tailBytes && metaTail != null && metaTail != entry) {
                 final ParquetMetaEntry victim = metaTail;
                 unlinkMeta(victim);
                 parquetMetaEntries.remove(victim.key);
@@ -510,7 +524,7 @@ public final class IoFdCache implements QuietCloseable {
                 }
                 evicted.add(victim.cachedMeta);
             }
-            if (parquetMetaBytes + tailBytes <= maxParquetMetaBytes) {
+            if (parquetMetaBytes <= maxParquetMetaBytes - tailBytes) {
                 entry.accountedBytes += tailBytes;
                 parquetMetaBytes += tailBytes;
                 isReserved = true;
@@ -550,7 +564,7 @@ public final class IoFdCache implements QuietCloseable {
      * Never performs a filesystem syscall when the path is absent from the cache.
      */
     public @Nullable CachedFd tryAcquire(FilesFacade ff, LPSZ path, boolean isDirect, long callerStatBuf) {
-        if (!isEnabledAndNonEmpty(ff)) {
+        if (entryCount == 0 || !isEnabled(ff)) {
             return null;
         }
         final Entry candidate;
@@ -839,7 +853,9 @@ public final class IoFdCache implements QuietCloseable {
             long expectedIno,
             long expectedSize,
             long expectedMtimeSec,
-            long expectedMtimeNsec
+            long expectedMtimeNsec,
+            long expectedCtimeSec,
+            long expectedCtimeNsec
     ) {
         if (callerStatBuf != 0) {
             if (ParquetFooterCache.statFileIdentity(path.ptr(), callerStatBuf) != 0) {
@@ -849,7 +865,9 @@ public final class IoFdCache implements QuietCloseable {
                     && Unsafe.getLong(callerStatBuf + Long.BYTES) == expectedIno
                     && Unsafe.getLong(callerStatBuf + 2L * Long.BYTES) == expectedSize
                     && Unsafe.getLong(callerStatBuf + 3L * Long.BYTES) == expectedMtimeSec
-                    && Unsafe.getLong(callerStatBuf + 4L * Long.BYTES) == expectedMtimeNsec;
+                    && Unsafe.getLong(callerStatBuf + 4L * Long.BYTES) == expectedMtimeNsec
+                    && Unsafe.getLong(callerStatBuf + 5L * Long.BYTES) == expectedCtimeSec
+                    && Unsafe.getLong(callerStatBuf + 6L * Long.BYTES) == expectedCtimeNsec;
         }
         synchronized (statLock) {
             if (isStatClosed) {
@@ -865,7 +883,9 @@ public final class IoFdCache implements QuietCloseable {
                     && Unsafe.getLong(statBuf + Long.BYTES) == expectedIno
                     && Unsafe.getLong(statBuf + 2L * Long.BYTES) == expectedSize
                     && Unsafe.getLong(statBuf + 3L * Long.BYTES) == expectedMtimeSec
-                    && Unsafe.getLong(statBuf + 4L * Long.BYTES) == expectedMtimeNsec;
+                    && Unsafe.getLong(statBuf + 4L * Long.BYTES) == expectedMtimeNsec
+                    && Unsafe.getLong(statBuf + 5L * Long.BYTES) == expectedCtimeSec
+                    && Unsafe.getLong(statBuf + 6L * Long.BYTES) == expectedCtimeNsec;
         }
     }
 
@@ -1065,19 +1085,22 @@ public final class IoFdCache implements QuietCloseable {
                     && ownerCache != null
                     && ownerCache.tryReserveParquetTailBytes(this, rawSize);
             boolean isTaken = false;
-            synchronized (this) {
-                prototype.copyPageIndexFrom(source);
-                if (isReserved && cachedTailRaw == 0) {
-                    cachedTailRaw = raw;
-                    cachedTailRawSize = rawSize;
-                    cachedTailOffset = offset;
-                    cachedTailLen = len;
-                    cachedTailAddr = addr;
-                    isTaken = true;
+            try {
+                synchronized (this) {
+                    if (isReserved && cachedTailRaw == 0) {
+                        cachedTailRaw = raw;
+                        cachedTailRawSize = rawSize;
+                        cachedTailOffset = offset;
+                        cachedTailLen = len;
+                        cachedTailAddr = addr;
+                        isTaken = true;
+                    }
+                    prototype.copyPageIndexFrom(source);
                 }
-            }
-            if (isReserved && !isTaken) {
-                ownerCache.unreserveParquetTailBytes(this, rawSize);
+            } finally {
+                if (isReserved && !isTaken) {
+                    ownerCache.unreserveParquetTailBytes(this, rawSize);
+                }
             }
             return isTaken;
         }
@@ -1113,6 +1136,8 @@ public final class IoFdCache implements QuietCloseable {
         private final long dataDev;
         private final long dataIno;
         private final Utf8String key;
+        private final long metaCtimeNsec;
+        private final long metaCtimeSec;
         private final long metaDev;
         private final long metaFileSize;
         private final long metaIno;
@@ -1137,6 +1162,8 @@ public final class IoFdCache implements QuietCloseable {
                 long metaFileSize,
                 long metaMtimeSec,
                 long metaMtimeNsec,
+                long metaCtimeSec,
+                long metaCtimeNsec,
                 long accountedBytes,
                 long lastAccessUs
         ) {
@@ -1151,6 +1178,8 @@ public final class IoFdCache implements QuietCloseable {
             this.metaFileSize = metaFileSize;
             this.metaMtimeSec = metaMtimeSec;
             this.metaMtimeNsec = metaMtimeNsec;
+            this.metaCtimeSec = metaCtimeSec;
+            this.metaCtimeNsec = metaCtimeNsec;
             this.accountedBytes = accountedBytes;
             this.lastAccessUs = lastAccessUs;
         }
