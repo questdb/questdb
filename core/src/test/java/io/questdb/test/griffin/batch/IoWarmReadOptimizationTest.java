@@ -241,8 +241,12 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
         final FilesFacade faultFf = new TestFilesFacadeImpl() {
             @Override
             public boolean close(long fd) {
+                final boolean isTracked;
+                synchronized (trackedFds) {
+                    isTracked = trackedFds.remove(fd) != -1;
+                }
                 final boolean isOk = super.close(fd);
-                if (trackedFds.remove(fd) != -1 && failClose.compareAndSet(true, false)) {
+                if (isTracked && failClose.compareAndSet(true, false)) {
                     return false;
                 }
                 return isOk;
@@ -256,7 +260,9 @@ public class IoWarmReadOptimizationTest extends AbstractCairoTest {
                 }
                 final long fd = super.openRONoCache(name);
                 if (fd >= 0 && isTarget) {
-                    trackedFds.add(fd);
+                    synchronized (trackedFds) {
+                        trackedFds.add(fd);
+                    }
                 }
                 return fd;
             }
