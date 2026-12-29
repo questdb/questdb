@@ -970,7 +970,7 @@ impl TopNWorker {
         }
         if let Some(heap) = self.direct_heap.as_mut() {
             heap.renew(excess);
-            if excess.has_more() {
+            if excess.takes(size_of::<DirectI64Heap>()) {
                 self.direct_heap = None;
             }
         }
@@ -4185,7 +4185,8 @@ mod tests {
                     s.full.is_none()
                         && s.keys.is_none()
                         && s.local_order.is_none()
-                        && s.locators.is_none(),
+                        && s.locators.is_none()
+                        && s.direct_heap.is_none(),
                     "worker {idx} still held buffers after Excess(usize::MAX)"
                 );
             }
@@ -4203,9 +4204,9 @@ mod tests {
 
     #[test]
     fn fused_topn_two_stage_local_order_renewal_and_query_limit_drop() {
-        // Group by VARCHAR key (col 0), aggregate COUNT(*) (col 1), ORDER BY count DESC LIMIT 5
-        // while keeping VARCHAR col 0 as an extra non-key payload -> `can_two_stage == true` and
-        // `has_costly_extra == true`, exercising `TopNWorker.local_order` retention and drop paths.
+        // Group by VARCHAR key (col 0), aggregate COUNT(*) (col 1) and SUM (col 2), ORDER BY
+        // SUM DESC LIMIT 5 so `direct_count` stays `None` while VARCHAR col 0 and COUNT col 1
+        // form `extra_cols == 2`, exercising `TopNWorker.local_order` retention and drop paths.
         let run_case = |with_limit: bool| {
             let tas = if with_limit {
                 let t = TestAllocatorState::new().with_memory_tracker();
@@ -4244,10 +4245,10 @@ mod tests {
             )
             .unwrap();
 
-            // Sort ONLY by COUNT(*) DESC (col 1); VARCHAR col 0 and SUM col 2 are extra payload
-            // columns (`extra_cols == 2`), activating two-stage pruning (`should_two_stage == true`).
+            // Sort ONLY by SUM DESC (col 2) so `direct_i64_count_offset` returns `None`, while
+            // VARCHAR col 0 and COUNT col 1 give `extra_cols == 2` (`should_two_stage == true`).
             let sort_keys = [KeyDesc {
-                column: 1,
+                column: 2,
                 ty: SqlType::LONG.code(),
                 flags: key_flags::DESC | key_flags::HAS_NULL_ORDER,
                 symbol_count: 0,
@@ -4291,43 +4292,42 @@ mod tests {
             .unwrap();
             grouping.partitioning.bits = 2;
 
-            let push_and_check =
-                |grouping: &Grouping, mult: usize, expected_limit: usize, rng: &mut StdRng| {
-                    let half_groups = 9_000usize;
-                    for half in 0..2 {
-                        let mut rows = Vec::with_capacity(half_groups + 64);
-                        for local in 0..half_groups {
-                            let g = half * half_groups + local;
-                            let reps = if g == 42 { 25 * mult } else { mult };
-                            let key = format!("https://questdb.io/two_stage/{g:05}/payload");
-                            for _ in 0..reps {
-                                rows.push(vec![
-                                    Some(key.as_bytes().to_vec()),
-                                    fixtures::long(g as i64),
-                                ]);
-                            }
+            let push_and_check = |grouping: &Grouping,
+                                  mult: usize,
+                                  expected_limit: usize,
+                                  rng: &mut StdRng| {
+                let half_groups = 9_000usize;
+                for half in 0..2 {
+                    let mut rows = Vec::with_capacity(half_groups + 64);
+                    for local in 0..half_groups {
+                        let g = half * half_groups + local;
+                        let reps = if g == 42 { 25 * mult } else { mult };
+                        let sum_arg = if g == 42 { 100_000i64 } else { g as i64 };
+                        let key = format!("https://questdb.io/two_stage/{g:05}/payload");
+                        for _ in 0..reps {
+                            rows.push(vec![Some(key.as_bytes().to_vec()), fixtures::long(sum_arg)]);
                         }
-                        let rel =
-                            Relation::new(vec![SqlType::VARCHAR, SqlType::LONG], rows, 1, rng);
-                        let batch = rel.batch(&rel.rows, rng);
-                        let mut driver = GroupDriver::new(Arc::clone(&inner_spec), &alloc).unwrap();
-                        let input = GroupInput {
-                            columns: &batch.descs,
-                            rows: rel.rows.len(),
-                            tokens: Tokens::From((half * 100_000) as u64),
-                            lasting: &[0, 0],
-                        };
-                        unsafe { driver.push(grouping, &input) }.unwrap();
-                        grouping.finish(&mut driver).unwrap();
                     }
-                    run_rounds(grouping, &inner_spec, &alloc, 4);
-                    assert_eq!(grouping.topn_rows().unwrap(), expected_limit);
-                    let mut out = RowBatch::new(&alloc);
-                    grouping.topn_read(0, expected_limit, &mut out).unwrap();
-                    let decoded = fixtures::read(out.columns(), out.rows());
-                    assert_eq!(decoded[0][1], fixtures::long((25 * mult) as i64));
-                    assert_eq!(decoded[0][2], fixtures::long((42 * 25 * mult) as i64));
-                };
+                    let rel = Relation::new(vec![SqlType::VARCHAR, SqlType::LONG], rows, 1, rng);
+                    let batch = rel.batch(&rel.rows, rng);
+                    let mut driver = GroupDriver::new(Arc::clone(&inner_spec), &alloc).unwrap();
+                    let input = GroupInput {
+                        columns: &batch.descs,
+                        rows: rel.rows.len(),
+                        tokens: Tokens::From((half * 100_000) as u64),
+                        lasting: &[0, 0],
+                    };
+                    unsafe { driver.push(grouping, &input) }.unwrap();
+                    grouping.finish(&mut driver).unwrap();
+                }
+                run_rounds(grouping, &inner_spec, &alloc, 4);
+                assert_eq!(grouping.topn_rows().unwrap(), expected_limit);
+                let mut out = RowBatch::new(&alloc);
+                grouping.topn_read(0, expected_limit, &mut out).unwrap();
+                let decoded = fixtures::read(out.columns(), out.rows());
+                assert_eq!(decoded[0][1], fixtures::long((25 * mult) as i64));
+                assert_eq!(decoded[0][2], fixtures::long((100_000 * 25 * mult) as i64));
+            };
 
             push_and_check(&grouping, 1, 5, &mut rng);
             {
@@ -4335,6 +4335,10 @@ mod tests {
                 let FusedConsumer::TopN(topn) = consumer else {
                     panic!("expected TopN");
                 };
+                assert!(
+                    topn.direct_count.is_none(),
+                    "test requires non-direct two-stage TopN"
+                );
                 assert!(topn.can_two_stage, "test requires two-stage TopN");
                 let local_count = topn
                     .workers
@@ -4352,7 +4356,8 @@ mod tests {
                             s.full.is_none()
                                 && s.keys.is_none()
                                 && s.local_order.is_none()
-                                && s.locators.is_none(),
+                                && s.locators.is_none()
+                                && s.direct_heap.is_none(),
                             "worker {idx} retained state under query_limit"
                         );
                     }
@@ -4407,7 +4412,8 @@ mod tests {
                             s.full.is_none()
                                 && s.keys.is_none()
                                 && s.local_order.is_none()
-                                && s.locators.is_none(),
+                                && s.locators.is_none()
+                                && s.direct_heap.is_none(),
                             "worker {idx} not dropped under Excess(usize::MAX)"
                         );
                     }
