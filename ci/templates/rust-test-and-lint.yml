@@ -50,9 +50,10 @@ steps:
   # Each step saves cargo's build messages before it runs the tests: they name
   # the test executables the LCOV step passes to llvm-cov, which cargo no longer
   # puts in target/debug/deps since 1.100.
-  # Use `--lib --bins --tests` instead of `--all-targets`: clippy above already
-  # compiles and lints all benches and examples (`--all-targets`), and neither
-  # contributes to test coverage.
+  # Run `--lib --bins --tests` instead of `--all-targets`: clippy above already
+  # checks every bench and example in qdb-core, qdb-parquet-meta, and qdbr,
+  # vendored parquet2 skips its benches and examples here, and neither target
+  # kind contributes to test coverage.
   - bash: |
       set -eu
       LINKER_FLAG=""
