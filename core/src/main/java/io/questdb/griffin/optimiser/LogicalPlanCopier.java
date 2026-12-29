@@ -301,6 +301,9 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
             case FilterPlan filter -> {
                 final FilterPlan filterClone = planNodes.filters.next().of(filter.getChild(), filter.getPredicate(), filter.getPosition());
                 filterClone.setLimitCount(filter.getLimitCount());
+                if (filter.isHaving()) {
+                    filterClone.markHaving();
+                }
                 yield filterClone;
             }
             case ProjectPlan project -> cloneProject(project);
