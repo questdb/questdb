@@ -30,11 +30,21 @@ import io.questdb.cairo.lv.LiveViewStatePageWriter;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.std.Unsafe;
 
-import static io.questdb.griffin.batch.window.WindowValueKernels.COUNT;
-import static io.questdb.griffin.batch.window.WindowValueKernels.RING;
+import static io.questdb.griffin.batch.window.WindowLagKernel.FixedRing.COUNT;
+import static io.questdb.griffin.batch.window.WindowLagKernel.FixedRing.FIRST_IDX;
+import static io.questdb.griffin.batch.window.WindowLagKernel.FixedRing.RING;
 
-/** A partitioned lag with offset 1 and an eight-byte value. Each row overwrites its sole physical slot, including NULL. */
+/**
+ * Legacy checkpoint codec for partitioned LAG ({@code BaseLagOverPartitionFunction}): {@code firstIdx},
+ * {@code count}, and {@code offset} raw 8-byte words from the partition's fixed ring slab.
+ */
 final class LiveViewKernelCheckpointLag implements LiveViewKernelCheckpoint {
+    private final WindowLagKernel.FixedRing kernel;
+
+    LiveViewKernelCheckpointLag(WindowLagKernel.FixedRing kernel) {
+        this.kernel = kernel;
+    }
+
     @Override
     public int formatVersion() {
         return 1;
@@ -42,10 +52,14 @@ final class LiveViewKernelCheckpointLag implements LiveViewKernelCheckpoint {
 
     @Override
     public void freeze(LiveViewStatePageWriter sink, long state) {
-        final long count = Unsafe.getLong(state + COUNT);
-        sink.putLong(0); // next physical slot
-        sink.putLong(count);
-        sink.putLong(lastValue(state, count));
+        sink.putLong(Unsafe.getLong(state + FIRST_IDX));
+        sink.putLong(Unsafe.getLong(state + COUNT));
+        final long ring = Unsafe.getLong(state + RING);
+        assert ring != 0;
+        final long lagOffset = kernel.offset;
+        for (long i = 0; i < lagOffset; i++) {
+            sink.putLong(Unsafe.getLong(ring + (i << 3)));
+        }
     }
 
     @Override
@@ -56,36 +70,34 @@ final class LiveViewKernelCheckpointLag implements LiveViewKernelCheckpoint {
 
     @Override
     public void relocate(long source, long target, GroupByAllocator heap) {
-        final long count = Unsafe.getLong(source + COUNT);
-        putRing(target, count, lastValue(source, count), heap);
+        // LiveViewKernelCall.retainPartitions skips compaction when retainsExpiredPartitions() is true.
+        throw new AssertionError("LAG retains expired partitions and never relocates state");
     }
 
     @Override
     public void reset(long state) {
+        // Legacy resetPartition() clears firstIdx and count while leaving the allocated ring slab intact.
+        Unsafe.putLong(state + FIRST_IDX, 0);
         Unsafe.putLong(state + COUNT, 0);
-        WindowRing.rewind(state + RING, 0);
     }
 
     @Override
     public long restore(LiveViewStatePageReader source, long offset, long state, GroupByAllocator heap) {
+        final long lagOffset = kernel.offset;
+        final long firstIdx = source.getLong(offset);
         final long count = source.getLong(offset + Long.BYTES);
-        if (source.getLong(offset) != 0 || count < 0) {
+        if (firstIdx < 0 || firstIdx >= lagOffset || count < 0) {
             throw CairoException.critical(0).put("invalid live view LAG checkpoint position or count");
         }
-        putRing(state, count, source.getLong(offset + 2 * Long.BYTES), heap);
-        return offset + 3 * Long.BYTES;
-    }
-
-    private static long lastValue(long state, long count) {
-        final long ring = state + RING;
-        return WindowRing.isAllocated(ring) ? Unsafe.getLong(WindowRing.addressOf(ring, Long.BYTES, Math.max(0, count - 1))) : 0;
-    }
-
-    private static void putRing(long state, long count, long value, GroupByAllocator heap) {
-        final long ring = state + RING;
-        final long position = Math.max(0, count - 1);
+        final long ring = heap.malloc(kernel.ringBytes);
+        long pos = offset + 2 * Long.BYTES;
+        for (long i = 0; i < lagOffset; i++) {
+            Unsafe.putLong(ring + (i << 3), source.getLong(pos));
+            pos += Long.BYTES;
+        }
+        Unsafe.putLong(state + FIRST_IDX, firstIdx);
         Unsafe.putLong(state + COUNT, count);
-        WindowRing.initialize(ring, position);
-        Unsafe.putLong(WindowRing.append(ring, heap, Long.BYTES, position), value);
+        Unsafe.putLong(state + RING, ring);
+        return pos;
     }
 }

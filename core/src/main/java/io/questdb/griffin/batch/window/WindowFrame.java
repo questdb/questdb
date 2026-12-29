@@ -105,6 +105,16 @@ final class WindowFrame {
         return !isRange && lo != Long.MIN_VALUE && lo < 0 && lo <= hi && hi <= 0;
     }
 
+    /** A RANGE frame ending at or before the current row, excluding the running frame UNBOUNDED..CURRENT ROW. */
+    boolean isPrecedingRange() {
+        return isRange && lo <= hi && hi <= 0 && (lo != Long.MIN_VALUE || hi < 0);
+    }
+
+    /** A ROWS frame ending at or before the current row, excluding running and current-row-only frames. */
+    boolean isPrecedingRows() {
+        return !isRange && lo <= hi && hi <= 0 && (lo != Long.MIN_VALUE ? lo < 0 : hi < 0);
+    }
+
     /**
      * Whether a RANGE frame bounds its rows by their designated timestamps' distance from the current row's.
      */

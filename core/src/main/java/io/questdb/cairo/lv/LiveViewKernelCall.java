@@ -89,6 +89,7 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
     private final @Nullable LiveViewWindowFunctionPlan windowPlan;
     private final boolean hasSparsePartitions;
     private final boolean isDirtyTracked;
+    private final boolean isPartitionCreatedOnReset;
     private final LiveViewWindowKernels kernels;
     private final String name;
     // Other window families still render their SQL plan through the compiled function.
@@ -144,6 +145,7 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
         this.stateOwner = owner == null ? this : owner;
         this.states = owner == null ? GroupByAllocatorFactory.createAllocator(configuration, false) : null;
         this.hasSparsePartitions = kernels.hasSparsePartitions(call);
+        this.isPartitionCreatedOnReset = kernels.isPartitionCreatedOnReset(call);
         this.isDirtyTracked = kernels.isDirtyTracked(call) && !kernels.hasRingCheckpoint(call);
         assert binding.checkpointStateFormatVersion() == kernels.getFormatVersion(call);
         assert resultType == binding.getType();
@@ -530,7 +532,8 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
             }
             final long state;
             if (found == null) {
-                if (hasSparsePartitions && kernels.writeAbsentPartition(call, firstRow + i, output + ((long) i << resultShift))) {
+                if (hasSparsePartitions && !(reset && isPartitionCreatedOnReset)
+                        && kernels.writeAbsentPartition(call, firstRow + i, output + ((long) i << resultShift))) {
                     // The anchor dispatch already included this key in its dirty set, in input order.
                     // A delta seal must remove a previously evicted key or skip a key that never had state.
                     // If a later row creates its state, the seal writes that live value.

@@ -597,14 +597,13 @@ public class LiveViewRefreshCompatibilityTest extends AbstractLiveViewTest {
             Assert.assertEquals(0, liveViewLegacyWindowCalls("SELECT ts, row_number() OVER w a, row_number() OVER v b FROM base "
                     + "WINDOW w AS (PARTITION BY g ORDER BY ts ANCHOR EXPRESSION timestamp_floor('1d', ts)), "
                     + "v AS (PARTITION BY k ORDER BY ts)"));
-            Assert.assertEquals(2, liveViewLegacyWindowCalls("SELECT ts, min(k) OVER w a, max(x) OVER w b FROM base "
+            Assert.assertEquals(0, liveViewLegacyWindowCalls("SELECT ts, min(k) OVER w a, max(x) OVER w b FROM base "
                     + "WINDOW w AS (PARTITION BY g ORDER BY ts ANCHOR EXPRESSION timestamp_floor('1d', ts))"));
             // Legacy's unpartitioned running sum has no checkpoint payload to restore across engines.
             Assert.assertEquals(1, liveViewLegacyWindowCalls("SELECT ts, sum(x) OVER (ORDER BY ts) s FROM base"));
-            // one call of a pending family keeps every call of the view on legacy's functions
-            Assert.assertEquals(2, liveViewLegacyWindowCalls("SELECT ts, row_number() OVER w a, max(x) OVER (PARTITION BY g ORDER BY ts ROWS 3 PRECEDING) s FROM base "
+            Assert.assertEquals(0, liveViewLegacyWindowCalls("SELECT ts, row_number() OVER w a, max(x) OVER (PARTITION BY g ORDER BY ts ROWS 3 PRECEDING) s FROM base "
                     + "WINDOW w AS (PARTITION BY g ORDER BY ts ANCHOR EXPRESSION timestamp_floor('1d', ts))"));
-            // so does a call of a family done over a frame or a type its codec does not cover yet
+            // one call without a legacy checkpoint keeps every call of the view on legacy's functions
             Assert.assertEquals(2, liveViewLegacyWindowCalls("SELECT ts, row_number() OVER w a, "
                     + "ksum(x) OVER (PARTITION BY g ORDER BY ts RANGE 3 PRECEDING) s FROM base "
                     + "WINDOW w AS (PARTITION BY g ORDER BY ts ANCHOR EXPRESSION timestamp_floor('1d', ts))"));
@@ -1083,7 +1082,7 @@ public class LiveViewRefreshCompatibilityTest extends AbstractLiveViewTest {
             final String sql = "SELECT ts,k,max(abs(v))" + window;
             Assert.assertEquals(0, liveViewLegacyWindowCalls(sql));
             Assert.assertEquals(0, liveViewLegacyWindowCalls("SELECT ts,k,max(v)" + window));
-            Assert.assertEquals(1, liveViewLegacyWindowCalls(sql.replace("RANGE BETWEEN", "ROWS BETWEEN")));
+            Assert.assertEquals(0, liveViewLegacyWindowCalls(sql.replace("RANGE BETWEEN", "ROWS BETWEEN")));
             try (KernelFolding legacy = new KernelFolding(sql, QueryEngine.LEGACY, null);
                  KernelFolding batch = new KernelFolding(sql, QueryEngine.BATCH, null);
                  KernelFolding fromLegacy = new KernelFolding(sql, QueryEngine.BATCH, null);
@@ -1669,7 +1668,7 @@ public class LiveViewRefreshCompatibilityTest extends AbstractLiveViewTest {
             }
             Assert.assertEquals(0, liveViewLegacyWindowCalls(sql));
             Assert.assertEquals(0, liveViewLegacyWindowCalls("SELECT ts,max(v::DOUBLE) OVER (PARTITION BY k ORDER BY ts RANGE 5 PRECEDING) m FROM base"));
-            Assert.assertEquals(1, liveViewLegacyWindowCalls("SELECT ts,max(v) OVER (PARTITION BY k ORDER BY ts ROWS 5 PRECEDING) m FROM base"));
+            Assert.assertEquals(0, liveViewLegacyWindowCalls("SELECT ts,max(v) OVER (PARTITION BY k ORDER BY ts ROWS 5 PRECEDING) m FROM base"));
         });
     }
 
@@ -3381,8 +3380,11 @@ public class LiveViewRefreshCompatibilityTest extends AbstractLiveViewTest {
             Assert.assertEquals(0, liveViewLegacyWindowCalls("SELECT ts, lag(k) OVER (PARTITION BY g ORDER BY ts ROWS 1 PRECEDING) v, "
                     + "row_number() OVER w n FROM base WINDOW w AS (PARTITION BY g ORDER BY ts ANCHOR EXPRESSION timestamp_floor('1d', ts))"));
             Assert.assertEquals(0, liveViewLegacyWindowCalls(kernelSql(new String[]{"lag(k, 1, g::VARCHAR::LONG)"}, "PARTITION BY g")));
-            for (String call : new String[]{"lag(k, 2)", "lag(k, 1) IGNORE NULLS", "lag(g)",
-                    "lag(k::DECIMAL(2,0))", "lag(k::DECIMAL(4,0))", "lag(k::DECIMAL(9,0))", "lag(k::DECIMAL(38,2))", "lag(k::DECIMAL(76,2))"}) {
+            for (String call : new String[]{"lag(k, 2)", "lag(k, 1) IGNORE NULLS", "lag(k, 3) IGNORE NULLS",
+                    "lag(k::DECIMAL(2,0))", "lag(k::DECIMAL(4,0))", "lag(k::DECIMAL(9,0))"}) {
+                Assert.assertEquals(call, 0, liveViewLegacyWindowCalls(kernelSql(new String[]{call}, "PARTITION BY g")));
+            }
+            for (String call : new String[]{"lag(g)", "lag(k::DECIMAL(38,2))", "lag(k::DECIMAL(76,2))"}) {
                 Assert.assertEquals(call, 1, liveViewLegacyWindowCalls(kernelSql(new String[]{call}, "PARTITION BY g")));
             }
         });
@@ -4816,7 +4818,7 @@ public class LiveViewRefreshCompatibilityTest extends AbstractLiveViewTest {
             }
             final String anchored = " FROM base WINDOW w AS (PARTITION BY k ORDER BY ts ANCHOR EXPRESSION timestamp_floor('1d',ts))";
             final String range = " FROM base WINDOW w AS (PARTITION BY k ORDER BY ts RANGE 7 PRECEDING)";
-            Assert.assertEquals(1, liveViewLegacyWindowCalls("SELECT ts,min(k) OVER w m" + anchored));
+            Assert.assertEquals(0, liveViewLegacyWindowCalls("SELECT ts,min(k) OVER w m" + anchored));
             Assert.assertEquals(0, liveViewLegacyWindowCalls("SELECT ts,max(k::DOUBLE) OVER w m" + range));
             Assert.assertEquals(0, liveViewLegacyWindowCalls("SELECT ts,max(v_double) OVER w m" + range));
         });

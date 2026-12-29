@@ -41,13 +41,15 @@ final class LiveViewKernelCheckpointExtremum implements LiveViewKernelCheckpoint
 
     LiveViewKernelCheckpointExtremum(WindowFrameKernels.Extremum kernel) {
         tag = kernel.tag;
-        assert tag == ColumnType.DATE || tag == ColumnType.TIMESTAMP || ColumnType.isDecimal(tag);
+        assert tag == ColumnType.LONG || tag == ColumnType.DOUBLE || tag == ColumnType.DATE || tag == ColumnType.TIMESTAMP
+                || ColumnType.isDecimal(tag);
         width = WindowValues.widthOf(tag);
     }
 
     @Override
     public int formatVersion() {
-        return 1;
+        // Legacy running LONG and DOUBLE extrema dropped their initialized byte in format version 2.
+        return tag == ColumnType.LONG || tag == ColumnType.DOUBLE ? 2 : 1;
     }
 
     @Override
@@ -79,9 +81,15 @@ final class LiveViewKernelCheckpointExtremum implements LiveViewKernelCheckpoint
         return offset;
     }
 
+    boolean isPartitionCreatedOnReset() {
+        // Running LONG and DOUBLE resetPartition() calls createValue() and writes the NULL sentinel,
+        // so an anchored reset materializes a fresh partition entry even when the triggering row is NULL.
+        return tag == ColumnType.LONG || tag == ColumnType.DOUBLE;
+    }
+
     boolean hasSparsePartitions() {
-        // DATE and TIMESTAMP first enter the legacy partition map on a non-NULL row, even after an anchor reset.
-        return tag == ColumnType.DATE || tag == ColumnType.TIMESTAMP;
+        // LONG, DOUBLE, DATE and TIMESTAMP first enter the legacy partition map on a non-NULL row.
+        return tag == ColumnType.LONG || tag == ColumnType.DOUBLE || tag == ColumnType.DATE || tag == ColumnType.TIMESTAMP;
     }
 
     boolean writeAbsentPartition(AggregateArguments arguments, int slot, int row, long output) {

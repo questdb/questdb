@@ -83,7 +83,7 @@ final class WindowFrameKernels {
             if (shapeOf(frame) == RUNNING) {
                 return new WindowRankingKernels.RowNumber();
             }
-            if (frame.isBoundedPrecedingRows()) {
+            if (frame.isPrecedingRows()) {
                 return new CountStarRows(frame);
             }
         }
@@ -95,6 +95,14 @@ final class WindowFrameKernels {
      */
     static WindowKernel extremum(boolean isMax, int type, WindowFrame frame) {
         return new Extremum(isMax, type, frame);
+    }
+
+    /**
+     * Bounded preceding ROWS max() or min() for live views, matching legacy's fixed ring, monotonic deque,
+     * and value-equality eviction with a single contiguous slab per partition.
+     */
+    static WindowKernel liveViewRowsExtremum(boolean isMax, int type, WindowFrame frame) {
+        return new LiveViewRowsExtremum(isMax, type, frame);
     }
 
     /**
@@ -149,7 +157,7 @@ final class WindowFrameKernels {
 
         CountStarRows(WindowFrame frame) {
             super(frame);
-            this.width = hi - lo + 1;
+            this.width = lo == Long.MIN_VALUE ? Long.MAX_VALUE : hi - lo + 1;
         }
 
         @Override
@@ -907,6 +915,173 @@ final class WindowFrameKernels {
             final long deque = state + DEQUE;
             final long base = WindowRing.baseOf(deque);
             writeExtremum(Unsafe.getLong(state + DEQUE_END) > base ? WindowRing.addressOf(deque, entrySize, base) + Long.BYTES : 0, target);
+        }
+    }
+
+    /**
+     * Bounded preceding ROWS max() and min() for live views. Keeps one contiguous slab per partition holding the
+     * {@code bufferSize}-slot input ring immediately followed by the {@code dequeBufferSize}-slot monotonic deque,
+     * matching legacy's physical slot indices, comparator, and value-equality eviction without per-row allocation
+     * or integer division.
+     */
+    static final class LiveViewRowsExtremum extends Frame {
+        static final int LO_IDX = 0;
+        static final int DEQUE_START = LO_IDX + Long.BYTES;
+        static final int DEQUE_END = DEQUE_START + Long.BYTES;
+        static final int SLAB = DEQUE_END + Long.BYTES;
+        private static final int STATE_SIZE = SLAB + Long.BYTES;
+        final long bufferSize;
+        final long dequeBufferSize;
+        final long dequeOffset;
+        final long frameSize;
+        final boolean isCurrentIncluded;
+        final boolean isMax;
+        final int shift;
+        final long slabBytes;
+        final int tag;
+        final int width;
+
+        LiveViewRowsExtremum(boolean isMax, int type, WindowFrame frame) {
+            super(frame);
+            assert frame.isBoundedPrecedingRows() && frame.lo >= -Integer.MAX_VALUE;
+            this.isMax = isMax;
+            this.tag = ColumnType.tagOf(type);
+            this.shift = ColumnType.pow2SizeOf(type);
+            this.width = 1 << shift;
+            this.isCurrentIncluded = hi == 0;
+            this.bufferSize = -lo;
+            this.frameSize = hi - lo + (hi < 0 ? 1 : 0);
+            this.dequeBufferSize = hi - lo + 1;
+            this.dequeOffset = bufferSize << shift;
+            this.slabBytes = (bufferSize + dequeBufferSize) << shift;
+        }
+
+        @Override
+        public void initialize(long state) {
+            Unsafe.putLong(state + LO_IDX, 0);
+            Unsafe.putLong(state + DEQUE_START, 0);
+            Unsafe.putLong(state + DEQUE_END, 0);
+            Unsafe.putLong(state + SLAB, 0);
+        }
+
+        @Override
+        public int stateSize() {
+            return STATE_SIZE;
+        }
+
+        @Override
+        public int stream(Batch batch, long output) {
+            final long bufSize = bufferSize;
+            final long dqSize = dequeBufferSize;
+            final long dqOff = dequeOffset;
+            final long hiDelta = frameSize - 1;
+            final int w = width;
+            final int sh = shift;
+            for (int i = 0; i < batch.count; i++) {
+                final long state = Unsafe.getLong(batch.states + ((long) i << 3));
+                long slab = Unsafe.getLong(state + SLAB);
+                if (slab == 0) {
+                    slab = allocateSlab(batch.heap);
+                    Unsafe.putLong(state + SLAB, slab);
+                }
+                final long deque = slab + dqOff;
+                long loIdx = Unsafe.getLong(state + LO_IDX);
+                long dqStart = Unsafe.getLong(state + DEQUE_START);
+                long dqEnd = Unsafe.getLong(state + DEQUE_END);
+                final long current = batch.values + ((long) i << sh);
+                final long hiAddr;
+                if (isCurrentIncluded) {
+                    hiAddr = current;
+                } else {
+                    long hiIdx = loIdx + hiDelta;
+                    if (hiIdx >= bufSize) {
+                        hiIdx -= bufSize;
+                    }
+                    hiAddr = slab + (hiIdx << sh);
+                }
+                final long target = output + ((long) i << sh);
+                if (!WindowValues.isNull(tag, hiAddr)) {
+                    while (dqStart != dqEnd) {
+                        long backIdx = dqEnd - 1;
+                        if (backIdx >= dqSize) {
+                            backIdx -= dqSize;
+                        }
+                        if (isBetter(hiAddr, deque + (backIdx << sh))) {
+                            dqEnd--;
+                        } else {
+                            break;
+                        }
+                    }
+                    long insertIdx = dqEnd;
+                    if (insertIdx >= dqSize) {
+                        insertIdx -= dqSize;
+                    }
+                    WindowValues.copy(w, hiAddr, deque + (insertIdx << sh));
+                    dqEnd++;
+                    WindowValues.copy(w, deque + (dqStart << sh), target);
+                } else if (dqStart != dqEnd) {
+                    WindowValues.copy(w, deque + (dqStart << sh), target);
+                } else {
+                    WindowValues.putNull(tag, target);
+                }
+                final long loAddr = slab + (loIdx << sh);
+                if (dqStart != dqEnd && !WindowValues.isNull(tag, loAddr) && isEqual(loAddr, deque + (dqStart << sh))) {
+                    if (++dqStart == dqSize) {
+                        dqStart = 0;
+                        dqEnd -= dqSize;
+                    }
+                }
+                WindowValues.copy(w, current, loAddr);
+                if (++loIdx == bufSize) {
+                    loIdx = 0;
+                }
+                Unsafe.putLong(state + LO_IDX, loIdx);
+                Unsafe.putLong(state + DEQUE_START, dqStart);
+                Unsafe.putLong(state + DEQUE_END, dqEnd);
+            }
+            return batch.count;
+        }
+
+        long allocateSlab(GroupByAllocator heap) {
+            final long slab = heap.malloc(slabBytes);
+            fillRingNull(slab);
+            Vect.memset(slab + dequeOffset, dequeBufferSize << shift, 0);
+            return slab;
+        }
+
+        void fillRingNull(long slab) {
+            final int sh = shift;
+            for (long i = 0; i < bufferSize; i++) {
+                WindowValues.putNull(tag, slab + (i << sh));
+            }
+        }
+
+        private boolean isBetter(long candidate, long existing) {
+            final int comparison = switch (tag) {
+                case ColumnType.DOUBLE -> isMax ? Double.compare(Unsafe.getDouble(candidate), Unsafe.getDouble(existing))
+                        : Numbers.compare(Unsafe.getDouble(candidate), Unsafe.getDouble(existing));
+                case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64, ColumnType.DECIMAL128,
+                     ColumnType.DECIMAL256 -> DecimalLimbs.compare(candidate, existing, shift);
+                default -> Long.compare(Unsafe.getLong(candidate), Unsafe.getLong(existing));
+            };
+            return isMax ? comparison > 0 : comparison < 0;
+        }
+
+        private boolean isEqual(long left, long right) {
+            return switch (tag) {
+                // Legacy equates -0.0 and +0.0 on eviction via primitive ==.
+                case ColumnType.DOUBLE -> Unsafe.getDouble(left) == Unsafe.getDouble(right);
+                case ColumnType.DECIMAL8 -> Unsafe.getByte(left) == Unsafe.getByte(right);
+                case ColumnType.DECIMAL16 -> Unsafe.getShort(left) == Unsafe.getShort(right);
+                case ColumnType.DECIMAL32 -> Unsafe.getInt(left) == Unsafe.getInt(right);
+                case ColumnType.DECIMAL128 -> Unsafe.getLong(left) == Unsafe.getLong(right)
+                        && Unsafe.getLong(left + 8) == Unsafe.getLong(right + 8);
+                case ColumnType.DECIMAL256 -> Unsafe.getLong(left) == Unsafe.getLong(right)
+                        && Unsafe.getLong(left + 8) == Unsafe.getLong(right + 8)
+                        && Unsafe.getLong(left + 16) == Unsafe.getLong(right + 16)
+                        && Unsafe.getLong(left + 24) == Unsafe.getLong(right + 24);
+                default -> Unsafe.getLong(left) == Unsafe.getLong(right);
+            };
         }
     }
 }

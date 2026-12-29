@@ -77,11 +77,10 @@ final class WindowValueKernels {
         if ((kind == FIRST || kind == NTH) && isRunningValue(frame)) {
             return new RunningValue(kind, type, frame, kind == NTH ? n : 1);
         }
-        if (frame.isIgnoreNulls && (frame.isBoundedPrecedingRange() && (kind == FIRST || kind == LAST)
-                || kind == LAST && frame.isRange && frame.lo == Long.MIN_VALUE && frame.hi == -1)) {
+        if (frame.isIgnoreNulls && (kind == FIRST || kind == LAST) && frame.isPrecedingRange()) {
             return new NonNullRange(kind, type, frame, isPartitioned);
         }
-        if ((kind == FIRST || kind == NTH) && !frame.isIgnoreNulls && frame.isAnchoredExcludedRange()) {
+        if ((kind == FIRST || kind == NTH) && !frame.isIgnoreNulls && frame.isRange && frame.lo == Long.MIN_VALUE && frame.hi < 0) {
             return new AnchoredOrdinalRange(kind, type, frame, kind == FIRST ? 1 : n);
         }
         return new Value(kind, type, frame, n);
@@ -128,7 +127,7 @@ final class WindowValueKernels {
                     first++;
                 }
                 WindowRing.dropBefore(ring, first);
-                if (!WindowValues.isNull(tag, value)) {
+                if (!WindowValues.isNull(tag, value) && (isLast || lo != Long.MIN_VALUE || end == first)) {
                     final long entry = WindowRing.append(ring, batch.heap, entrySize, end++);
                     Unsafe.putLong(entry, timestamp);
                     WindowValues.copy(width, value, entry + Long.BYTES);

@@ -1,0 +1,142 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.griffin.batch.window;
+
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.lv.LiveViewStatePageReader;
+import io.questdb.cairo.lv.LiveViewStatePageWriter;
+import io.questdb.griffin.engine.groupby.GroupByAllocator;
+import io.questdb.std.Unsafe;
+import io.questdb.std.Vect;
+
+import static io.questdb.griffin.batch.window.WindowFrameKernels.LiveViewRowsExtremum.DEQUE_END;
+import static io.questdb.griffin.batch.window.WindowFrameKernels.LiveViewRowsExtremum.DEQUE_START;
+import static io.questdb.griffin.batch.window.WindowFrameKernels.LiveViewRowsExtremum.LO_IDX;
+import static io.questdb.griffin.batch.window.WindowFrameKernels.LiveViewRowsExtremum.SLAB;
+
+/**
+ * Legacy checkpoint codec for bounded preceding ROWS MIN and MAX. Legacy writes {@code loIdx},
+ * {@code dequeStartIndex}, {@code dequeEndIndex}, the {@code bufferSize} physical ring slots, and the
+ * {@code dequeBufferSize} physical deque slots at their native column width.
+ */
+final class LiveViewKernelCheckpointRowsExtremum implements LiveViewKernelCheckpoint {
+    private final WindowFrameKernels.LiveViewRowsExtremum kernel;
+
+    LiveViewKernelCheckpointRowsExtremum(WindowFrameKernels.LiveViewRowsExtremum kernel) {
+        this.kernel = kernel;
+    }
+
+    @Override
+    public int formatVersion() {
+        return 1;
+    }
+
+    @Override
+    public void freeze(LiveViewStatePageWriter sink, long state) {
+        final long loIdx = Unsafe.getLong(state + LO_IDX);
+        final long dqStart = Unsafe.getLong(state + DEQUE_START);
+        final long dqEnd = Unsafe.getLong(state + DEQUE_END);
+        final long slab = Unsafe.getLong(state + SLAB);
+        assert slab != 0;
+        sink.putLong(loIdx);
+        sink.putLong(dqStart);
+        sink.putLong(dqEnd);
+        final long bufSize = kernel.bufferSize;
+        final long dqSize = kernel.dequeBufferSize;
+        final int width = kernel.width;
+        final int shift = kernel.shift;
+        for (long i = 0; i < bufSize; i++) {
+            LiveViewKernelCheckpointWords.freezeValue(sink, slab + (i << shift), width);
+        }
+        final long deque = slab + kernel.dequeOffset;
+        for (long i = 0; i < dqSize; i++) {
+            LiveViewKernelCheckpointWords.freezeValue(sink, deque + (i << shift), width);
+        }
+    }
+
+    @Override
+    public boolean isDirtyTracked() {
+        return false;
+    }
+
+    @Override
+    public void relocate(long source, long target, GroupByAllocator heap) {
+        final long srcSlab = Unsafe.getLong(source + SLAB);
+        assert srcSlab != 0;
+        final long dstSlab = heap.malloc(kernel.slabBytes);
+        Vect.memcpy(dstSlab, srcSlab, kernel.slabBytes);
+        Unsafe.putLong(target + SLAB, dstSlab);
+    }
+
+    @Override
+    public void reset(long state) {
+        Unsafe.putLong(state + LO_IDX, 0);
+        Unsafe.putLong(state + DEQUE_START, 0);
+        Unsafe.putLong(state + DEQUE_END, 0);
+        final long slab = Unsafe.getLong(state + SLAB);
+        assert slab != 0;
+        // Legacy fills the ring with NULL sentinels and leaves deque slab bytes intact.
+        kernel.fillRingNull(slab);
+    }
+
+    @Override
+    public long restore(LiveViewStatePageReader source, long offset, long state, GroupByAllocator heap) {
+        final long bufSize = kernel.bufferSize;
+        final long dqSize = kernel.dequeBufferSize;
+        final long loIdx = source.getLong(offset);
+        offset += Long.BYTES;
+        long dqStart = source.getLong(offset);
+        offset += Long.BYTES;
+        long dqEnd = source.getLong(offset);
+        offset += Long.BYTES;
+        // Check bounds before normalization so a corrupt checkpoint cannot overflow dqEnd - dqStart.
+        if (loIdx < 0 || loIdx >= bufSize || dqStart < 0 || dqEnd < dqStart || dqEnd - dqStart > dqSize) {
+            throw CairoException.critical(0).put("invalid live view extremum ROWS ring or deque state");
+        }
+        // Normalize legacy 10.3.0 checkpoints that persisted unbounded dequeStartIndex.
+        if (dqStart >= dqSize) {
+            final long dequeSize = dqEnd - dqStart;
+            dqStart %= dqSize;
+            dqEnd = dqStart + dequeSize;
+        }
+        final long slab = heap.malloc(kernel.slabBytes);
+        final int width = kernel.width;
+        final int shift = kernel.shift;
+        for (long i = 0; i < bufSize; i++) {
+            LiveViewKernelCheckpointWords.restoreValue(source, offset, slab + (i << shift), width);
+            offset += width;
+        }
+        final long deque = slab + kernel.dequeOffset;
+        for (long i = 0; i < dqSize; i++) {
+            LiveViewKernelCheckpointWords.restoreValue(source, offset, deque + (i << shift), width);
+            offset += width;
+        }
+        Unsafe.putLong(state + LO_IDX, loIdx);
+        Unsafe.putLong(state + DEQUE_START, dqStart);
+        Unsafe.putLong(state + DEQUE_END, dqEnd);
+        Unsafe.putLong(state + SLAB, slab);
+        return offset;
+    }
+}

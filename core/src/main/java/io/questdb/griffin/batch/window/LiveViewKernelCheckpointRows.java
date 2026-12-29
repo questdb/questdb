@@ -41,6 +41,7 @@ final class LiveViewKernelCheckpointRows implements LiveViewKernelCheckpoint {
     private static final long ONE_BITS = Double.doubleToRawLongBits(1.0);
     private final long capacity;
     private final int countOffset;
+    private final boolean isLoBounded;
     private final int ringOffset;
     private final int ringWidth;
     private final int rowOffset;
@@ -50,15 +51,18 @@ final class LiveViewKernelCheckpointRows implements LiveViewKernelCheckpoint {
 
     LiveViewKernelCheckpointRows(WindowFrameKernels.Accumulate kernel) {
         // Each admitted kernel keeps its scalar fields in legacy order, ending in a count before the row ordinal.
-        this(-kernel.lo, kernel.rowOffset, kernel.ringOffset, 0, kernel.rowOffset == Long.BYTES ? ColumnType.BOOLEAN : ColumnType.DOUBLE);
+        this(kernel.lo != Long.MIN_VALUE, kernel.lo != Long.MIN_VALUE ? -kernel.lo : -kernel.hi,
+                kernel.rowOffset, kernel.ringOffset, 0, kernel.rowOffset == Long.BYTES ? ColumnType.BOOLEAN : ColumnType.DOUBLE);
     }
 
     LiveViewKernelCheckpointRows(WindowDecimalKernels.Accumulate kernel) {
-        this(-kernel.lo, WindowDecimalKernels.Accumulate.ROW, WindowDecimalKernels.Accumulate.RING,
+        this(kernel.lo != Long.MIN_VALUE, kernel.lo != Long.MIN_VALUE ? -kernel.lo : -kernel.hi,
+                WindowDecimalKernels.Accumulate.ROW, WindowDecimalKernels.Accumulate.RING,
                 WindowDecimalKernels.Accumulate.COUNT - kernel.sumBytes(), kernel.inputTag);
     }
 
-    private LiveViewKernelCheckpointRows(long capacity, int rowOffset, int ringOffset, int sumOffset, int slotType) {
+    private LiveViewKernelCheckpointRows(boolean isLoBounded, long capacity, int rowOffset, int ringOffset, int sumOffset, int slotType) {
+        this.isLoBounded = isLoBounded;
         this.capacity = capacity;
         this.rowOffset = rowOffset;
         this.ringOffset = ringOffset;
@@ -156,7 +160,7 @@ final class LiveViewKernelCheckpointRows implements LiveViewKernelCheckpoint {
         }
         final long count = source.getLong(offset);
         final long next = source.getLong(offset + Long.BYTES);
-        if (count < 0 || count > capacity || next < 0 || next >= capacity) {
+        if (count < 0 || isLoBounded && count > capacity || next < 0 || next >= capacity) {
             throw CairoException.critical(0).put("invalid live view ROWS count or ring position");
         }
         offset += 2 * Long.BYTES;

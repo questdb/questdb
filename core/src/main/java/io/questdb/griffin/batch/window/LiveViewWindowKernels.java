@@ -230,6 +230,11 @@ public final class LiveViewWindowKernels implements QuietCloseable {
         return checkpoints.getQuick(call) instanceof LiveViewKernelCheckpointExtremum extremum && extremum.hasSparsePartitions();
     }
 
+    /** Whether an anchor reset materializes an absent partition with its NULL sentinel even on a NULL row. */
+    public boolean isPartitionCreatedOnReset(int call) {
+        return checkpoints.getQuick(call) instanceof LiveViewKernelCheckpointExtremum extremum && extremum.isPartitionCreatedOnReset();
+    }
+
     /**
      * Writes the state of a partition of call {@code call} that no row reached at {@code state}.
      */
@@ -311,7 +316,11 @@ public final class LiveViewWindowKernels implements QuietCloseable {
     /** Whether the binding reads its partition key before the current row's value. */
     public boolean readsKeyBeforeValue(int call) {
         final WindowKernel kernel = kernels.getQuick(call);
-        return kernel instanceof WindowValueKernels.Value || kernel instanceof WindowLagKernel
+        return kernel instanceof WindowValueKernels.Value
+                || kernel instanceof WindowLagKernel
+                || kernel instanceof WindowLagKernel.FixedRing
+                || kernel instanceof WindowFrameKernels.Extremum
+                || kernel instanceof WindowFrameKernels.LiveViewRowsExtremum
                 || kernel instanceof WindowFrameKernels.Accumulate accumulate && accumulate.readsKeyBeforeValue();
     }
 
@@ -551,9 +560,11 @@ public final class LiveViewWindowKernels implements QuietCloseable {
             case EMA, VWEMA -> new WindowEmaKernel(family == WindowLowering.Family.VWEMA, Double.longBitsToDouble(parameters.getQuick(0)), parameters.getQuick(1));
             case FIRST_VALUE -> WindowValueKernels.of(WindowValueKernels.FIRST, type, frame, 0, isPartitioned);
             case KSUM -> WindowFrameKernels.aggregate(WindowFrameKernels.KSUM, ColumnType.DOUBLE, frame, isPartitioned);
-            case LAG -> new WindowLagKernel(type, parameters.getQuick(0), spec.isIgnoreNulls());
+            case LAG -> WindowLagKernel.forLiveView(type, parameters.getQuick(0), spec.isIgnoreNulls());
             case LAST_VALUE -> WindowValueKernels.of(WindowValueKernels.LAST, type, frame, 0, isPartitioned);
-            case MAX, MIN -> WindowFrameKernels.extremum(family == WindowLowering.Family.MAX, type, frame);
+            case MAX, MIN -> frame.isBoundedPrecedingRows()
+                    ? WindowFrameKernels.liveViewRowsExtremum(family == WindowLowering.Family.MAX, type, frame)
+                    : WindowFrameKernels.extremum(family == WindowLowering.Family.MAX, type, frame);
             case NTH_VALUE -> WindowValueKernels.of(WindowValueKernels.NTH, type, frame, parameters.getQuick(0), isPartitioned);
             case ROW_NUMBER -> new WindowRankingKernels.RowNumber();
             case STDDEV_POP -> WindowFrameKernels.aggregate(WindowFrameKernels.STDDEV_POP, ColumnType.DOUBLE, frame, isPartitioned);
@@ -579,20 +590,24 @@ public final class LiveViewWindowKernels implements QuietCloseable {
         final int argType = call.getArgumentCount() > 0 ? call.getOverload().getArgType(0) : ColumnType.UNDEFINED;
         final WindowFrame frame = WindowFrame.of(spec, input.getTimestampType());
         if (family == WindowLowering.Family.MAX || family == WindowLowering.Family.MIN) {
-            if (frame.isBoundedPrecedingRange() && (argType == ColumnType.LONG || argType == ColumnType.DATE
+            final boolean isSupportedType = argType == ColumnType.LONG || argType == ColumnType.DATE
                     || argType == ColumnType.TIMESTAMP || argType == ColumnType.DECIMAL
-                    || argType == ColumnType.DOUBLE)) {
+                    || argType == ColumnType.DOUBLE;
+            if (!isSupportedType) {
+                return null;
+            }
+            if (frame.isBoundedPrecedingRange()) {
                 if (argType == ColumnType.DOUBLE && family == WindowLowering.Family.MAX && !hasCanonicalDoubleZero(call.argumentAt(0))) {
                     return Layout.RANGE_DOUBLE_MAX;
                 }
                 return Layout.RANGE_EXTREMUM;
             }
-            if (argType != ColumnType.DECIMAL && argType != ColumnType.DATE && argType != ColumnType.TIMESTAMP) {
-                // Running LONG and DOUBLE write the value bytes of a fresh, empty partition.
-                return null;
+            if (frame.isBoundedPrecedingRows() && !frame.isAnchored && frame.lo >= -Integer.MAX_VALUE) {
+                return Layout.ROWS_EXTREMUM;
             }
+            return frame.lo == Long.MIN_VALUE && frame.hi == 0 ? Layout.EXTREMUM : null;
         }
-        if (family == WindowLowering.Family.LAG && !hasLagCheckpoint(call, spec)) {
+        if (family == WindowLowering.Family.LAG && !hasLagCheckpoint(call)) {
             return null;
         }
         if (family == WindowLowering.Family.FIRST_VALUE || family == WindowLowering.Family.NTH_VALUE || family == WindowLowering.Family.LAST_VALUE) {
@@ -613,8 +628,7 @@ public final class LiveViewWindowKernels implements QuietCloseable {
             if (family != WindowLowering.Family.LAST_VALUE && WindowValueKernels.isRunningValue(frame)) {
                 return family == WindowLowering.Family.FIRST_VALUE ? Layout.FIRST : Layout.NTH;
             }
-            if (frame.isBoundedPrecedingRange() && (!frame.isIgnoreNulls || family != WindowLowering.Family.NTH_VALUE)
-                    || frame.isAnchoredExcludedRange() && (!frame.isIgnoreNulls || family == WindowLowering.Family.LAST_VALUE)) {
+            if (frame.isPrecedingRange() && (!frame.isIgnoreNulls || family != WindowLowering.Family.NTH_VALUE)) {
                 return Layout.VALUE_RANGE;
             }
             if (frame.isAnchored) {
@@ -627,19 +641,25 @@ public final class LiveViewWindowKernels implements QuietCloseable {
         }
         final boolean decimalAggregate = argType == ColumnType.DECIMAL && (family == WindowLowering.Family.SUM || family == WindowLowering.Family.AVG)
                 && ColumnType.isDecimalType(ColumnType.tagOf(call.argumentAt(0).getDataType()));
-        if (frame.isBoundedPrecedingRows() && !frame.isAnchored) {
-            // These bounded ROWS bindings retain partitions across a frontier sweep.
-            if (family == WindowLowering.Family.COUNT) {
-                return call.getArgumentCount() == 0 ? Layout.ROWS_COUNT_STAR : Layout.ROWS_RING;
+        if (frame.isPrecedingRows() && !frame.isAnchored) {
+            // These ROWS bindings retain partitions across a frontier sweep.
+            if (family == WindowLowering.Family.COUNT && call.getArgumentCount() == 0) {
+                return Layout.ROWS_COUNT_STAR;
             }
-            if ((family == WindowLowering.Family.SUM || family == WindowLowering.Family.AVG || family == WindowLowering.Family.KSUM) && argType == ColumnType.DOUBLE) {
-                return Layout.ROWS_RING;
-            }
-            if (decimalAggregate) {
-                return Layout.ROWS_DECIMAL;
+            final long ringBound = frame.lo != Long.MIN_VALUE ? frame.lo : frame.hi;
+            if (ringBound >= -Integer.MAX_VALUE) {
+                if (family == WindowLowering.Family.COUNT) {
+                    return Layout.ROWS_RING;
+                }
+                if ((family == WindowLowering.Family.SUM || family == WindowLowering.Family.AVG || family == WindowLowering.Family.KSUM) && argType == ColumnType.DOUBLE) {
+                    return Layout.ROWS_RING;
+                }
+                if (decimalAggregate) {
+                    return Layout.ROWS_DECIMAL;
+                }
             }
         }
-        if (frame.isBoundedPrecedingRange() || frame.isAnchoredExcludedRange()) {
+        if (frame.isPrecedingRange()) {
             if (family == WindowLowering.Family.COUNT) {
                 return Layout.RANGE_COUNT;
             }
@@ -656,14 +676,20 @@ public final class LiveViewWindowKernels implements QuietCloseable {
         return layoutOf(family, frame.lo == Long.MIN_VALUE && frame.hi == 0);
     }
 
-    private static boolean hasLagCheckpoint(FunctionExpression call, WindowSpec spec) {
-        if (spec.isIgnoreNulls()
-                || call.getArgumentCount() > 1 && !(call.argumentAt(1) instanceof ConstantExpression offset && offset.getLongValue() == 1)) {
-            return false;
+    private static boolean hasLagCheckpoint(FunctionExpression call) {
+        if (call.getArgumentCount() > 1) {
+            if (!(call.argumentAt(1) instanceof ConstantExpression offset)) {
+                return false;
+            }
+            final long lagOffset = offset.getLong();
+            if (lagOffset < 1 || lagOffset > Integer.MAX_VALUE) {
+                return false;
+            }
         }
-        // These bindings write all eight bytes of the first and only ring slot on every row, including NULL.
+        // Matches every BaseLagOverPartitionFunction type that supports checkpoint state.
         return switch (ColumnType.tagOf(call.getDataType())) {
-            case ColumnType.LONG, ColumnType.DOUBLE, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.DECIMAL64 -> true;
+            case ColumnType.LONG, ColumnType.DOUBLE, ColumnType.DATE, ColumnType.TIMESTAMP,
+                 ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64 -> true;
             default -> false;
         };
     }
@@ -712,6 +738,7 @@ public final class LiveViewWindowKernels implements QuietCloseable {
         RANK(false),
         ROWS_RING(false),
         ROWS_DECIMAL(false),
+        ROWS_EXTREMUM(false),
         ROWS_COUNT_STAR(false, 0),
         RANGE_COUNT(true),
         RANGE_SUM(true),
@@ -741,6 +768,9 @@ public final class LiveViewWindowKernels implements QuietCloseable {
             if (this == ROWS_RING) {
                 return new LiveViewKernelCheckpointRows((WindowFrameKernels.Accumulate) kernel);
             }
+            if (this == ROWS_EXTREMUM) {
+                return new LiveViewKernelCheckpointRowsExtremum((WindowFrameKernels.LiveViewRowsExtremum) kernel);
+            }
             if (this == RANGE_EXTREMUM || this == RANGE_DOUBLE_MAX) {
                 return new LiveViewKernelCheckpointRangeExtremum((WindowFrameKernels.Extremum) kernel, this == RANGE_DOUBLE_MAX);
             }
@@ -757,7 +787,7 @@ public final class LiveViewWindowKernels implements QuietCloseable {
                 return new LiveViewKernelCheckpointValueRows(kernel);
             }
             if (this == LAG) {
-                return new LiveViewKernelCheckpointLag();
+                return new LiveViewKernelCheckpointLag((WindowLagKernel.FixedRing) kernel);
             }
             if (this == DECIMAL_SUM) {
                 return new LiveViewKernelCheckpointDecimal((WindowDecimalKernels.Accumulate) kernel);
