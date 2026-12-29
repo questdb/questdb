@@ -635,15 +635,18 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     .returns("BTCSOrderID\n");
 
             // 7. Stacked outer filters separated by a non-deterministic conjunct still push the combined lower bound.
+            final String tsSuffix = timestampType == TestTimestampType.NANO ? ".000000000Z" : ".000000Z";
             final String stackedSql = """
                     SELECT BTCSOrderID FROM (
                         SELECT * FROM mv WHERE rnd_double() >= 0 AND TransactTime >= '2026-01-02'
                     ) WHERE TransactTime >= '2026-01-04'
                     """;
-            assertQuery(stackedSql).assertsPlanContaining("Interval backward scan on: mv");
-            // rnd_double() is non-deterministic across cursor passes.
             assertQuery(stackedSql)
-                    .returnsOnce("""
+                    .withPlanContaining(
+                            "Interval backward scan on: mv",
+                            "intervals: [(\"2026-01-04T00:00:00" + tsSuffix + "\",\"MAX\")]"
+                    )
+                    .returns("""
                             BTCSOrderID
                             o2
                             """);
