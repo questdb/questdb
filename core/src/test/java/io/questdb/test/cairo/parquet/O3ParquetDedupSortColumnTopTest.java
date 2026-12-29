@@ -54,33 +54,24 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
                 execute("ALTER TABLE " + t + " ADD COLUMN c_zero BYTE");
                 execute("ALTER TABLE " + t + " ADD COLUMN c_int INT");
                 execute("ALTER TABLE " + t + " ADD COLUMN c_vch VARCHAR");
-                execute(
-                        "INSERT INTO " + t + " VALUES "
-                                + "('2024-01-01T02:00:00.000000Z', 20, true, 77::BYTE, 770::SHORT, 'x', 7::BYTE, 700, 'v77')"
-                );
+                execute("INSERT INTO " + t + " VALUES ('2024-01-01T02:00:00.000000Z', 20, true, 77::BYTE, 770::SHORT, 'x', 7::BYTE, 700, 'v77')");
                 drainWalQueue();
 
                 // Boundary O3 merge at ts == ts[column_top - 1] with k_new (5) < k_old (10):
                 // keeps verified column_top = 1 on disk.
-                execute(
-                        "INSERT INTO " + t + " VALUES "
-                                + "('2024-01-01T00:00:00.000000Z', 5, true, 42::BYTE, 420::SHORT, 'z', 0::BYTE, 4200, 'v42')"
-                );
+                execute("INSERT INTO " + t + " VALUES ('2024-01-01T00:00:00.000000Z', 5, true, 42::BYTE, 420::SHORT, 'z', 0::BYTE, 4200, 'v42')");
                 drainWalQueue();
 
                 execute("ALTER TABLE " + t + " DEDUP ENABLE " + dedupMode + " KEYS(ts, k)");
                 // UPSERT updates (02:00, k=20); SKIP drops (02:00, k=20) and appends (03:00, k=30).
                 if ("UPSERT".equals(dedupMode)) {
-                    execute(
-                            "INSERT INTO " + t + " VALUES "
-                                    + "('2024-01-01T02:00:00.000000Z', 20, false, 99::BYTE, 990::SHORT, 'y', 9::BYTE, 900, 'v99')"
-                    );
+                    execute("INSERT INTO " + t + " VALUES ('2024-01-01T02:00:00.000000Z', 20, false, 99::BYTE, 990::SHORT, 'y', 9::BYTE, 900, 'v99')");
                 } else {
-                    execute(
-                            "INSERT INTO " + t + " VALUES "
-                                    + "('2024-01-01T02:00:00.000000Z', 20, false, 99::BYTE, 990::SHORT, 'y', 9::BYTE, 900, 'v99'), "
-                                    + "('2024-01-01T03:00:00.000000Z', 30, true, 88::BYTE, 880::SHORT, 'w', 8::BYTE, 800, 'v88')"
-                    );
+                    execute("""
+                            INSERT INTO %s VALUES
+                            ('2024-01-01T02:00:00.000000Z', 20, false, 99::BYTE, 990::SHORT, 'y', 9::BYTE, 900, 'v99'),
+                            ('2024-01-01T03:00:00.000000Z', 30, true, 88::BYTE, 880::SHORT, 'w', 8::BYTE, 800, 'v88')
+                            """.formatted(t));
                 }
                 drainWalQueue();
 
@@ -150,54 +141,179 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFirstMergeMultiRowRunAndNoOpReplaySkipSort() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. 4-row equal-timestamp run (00:00: k=1, k=10, k=5, k=2) in RG 0 with
+            //    isCopyMaterializing=true and non-identical UPSERT at 01:00: disorderRow=2,
+            //    so recordFirstMergeSortRowLimit walks runLo back to 0, runHi forward to 3,
+            //    advances firstMoved past row 0 (k=1 stays in place), and stops at row 1 (k=2
+            //    moves in). Column d (top=1) keeps top=1 while c/c_zero (top=2) end top=0.
+            final String t1 = "t_four_row_run";
+            execute("CREATE TABLE " + t1 + " (ts TIMESTAMP, k INT, x BYTE) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+            execute("INSERT INTO " + t1 + " VALUES ('2024-01-01T00:00:00.000000Z', 1, 1::BYTE)");
+            drainWalQueue();
+            execute("ALTER TABLE " + t1 + " ADD COLUMN d BYTE");
+            execute("INSERT INTO " + t1 + " VALUES ('2024-01-01T00:00:00.000000Z', 10, 2::BYTE, 10::BYTE)");
+            drainWalQueue();
+            execute("ALTER TABLE " + t1 + " ADD COLUMN c BYTE");
+            execute("ALTER TABLE " + t1 + " ADD COLUMN c_zero BYTE");
+            execute("""
+                    INSERT INTO t_four_row_run VALUES
+                    ('2024-01-01T00:00:00.000000Z', 5, 3::BYTE, 11::BYTE, 42::BYTE, 0::BYTE),
+                    ('2024-01-01T00:00:00.000000Z', 2, 4::BYTE, 12::BYTE, 24::BYTE, 0::BYTE),
+                    ('2024-01-01T01:00:00.000000Z', 20, 5::BYTE, 20::BYTE, 77::BYTE, 7::BYTE)
+                    """);
+            drainWalQueue();
+
+            execute("ALTER TABLE " + t1 + " ALTER COLUMN x TYPE INT");
+            execute("ALTER TABLE " + t1 + " DEDUP ENABLE UPSERT KEYS(ts, k)");
+            execute("INSERT INTO " + t1 + " VALUES ('2024-01-01T01:00:00.000000Z', 20, 5, 20::BYTE, 99::BYTE, 9::BYTE)");
+            drainWalQueue();
+
+            execute("ALTER TABLE " + t1 + " CONVERT PARTITION TO NATIVE LIST '2024-01-01'");
+            drainWalQueue();
+            assertNativeColumnTop(t1, "d", 1);
+            assertNativeColumnTop(t1, "c", 0);
+            assertNativeColumnTop(t1, "c_zero", 0);
+            execute("ALTER TABLE " + t1 + " ALTER COLUMN d TYPE SYMBOL");
+            execute("ALTER TABLE " + t1 + " ALTER COLUMN c TYPE INT");
+            execute("ALTER TABLE " + t1 + " ALTER COLUMN c_zero TYPE INT");
+            drainWalQueue();
+            assertQuery("SELECT k, d, c, c_zero FROM " + t1)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\td\tc\tc_zero
+                            1\t\t0\t0
+                            2\t12\t24\t0
+                            5\t11\t42\t0
+                            10\t10\t0\t0
+                            20\t20\t99\t9
+                            """);
+
+            // 2. Identical UPSERT replay on an unsorted RG with no later action (mayFirstMergeLaterBeMerged
+            //    returns false), plus a 1-row prefix non-identical UPSERT with isCopyMaterializing=true
+            //    (prefixLen < 2), plus a 3-RG replay with COPY_ROW_GROUP_SLICE in the middle and a
+            //    trailing COPY_O3 past partitionMax (break on next.o3Lo > o3HiUpToPartitionMax).
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4);
+            final String t2 = "t_noop_and_short_prefix";
+            execute("CREATE TABLE " + t2 + " (ts TIMESTAMP, k INT, x BYTE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO " + t2 + " VALUES ('2024-01-01T00:00:00.000000Z', 1, 1::BYTE)");
+            drainWalQueue();
+            execute("ALTER TABLE " + t2 + " ADD COLUMN c BYTE");
+            execute("""
+                    INSERT INTO t_noop_and_short_prefix VALUES
+                    ('2024-01-01T00:10:00.000000Z', 10, 2::BYTE, 10::BYTE),
+                    ('2024-01-01T00:10:00.000000Z', 5, 3::BYTE, 20::BYTE),
+                    ('2024-01-01T00:20:00.000000Z', 20, 4::BYTE, 30::BYTE),
+                    ('2024-01-01T01:00:00.000000Z', 30, 5::BYTE, 40::BYTE),
+                    ('2024-01-01T01:10:00.000000Z', 31, 6::BYTE, 41::BYTE),
+                    ('2024-01-01T01:20:00.000000Z', 32, 7::BYTE, 42::BYTE),
+                    ('2024-01-01T01:30:00.000000Z', 33, 8::BYTE, 43::BYTE),
+                    ('2024-01-01T02:00:00.000000Z', 40, 9::BYTE, 50::BYTE),
+                    ('2024-01-01T02:10:00.000000Z', 41, 10::BYTE, 51::BYTE),
+                    ('2024-01-01T02:20:00.000000Z', 42, 11::BYTE, 52::BYTE),
+                    ('2024-01-01T02:30:00.000000Z', 43, 12::BYTE, 53::BYTE)
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE " + t2 + " CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            drainWalQueue();
+            execute("ALTER TABLE " + t2 + " DEDUP ENABLE UPSERT KEYS(ts, k)");
+
+            // Single-RG identical replay -> mayFirstMergeLaterBeMerged returns false (no-op).
+            execute("INSERT INTO " + t2 + " VALUES ('2024-01-01T00:20:00.000000Z', 20, 4::BYTE, 30::BYTE)");
+            drainWalQueue();
+
+            // RG 0 identical, RG 1 COPY_ROW_GROUP_SLICE, RG 2 untouched, trailing COPY_O3 at 03:00
+            // (next.o3Lo > o3HiUpToPartitionMax break in mayFirstMergeLaterBeMerged).
+            execute("""
+                    INSERT INTO t_noop_and_short_prefix VALUES
+                    ('2024-01-01T00:20:00.000000Z', 20, 4::BYTE, 30::BYTE),
+                    ('2024-01-01T03:00:00.000000Z', 50, 13::BYTE, 60::BYTE)
+                    """);
+            drainWalQueue();
+
+            // Non-identical UPSERT at 00:10 with isCopyMaterializing=true -> prefixLen == 1 (< 2).
+            execute("ALTER TABLE " + t2 + " ALTER COLUMN x TYPE INT");
+            execute("INSERT INTO " + t2 + " VALUES ('2024-01-01T00:10:00.000000Z', 10, 2, 99::BYTE)");
+            drainWalQueue();
+
+            execute("ALTER TABLE " + t2 + " CONVERT PARTITION TO NATIVE LIST '2024-01-01'");
+            drainWalQueue();
+            assertNativeColumnTop(t2, "c", 1);
+            assertQuery("SELECT k, c FROM " + t2 + " WHERE ts <= '2024-01-01T00:20:00.000000Z'")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tc
+                            1\t0
+                            5\t20
+                            10\t99
+                            20\t30
+                            """);
+        });
+    }
+
+    @Test
     public void testGapFoldedMergePreservesValuesAcrossColumnTop() throws Exception {
         assertMemoryLeak(() -> {
-            node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 16);
             final String t = "t_gap_fold";
             execute("CREATE TABLE " + t + " (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("INSERT INTO " + t + " VALUES ('2024-01-01T00:00:00.000000Z', 10)");
             drainWalQueue();
             execute("ALTER TABLE " + t + " ADD COLUMN c BYTE");
-            // Small RG 0 (2 rows < 16/4 = 4): (00:00, k=10, NULL), (00:00, k=5, 42).
-            // RG 1 starts at 02:00 with 16 rows so RG 0 and RG 1 are separate row groups when converted
-            // with rowGroupSize=4 first, then rowGroupSize=16 makes RG 0 small (< 4) on merge.
-            execute(
-                    "INSERT INTO " + t + " VALUES "
-                            + "('2024-01-01T00:00:00.000000Z', 5, 42::BYTE), "
-                            + "('2024-01-01T02:00:00.000000Z', 20, 20::BYTE), "
-                            + "('2024-01-01T02:01:00.000000Z', 21, 21::BYTE), "
-                            + "('2024-01-01T02:02:00.000000Z', 22, 22::BYTE), "
-                            + "('2024-01-01T02:03:00.000000Z', 23, 23::BYTE)"
-            );
+            execute("ALTER TABLE " + t + " ADD COLUMN c_zero BYTE");
+            // Convert with rowGroupSize=2 so RG 0 holds 2 rows at 00:00 and RG 1..2 hold 2 rows
+            // each at 02:00..02:03; raising rowGroupSize to 16 then makes RG 0 small (< 4) so
+            // gap row 01:00 folds into RG 0 as a MERGE.
+            execute("""
+                    INSERT INTO %s VALUES
+                    ('2024-01-01T00:00:00.000000Z', 5, 42::BYTE, 0::BYTE),
+                    ('2024-01-01T02:00:00.000000Z', 20, 20::BYTE, 2::BYTE),
+                    ('2024-01-01T02:01:00.000000Z', 21, 21::BYTE, 3::BYTE),
+                    ('2024-01-01T02:02:00.000000Z', 22, 22::BYTE, 4::BYTE),
+                    ('2024-01-01T02:03:00.000000Z', 23, 23::BYTE, 5::BYTE)
+                    """.formatted(t));
             drainWalQueue();
-            // Convert with rowGroupSize=2 so RG 0 has 2 rows (max 00:00) and RG 1..2 have 2 rows each (min 02:00).
             node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 2);
             execute("ALTER TABLE " + t + " CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
             drainWalQueue();
 
-            // Raise rowGroupSize to 16 so RG 0 (2 rows < 4) is small and absorbs gap 01:00 as a MERGE.
             node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 16);
             execute("ALTER TABLE " + t + " DEDUP ENABLE UPSERT KEYS(ts, k)");
-            execute(
-                    "INSERT INTO " + t + " VALUES "
-                            + "('2024-01-01T01:00:00.000000Z', 15, 15::BYTE), "
-                            + "('2024-01-01T02:00:00.000000Z', 20, 99::BYTE)"
-            );
+            execute("""
+                    INSERT INTO %s VALUES
+                    ('2024-01-01T01:00:00.000000Z', 15, 15::BYTE, 1::BYTE),
+                    ('2024-01-01T02:00:00.000000Z', 20, 99::BYTE, 9::BYTE)
+                    """.formatted(t));
             drainWalQueue();
 
-            assertQuery("SELECT ts, k, c FROM " + t)
+            assertQuery("SELECT ts, k, c, c_zero FROM " + t)
                     .noLeakCheck()
                     .timestamp("ts")
                     .expectSize()
                     .returns("""
-                            ts\tk\tc
-                            2024-01-01T00:00:00.000000Z\t5\t42
-                            2024-01-01T00:00:00.000000Z\t10\t0
-                            2024-01-01T01:00:00.000000Z\t15\t15
-                            2024-01-01T02:00:00.000000Z\t20\t99
-                            2024-01-01T02:01:00.000000Z\t21\t21
-                            2024-01-01T02:02:00.000000Z\t22\t22
-                            2024-01-01T02:03:00.000000Z\t23\t23
+                            ts\tk\tc\tc_zero
+                            2024-01-01T00:00:00.000000Z\t5\t42\t0
+                            2024-01-01T00:00:00.000000Z\t10\t0\t0
+                            2024-01-01T01:00:00.000000Z\t15\t15\t1
+                            2024-01-01T02:00:00.000000Z\t20\t99\t9
+                            2024-01-01T02:01:00.000000Z\t21\t21\t3
+                            2024-01-01T02:02:00.000000Z\t22\t22\t4
+                            2024-01-01T02:03:00.000000Z\t23\t23\t5
+                            """);
+
+            // Real 0::BYTE moved into row 0 must stay 0 (not NULL) after ALTER TYPE INT,
+            // proving Java clamped columnTopRowLimit before openParquetOutput().
+            execute("ALTER TABLE " + t + " ALTER COLUMN c TYPE INT");
+            execute("ALTER TABLE " + t + " ALTER COLUMN c_zero TYPE INT");
+            drainWalQueue();
+            assertQuery("SELECT k, c, c_zero FROM " + t + " WHERE ts < '2024-01-01T02:00:00.000000Z'")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tc\tc_zero
+                            5\t42\t0
+                            10\t0\t0
+                            15\t15\t1
                             """);
         });
     }
@@ -212,36 +328,38 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
                 drainWalQueue();
 
                 execute("ALTER TABLE " + t + " ADD COLUMN c BYTE");
-                // Pure-append path: (00:00, k=5, c=42) appended right after (00:00, k=10, c=NULL).
-                execute("INSERT INTO " + t + " VALUES ('2024-01-01T00:00:00.000000Z', 5, 42::BYTE)");
+                execute("ALTER TABLE " + t + " ADD COLUMN c_zero BYTE");
+                // Pure-append path: (00:00, k=5, c=42, c_zero=0) appended right after (00:00, k=10, NULL, NULL).
+                execute("INSERT INTO " + t + " VALUES ('2024-01-01T00:00:00.000000Z', 5, 42::BYTE, 0::BYTE)");
                 drainWalQueue();
 
                 execute("ALTER TABLE " + t + " DEDUP ENABLE " + dedupMode + " KEYS(ts, k)");
                 // Ordinary in-order append folds into the small last row group as a MERGE with columnTopRowLimit=MAX.
-                execute("INSERT INTO " + t + " VALUES ('2024-01-01T03:00:00.000000Z', 30, 99::BYTE)");
+                execute("INSERT INTO " + t + " VALUES ('2024-01-01T03:00:00.000000Z', 30, 99::BYTE, 9::BYTE)");
                 drainWalQueue();
 
-                assertQuery("SELECT ts, k, c FROM " + t)
+                assertQuery("SELECT ts, k, c, c_zero FROM " + t)
                         .noLeakCheck()
                         .timestamp("ts")
                         .expectSize()
                         .returns("""
-                                ts\tk\tc
-                                2024-01-01T00:00:00.000000Z\t5\t42
-                                2024-01-01T00:00:00.000000Z\t10\t0
-                                2024-01-01T03:00:00.000000Z\t30\t99
+                                ts\tk\tc\tc_zero
+                                2024-01-01T00:00:00.000000Z\t5\t42\t0
+                                2024-01-01T00:00:00.000000Z\t10\t0\t0
+                                2024-01-01T03:00:00.000000Z\t30\t99\t9
                                 """);
 
                 execute("ALTER TABLE " + t + " ALTER COLUMN c TYPE INT");
+                execute("ALTER TABLE " + t + " ALTER COLUMN c_zero TYPE INT");
                 drainWalQueue();
-                assertQuery("SELECT k, c FROM " + t)
+                assertQuery("SELECT k, c, c_zero FROM " + t)
                         .noLeakCheck()
                         .expectSize()
                         .returns("""
-                                k\tc
-                                5\t42
-                                10\t0
-                                30\t99
+                                k\tc\tc_zero
+                                5\t42\t0
+                                10\t0\t0
+                                30\t99\t9
                                 """);
 
                 execute("DROP TABLE " + t);
@@ -301,8 +419,8 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
     @Test
     public void testMultiRowGroupInPlaceUpdatePreservesEarlierTopAndEndsReorderedTop() throws Exception {
         assertMemoryLeak(() -> {
-            // RG 0 (4 rows): d top = 4 (kept!), c top = 5 (extends into RG 1 row 4!).
-            // RG 1 (4 rows): row 4 (01:00, k=10, c=NULL), row 5 (01:00, k=5, c=42), row 6..7 (02:00..02:10).
+            // RG 0 (4 rows): d top = 4 (kept!), c and c_zero top = 5 (extend into RG 1 row 4!).
+            // RG 1 (4 rows): row 4 (01:00, k=10, NULL), row 5 (01:00, k=5, c=42, c_zero=0), rows 6..7.
             // RG 2 (4 rows): untouched -> dead bytes under limit so update stays in-place.
             node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4);
             node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_O3_REWRITE_UNUSED_RATIO, "1.0");
@@ -322,15 +440,16 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
             execute("INSERT INTO " + t + " VALUES ('2024-01-01T01:00:00.000000Z', 10, 11::BYTE)");
             drainWalQueue();
             execute("ALTER TABLE " + t + " ADD COLUMN c BYTE");
+            execute("ALTER TABLE " + t + " ADD COLUMN c_zero BYTE");
             execute("""
                     INSERT INTO t_multi_rg_inplace VALUES
-                    ('2024-01-01T01:00:00.000000Z', 5, 12::BYTE, 42::BYTE),
-                    ('2024-01-01T02:00:00.000000Z', 20, 20::BYTE, 77::BYTE),
-                    ('2024-01-01T02:10:00.000000Z', 21, 21::BYTE, 78::BYTE),
-                    ('2024-01-01T03:00:00.000000Z', 30, 30::BYTE, 80::BYTE),
-                    ('2024-01-01T03:10:00.000000Z', 31, 31::BYTE, 81::BYTE),
-                    ('2024-01-01T03:20:00.000000Z', 32, 32::BYTE, 82::BYTE),
-                    ('2024-01-01T03:30:00.000000Z', 33, 33::BYTE, 83::BYTE)
+                    ('2024-01-01T01:00:00.000000Z', 5, 12::BYTE, 42::BYTE, 0::BYTE),
+                    ('2024-01-01T02:00:00.000000Z', 20, 20::BYTE, 77::BYTE, 7::BYTE),
+                    ('2024-01-01T02:10:00.000000Z', 21, 21::BYTE, 78::BYTE, 8::BYTE),
+                    ('2024-01-01T03:00:00.000000Z', 30, 30::BYTE, 80::BYTE, 1::BYTE),
+                    ('2024-01-01T03:10:00.000000Z', 31, 31::BYTE, 81::BYTE, 2::BYTE),
+                    ('2024-01-01T03:20:00.000000Z', 32, 32::BYTE, 82::BYTE, 3::BYTE),
+                    ('2024-01-01T03:30:00.000000Z', 33, 33::BYTE, 83::BYTE, 4::BYTE)
                     """);
             drainWalQueue();
             execute("ALTER TABLE " + t + " CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
@@ -343,47 +462,37 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
             }
 
             execute("ALTER TABLE " + t + " DEDUP ENABLE UPSERT KEYS(ts, k)");
-            execute("INSERT INTO " + t + " VALUES ('2024-01-01T02:00:00.000000Z', 20, 20::BYTE, 99::BYTE)");
+            execute("INSERT INTO " + t + " VALUES ('2024-01-01T02:00:00.000000Z', 20, 20::BYTE, 99::BYTE, 9::BYTE)");
             drainWalQueue();
 
             try (TableReader reader = engine.getReader(token)) {
                 Assert.assertEquals("expected in-place update", nameTxnBefore, reader.getTxFile().getPartitionNameTxn(0));
             }
 
-            assertQuery("SELECT k, d, c FROM " + t)
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            k\td\tc
-                            1\t0\t0
-                            2\t0\t0
-                            3\t0\t0
-                            4\t0\t0
-                            5\t12\t42
-                            10\t11\t0
-                            20\t20\t99
-                            21\t21\t78
-                            30\t30\t80
-                            31\t31\t81
-                            32\t32\t82
-                            33\t33\t83
-                            """);
-
-            // d's top (4) <= clamped limit (4) must stay NULL in RG 0; c's top (5) > 4 ended so c=42 stays 42.
-            execute("ALTER TABLE " + t + " ALTER COLUMN d TYPE INT");
-            execute("ALTER TABLE " + t + " ALTER COLUMN c TYPE INT");
+            // Convert to native to verify exact footer column_top survival: d kept top = 4
+            // (proving getActionRowOffset returned 4, not 0), while c and c_zero ended top = 0
+            // (proving Java clamped limit to 4 so real c_zero=0 at k=5 stayed 0, not NULL).
+            execute("ALTER TABLE " + t + " CONVERT PARTITION TO NATIVE LIST '2024-01-01'");
             drainWalQueue();
-            assertQuery("SELECT k, d, c FROM " + t + " WHERE ts < '2024-01-01T02:10:00.000000Z'")
+            assertNativeColumnTop(t, "d", 4);
+            assertNativeColumnTop(t, "c", 0);
+            assertNativeColumnTop(t, "c_zero", 0);
+
+            execute("ALTER TABLE " + t + " ALTER COLUMN d TYPE SYMBOL");
+            execute("ALTER TABLE " + t + " ALTER COLUMN c TYPE INT");
+            execute("ALTER TABLE " + t + " ALTER COLUMN c_zero TYPE INT");
+            drainWalQueue();
+            assertQuery("SELECT k, d, c, c_zero FROM " + t + " WHERE ts < '2024-01-01T02:10:00.000000Z'")
                     .noLeakCheck()
                     .returns("""
-                            k\td\tc
-                            1\tnull\tnull
-                            2\tnull\tnull
-                            3\tnull\tnull
-                            4\tnull\tnull
-                            5\t12\t42
-                            10\t11\t0
-                            20\t20\t99
+                            k\td\tc\tc_zero
+                            1\t\t0\t0
+                            2\t\t0\t0
+                            3\t\t0\t0
+                            4\t\t0\t0
+                            5\t12\t42\t0
+                            10\t11\t0\t0
+                            20\t20\t99\t9
                             """);
         });
     }
@@ -429,6 +538,264 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
                             5\t42
                             10\t0
                             20\t99
+                            """);
+        });
+    }
+
+    @Test
+    public void testOrderedPrefixSurvivesLaterTimestampSortAndNonReorderingPaths() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Disordered rows exist ONLY past columnTopRowLimit: row 0 (00:00, k=1) stays at
+            // index 0 while rows 1..2 (01:00, k=20/k=10) sort -> countUnchangedLeadingRows exhausts
+            // limit (r == n) and keeps column_top = 1.
+            final String t1 = "t_ordered_prefix_later_sort";
+            execute("CREATE TABLE " + t1 + " (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+            execute("INSERT INTO " + t1 + " VALUES ('2024-01-01T00:00:00.000000Z', 1)");
+            drainWalQueue();
+            execute("ALTER TABLE " + t1 + " ADD COLUMN c BYTE");
+            execute("""
+                    INSERT INTO t_ordered_prefix_later_sort VALUES
+                    ('2024-01-01T01:00:00.000000Z', 20, 20::BYTE),
+                    ('2024-01-01T01:00:00.000000Z', 10, 10::BYTE)
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE " + t1 + " DEDUP ENABLE UPSERT KEYS(ts, k)");
+            execute("INSERT INTO " + t1 + " VALUES ('2024-01-01T01:00:00.000000Z', 20, 99::BYTE)");
+            drainWalQueue();
+            execute("ALTER TABLE " + t1 + " ALTER COLUMN c TYPE INT");
+            drainWalQueue();
+            assertQuery("SELECT k, c FROM " + t1)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            1\tnull
+                            10\t10
+                            20\t99
+                            """);
+
+            // 2. Small-RG in-order appends with timestamp-only dedup (KEYS(ts)) and an already
+            // key-ordered RG (getStoredOrderDedupSortVersion != UNSET), SKIP mode with a
+            // non-reordering MERGE where removedRowCount < o3RowsUpToPartitionMax, and an O3
+            // dedup UPSERT at row 0 (rgMin > lastPrefixTimestamp -> prefixRowCount == actionRowLo).
+            final String t2 = "t_ts_only_and_ordered_skip";
+            execute("CREATE TABLE " + t2 + " (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+            execute("INSERT INTO " + t2 + " VALUES ('2024-01-01T00:00:00.000000Z', 1)");
+            drainWalQueue();
+            execute("ALTER TABLE " + t2 + " ADD COLUMN c BYTE");
+            execute("INSERT INTO " + t2 + " VALUES ('2024-01-01T02:00:00.000000Z', 2, 20::BYTE)");
+            drainWalQueue();
+            execute("ALTER TABLE " + t2 + " DEDUP ENABLE UPSERT KEYS(ts)");
+            execute("INSERT INTO " + t2 + " VALUES ('2024-01-01T03:00:00.000000Z', 3, 30::BYTE)");
+            drainWalQueue();
+            execute("ALTER TABLE " + t2 + " DEDUP ENABLE UPSERT KEYS(ts, k)");
+            execute("INSERT INTO " + t2 + " VALUES ('2024-01-01T04:00:00.000000Z', 4, 40::BYTE)");
+            drainWalQueue();
+            execute("INSERT INTO " + t2 + " VALUES ('2024-01-01T05:00:00.000000Z', 5, 50::BYTE)");
+            drainWalQueue();
+            execute("ALTER TABLE " + t2 + " DEDUP ENABLE SKIP KEYS(ts, k)");
+            execute("INSERT INTO " + t2 + " VALUES ('2024-01-01T01:00:00.000000Z', 15, 15::BYTE)");
+            drainWalQueue();
+            execute("ALTER TABLE " + t2 + " ALTER COLUMN c TYPE INT");
+            drainWalQueue();
+            assertQuery("SELECT k, c FROM " + t2)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            1\tnull
+                            15\t15
+                            2\t20
+                            3\t30
+                            4\t40
+                            5\t50
+                            """);
+
+            // O3 dedup UPSERT at row 0 (ts == rgMin -> prefixRowCount == actionRowLo == 0).
+            execute("ALTER TABLE " + t2 + " DEDUP ENABLE UPSERT KEYS(ts, k)");
+            execute("INSERT INTO " + t2 + " VALUES ('2024-01-01T00:00:00.000000Z', 1, 11)");
+            drainWalQueue();
+            assertQuery("SELECT k, c FROM " + t2)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            1\t11
+                            15\t15
+                            2\t20
+                            3\t30
+                            4\t40
+                            5\t50
+                            """);
+        });
+    }
+
+    @Test
+    public void testPartialPrefixReorderKeepsEarlierTopWithinSameRowGroup() throws Exception {
+        // Inside a single RG: row 0 (00:00, k=1) is already ordered and stays at index 0;
+        // rows 1..2 (01:00, k=10 and k=5) swap during dedup key sort.
+        // Column d (top = 1) must keep its top (row 0 stays NULL after ALTER TYPE INT),
+        // while column c (top = 2) must end its top and preserve c = 42 moved to row 1.
+        assertMemoryLeak(() -> {
+            final String t = "t_partial_prefix";
+            execute("CREATE TABLE " + t + " (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+            execute("INSERT INTO " + t + " VALUES ('2024-01-01T00:00:00.000000Z', 1)");
+            drainWalQueue();
+            execute("ALTER TABLE " + t + " ADD COLUMN d BYTE");
+            execute("INSERT INTO " + t + " VALUES ('2024-01-01T01:00:00.000000Z', 10, 11::BYTE)");
+            drainWalQueue();
+            execute("ALTER TABLE " + t + " ADD COLUMN c BYTE");
+            execute("INSERT INTO " + t + " VALUES ('2024-01-01T02:00:00.000000Z', 20, 22::BYTE, 77::BYTE)");
+            drainWalQueue();
+            execute("INSERT INTO " + t + " VALUES ('2024-01-01T01:00:00.000000Z', 5, 12::BYTE, 42::BYTE)");
+            drainWalQueue();
+
+            execute("ALTER TABLE " + t + " DEDUP ENABLE UPSERT KEYS(ts, k)");
+            execute("INSERT INTO " + t + " VALUES ('2024-01-01T02:00:00.000000Z', 20, 22::BYTE, 99::BYTE)");
+            drainWalQueue();
+
+            execute("ALTER TABLE " + t + " ALTER COLUMN d TYPE INT");
+            execute("ALTER TABLE " + t + " ALTER COLUMN c TYPE INT");
+            drainWalQueue();
+            assertQuery("SELECT k, d, c FROM " + t)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\td\tc
+                            1\tnull\t0
+                            5\t12\t42
+                            10\t11\t0
+                            20\t22\t99
+                            """);
+        });
+    }
+
+    @Test
+    public void testSecondActionSortPastPrefixLimitAndNonZeroOffsetFirstMerge() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. RG 0 (4 rows, untouched COPY_ROW_GROUP_SLICE): d top = 4 (kept).
+            //    RG 1 (4 rows, first MERGE, action.rowGroupIndex = 1): identical UPSERT at 01:20,
+            //    disordered (01:00, k=10 / k=5), c and c_zero top = 5, e top = 7 -> fails
+            //    isKeptTopMergeUnchanged, exercising recordFirstMergeSortRowLimit with actionRowLo = 4.
+            //    RG 2 (4 rows, second MERGE): changed UPSERT at 02:00.
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4);
+            final String t = "t_offset_first_merge";
+            execute("CREATE TABLE " + t + " (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO t_offset_first_merge VALUES
+                    ('2024-01-01T00:00:00.000000Z', 1),
+                    ('2024-01-01T00:10:00.000000Z', 2),
+                    ('2024-01-01T00:20:00.000000Z', 3),
+                    ('2024-01-01T00:30:00.000000Z', 4)
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE " + t + " ADD COLUMN d BYTE");
+            execute("INSERT INTO " + t + " VALUES ('2024-01-01T01:00:00.000000Z', 10, 11::BYTE)");
+            drainWalQueue();
+            execute("ALTER TABLE " + t + " ADD COLUMN c BYTE");
+            execute("ALTER TABLE " + t + " ADD COLUMN c_zero BYTE");
+            execute("""
+                    INSERT INTO t_offset_first_merge VALUES
+                    ('2024-01-01T01:00:00.000000Z', 5, 12::BYTE, 42::BYTE, 0::BYTE),
+                    ('2024-01-01T01:20:00.000000Z', 20, 20::BYTE, 77::BYTE, 7::BYTE)
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE " + t + " ADD COLUMN e BYTE");
+            execute("""
+                    INSERT INTO t_offset_first_merge VALUES
+                    ('2024-01-01T01:30:00.000000Z', 21, 21::BYTE, 78::BYTE, 8::BYTE, 51::BYTE),
+                    ('2024-01-01T02:00:00.000000Z', 30, 30::BYTE, 80::BYTE, 1::BYTE, 52::BYTE),
+                    ('2024-01-01T02:10:00.000000Z', 31, 31::BYTE, 81::BYTE, 2::BYTE, 53::BYTE),
+                    ('2024-01-01T02:20:00.000000Z', 32, 32::BYTE, 82::BYTE, 3::BYTE, 54::BYTE),
+                    ('2024-01-01T02:30:00.000000Z', 33, 33::BYTE, 83::BYTE, 4::BYTE, 55::BYTE)
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE " + t + " CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            drainWalQueue();
+
+            execute("ALTER TABLE " + t + " DEDUP ENABLE UPSERT KEYS(ts, k)");
+            execute("""
+                    INSERT INTO t_offset_first_merge VALUES
+                    ('2024-01-01T01:20:00.000000Z', 20, 20::BYTE, 77::BYTE, 7::BYTE, 0::BYTE),
+                    ('2024-01-01T02:00:00.000000Z', 30, 30::BYTE, 99::BYTE, 9::BYTE, 52::BYTE)
+                    """);
+            drainWalQueue();
+
+            // Convert to native so footer column_top survival is directly verified: d must keep
+            // top = 4 (proving actionRowLo = 4, not 0), while c and c_zero end top = 0 (proving
+            // real c_zero=0 at k=5 is not turned into NULL).
+            execute("ALTER TABLE " + t + " CONVERT PARTITION TO NATIVE LIST '2024-01-01'");
+            drainWalQueue();
+            assertNativeColumnTop(t, "d", 4);
+            assertNativeColumnTop(t, "c", 0);
+            assertNativeColumnTop(t, "c_zero", 0);
+
+            execute("ALTER TABLE " + t + " ALTER COLUMN d TYPE SYMBOL");
+            execute("ALTER TABLE " + t + " ALTER COLUMN c TYPE INT");
+            execute("ALTER TABLE " + t + " ALTER COLUMN c_zero TYPE INT");
+            drainWalQueue();
+            assertQuery("SELECT k, d, c, c_zero FROM " + t + " WHERE ts < '2024-01-01T02:10:00.000000Z'")
+                    .noLeakCheck()
+                    .returns("""
+                            k\td\tc\tc_zero
+                            1\t\t0\t0
+                            2\t\t0\t0
+                            3\t\t0\t0
+                            4\t\t0\t0
+                            5\t12\t42\t0
+                            10\t11\t0\t0
+                            20\t20\t77\t7
+                            21\t21\t78\t8
+                            30\t30\t99\t9
+                            """);
+
+            // 2. Later action's key sort (actionRowOffset = 4 >= columnTopRowLimit = 2) must NOT
+            //    lower columnTopRowLimit when RG 0 stays unchanged: d (top = 1) must survive native
+            //    conversion.
+            final String t2 = "t_later_action_sort";
+            execute("CREATE TABLE " + t2 + " (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO " + t2 + " VALUES ('2024-01-01T00:00:00.000000Z', 1)");
+            drainWalQueue();
+            execute("ALTER TABLE " + t2 + " ADD COLUMN d BYTE");
+            execute("ALTER TABLE " + t2 + " ADD COLUMN c INT");
+            execute("""
+                    INSERT INTO t_later_action_sort VALUES
+                    ('2024-01-01T00:10:00.000000Z', 2, 2::BYTE, 10),
+                    ('2024-01-01T00:20:00.000000Z', 3, 3::BYTE, 20),
+                    ('2024-01-01T00:30:00.000000Z', 4, 4::BYTE, 30),
+                    ('2024-01-01T02:00:00.000000Z', 10, 10::BYTE, 40),
+                    ('2024-01-01T02:00:00.000000Z', 5, 5::BYTE, 50),
+                    ('2024-01-01T02:10:00.000000Z', 6, 6::BYTE, 60),
+                    ('2024-01-01T02:20:00.000000Z', 7, 7::BYTE, 70)
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE " + t2 + " CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            drainWalQueue();
+            execute("ALTER TABLE " + t2 + " DEDUP ENABLE UPSERT KEYS(ts, k)");
+            execute("""
+                    INSERT INTO t_later_action_sort VALUES
+                    ('2024-01-01T00:20:00.000000Z', 3, 3::BYTE, 20),
+                    ('2024-01-01T02:10:00.000000Z', 6, 6::BYTE, 999)
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE " + t2 + " CONVERT PARTITION TO NATIVE LIST '2024-01-01'");
+            drainWalQueue();
+            assertNativeColumnTop(t2, "d", 1);
+            execute("ALTER TABLE " + t2 + " ALTER COLUMN d TYPE SYMBOL");
+            drainWalQueue();
+            assertQuery("SELECT k, d, c FROM " + t2)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\td\tc
+                            1\t\tnull
+                            2\t2\t10
+                            3\t3\t20
+                            4\t4\t30
+                            5\t5\t50
+                            10\t10\t40
+                            6\t6\t999
+                            7\t7\t70
                             """);
         });
     }
@@ -496,6 +863,72 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSkipModeMultiRowGroupSecondGroupReorderPreservesValues() throws Exception {
+        assertMemoryLeak(() -> {
+            // RG 0 (4 rows): d top = 4 (kept!), drops all its O3 rows in SKIP mode.
+            // RG 1 (2 rows, disordered at 01:00): c and c_zero top = 5, appends 03:00 and opens
+            // output lazily with openColumnTopRowLimit = Long.MAX_VALUE clamped to outputRowOffset (4).
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4);
+            final String t = "t_skip_rg1_reorder";
+            execute("CREATE TABLE " + t + " (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO t_skip_rg1_reorder VALUES
+                    ('2024-01-01T00:00:00.000000Z', 1),
+                    ('2024-01-01T00:10:00.000000Z', 2),
+                    ('2024-01-01T00:20:00.000000Z', 3),
+                    ('2024-01-01T00:30:00.000000Z', 4)
+                    """);
+            drainWalQueue();
+            execute("ALTER TABLE " + t + " ADD COLUMN d BYTE");
+            execute("INSERT INTO " + t + " VALUES ('2024-01-01T01:00:00.000000Z', 10, 11::BYTE)");
+            drainWalQueue();
+            execute("ALTER TABLE " + t + " ADD COLUMN c BYTE");
+            execute("ALTER TABLE " + t + " ADD COLUMN c_zero BYTE");
+            execute("INSERT INTO " + t + " VALUES ('2024-01-01T01:00:00.000000Z', 5, 12::BYTE, 42::BYTE, 0::BYTE)");
+            drainWalQueue();
+            execute("ALTER TABLE " + t + " CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            drainWalQueue();
+
+            // Row group size 16 makes RG 1 (2 rows < 4) small so 03:00 folds into RG 1.
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 16);
+            execute("ALTER TABLE " + t + " DEDUP ENABLE SKIP KEYS(ts, k)");
+            execute("""
+                    INSERT INTO t_skip_rg1_reorder VALUES
+                    ('2024-01-01T00:10:00.000000Z', 2, 77::BYTE, 77::BYTE, 7::BYTE),
+                    ('2024-01-01T03:00:00.000000Z', 30, 30::BYTE, 99::BYTE, 9::BYTE)
+                    """);
+            drainWalQueue();
+
+            // Convert to native so exact footer column_top values are asserted:
+            // d keeps top = 4 (proving outputRowOffset = 4, not 0), while c and c_zero end top = 0
+            // (proving SKIP-mode clamping ran and real c_zero=0 at k=5 stayed 0, not NULL).
+            execute("ALTER TABLE " + t + " CONVERT PARTITION TO NATIVE LIST '2024-01-01'");
+            drainWalQueue();
+            assertNativeColumnTop(t, "d", 4);
+            assertNativeColumnTop(t, "c", 0);
+            assertNativeColumnTop(t, "c_zero", 0);
+
+            execute("ALTER TABLE " + t + " ALTER COLUMN d TYPE SYMBOL");
+            execute("ALTER TABLE " + t + " ALTER COLUMN c TYPE INT");
+            execute("ALTER TABLE " + t + " ALTER COLUMN c_zero TYPE INT");
+            drainWalQueue();
+            assertQuery("SELECT k, d, c, c_zero FROM " + t)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\td\tc\tc_zero
+                            1\t\t0\t0
+                            2\t\t0\t0
+                            3\t\t0\t0
+                            4\t\t0\t0
+                            5\t12\t42\t0
+                            10\t11\t0\t0
+                            30\t30\t99\t9
+                            """);
+        });
+    }
+
+    @Test
     public void testUpsertIdenticalFirstMergeFallbackAndCopyMaterializingPreserveValues() throws Exception {
         // Exercises Call Site 2 (keptTopMergeAction fails isKeptTopMergeUnchanged) and
         // Call Site 3 (isCopyMaterializing=true frees first merge before openParquetOutput).
@@ -507,10 +940,11 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
                 execute("INSERT INTO " + t + " VALUES ('2024-01-01T00:00:00.000000Z', 10, 1::BYTE)");
                 drainWalQueue();
                 execute("ALTER TABLE " + t + " ADD COLUMN c BYTE");
+                execute("ALTER TABLE " + t + " ADD COLUMN c_zero BYTE");
                 execute("""
                         INSERT INTO %s VALUES
-                        ('2024-01-01T00:00:00.000000Z', 5, 2::BYTE, 42::BYTE),
-                        ('2024-01-01T01:00:00.000000Z', 20, 3::BYTE, 77::BYTE)
+                        ('2024-01-01T00:00:00.000000Z', 5, 2::BYTE, 42::BYTE, 0::BYTE),
+                        ('2024-01-01T01:00:00.000000Z', 20, 3::BYTE, 77::BYTE, 7::BYTE)
                         """.formatted(t));
                 drainWalQueue();
                 // Column d has top = 3 (> columnTopRowLimit = 2), so RG 0's keptTopMergeAction
@@ -518,11 +952,11 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
                 execute("ALTER TABLE " + t + " ADD COLUMN d BYTE");
                 execute("""
                         INSERT INTO %s VALUES
-                        ('2024-01-01T01:10:00.000000Z', 21, 4::BYTE, 78::BYTE, 11::BYTE),
-                        ('2024-01-01T02:00:00.000000Z', 30, 5::BYTE, 80::BYTE, 12::BYTE),
-                        ('2024-01-01T02:10:00.000000Z', 31, 6::BYTE, 81::BYTE, 13::BYTE),
-                        ('2024-01-01T02:20:00.000000Z', 32, 7::BYTE, 82::BYTE, 14::BYTE),
-                        ('2024-01-01T02:30:00.000000Z', 33, 8::BYTE, 83::BYTE, 15::BYTE)
+                        ('2024-01-01T01:10:00.000000Z', 21, 4::BYTE, 78::BYTE, 8::BYTE, 11::BYTE),
+                        ('2024-01-01T02:00:00.000000Z', 30, 5::BYTE, 80::BYTE, 1::BYTE, 12::BYTE),
+                        ('2024-01-01T02:10:00.000000Z', 31, 6::BYTE, 81::BYTE, 2::BYTE, 13::BYTE),
+                        ('2024-01-01T02:20:00.000000Z', 32, 7::BYTE, 82::BYTE, 3::BYTE, 14::BYTE),
+                        ('2024-01-01T02:30:00.000000Z', 33, 8::BYTE, 83::BYTE, 4::BYTE, 15::BYTE)
                         """.formatted(t));
                 drainWalQueue();
                 execute("ALTER TABLE " + t + " CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
@@ -536,38 +970,12 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
                 // Action 0 (RG 0) gets identical UPSERT at 01:00; Action 1 (RG 1) gets changed UPSERT at 02:00.
                 execute("""
                         INSERT INTO %s VALUES
-                        ('2024-01-01T01:00:00.000000Z', 20, 3, 77::BYTE, 0::BYTE),
-                        ('2024-01-01T02:00:00.000000Z', 30, 5, 99::BYTE, 12::BYTE)
+                        ('2024-01-01T01:00:00.000000Z', 20, 3, 77::BYTE, 7::BYTE, 0::BYTE),
+                        ('2024-01-01T02:00:00.000000Z', 30, 5, 99::BYTE, 9::BYTE, 12::BYTE)
                         """.formatted(t));
                 drainWalQueue();
 
-                assertQuery("SELECT k, c, d FROM " + t)
-                        .noLeakCheck()
-                        .expectSize()
-                        .returns("""
-                                k\tc\td
-                                5\t42\t0
-                                10\t0\t0
-                                20\t77\t0
-                                21\t78\t11
-                                30\t99\t12
-                                31\t81\t13
-                                32\t82\t14
-                                33\t83\t15
-                                """);
-
-                execute("ALTER TABLE " + t + " ALTER COLUMN c TYPE INT");
-                drainWalQueue();
-                assertQuery("SELECT k, c FROM " + t + " WHERE ts < '2024-01-01T01:10:00.000000Z'")
-                        .noLeakCheck()
-                        .returns("""
-                                k\tc
-                                5\t42
-                                10\t0
-                                20\t77
-                                """);
-
-                // Also verify that RG 0 now claims the current dedup sort version.
+                // Verify RG 0 claims the current dedup sort version.
                 final TableToken token = engine.verifyTableName(t);
                 try (TableReader reader = engine.getReader(token)) {
                     reader.openPartition(0);
@@ -577,6 +985,20 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
                             meta.getRowGroupDedupSortVersion(0)
                     );
                 }
+
+                // Real c_zero=0 moved to row 0 must stay 0 (not NULL) after ALTER TYPE INT,
+                // proving recordFirstMergeSortRowLimit clamped columnTopRowLimit before writing.
+                execute("ALTER TABLE " + t + " ALTER COLUMN c TYPE INT");
+                execute("ALTER TABLE " + t + " ALTER COLUMN c_zero TYPE INT");
+                drainWalQueue();
+                assertQuery("SELECT k, c, c_zero, d FROM " + t + " WHERE ts < '2024-01-01T01:10:00.000000Z'")
+                        .noLeakCheck()
+                        .returns("""
+                                k\tc\tc_zero\td
+                                5\t42\t0\t0
+                                10\t0\t0\t0
+                                20\t77\t7\t0
+                                """);
 
                 execute("DROP TABLE " + t);
                 drainWalQueue();
@@ -592,323 +1014,44 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
             execute("INSERT INTO " + t + " VALUES ('2024-01-01T00:00:00.000000Z', 10, 1::BYTE)");
             drainWalQueue();
             execute("ALTER TABLE " + t + " ADD COLUMN c BYTE");
-            execute("INSERT INTO " + t + " VALUES ('2024-01-01T02:00:00.000000Z', 20, 2::BYTE, 77::BYTE)");
+            execute("ALTER TABLE " + t + " ADD COLUMN c_zero BYTE");
+            execute("INSERT INTO " + t + " VALUES ('2024-01-01T02:00:00.000000Z', 20, 2::BYTE, 77::BYTE, 7::BYTE)");
             drainWalQueue();
-            execute("INSERT INTO " + t + " VALUES ('2024-01-01T00:00:00.000000Z', 5, 3::BYTE, 42::BYTE)");
+            execute("INSERT INTO " + t + " VALUES ('2024-01-01T00:00:00.000000Z', 5, 3::BYTE, 42::BYTE, 0::BYTE)");
             drainWalQueue();
 
             // Force hasTypeConvertedColumns = true -> isCopyMaterializing = true so
             // isUpsertIdenticalUpToPartitionMax frees Action 0 instead of keeping it.
             execute("ALTER TABLE " + t + " ALTER COLUMN x TYPE INT");
             execute("ALTER TABLE " + t + " DEDUP ENABLE UPSERT KEYS(ts, k)");
-            execute("INSERT INTO " + t + " VALUES ('2024-01-01T02:00:00.000000Z', 20, 2, 99::BYTE)");
+            execute("INSERT INTO " + t + " VALUES ('2024-01-01T02:00:00.000000Z', 20, 2, 99::BYTE, 9::BYTE)");
             drainWalQueue();
-
-            assertQuery("SELECT k, x, c FROM " + t)
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            k\tx\tc
-                            5\t3\t42
-                            10\t1\t0
-                            20\t2\t99
-                            """);
 
             execute("ALTER TABLE " + t + " ALTER COLUMN c TYPE INT");
+            execute("ALTER TABLE " + t + " ALTER COLUMN c_zero TYPE INT");
             drainWalQueue();
-            assertQuery("SELECT k, c FROM " + t)
+            assertQuery("SELECT k, x, c, c_zero FROM " + t)
                     .noLeakCheck()
                     .expectSize()
                     .returns("""
-                            k\tc
-                            5\t42
-                            10\t0
-                            20\t99
+                            k\tx\tc\tc_zero
+                            5\t3\t42\t0
+                            10\t1\t0\t0
+                            20\t2\t99\t9
                             """);
         });
     }
 
-    @Test
-    public void testSkipModeMultiRowGroupSecondGroupReorderPreservesValues() throws Exception {
-        assertMemoryLeak(() -> {
-            // RG 0 (4 rows) drops all its O3 rows in SKIP mode; RG 1 (2 rows, disordered at 01:00)
-            // drops its 01:00 O3 row and appends 03:00, opening output lazily with limit = MAX.
-            node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4);
-            final String t = "t_skip_rg1_reorder";
-            execute("CREATE TABLE " + t + " (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("""
-                    INSERT INTO t_skip_rg1_reorder VALUES
-                    ('2024-01-01T00:00:00.000000Z', 1),
-                    ('2024-01-01T00:10:00.000000Z', 2),
-                    ('2024-01-01T00:20:00.000000Z', 3),
-                    ('2024-01-01T00:30:00.000000Z', 4),
-                    ('2024-01-01T01:00:00.000000Z', 10)
-                    """);
-            drainWalQueue();
-            execute("ALTER TABLE " + t + " ADD COLUMN c BYTE");
-            execute("INSERT INTO " + t + " VALUES ('2024-01-01T01:00:00.000000Z', 5, 42::BYTE)");
-            drainWalQueue();
-            execute("ALTER TABLE " + t + " CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
-            drainWalQueue();
-
-            // Row group size 16 makes RG 1 (2 rows < 4) small so 03:00 folds into RG 1.
-            node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 16);
-            execute("ALTER TABLE " + t + " DEDUP ENABLE SKIP KEYS(ts, k)");
-            execute("""
-                    INSERT INTO t_skip_rg1_reorder VALUES
-                    ('2024-01-01T00:10:00.000000Z', 2, 77::BYTE),
-                    ('2024-01-01T03:00:00.000000Z', 30, 99::BYTE)
-                    """);
-            drainWalQueue();
-
-            assertQuery("SELECT k, c FROM " + t)
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            k\tc
-                            1\t0
-                            2\t0
-                            3\t0
-                            4\t0
-                            5\t42
-                            10\t0
-                            30\t99
-                            """);
-
-            execute("ALTER TABLE " + t + " ALTER COLUMN c TYPE INT");
-            drainWalQueue();
-            assertQuery("SELECT k, c FROM " + t + " WHERE ts >= '2024-01-01T01:00:00.000000Z'")
-                    .noLeakCheck()
-                    .returns("""
-                            k\tc
-                            5\t42
-                            10\t0
-                            30\t99
-                            """);
-        });
-    }
-
-    @Test
-    public void testPartialPrefixReorderKeepsEarlierTopWithinSameRowGroup() throws Exception {
-        // Inside a single RG: row 0 (00:00, k=1) is already ordered and stays at index 0;
-        // rows 1..2 (01:00, k=10 and k=5) swap during dedup key sort.
-        // Column d (top = 1) must keep its top (row 0 stays NULL after ALTER TYPE INT),
-        // while column c (top = 2) must end its top and preserve c = 42 moved to row 1.
-        assertMemoryLeak(() -> {
-            final String t = "t_partial_prefix";
-            execute("CREATE TABLE " + t + " (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
-            execute("INSERT INTO " + t + " VALUES ('2024-01-01T00:00:00.000000Z', 1)");
-            drainWalQueue();
-            execute("ALTER TABLE " + t + " ADD COLUMN d BYTE");
-            execute("INSERT INTO " + t + " VALUES ('2024-01-01T01:00:00.000000Z', 10, 11::BYTE)");
-            drainWalQueue();
-            execute("ALTER TABLE " + t + " ADD COLUMN c BYTE");
-            execute("INSERT INTO " + t + " VALUES ('2024-01-01T02:00:00.000000Z', 20, 22::BYTE, 77::BYTE)");
-            drainWalQueue();
-            execute("INSERT INTO " + t + " VALUES ('2024-01-01T01:00:00.000000Z', 5, 12::BYTE, 42::BYTE)");
-            drainWalQueue();
-
-            execute("ALTER TABLE " + t + " DEDUP ENABLE UPSERT KEYS(ts, k)");
-            execute("INSERT INTO " + t + " VALUES ('2024-01-01T02:00:00.000000Z', 20, 22::BYTE, 99::BYTE)");
-            drainWalQueue();
-
-            execute("ALTER TABLE " + t + " ALTER COLUMN d TYPE INT");
-            execute("ALTER TABLE " + t + " ALTER COLUMN c TYPE INT");
-            drainWalQueue();
-            assertQuery("SELECT k, d, c FROM " + t)
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            k\td\tc
-                            1\tnull\t0
-                            5\t12\t42
-                            10\t11\t0
-                            20\t22\t99
-                            """);
-        });
-    }
-
-    @Test
-    public void testSecondActionSortPastPrefixLimitAndNonZeroOffsetFirstMerge() throws Exception {
-        assertMemoryLeak(() -> {
-            // RG 0 (4 rows, untouched COPY_ROW_GROUP_SLICE): d top = 4 (kept).
-            // RG 1 (4 rows, first MERGE, action.rowGroupIndex = 1): identical UPSERT at 01:20,
-            //   disordered (01:00, k=10 / k=5), c top = 5, e top = 7 -> fails isKeptTopMergeUnchanged,
-            //   exercises recordFirstMergeSortRowLimit with action.rowGroupIndex > 0.
-            // RG 2 (4 rows, second MERGE): changed UPSERT at 02:00.
-            node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4);
-            final String t = "t_offset_first_merge";
-            execute("CREATE TABLE " + t + " (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("""
-                    INSERT INTO t_offset_first_merge VALUES
-                    ('2024-01-01T00:00:00.000000Z', 1),
-                    ('2024-01-01T00:10:00.000000Z', 2),
-                    ('2024-01-01T00:20:00.000000Z', 3),
-                    ('2024-01-01T00:30:00.000000Z', 4)
-                    """);
-            drainWalQueue();
-            execute("ALTER TABLE " + t + " ADD COLUMN d BYTE");
-            execute("INSERT INTO " + t + " VALUES ('2024-01-01T01:00:00.000000Z', 10, 11::BYTE)");
-            drainWalQueue();
-            execute("ALTER TABLE " + t + " ADD COLUMN c BYTE");
-            execute("""
-                    INSERT INTO t_offset_first_merge VALUES
-                    ('2024-01-01T01:00:00.000000Z', 5, 12::BYTE, 42::BYTE),
-                    ('2024-01-01T01:20:00.000000Z', 20, 20::BYTE, 77::BYTE)
-                    """);
-            drainWalQueue();
-            execute("ALTER TABLE " + t + " ADD COLUMN e BYTE");
-            execute("""
-                    INSERT INTO t_offset_first_merge VALUES
-                    ('2024-01-01T01:30:00.000000Z', 21, 21::BYTE, 78::BYTE, 51::BYTE),
-                    ('2024-01-01T02:00:00.000000Z', 30, 30::BYTE, 80::BYTE, 52::BYTE),
-                    ('2024-01-01T02:10:00.000000Z', 31, 31::BYTE, 81::BYTE, 53::BYTE),
-                    ('2024-01-01T02:20:00.000000Z', 32, 32::BYTE, 82::BYTE, 54::BYTE),
-                    ('2024-01-01T02:30:00.000000Z', 33, 33::BYTE, 83::BYTE, 55::BYTE)
-                    """);
-            drainWalQueue();
-            execute("ALTER TABLE " + t + " CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
-            drainWalQueue();
-
-            execute("ALTER TABLE " + t + " DEDUP ENABLE UPSERT KEYS(ts, k)");
-            execute("""
-                    INSERT INTO t_offset_first_merge VALUES
-                    ('2024-01-01T01:20:00.000000Z', 20, 20::BYTE, 77::BYTE, 0::BYTE),
-                    ('2024-01-01T02:00:00.000000Z', 30, 30::BYTE, 99::BYTE, 52::BYTE)
-                    """);
-            drainWalQueue();
-
-            execute("ALTER TABLE " + t + " ALTER COLUMN d TYPE INT");
-            execute("ALTER TABLE " + t + " ALTER COLUMN c TYPE INT");
-            drainWalQueue();
-            assertQuery("SELECT k, d, c FROM " + t + " WHERE ts < '2024-01-01T02:10:00.000000Z'")
-                    .noLeakCheck()
-                    .returns("""
-                            k\td\tc
-                            1\tnull\tnull
-                            2\tnull\tnull
-                            3\tnull\tnull
-                            4\tnull\tnull
-                            5\t12\t42
-                            10\t11\t0
-                            20\t20\t77
-                            21\t21\t78
-                            30\t30\t99
-                            """);
-
-            // Also verify that a later action's key sort (actionRowOffset >= columnTopRowLimit)
-            // does not lower columnTopRowLimit when RG 0 stays unchanged.
-            final String t2 = "t_later_action_sort";
-            execute("CREATE TABLE " + t2 + " (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("INSERT INTO " + t2 + " VALUES ('2024-01-01T00:00:00.000000Z', 1)");
-            drainWalQueue();
-            execute("ALTER TABLE " + t2 + " ADD COLUMN c INT");
-            execute("""
-                    INSERT INTO t_later_action_sort VALUES
-                    ('2024-01-01T00:10:00.000000Z', 2, 10),
-                    ('2024-01-01T00:20:00.000000Z', 3, 20),
-                    ('2024-01-01T00:30:00.000000Z', 4, 30),
-                    ('2024-01-01T02:00:00.000000Z', 10, 40),
-                    ('2024-01-01T02:00:00.000000Z', 5, 50),
-                    ('2024-01-01T02:10:00.000000Z', 6, 60),
-                    ('2024-01-01T02:20:00.000000Z', 7, 70)
-                    """);
-            drainWalQueue();
-            execute("ALTER TABLE " + t2 + " CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
-            drainWalQueue();
-            execute("ALTER TABLE " + t2 + " DEDUP ENABLE UPSERT KEYS(ts, k)");
-            // RG 0 is identical (kept unchanged, columnTopRowLimit = 2); RG 1 (rowOffset = 4 >= 2)
-            // differs and sorts its disordered (02:00, k=10 / k=5).
-            execute("""
-                    INSERT INTO t_later_action_sort VALUES
-                    ('2024-01-01T00:20:00.000000Z', 3, 20),
-                    ('2024-01-01T02:10:00.000000Z', 6, 999)
-                    """);
-            drainWalQueue();
-            assertQuery("SELECT k, c FROM " + t2)
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            k\tc
-                            1\tnull
-                            2\t10
-                            3\t20
-                            4\t30
-                            5\t50
-                            10\t40
-                            6\t999
-                            7\t70
-                            """);
-        });
-    }
-
-    @Test
-    public void testOrderedPrefixSurvivesLaterTimestampSortAndNonReorderingPaths() throws Exception {
-        assertMemoryLeak(() -> {
-            // 1. Disordered rows exist ONLY past columnTopRowLimit: row 0 (00:00, k=1) stays at
-            // index 0 while rows 1..2 (01:00, k=20/k=10) sort -> countUnchangedLeadingRows exhausts
-            // limit (r == n) and keeps column_top = 1.
-            final String t1 = "t_ordered_prefix_later_sort";
-            execute("CREATE TABLE " + t1 + " (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
-            execute("INSERT INTO " + t1 + " VALUES ('2024-01-01T00:00:00.000000Z', 1)");
-            drainWalQueue();
-            execute("ALTER TABLE " + t1 + " ADD COLUMN c BYTE");
-            execute("""
-                    INSERT INTO t_ordered_prefix_later_sort VALUES
-                    ('2024-01-01T01:00:00.000000Z', 20, 20::BYTE),
-                    ('2024-01-01T01:00:00.000000Z', 10, 10::BYTE)
-                    """);
-            drainWalQueue();
-            execute("ALTER TABLE " + t1 + " DEDUP ENABLE UPSERT KEYS(ts, k)");
-            execute("INSERT INTO " + t1 + " VALUES ('2024-01-01T01:00:00.000000Z', 20, 99::BYTE)");
-            drainWalQueue();
-            execute("ALTER TABLE " + t1 + " ALTER COLUMN c TYPE INT");
-            drainWalQueue();
-            assertQuery("SELECT k, c FROM " + t1)
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            k\tc
-                            1\tnull
-                            10\t10
-                            20\t99
-                            """);
-
-            // 2. Small-RG in-order appends with timestamp-only dedup (KEYS(ts)) and an already
-            // key-ordered RG (getStoredOrderDedupSortVersion != UNSET), plus SKIP mode with a
-            // non-reordering MERGE where removedRowCount < o3RowsUpToPartitionMax.
-            final String t2 = "t_ts_only_and_ordered_skip";
-            execute("CREATE TABLE " + t2 + " (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
-            execute("INSERT INTO " + t2 + " VALUES ('2024-01-01T00:00:00.000000Z', 1)");
-            drainWalQueue();
-            execute("ALTER TABLE " + t2 + " ADD COLUMN c BYTE");
-            execute("INSERT INTO " + t2 + " VALUES ('2024-01-01T02:00:00.000000Z', 2, 20::BYTE)");
-            drainWalQueue();
-            execute("ALTER TABLE " + t2 + " DEDUP ENABLE UPSERT KEYS(ts)");
-            execute("INSERT INTO " + t2 + " VALUES ('2024-01-01T03:00:00.000000Z', 3, 30::BYTE)");
-            drainWalQueue();
-            execute("ALTER TABLE " + t2 + " DEDUP ENABLE UPSERT KEYS(ts, k)");
-            execute("INSERT INTO " + t2 + " VALUES ('2024-01-01T04:00:00.000000Z', 4, 40::BYTE)");
-            drainWalQueue();
-            execute("INSERT INTO " + t2 + " VALUES ('2024-01-01T05:00:00.000000Z', 5, 50::BYTE)");
-            drainWalQueue();
-            execute("ALTER TABLE " + t2 + " DEDUP ENABLE SKIP KEYS(ts, k)");
-            execute("INSERT INTO " + t2 + " VALUES ('2024-01-01T01:00:00.000000Z', 15, 15::BYTE)");
-            drainWalQueue();
-            execute("ALTER TABLE " + t2 + " ALTER COLUMN c TYPE INT");
-            drainWalQueue();
-            assertQuery("SELECT k, c FROM " + t2)
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            k\tc
-                            1\tnull
-                            15\t15
-                            2\t20
-                            3\t30
-                            4\t40
-                            5\t50
-                            """);
-        });
+    private void assertNativeColumnTop(String table, String columnName, long expectedTop) {
+        final TableToken token = engine.verifyTableName(table);
+        try (TableReader reader = engine.getReader(token)) {
+            final long partitionTs = reader.getPartitionTimestampByIndex(0);
+            final int writerIndex = reader.getMetadata().getWriterIndex(reader.getMetadata().getColumnIndex(columnName));
+            Assert.assertEquals(
+                    table + "." + columnName + " columnTop",
+                    expectedTop,
+                    reader.getColumnVersionReader().getColumnTop(partitionTs, writerIndex)
+            );
+        }
     }
 }

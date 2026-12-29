@@ -194,11 +194,11 @@ public class O3ColumnTopBoundaryTest extends AbstractCairoTest {
             final String t = "t_overlap_top";
             createTableWithTopAtRow2(t, false);
 
-            execute(
-                    "INSERT INTO " + t + " (ts, v, bool_c, byte_c, short_c, char_c, int_c, sym_c, str_c, vch_c, bin_c, arr_c) VALUES "
-                            + "('2024-01-01T01:30:00.000000Z', 50, true, 7, 70, 'x', 700, 's50', 'str50', 'vch50', from_base64('YmluNTA='), ARRAY[1.5, 2.5]), "
-                            + "('2024-01-01T02:30:00.000000Z', 51, false, 8, 80, 'y', 800, 's51', 'str51', 'vch51', from_base64('YmluNTE='), ARRAY[3.5])"
-            );
+            execute("""
+                    INSERT INTO %s (ts, v, bool_c, byte_c, short_c, char_c, int_c, sym_c, str_c, vch_c, bin_c, arr_c) VALUES
+                    ('2024-01-01T01:30:00.000000Z', 50, true, 7, 70, 'x', 700, 's50', 'str50', 'vch50', from_base64('YmluNTA='), ARRAY[1.5, 2.5]),
+                    ('2024-01-01T02:30:00.000000Z', 51, false, 8, 80, 'y', 800, 's51', 'str51', 'vch51', from_base64('YmluNTE='), ARRAY[3.5])
+                    """.formatted(t));
             drainWalQueue();
 
             assertColumnTops(t, 0, 2);
@@ -233,61 +233,6 @@ public class O3ColumnTopBoundaryTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testO3PrependRowsBeforeDataMaterializesTopAllTypes() throws Exception {
-        // Prepends 2 O3 rows strictly before dataTimestampLo when srcDataTop == 2:
-        // prefixType = O3_BLOCK_O3, prefixLo = 0, prefixHi = 1 -> srcDataTop > prefixHi + 1 is FALSE,
-        // so prefixType == O3_BLOCK_O3 alone triggers column-top materialization in mergeVarColumn & mergeFixColumn.
-        assertMemoryLeak(() -> {
-            final String t = "t_prepend_o3";
-            execute("CREATE TABLE " + t + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute(
-                    "INSERT INTO " + t + " (ts, v) VALUES "
-                            + "('2024-01-01T01:00:00.000000Z', 1), "
-                            + "('2024-01-01T02:00:00.000000Z', 2)"
-            );
-            addAllColumns(t);
-            execute(
-                    "INSERT INTO " + t + " (ts, v, bool_c, byte_c, short_c, char_c, int_c, sym_c, str_c, vch_c, bin_c, arr_c) VALUES "
-                            + "('2024-01-01T03:00:00.000000Z', 3, true, 3, 30, 'c', 300, 's3', 'str3', 'vch3', from_base64('YmluMw=='), ARRAY[3.0])"
-            );
-            drainWalQueue();
-
-            execute(
-                    "INSERT INTO " + t + " (ts, v, bool_c, byte_c, short_c, char_c, int_c, sym_c, str_c, vch_c, bin_c, arr_c) VALUES "
-                            + "('2024-01-01T00:10:00.000000Z', 50, true, 50, 500, 'x', 5000, 's50', 'str50', 'vch50', from_base64('YmluNTA='), ARRAY[50.0]), "
-                            + "('2024-01-01T00:20:00.000000Z', 51, false, 51, 510, 'y', 5100, 's51', 'str51', 'vch51', from_base64('YmluNTE='), ARRAY[51.0])"
-            );
-            drainWalQueue();
-
-            assertColumnTops(t, 0, 0);
-            assertQuery("SELECT v, bool_c, byte_c, short_c, char_c, int_c, sym_c, str_c, vch_c, length(bin_c), arr_c FROM " + t + " ORDER BY ts")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            v\tbool_c\tbyte_c\tshort_c\tchar_c\tint_c\tsym_c\tstr_c\tvch_c\tlength\tarr_c
-                            50\ttrue\t50\t500\tx\t5000\ts50\tstr50\tvch50\t5\t[50.0]
-                            51\tfalse\t51\t510\ty\t5100\ts51\tstr51\tvch51\t5\t[51.0]
-                            1\tfalse\t0\t0\t\tnull\t\t\t\t-1\tnull
-                            2\tfalse\t0\t0\t\tnull\t\t\t\t-1\tnull
-                            3\ttrue\t3\t30\tc\t300\ts3\tstr3\tvch3\t4\t[3.0]
-                            """);
-            execute("ALTER TABLE " + t + " ALTER COLUMN byte_c TYPE SYMBOL");
-            drainWalQueue();
-            assertQuery("SELECT v, byte_c FROM " + t + " ORDER BY ts")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            v\tbyte_c
-                            50\t50
-                            51\t51
-                            1\t0
-                            2\t0
-                            3\t3
-                            """);
-        });
-    }
-
-    @Test
     public void testO3PartitionSplitAtExactColumnTopKeepsTopAllTypes() throws Exception {
         for (String indexType : new String[]{"BITMAP", "POSTING"}) {
             assertMemoryLeak(() -> {
@@ -304,19 +249,19 @@ public class O3ColumnTopBoundaryTest extends AbstractCairoTest {
                         """.formatted(t));
                 addAllColumns(t);
                 // Append 2 rows after top -> partition has 12 rows, srcDataTop = 10.
-                execute(
-                        "INSERT INTO " + t + " (ts, v, bool_c, byte_c, short_c, char_c, int_c, sym_c, str_c, vch_c, bin_c, arr_c) VALUES "
-                                + "('2024-01-01T00:11:00.000000Z', 11, true, 11, 110, 'a', 1100, 's11', 'str11', 'vch11', from_base64('YmluMTE='), ARRAY[11.0]), "
-                                + "('2024-01-01T00:12:00.000000Z', 12, false, 12, 120, 'b', 1200, 's12', 'str12', 'vch12', from_base64('YmluMTI='), ARRAY[12.0])"
-                );
+                execute("""
+                        INSERT INTO %s (ts, v, bool_c, byte_c, short_c, char_c, int_c, sym_c, str_c, vch_c, bin_c, arr_c) VALUES
+                        ('2024-01-01T00:11:00.000000Z', 11, true, 11, 110, 'a', 1100, 's11', 'str11', 'vch11', from_base64('YmluMTE='), ARRAY[11.0]),
+                        ('2024-01-01T00:12:00.000000Z', 12, false, 12, 120, 'b', 1200, 's12', 'str12', 'vch12', from_base64('YmluMTI='), ARRAY[12.0])
+                        """.formatted(t));
                 drainWalQueue();
 
                 // Insert 1 O3 row at 00:10:30 -> prefixHi = 9 (10 rows >= threshold 2 and 9 > 2*(1+0+0)),
                 // triggers partition split right at prefixHi + 1 == 10 == srcDataTop!
-                execute(
-                        "INSERT INTO " + t + " (ts, v, bool_c, byte_c, short_c, char_c, int_c, sym_c, str_c, vch_c, bin_c, arr_c) VALUES "
-                                + "('2024-01-01T00:10:30.000000Z', 50, true, 50, 500, 'x', 5000, 's50', 'str50', 'vch50', from_base64('YmluNTA='), ARRAY[50.0])"
-                );
+                execute("""
+                        INSERT INTO %s (ts, v, bool_c, byte_c, short_c, char_c, int_c, sym_c, str_c, vch_c, bin_c, arr_c) VALUES
+                        ('2024-01-01T00:10:30.000000Z', 50, true, 50, 500, 'x', 5000, 's50', 'str50', 'vch50', from_base64('YmluNTA='), ARRAY[50.0])
+                        """.formatted(t));
                 drainWalQueue();
 
                 final TableToken token = engine.verifyTableName(t);
@@ -353,6 +298,61 @@ public class O3ColumnTopBoundaryTest extends AbstractCairoTest {
                 drainWalQueue();
             });
         }
+    }
+
+    @Test
+    public void testO3PrependRowsBeforeDataMaterializesTopAllTypes() throws Exception {
+        // Prepends 2 O3 rows strictly before dataTimestampLo when srcDataTop == 2:
+        // prefixType = O3_BLOCK_O3, prefixLo = 0, prefixHi = 1 -> srcDataTop > prefixHi + 1 is FALSE,
+        // so prefixType == O3_BLOCK_O3 alone triggers column-top materialization in mergeVarColumn & mergeFixColumn.
+        assertMemoryLeak(() -> {
+            final String t = "t_prepend_o3";
+            execute("CREATE TABLE " + t + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO %s (ts, v) VALUES
+                    ('2024-01-01T01:00:00.000000Z', 1),
+                    ('2024-01-01T02:00:00.000000Z', 2)
+                    """.formatted(t));
+            addAllColumns(t);
+            execute("""
+                    INSERT INTO %s (ts, v, bool_c, byte_c, short_c, char_c, int_c, sym_c, str_c, vch_c, bin_c, arr_c) VALUES
+                    ('2024-01-01T03:00:00.000000Z', 3, true, 3, 30, 'c', 300, 's3', 'str3', 'vch3', from_base64('YmluMw=='), ARRAY[3.0])
+                    """.formatted(t));
+            drainWalQueue();
+
+            execute("""
+                    INSERT INTO %s (ts, v, bool_c, byte_c, short_c, char_c, int_c, sym_c, str_c, vch_c, bin_c, arr_c) VALUES
+                    ('2024-01-01T00:10:00.000000Z', 50, true, 50, 500, 'x', 5000, 's50', 'str50', 'vch50', from_base64('YmluNTA='), ARRAY[50.0]),
+                    ('2024-01-01T00:20:00.000000Z', 51, false, 51, 510, 'y', 5100, 's51', 'str51', 'vch51', from_base64('YmluNTE='), ARRAY[51.0])
+                    """.formatted(t));
+            drainWalQueue();
+
+            assertColumnTops(t, 0, 0);
+            assertQuery("SELECT v, bool_c, byte_c, short_c, char_c, int_c, sym_c, str_c, vch_c, length(bin_c), arr_c FROM " + t + " ORDER BY ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            v\tbool_c\tbyte_c\tshort_c\tchar_c\tint_c\tsym_c\tstr_c\tvch_c\tlength\tarr_c
+                            50\ttrue\t50\t500\tx\t5000\ts50\tstr50\tvch50\t5\t[50.0]
+                            51\tfalse\t51\t510\ty\t5100\ts51\tstr51\tvch51\t5\t[51.0]
+                            1\tfalse\t0\t0\t\tnull\t\t\t\t-1\tnull
+                            2\tfalse\t0\t0\t\tnull\t\t\t\t-1\tnull
+                            3\ttrue\t3\t30\tc\t300\ts3\tstr3\tvch3\t4\t[3.0]
+                            """);
+            execute("ALTER TABLE " + t + " ALTER COLUMN byte_c TYPE SYMBOL");
+            drainWalQueue();
+            assertQuery("SELECT v, byte_c FROM " + t + " ORDER BY ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            v\tbyte_c
+                            50\t50
+                            51\t51
+                            1\t0
+                            2\t0
+                            3\t3
+                            """);
+        });
     }
 
     @Test
@@ -397,12 +397,12 @@ public class O3ColumnTopBoundaryTest extends AbstractCairoTest {
 
             final String tMat = "t_replace_mat_k2";
             execute("CREATE TABLE " + tMat + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute(
-                    "INSERT INTO " + tMat + " (ts, v) VALUES "
-                            + "('2024-01-01T00:00:00.000000Z', 1), "
-                            + "('2024-01-01T01:00:00.000000Z', 2), "
-                            + "('2024-01-01T02:00:00.000000Z', 3)"
-            );
+            execute("""
+                    INSERT INTO %s (ts, v) VALUES
+                    ('2024-01-01T00:00:00.000000Z', 1),
+                    ('2024-01-01T01:00:00.000000Z', 2),
+                    ('2024-01-01T02:00:00.000000Z', 3)
+                    """.formatted(tMat));
             addAllColumns(tMat);
             execute(
                     "INSERT INTO " + tMat + " (ts, v, bool_c, byte_c, short_c, char_c, int_c, sym_c, str_c, vch_c, bin_c, arr_c) VALUES "
@@ -457,11 +457,11 @@ public class O3ColumnTopBoundaryTest extends AbstractCairoTest {
                 execute("CREATE TABLE " + t + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 execute("INSERT INTO " + t + " (ts, v) VALUES ('2024-01-01T00:00:00.000000Z', 1)");
                 addAllColumns(t);
-                execute(
-                        "INSERT INTO " + t + " (ts, v, bool_c, byte_c, short_c, char_c, int_c, sym_c, str_c, vch_c, bin_c, arr_c) VALUES "
-                                + "('2024-01-01T01:00:00.000000Z', 2, true, 2, 20, 'b', 200, 's2', 'str2', 'vch2', from_base64('YmluMg=='), ARRAY[2.0]), "
-                                + "('2024-01-01T02:00:00.000000Z', 3, false, 3, 30, 'c', 300, 's3', 'str3', 'vch3', from_base64('YmluMw=='), ARRAY[3.0])"
-                );
+                execute("""
+                        INSERT INTO %s (ts, v, bool_c, byte_c, short_c, char_c, int_c, sym_c, str_c, vch_c, bin_c, arr_c) VALUES
+                        ('2024-01-01T01:00:00.000000Z', 2, true, 2, 20, 'b', 200, 's2', 'str2', 'vch2', from_base64('YmluMg=='), ARRAY[2.0]),
+                        ('2024-01-01T02:00:00.000000Z', 3, false, 3, 30, 'c', 300, 's3', 'str3', 'vch3', from_base64('YmluMw=='), ARRAY[3.0])
+                        """.formatted(t));
                 drainWalQueue();
 
                 final TableToken token = engine.verifyTableName(t);
@@ -569,18 +569,18 @@ public class O3ColumnTopBoundaryTest extends AbstractCairoTest {
     private void createTableWithTopAtRow2(String table, boolean isDedupUpsert) throws Exception {
         execute("CREATE TABLE " + table + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL"
                 + (isDedupUpsert ? " DEDUP UPSERT KEYS(ts)" : ""));
-        execute(
-                "INSERT INTO " + table + " (ts, v) VALUES "
-                        + "('2024-01-01T00:00:00.000000Z', 1), "
-                        + "('2024-01-01T01:00:00.000000Z', 2)"
-        );
+        execute("""
+                INSERT INTO %s (ts, v) VALUES
+                ('2024-01-01T00:00:00.000000Z', 1),
+                ('2024-01-01T01:00:00.000000Z', 2)
+                """.formatted(table));
         addAllColumns(table);
-        execute(
-                "INSERT INTO " + table + " (ts, v, bool_c, byte_c, short_c, char_c, int_c, sym_c, str_c, vch_c, bin_c, arr_c) VALUES "
-                        + "('2024-01-01T02:00:00.000000Z', 3, true, 3, 30, 'c', 300, 's3', 'str3', 'vch3', from_base64('YmluMw=='), ARRAY[3.0]), "
-                        + "('2024-01-01T03:00:00.000000Z', 4, true, 4, 40, 'd', 400, 's4', 'str4', 'vch4', from_base64('YmluNA=='), ARRAY[4.0]), "
-                        + "('2024-01-02T00:00:00.000000Z', 99, false, 99, 99, 'n', 99, 's99', 'str99', 'vch99', from_base64('YmluOTk='), ARRAY[99.0])"
-        );
+        execute("""
+                INSERT INTO %s (ts, v, bool_c, byte_c, short_c, char_c, int_c, sym_c, str_c, vch_c, bin_c, arr_c) VALUES
+                ('2024-01-01T02:00:00.000000Z', 3, true, 3, 30, 'c', 300, 's3', 'str3', 'vch3', from_base64('YmluMw=='), ARRAY[3.0]),
+                ('2024-01-01T03:00:00.000000Z', 4, true, 4, 40, 'd', 400, 's4', 'str4', 'vch4', from_base64('YmluNA=='), ARRAY[4.0]),
+                ('2024-01-02T00:00:00.000000Z', 99, false, 99, 99, 'n', 99, 's99', 'str99', 'vch99', from_base64('YmluOTk='), ARRAY[99.0])
+                """.formatted(table));
         drainWalQueue();
     }
 }

@@ -3648,45 +3648,6 @@ public class O3ParquetNoSentinelColumnTopTest extends AbstractCairoTest {
         assertReaders(isAltering, parquetDays, List.of(expected));
     }
 
-    // checks the rows of parquetDays[i] against expectedByDay[i], for the days that have expected rows
-    private void assertReaders(boolean isAltering, String[] parquetDays, List<List<Row>> expectedByDay) throws Exception {
-        assertPtMatchesTw();
-        assertDayRows(parquetDays, expectedByDay, false, false, false);
-        if (!isAltering) {
-            return;
-        }
-        for (String t : tables()) {
-            execute("ALTER TABLE " + t + " ALTER COLUMN c2 TYPE " + lazyTarget);
-        }
-        drainWalQueue();
-        assertPtMatchesTw();
-        assertDayRows(parquetDays, expectedByDay, false, true, false);
-        // the filter on the lazily changed column, JIT on and off
-        for (int i = 0, n = expectedByDay.size(); i < n; i++) {
-            assertC2NullCount(parquetDays[i], countTop(expectedByDay.get(i)));
-        }
-        for (String t : tables()) {
-            execute("ALTER TABLE " + t + " ALTER COLUMN c1 TYPE SYMBOL");
-        }
-        drainWalQueue();
-        assertPtMatchesTw();
-        assertDayRows(parquetDays, expectedByDay, true, true, false);
-        // the same filter once ALTER c1 TYPE SYMBOL has turned the partition native
-        for (int i = 0, n = expectedByDay.size(); i < n; i++) {
-            assertC2NullCount(parquetDays[i], countTop(expectedByDay.get(i)));
-        }
-        for (String day : parquetDays) {
-            execute("ALTER TABLE pt CONVERT PARTITION TO NATIVE LIST '" + day + "'");
-        }
-        drainWalQueue();
-        for (String t : tables()) {
-            execute("ALTER TABLE " + t + " ALTER COLUMN c3 TYPE SYMBOL");
-        }
-        drainWalQueue();
-        assertPtMatchesTw();
-        assertDayRows(parquetDays, expectedByDay, true, true, true);
-    }
-
     // Verifies after assertReaders() (when pt is converted to native and c1/c3 are SYMBOL, c2 is lazyTarget)
     // that both pt and tw preserved exact columnTop == expectedTop on c1 and c3 and exact NULL counts on c1..c3.
     private void assertKeptTopNullCount(long expectedTop) throws Exception {
@@ -3726,6 +3687,45 @@ public class O3ParquetNoSentinelColumnTopTest extends AbstractCairoTest {
                 }
             }
         }
+    }
+
+    // checks the rows of parquetDays[i] against expectedByDay[i], for the days that have expected rows
+    private void assertReaders(boolean isAltering, String[] parquetDays, List<List<Row>> expectedByDay) throws Exception {
+        assertPtMatchesTw();
+        assertDayRows(parquetDays, expectedByDay, false, false, false);
+        if (!isAltering) {
+            return;
+        }
+        for (String t : tables()) {
+            execute("ALTER TABLE " + t + " ALTER COLUMN c2 TYPE " + lazyTarget);
+        }
+        drainWalQueue();
+        assertPtMatchesTw();
+        assertDayRows(parquetDays, expectedByDay, false, true, false);
+        // the filter on the lazily changed column, JIT on and off
+        for (int i = 0, n = expectedByDay.size(); i < n; i++) {
+            assertC2NullCount(parquetDays[i], countTop(expectedByDay.get(i)));
+        }
+        for (String t : tables()) {
+            execute("ALTER TABLE " + t + " ALTER COLUMN c1 TYPE SYMBOL");
+        }
+        drainWalQueue();
+        assertPtMatchesTw();
+        assertDayRows(parquetDays, expectedByDay, true, true, false);
+        // the same filter once ALTER c1 TYPE SYMBOL has turned the partition native
+        for (int i = 0, n = expectedByDay.size(); i < n; i++) {
+            assertC2NullCount(parquetDays[i], countTop(expectedByDay.get(i)));
+        }
+        for (String day : parquetDays) {
+            execute("ALTER TABLE pt CONVERT PARTITION TO NATIVE LIST '" + day + "'");
+        }
+        drainWalQueue();
+        for (String t : tables()) {
+            execute("ALTER TABLE " + t + " ALTER COLUMN c3 TYPE SYMBOL");
+        }
+        drainWalQueue();
+        assertPtMatchesTw();
+        assertDayRows(parquetDays, expectedByDay, true, true, true);
     }
 
     private void assertShape(int rowGroupSize, String o3Ts, boolean isTopKept) throws Exception {
