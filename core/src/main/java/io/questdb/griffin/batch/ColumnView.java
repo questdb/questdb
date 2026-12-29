@@ -72,6 +72,8 @@ public final class ColumnView {
     private int identityStart;
     private int identityStep = 1;
     private long indexAddress;
+    // true when this LAYOUT_VARCHAR view carries only raw 16-byte aux (.i) entries without a .d data buffer
+    private boolean isAuxOnly;
     // true when non-absent data buffers have no BufferOwner and stay valid only until the producer's next call
     private boolean isTransient;
     private int layout;
@@ -100,6 +102,7 @@ public final class ColumnView {
         mappingOwner = that.mappingOwner;
         errorCount = that.errorCount;
         errors = that.errors;
+        isAuxOnly = that.isAuxOnly;
         isNativePage = that.isNativePage;
         isTransient = that.isTransient;
         hasExternalPayload = that.hasExternalPayload;
@@ -187,7 +190,15 @@ public final class ColumnView {
      * Whether this view carries an aux-only VARCHAR column whose 16-byte aux entries are present without a data buffer.
      */
     public boolean isAuxOnlyVarchar() {
-        return layout == LAYOUT_VARCHAR && dataAddress == 0 && dataSize == 0;
+        return isAuxOnly;
+    }
+
+    /**
+     * Marks this LAYOUT_VARCHAR view as aux-only (no .d data buffer; only raw 16-byte .i aux entries are valid).
+     */
+    public void markAuxOnly() {
+        assert layout == LAYOUT_VARCHAR && dataAddress == 0 && dataSize == 0;
+        isAuxOnly = true;
     }
 
     /**
@@ -344,6 +355,7 @@ public final class ColumnView {
         this.dataOwner = null;
         this.errorCount = 0;
         this.errors = 0;
+        this.isAuxOnly = false;
         this.isNativePage = false;
         this.isTransient = (dataAddress | auxAddress) != 0;
         this.hasExternalPayload = false;

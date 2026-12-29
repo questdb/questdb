@@ -253,11 +253,10 @@ public final class ColumnBuffer implements QuietCloseable {
             appendFixed(source, lo, hi);
         } else {
             if (source.isAuxOnlyVarchar()) {
-                if (data.getAppendOffset() == 0) {
-                    isAuxOnly = true;
-                }
-            } else {
-                isAuxOnly = false;
+                assert aux.getAppendOffset() == 0 || isAuxOnly : "cannot mix normal and aux-only VARCHAR rows in ColumnBuffer";
+                isAuxOnly = true;
+            } else if (source.getLayout() != ColumnView.LAYOUT_ABSENT) {
+                assert !isAuxOnly : "cannot mix aux-only and normal VARCHAR rows in ColumnBuffer";
                 if ((source.getLayout() == ColumnView.LAYOUT_VARCHAR_SLICE || source.getLayout() == ColumnView.LAYOUT_DICT) && varcharSlice == null) {
                     varcharSlice = new Utf8SplitString();
                 }
@@ -598,7 +597,7 @@ public final class ColumnBuffer implements QuietCloseable {
      * {@code isBackward}.
      */
     public void appendTexts(CoveredValues texts, boolean isBackward) {
-        isAuxOnly = false;
+        assert !isAuxOnly;
         final int kind = switch (layout) {
             case ColumnView.LAYOUT_VARCHAR -> NativeCovering.TEXT_VARCHAR;
             case ColumnView.LAYOUT_STRING -> NativeCovering.TEXT_STRING;
@@ -615,7 +614,10 @@ public final class ColumnBuffer implements QuietCloseable {
     }
 
     public void appendVarchar(@Nullable Utf8Sequence value) {
-        isAuxOnly = false;
+        assert !isAuxOnly || value == null;
+        if (aux.getAppendOffset() == 0) {
+            isAuxOnly = false;
+        }
         VarcharTypeDriver.appendValue(aux, data, value);
     }
 
@@ -680,6 +682,7 @@ public final class ColumnBuffer implements QuietCloseable {
                     ownedSymbols != null ? ownedSymbols : keptSymbols != null ? keptSymbols : symbolTable);
         } else if (isAuxOnly) {
             view.of(layout, 0, 0, aux.getPageAddress(0), aux.getAppendOffset(), symbolTable);
+            view.markAuxOnly();
         } else {
             view.of(layout, data.getPageAddress(0), data.getAppendOffset(), aux.getPageAddress(0), aux.getAppendOffset(), symbolTable);
             view.setHasRowArrayTypes(hasWeakArrayDims);
@@ -762,6 +765,9 @@ public final class ColumnBuffer implements QuietCloseable {
             if (isAuxOnly) {
                 data.jumpTo(0);
                 aux.jumpTo(Math.min(aux.getAppendOffset(), (long) rows << 4));
+                if (rows == 0) {
+                    isAuxOnly = false;
+                }
             } else {
                 final ColumnTypeDriver driver = tag == ColumnType.ARRAY_STRING ? StringTypeDriver.INSTANCE : ColumnType.getDriver(type);
                 data.jumpTo(rows == 0 ? 0 : driver.getDataVectorSizeAt(aux.getPageAddress(0), rows - 1));

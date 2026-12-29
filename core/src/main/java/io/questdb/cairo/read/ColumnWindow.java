@@ -246,6 +246,10 @@ public final class ColumnWindow extends FileWindow {
     /**
      * Whether the window read the column, whose buffers then hold its values unless it is absent.
      */
+    public boolean isAuxOnly(int columnIndex) {
+        return columns.getQuick(columnIndex).isAuxOnly;
+    }
+
     public boolean isRead(int columnIndex) {
         return columns.getQuick(columnIndex).isRead;
     }

@@ -1174,6 +1174,9 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
         final ColumnWindow window = storage.window;
         bindColumnView(view, columnIndex, false, window.getDataAddress(columnIndex), window.getDataSize(columnIndex),
                 window.getAuxAddress(columnIndex), window.getAuxSize(columnIndex), storage);
+        if (window.isAuxOnly(columnIndex)) {
+            view.markAuxOnly();
+        }
     }
 
     /**

@@ -27,12 +27,15 @@ package io.questdb.test.griffin.batch;
 import io.questdb.Metrics;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.ColumnBuffer;
+import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.mp.WorkerPoolMode;
@@ -40,6 +43,8 @@ import io.questdb.std.Chars;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8SplitString;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -635,6 +640,146 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
             final AtomicBoolean ignored = new AtomicBoolean();
             assertMatchesLegacy(engine, compiler, context, "SELECT count(num_str::INT) FROM aux_h1m1", ignored);
         }, configuration, LOG));
+    }
+
+    @Test
+    public void testNormalInlinedPartitionAfterNonInlinedPreservesColumnBufferOffsets() throws Exception {
+        // Regression for R1: normal (non-aux-only) all-inlined/empty/NULL VARCHAR windows have
+        // dataAddress == 0 && dataSize == 0. Appending them after non-inlined batches in ColumnBuffer
+        // must keep monotonic aux offsets intact through multi-batch accumulation, re-copy, and truncate().
+        assertMemoryLeak(() -> {
+            // 1. Direct ColumnBuffer multi-batch accumulation + re-copy + truncate() test.
+            try (
+                    ColumnBuffer nonInlined1 = new ColumnBuffer(ColumnType.VARCHAR, null, 8);
+                    ColumnBuffer inlinedOnly = new ColumnBuffer(ColumnType.VARCHAR, null, 8);
+                    ColumnBuffer nonInlined2 = new ColumnBuffer(ColumnType.VARCHAR, null, 8);
+                    ColumnBuffer accumulated = new ColumnBuffer(ColumnType.VARCHAR, null, 16);
+                    ColumnBuffer recopied = new ColumnBuffer(ColumnType.VARCHAR, null, 16)
+            ) {
+                final String long1a = "non_inlined_value_alpha_0123456789";
+                final String long1b = "non_inlined_value_beta_9876543210";
+                nonInlined1.appendVarchar(new Utf8String(long1a));
+                nonInlined1.appendVarchar(new Utf8String(long1b));
+
+                inlinedOnly.appendVarchar(new Utf8String("short"));
+                inlinedOnly.appendVarchar(new Utf8String(""));
+                inlinedOnly.appendVarchar(null);
+
+                final String long2a = "non_inlined_value_gamma_abcdefghij";
+                final String long2b = "non_inlined_value_delta_klmnopqrst";
+                nonInlined2.appendVarchar(new Utf8String(long2a));
+                nonInlined2.appendVarchar(new Utf8String(long2b));
+
+                final ColumnView v1 = new ColumnView();
+                nonInlined1.publish(v1, null);
+                Assert.assertFalse(v1.isAuxOnlyVarchar());
+
+                // Simulate a normal explicit-IO window of an all-inlined/empty/NULL partition:
+                // dataAddress == 0 && dataSize == 0, but NOT marked aux-only.
+                final ColumnView vInlinedZeroData = new ColumnView();
+                inlinedOnly.publish(vInlinedZeroData, null);
+                vInlinedZeroData.of(ColumnView.LAYOUT_VARCHAR, 0, 0, vInlinedZeroData.getAuxAddress(), vInlinedZeroData.getAuxSize(), null);
+                vInlinedZeroData.mapIdentity(0);
+                Assert.assertFalse("normal zero-data inlined view must not be marked aux-only", vInlinedZeroData.isAuxOnlyVarchar());
+
+                final ColumnView v2 = new ColumnView();
+                nonInlined2.publish(v2, null);
+
+                accumulated.appendColumn(v1, 0, 2);
+                accumulated.appendColumn(vInlinedZeroData, 0, 3);
+                accumulated.appendColumn(v2, 0, 2);
+
+                final ColumnView accView = new ColumnView();
+                accumulated.publish(accView, null);
+                Assert.assertFalse(accView.isAuxOnlyVarchar());
+
+                // Re-copy accumulated view into a fresh buffer (exercises shiftCopyAuxVector across all 7 rows).
+                recopied.appendColumn(accView, 0, 7);
+                final ColumnView recView = new ColumnView();
+                recopied.publish(recView, null);
+
+                final String[] expected = {long1a, long1b, "short", "", null, long2a, long2b};
+                final Utf8SplitString split = new Utf8SplitString();
+                for (int r = 0; r < expected.length; r++) {
+                    final Utf8Sequence actualAcc = accView.varchar(r, split);
+                    Assert.assertEquals("accumulated row " + r, expected[r], actualAcc == null ? null : actualAcc.toString());
+                    final Utf8Sequence actualRec = recView.varchar(r, split);
+                    Assert.assertEquals("recopied row " + r, expected[r], actualRec == null ? null : actualRec.toString());
+                }
+
+                // Truncate back into the inlined middle and append another non-inlined row: offsets must stay monotonic.
+                accumulated.truncate(4);
+                final String long3 = "non_inlined_after_truncate_0123456789";
+                accumulated.appendVarchar(new Utf8String(long3));
+                accumulated.publish(accView, null);
+                recopied.clear();
+                recopied.appendColumn(accView, 0, 5);
+                recopied.publish(recView, null);
+
+                final String[] expectedAfterTruncate = {long1a, long1b, "short", "", long3};
+                for (int r = 0; r < expectedAfterTruncate.length; r++) {
+                    final Utf8Sequence actual = recView.varchar(r, split);
+                    Assert.assertEquals("after truncate row " + r, expectedAfterTruncate[r], actual == null ? null : actual.toString());
+                }
+            }
+
+            // 2. End-to-end explicit-IO SQL test across non-inlined -> all-inlined/NULL -> non-inlined partitions.
+            TestUtils.execute(newPool(), (engine, compiler, context) -> {
+                engine.execute(
+                        """
+                        CREATE TABLE normal_mixed_varchar (
+                            ts TIMESTAMP,
+                            k INT,
+                            url VARCHAR
+                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                        """,
+                        context
+                );
+                // Partition 1: non-inlined (>9 bytes)
+                engine.execute(
+                        """
+                        INSERT INTO normal_mixed_varchar
+                        SELECT ('2024-01-01'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
+                               (x % 17)::INT,
+                               concat('p1_long_', lpad(x::VARCHAR, 48, 'a'))
+                        FROM long_sequence(200)
+                        """,
+                        context
+                );
+                // Partition 2: strictly inlined (<=9 bytes), empty, and NULL -> empty .d file (dataAddress=0, dataSize=0)
+                engine.execute(
+                        """
+                        INSERT INTO normal_mixed_varchar
+                        SELECT ('2024-01-02'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
+                               (x % 17)::INT,
+                               CASE (x % 3)::INT WHEN 0 THEN NULL WHEN 1 THEN '' ELSE concat('s', (x % 9)::VARCHAR) END
+                        FROM long_sequence(200)
+                        """,
+                        context
+                );
+                // Partition 3: non-inlined (>9 bytes) again
+                engine.execute(
+                        """
+                        INSERT INTO normal_mixed_varchar
+                        SELECT ('2024-01-03'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
+                               (x % 17)::INT,
+                               concat('p3_long_', lpad(x::VARCHAR, 48, 'b'))
+                        FROM long_sequence(200)
+                        """,
+                        context
+                );
+
+                final AtomicBoolean ignored = new AtomicBoolean();
+                final String[] queries = {
+                        "SELECT k, ts, url FROM normal_mixed_varchar ORDER BY k DESC, ts ASC",
+                        "SELECT a.ts, a.url AS u1, b.url AS u2 FROM normal_mixed_varchar a JOIN normal_mixed_varchar b ON a.ts = b.ts ORDER BY a.ts",
+                        "SELECT url, count() AS c FROM normal_mixed_varchar GROUP BY url ORDER BY url"
+                };
+                for (String sql : queries) {
+                    assertMatchesLegacy(engine, compiler, context, sql, ignored);
+                }
+            }, configuration, LOG);
+        });
     }
 
     private static PlanAnalysis assertMatchesLegacy(
