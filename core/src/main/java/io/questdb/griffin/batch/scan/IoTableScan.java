@@ -39,6 +39,7 @@ import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableReaderSnapshot;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.read.FileReadPool;
 import io.questdb.cairo.read.FileReadQueue;
@@ -46,8 +47,10 @@ import io.questdb.cairo.read.FileTask;
 import io.questdb.cairo.read.FileWindow;
 import io.questdb.cairo.read.IoPartition;
 import io.questdb.cairo.read.IoTableReader;
+import io.questdb.cairo.read.ParquetFile;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.ParquetColumnResolver;
+import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.PartitionFrameState;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -64,13 +67,18 @@ import io.questdb.griffin.engine.table.TablePageFrameCursor;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.mp.continuation.Fiber;
 import io.questdb.mp.continuation.TaskWait;
+import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Unsafe;
+import io.questdb.std.str.Path;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -148,10 +156,15 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
     private long deltaPartitionState;
     private int deltaWindowCursor;
     private int deltaWindowCursorHi;
+    private long directEndpointReadBytes;
+    private @Nullable Path endpointPath;
     private boolean hasAnalyzedDirectIo;
+    private @Nullable PlanAnalysis metrics;
     private boolean isAwaitingDeltaOpen;
     private boolean isIntervalRowsComputed;
     private boolean isNonBlockingReadAllowed;
+    private volatile boolean isSinkAdmitting;
+    private volatile @Nullable ScanPrefilter scanPrefilter;
     // the far end, in claim order, of the page frame the next morsel lies in
     private long frameEdge;
     private long frameRowLimit;
@@ -321,6 +334,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
         Misc.free(rowGroups);
         Misc.free(deltaFilterState);
         deltaIoReader = Misc.free(deltaIoReader);
+        endpointPath = Misc.free(endpointPath);
         Misc.free(ioReader);
     }
 
@@ -505,6 +519,10 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
             pageFrameMaxRows = executionContext.getPageFrameMaxRows();
             frameSplitDrivers = isFrameSplitFixed ? 1 : BatchRuntime.executionDriverCount(executionContext);
             final PlanAnalysis activeAnalysis = PlanAnalysis.of(executionContext);
+            metrics = PlanAnalysis.metricsOf(executionContext);
+            directEndpointReadBytes = 0;
+            isSinkAdmitting = false;
+            scanPrefilter = null;
             if (activeAnalysis != null) {
                 hasAnalyzedDirectIo = false;
             }
@@ -595,6 +613,8 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
         deltaIntervalHi = Long.MAX_VALUE;
         deltaFilterState.resetIteration(false);
         isAwaitingDeltaOpen = false;
+        isSinkAdmitting = false;
+        scanPrefilter = null;
         resetCommonState(rowHi - rowLo);
         if (intervals != null) {
             intervalCursor = isClaimBackward ? intervals.size() / 2 - 1 : 0;
@@ -614,6 +634,768 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
     @Override
     public RowRetention rowRetention() {
         return this;
+    }
+
+    @Override
+    public boolean tryReadTimestampEndpoints(
+            long[] out,
+            TableScan.ParquetSliceScratch sliceScratch,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            @Nullable MemoryTracker tracker
+    ) {
+        if (hasRuntimeFilters() || isClaimBackward != isBackward
+                || rowLo != 0 || rowHi != Long.MAX_VALUE
+                || partition != null || search != null || claimedPartitions != 0
+                || reader == null || reader.hasAnyDelta() || reader.getTxFile().hasDeltaState()
+                || reader.hasCatalogPartitions()
+                || rowGroups.isPruning()) {
+            return false;
+        }
+        final ObjList<PushdownFilterCondition> pushdown = frames.getPushdownFilterConditions();
+        if (pushdown != null && pushdown.size() > 0) {
+            return false;
+        }
+        final int tableTsIdx = reader.getMetadata().getTimestampIndex();
+        if (tableTsIdx < 0) {
+            return false;
+        }
+        circuitBreaker.statefulThrowExceptionIfTripped();
+        final int tsType = reader.getMetadata().getColumnType(tableTsIdx);
+        if (intervals == null) {
+            return tryReadUnfilteredTimestampEndpoints(tableTsIdx, tsType, out, circuitBreaker, tracker);
+        }
+        return tryReadIntervalTimestampEndpoints(tableTsIdx, tsType, out, circuitBreaker, tracker);
+    }
+
+    private boolean canReadNativeTimestampFile(int partitionIndex, long partRows, int tableTsIdx) {
+        if (reader.getTxFile().isPartitionComposite(partitionIndex)) {
+            return false;
+        }
+        final long fileRowCount = reader.getFileRowCount(partitionIndex, partRows);
+        final long partTs = reader.getPartitionTimestampByIndex(partitionIndex);
+        return reader.getColumnFileTop(partTs, tableTsIdx, fileRowCount) == 0;
+    }
+
+    private Path getEndpointPath() {
+        if (endpointPath == null) {
+            endpointPath = new Path();
+        }
+        return endpointPath;
+    }
+
+    private long openNativeTimestampFile(FilesFacade ff, Path path, int partitionIndex, int tableTsIdx) {
+        final long partTs = reader.getPartitionTimestampByIndex(partitionIndex);
+        path.of(configuration.getDbRoot()).concat(reader.getTableToken().getDirName());
+        TableUtils.setPathForNativePartition(path, reader.getMetadata().getTimestampType(), reader.getPartitionedBy(),
+                partTs, reader.getTxFile().getPartitionNameTxn(partitionIndex));
+        TableUtils.dFile(path, reader.getMetadata().getColumnName(tableTsIdx), reader.getColumnFileTxn(partTs, tableTsIdx));
+        return IoTableReader.open(ff, path.$(), isDirectIo);
+    }
+
+    private void recordEndpointRead(long readBytes, long neededBytes, boolean isParquet) {
+        directEndpointReadBytes += readBytes;
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.READ_BYTES, readBytes);
+            metrics.addMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES, neededBytes);
+        }
+        if (analysis != null) {
+            hasAnalyzedClaim = true;
+            if (isParquet) {
+                hasAnalyzedParquet = true;
+            } else {
+                hasAnalyzedNative = true;
+            }
+        }
+    }
+
+    private static long readParquetTimestampEndpoint(ParquetMetaFileReader meta, int tsType, boolean isLast) {
+        final int parquetTsIdx = meta.getDesignatedTimestampColumnIndex();
+        final int rgCount = meta.getRowGroupCount();
+        if (parquetTsIdx < 0 || rgCount <= 0
+                || ColumnType.setDesignatedTimestampBit(meta.getColumnType(parquetTsIdx), false) != tsType) {
+            return Numbers.LONG_NULL;
+        }
+        if (isLast) {
+            for (int rg = rgCount - 1; rg >= 0; rg--) {
+                if (meta.getRowGroupSize(rg) > 0) {
+                    return meta.hasInlinedMaxStat(rg, parquetTsIdx)
+                            ? meta.getRowGroupMaxTimestamp(rg, parquetTsIdx)
+                            : Numbers.LONG_NULL;
+                }
+            }
+        } else {
+            for (int rg = 0; rg < rgCount; rg++) {
+                if (meta.getRowGroupSize(rg) > 0) {
+                    return meta.hasInlinedMinStat(rg, parquetTsIdx)
+                            ? meta.getRowGroupMinTimestamp(rg, parquetTsIdx)
+                            : Numbers.LONG_NULL;
+                }
+            }
+        }
+        return Numbers.LONG_NULL;
+    }
+
+    private void readParquetEndpointMetadata(Path path, ParquetFile pq, int partitionIndex) {
+        final long partTs = reader.getPartitionTimestampByIndex(partitionIndex);
+        path.of(configuration.getDbRoot()).concat(reader.getTableToken().getDirName());
+        TableUtils.setPathForNativePartition(path, reader.getMetadata().getTimestampType(), reader.getPartitionedBy(),
+                partTs, reader.getTxFile().getPartitionNameTxn(partitionIndex));
+        path.concat(TableUtils.PARQUET_METADATA_FILE_NAME);
+        pq.readMetadata(path.$(), reader.getTxFile().getPartitionParquetFileSize(partitionIndex));
+        final long metaBytes = pq.getMetadataSize();
+        if (metaBytes > 0) {
+            recordEndpointRead(metaBytes, metaBytes, true);
+        }
+    }
+
+    private long readSingleNativeTimestamp(FilesFacade ff, long fd, long bufAddr, int partitionIndex, long row) {
+        final long offset = row << 3;
+        final long readOffset = isDirectIo ? (offset & -Files.DIRECT_IO_ALIGNMENT) : offset;
+        final long readLen = isDirectIo ? Files.DIRECT_IO_ALIGNMENT : Long.BYTES;
+        final long bytes = ff.read(fd, bufAddr, readLen, readOffset);
+        final long required = offset - readOffset + Long.BYTES;
+        if (bytes < required) {
+            throw CairoException.critical(bytes < 0 ? ff.errno() : 0)
+                    .put("could not read designated timestamp [table=").put(reader.getTableToken().getTableName())
+                    .put(", partitionIndex=").put(partitionIndex)
+                    .put(", offset=").put(readOffset)
+                    .put(", size=").put(readLen)
+                    .put(", read=").put(bytes)
+                    .put(']');
+        }
+        recordEndpointRead(bytes, Long.BYTES, false);
+        return Unsafe.getLong(bufAddr + (offset - readOffset));
+    }
+
+    private boolean tryReadUnfilteredTimestampEndpoints(
+            int tableTsIdx,
+            int tsType,
+            long[] out,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            @Nullable MemoryTracker tracker
+    ) {
+        final int partCount = ioReader.getPartitionCount();
+        long totalRows = 0;
+        int pFirst = -1;
+        long pFirstRows = 0;
+        int pLast = -1;
+        long pLastRows = 0;
+        for (int p = 0; p < partCount; p++) {
+            if ((p & 1023) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTripped();
+            }
+            final long partRows = reader.getPartitionRowCountFromMetadata(p);
+            if (partRows < 0) {
+                return false;
+            }
+            if (partRows > 0) {
+                if (pFirst < 0) {
+                    pFirst = p;
+                    pFirstRows = partRows;
+                }
+                pLast = p;
+                pLastRows = partRows;
+                totalRows += partRows;
+            }
+        }
+        if (totalRows == 0) {
+            out[0] = 0;
+            out[1] = Numbers.LONG_NULL;
+            out[2] = Numbers.LONG_NULL;
+            out[3] = isBackward ? 1L : 0L;
+            return true;
+        }
+        final byte firstFmt = reader.getPartitionFormat(pFirst);
+        final byte lastFmt = reader.getPartitionFormat(pLast);
+        if ((firstFmt != PartitionFormat.NATIVE && firstFmt != PartitionFormat.PARQUET)
+                || (lastFmt != PartitionFormat.NATIVE && lastFmt != PartitionFormat.PARQUET)) {
+            return false;
+        }
+        if (firstFmt == PartitionFormat.NATIVE && !canReadNativeTimestampFile(pFirst, pFirstRows, tableTsIdx)) {
+            return false;
+        }
+        if (pLast != pFirst && lastFmt == PartitionFormat.NATIVE && !canReadNativeTimestampFile(pLast, pLastRows, tableTsIdx)) {
+            return false;
+        }
+        final FilesFacade ff = configuration.getFilesFacade();
+        final Path path = getEndpointPath();
+        final boolean hasNative = firstFmt == PartitionFormat.NATIVE || lastFmt == PartitionFormat.NATIVE;
+        final long bufSize = hasNative ? (isDirectIo ? 2L * Files.DIRECT_IO_ALIGNMENT : Long.BYTES) : 0;
+        long rawBuf = 0;
+        long openFd = -1;
+        ParquetFile pq = null;
+        Throwable failure = null;
+        final long minTs;
+        final long maxTs;
+        try {
+            final long bufAddr;
+            if (bufSize > 0) {
+                rawBuf = Unsafe.malloc(bufSize, MemoryTag.NATIVE_TABLE_READER, tracker);
+                bufAddr = isDirectIo ? ((rawBuf + Files.DIRECT_IO_ALIGNMENT - 1) & -Files.DIRECT_IO_ALIGNMENT) : rawBuf;
+            } else {
+                bufAddr = 0;
+            }
+            if (pFirst == pLast) {
+                if (firstFmt == PartitionFormat.NATIVE) {
+                    openFd = openNativeTimestampFile(ff, path, pFirst, tableTsIdx);
+                    if (isDirectIo) {
+                        final long lastRow = pFirstRows - 1;
+                        final long lastOffset = lastRow << 3;
+                        final long bytes = ff.read(openFd, bufAddr, Files.DIRECT_IO_ALIGNMENT, 0);
+                        if (bytes < Long.BYTES) {
+                            throw CairoException.critical(bytes < 0 ? ff.errno() : 0)
+                                    .put("could not read designated timestamp [table=").put(reader.getTableToken().getTableName())
+                                    .put(", partitionIndex=").put(pFirst)
+                                    .put(", offset=0, size=").put(Files.DIRECT_IO_ALIGNMENT)
+                                    .put(", read=").put(bytes)
+                                    .put(']');
+                        }
+                        minTs = Unsafe.getLong(bufAddr);
+                        if (lastRow == 0) {
+                            recordEndpointRead(bytes, Long.BYTES, false);
+                            maxTs = minTs;
+                        } else if ((lastOffset & -Files.DIRECT_IO_ALIGNMENT) == 0) {
+                            if (bytes < lastOffset + Long.BYTES) {
+                                throw CairoException.critical(0)
+                                        .put("could not read designated timestamp [table=").put(reader.getTableToken().getTableName())
+                                        .put(", partitionIndex=").put(pFirst)
+                                        .put(", offset=0, size=").put(Files.DIRECT_IO_ALIGNMENT)
+                                        .put(", read=").put(bytes)
+                                        .put(']');
+                            }
+                            recordEndpointRead(bytes, 2L * Long.BYTES, false);
+                            maxTs = Unsafe.getLong(bufAddr + lastOffset);
+                        } else {
+                            recordEndpointRead(bytes, Long.BYTES, false);
+                            maxTs = readSingleNativeTimestamp(ff, openFd, bufAddr, pFirst, lastRow);
+                        }
+                    } else {
+                        minTs = readSingleNativeTimestamp(ff, openFd, bufAddr, pFirst, 0);
+                        maxTs = pFirstRows == 1 ? minTs : readSingleNativeTimestamp(ff, openFd, bufAddr, pFirst, pFirstRows - 1);
+                    }
+                    final long closed = openFd;
+                    openFd = -1;
+                    if (!ff.close(closed)) {
+                        throw CairoException.critical(ff.errno()).put("could not close column file [fd=").put(closed).put(']');
+                    }
+                } else {
+                    pq = new ParquetFile(ff);
+                    readParquetEndpointMetadata(path, pq, pFirst);
+                    final ParquetMetaFileReader meta = pq.getMetadata();
+                    minTs = readParquetTimestampEndpoint(meta, tsType, false);
+                    maxTs = readParquetTimestampEndpoint(meta, tsType, true);
+                }
+            } else {
+                if (firstFmt == PartitionFormat.NATIVE) {
+                    openFd = openNativeTimestampFile(ff, path, pFirst, tableTsIdx);
+                    minTs = readSingleNativeTimestamp(ff, openFd, bufAddr, pFirst, 0);
+                    final long closed = openFd;
+                    openFd = -1;
+                    if (!ff.close(closed)) {
+                        throw CairoException.critical(ff.errno()).put("could not close column file [fd=").put(closed).put(']');
+                    }
+                } else {
+                    pq = new ParquetFile(ff);
+                    readParquetEndpointMetadata(path, pq, pFirst);
+                    minTs = readParquetTimestampEndpoint(pq.getMetadata(), tsType, false);
+                    final CairoException closeErr = pq.close();
+                    if (closeErr != null) {
+                        throw closeErr;
+                    }
+                }
+                if (minTs == Numbers.LONG_NULL) {
+                    return false;
+                }
+                circuitBreaker.statefulThrowExceptionIfTripped();
+                if (lastFmt == PartitionFormat.NATIVE) {
+                    openFd = openNativeTimestampFile(ff, path, pLast, tableTsIdx);
+                    maxTs = readSingleNativeTimestamp(ff, openFd, bufAddr, pLast, pLastRows - 1);
+                    final long closed = openFd;
+                    openFd = -1;
+                    if (!ff.close(closed)) {
+                        throw CairoException.critical(ff.errno()).put("could not close column file [fd=").put(closed).put(']');
+                    }
+                } else {
+                    if (pq == null) {
+                        pq = new ParquetFile(ff);
+                    }
+                    readParquetEndpointMetadata(path, pq, pLast);
+                    maxTs = readParquetTimestampEndpoint(pq.getMetadata(), tsType, true);
+                }
+            }
+        } catch (Throwable th) {
+            failure = th;
+            throw th;
+        } finally {
+            Throwable cleanup = failure;
+            if (openFd != -1) {
+                final long closed = openFd;
+                openFd = -1;
+                if (!ff.close(closed)) {
+                    cleanup = Misc.foldCleanupFailure(
+                            cleanup,
+                            CairoException.critical(ff.errno()).put("could not close column file [fd=").put(closed).put(']')
+                    );
+                }
+            }
+            if (pq != null) {
+                final CairoException pqErr = pq.close();
+                if (pqErr != null) {
+                    cleanup = Misc.foldCleanupFailure(cleanup, pqErr);
+                }
+            }
+            if (rawBuf != 0) {
+                Unsafe.free(rawBuf, bufSize, MemoryTag.NATIVE_TABLE_READER, tracker);
+            }
+            if (failure == null && cleanup != null) {
+                CairoException.rethrowCleanupFailure(cleanup);
+            }
+        }
+        if (minTs == Numbers.LONG_NULL || maxTs == Numbers.LONG_NULL || minTs > maxTs) {
+            return false;
+        }
+        out[0] = totalRows;
+        out[1] = minTs;
+        out[2] = maxTs;
+        out[3] = isBackward ? 1L : 0L;
+        return true;
+    }
+
+    private boolean tryReadIntervalTimestampEndpoints(
+            int tableTsIdx,
+            int tsType,
+            long[] out,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            @Nullable MemoryTracker tracker
+    ) {
+        assert intervals != null;
+        final int intervalCount = intervals.size() / 2;
+        if (intervalCount == 0 || ioReader.getPartitionCount() == 0) {
+            out[0] = 0;
+            out[1] = Numbers.LONG_NULL;
+            out[2] = Numbers.LONG_NULL;
+            out[3] = isBackward ? 1L : 0L;
+            return true;
+        }
+        // Require strictly ascending, non-overlapping valid intervals so rows are never double-counted.
+        boolean hasPrev = false;
+        long prevHi = Long.MIN_VALUE;
+        for (int i = 0; i < intervalCount; i++) {
+            final long lo = intervals.getQuick(2 * i);
+            final long hi = intervals.getQuick(2 * i + 1);
+            if (lo > hi) {
+                continue;
+            }
+            if (hasPrev && lo <= prevHi) {
+                return false;
+            }
+            hasPrev = true;
+            prevHi = hi;
+        }
+        final boolean isPartitioned = PartitionBy.isPartitioned(reader.getPartitionedBy());
+        final FilesFacade ff = configuration.getFilesFacade();
+        final Path path = getEndpointPath();
+        final long blockBufSize = 2L * Files.DIRECT_IO_ALIGNMENT;
+        long rawBuf = 0;
+        long rawBufSize = 0;
+        long bufAddr = 0;
+        long openFd = -1;
+        int openNativePart = -1;
+        long cachedBlockOff = -1;
+        long cachedBlockBytes = 0;
+        ParquetFile openPq = null;
+        int openPqPart = -1;
+        Throwable failure = null;
+        long totalRows = 0;
+        boolean hasRows = false;
+        long minTs = Numbers.LONG_NULL;
+        long maxTs = Numbers.LONG_NULL;
+        int deferredMinPart = -1;
+        long deferredMinPartRows = 0;
+        int deferredMaxPart = -1;
+        long deferredMaxPartRows = 0;
+        int checked = 0;
+        try {
+            for (int i = 0; i < intervalCount; i++) {
+                final long intervalLo = intervals.getQuick(2 * i);
+                final long intervalHi = intervals.getQuick(2 * i + 1);
+                if (intervalLo > intervalHi) {
+                    continue;
+                }
+                final int pLo = firstPartition(i);
+                final int pHi = lastPartition(i);
+                if (pLo > pHi) {
+                    continue;
+                }
+                for (int p = pLo; p <= pHi; p++) {
+                    if ((++checked & 1023) == 0) {
+                        circuitBreaker.statefulThrowExceptionIfTripped();
+                    }
+                    final long partRows = reader.getPartitionRowCountFromMetadata(p);
+                    if (partRows < 0) {
+                        return false;
+                    }
+                    if (partRows == 0) {
+                        continue;
+                    }
+                    if (isPartitioned) {
+                        final long partMaxBound = Math.min(reader.getPartitionMaxTimestampFromMetadata(p), reader.getMaxTimestamp());
+                        if (partMaxBound < intervalLo) {
+                            continue;
+                        }
+                    }
+                    if (isPartitionInsideInterval(p, intervalLo, intervalHi)) {
+                        totalRows += partRows;
+                        if (!hasRows) {
+                            hasRows = true;
+                            deferredMinPart = p;
+                            deferredMinPartRows = partRows;
+                        }
+                        deferredMaxPart = p;
+                        deferredMaxPartRows = partRows;
+                        continue;
+                    }
+                    final byte fmt = reader.getPartitionFormat(p);
+                    if (fmt == PartitionFormat.NATIVE) {
+                        if (!canReadNativeTimestampFile(p, partRows, tableTsIdx)) {
+                            return false;
+                        }
+                        if (rawBuf == 0) {
+                            rawBuf = Unsafe.malloc(blockBufSize, MemoryTag.NATIVE_TABLE_READER, tracker);
+                            rawBufSize = blockBufSize;
+                            bufAddr = (rawBuf + Files.DIRECT_IO_ALIGNMENT - 1) & -Files.DIRECT_IO_ALIGNMENT;
+                        }
+                        if (openNativePart != p) {
+                            if (openFd != -1) {
+                                final long closed = openFd;
+                                openFd = -1;
+                                openNativePart = -1;
+                                cachedBlockOff = -1;
+                                if (!ff.close(closed)) {
+                                    throw CairoException.critical(ff.errno()).put("could not close column file [fd=").put(closed).put(']');
+                                }
+                            }
+                            openFd = openNativeTimestampFile(ff, path, p, tableTsIdx);
+                            openNativePart = p;
+                            cachedBlockOff = -1;
+                            cachedBlockBytes = 0;
+                        }
+                        // Binary search [lo, hi) on the single open timestamp file using the cached aligned block.
+                        long sLo = 0;
+                        long sHi = partRows;
+                        while (sLo < sHi) {
+                            final long mid = (sLo + sHi) >>> 1;
+                            final long off = mid << 3;
+                            final long alignedOff = off & -Files.DIRECT_IO_ALIGNMENT;
+                            if (cachedBlockOff != alignedOff) {
+                                cachedBlockOff = -1;
+                                cachedBlockBytes = readNativeAlignedBlock(ff, openFd, bufAddr, p, alignedOff, off - alignedOff + Long.BYTES);
+                                cachedBlockOff = alignedOff;
+                            } else if (cachedBlockBytes < off - alignedOff + Long.BYTES) {
+                                throw shortTimestampRead(p, alignedOff, cachedBlockBytes);
+                            }
+                            final long val = Unsafe.getLong(bufAddr + (off - alignedOff));
+                            if (val < intervalLo) {
+                                sLo = mid + 1;
+                            } else {
+                                sHi = mid;
+                            }
+                        }
+                        final long matchLo = sLo;
+                        long eLo = matchLo;
+                        long eHi = partRows;
+                        while (eLo < eHi) {
+                            final long mid = (eLo + eHi) >>> 1;
+                            final long off = mid << 3;
+                            final long alignedOff = off & -Files.DIRECT_IO_ALIGNMENT;
+                            if (cachedBlockOff != alignedOff) {
+                                cachedBlockOff = -1;
+                                cachedBlockBytes = readNativeAlignedBlock(ff, openFd, bufAddr, p, alignedOff, off - alignedOff + Long.BYTES);
+                                cachedBlockOff = alignedOff;
+                            } else if (cachedBlockBytes < off - alignedOff + Long.BYTES) {
+                                throw shortTimestampRead(p, alignedOff, cachedBlockBytes);
+                            }
+                            final long val = Unsafe.getLong(bufAddr + (off - alignedOff));
+                            if (val <= intervalHi) {
+                                eLo = mid + 1;
+                            } else {
+                                eHi = mid;
+                            }
+                        }
+                        final long matchHi = eLo;
+                        if (matchLo < matchHi) {
+                            final long loOff = matchLo << 3;
+                            final long loAligned = loOff & -Files.DIRECT_IO_ALIGNMENT;
+                            if (cachedBlockOff != loAligned) {
+                                cachedBlockOff = -1;
+                                cachedBlockBytes = readNativeAlignedBlock(ff, openFd, bufAddr, p, loAligned, loOff - loAligned + Long.BYTES);
+                                cachedBlockOff = loAligned;
+                            } else if (cachedBlockBytes < loOff - loAligned + Long.BYTES) {
+                                throw shortTimestampRead(p, loAligned, cachedBlockBytes);
+                            }
+                            final long loTs = Unsafe.getLong(bufAddr + (loOff - loAligned));
+                            final long hiTs;
+                            if (matchHi - matchLo == 1) {
+                                hiTs = loTs;
+                            } else {
+                                final long hiOff = (matchHi - 1) << 3;
+                                final long hiAligned = hiOff & -Files.DIRECT_IO_ALIGNMENT;
+                                if (cachedBlockOff != hiAligned) {
+                                    cachedBlockOff = -1;
+                                    cachedBlockBytes = readNativeAlignedBlock(ff, openFd, bufAddr, p, hiAligned, hiOff - hiAligned + Long.BYTES);
+                                    cachedBlockOff = hiAligned;
+                                } else if (cachedBlockBytes < hiOff - hiAligned + Long.BYTES) {
+                                    throw shortTimestampRead(p, hiAligned, cachedBlockBytes);
+                                }
+                                hiTs = Unsafe.getLong(bufAddr + (hiOff - hiAligned));
+                            }
+                            if (loTs == Numbers.LONG_NULL || hiTs == Numbers.LONG_NULL || loTs > hiTs) {
+                                return false;
+                            }
+                            totalRows += matchHi - matchLo;
+                            if (!hasRows) {
+                                hasRows = true;
+                                minTs = loTs;
+                                deferredMinPart = -1;
+                            }
+                            maxTs = hiTs;
+                            deferredMaxPart = -1;
+                        }
+                    } else if (fmt == PartitionFormat.PARQUET) {
+                        if (openPqPart != p) {
+                            if (openPq != null) {
+                                final CairoException closeErr = openPq.close();
+                                openPqPart = -1;
+                                if (closeErr != null) {
+                                    throw closeErr;
+                                }
+                            } else {
+                                openPq = new ParquetFile(ff);
+                            }
+                            readParquetEndpointMetadata(path, openPq, p);
+                            openPqPart = p;
+                        }
+                        final ParquetMetaFileReader meta = openPq.getMetadata();
+                        final int parquetTsIdx = meta.getDesignatedTimestampColumnIndex();
+                        final int rgCount = meta.getRowGroupCount();
+                        if (parquetTsIdx < 0 || rgCount <= 0
+                                || ColumnType.setDesignatedTimestampBit(meta.getColumnType(parquetTsIdx), false) != tsType) {
+                            return false;
+                        }
+                        for (int rg = 0; rg < rgCount; rg++) {
+                            final long rgRows = meta.getRowGroupSize(rg);
+                            if (rgRows <= 0) {
+                                continue;
+                            }
+                            if (!meta.hasInlinedMinStat(rg, parquetTsIdx) || !meta.hasInlinedMaxStat(rg, parquetTsIdx)) {
+                                return false;
+                            }
+                            final long rgMin = meta.getRowGroupMinTimestamp(rg, parquetTsIdx);
+                            final long rgMax = meta.getRowGroupMaxTimestamp(rg, parquetTsIdx);
+                            if (rgMin == Numbers.LONG_NULL || rgMax == Numbers.LONG_NULL || rgMin > rgMax) {
+                                return false;
+                            }
+                            if (rgMax < intervalLo || rgMin > intervalHi) {
+                                continue;
+                            }
+                            if (rgMin >= intervalLo && rgMax <= intervalHi) {
+                                totalRows += rgRows;
+                                if (!hasRows) {
+                                    hasRows = true;
+                                    minTs = rgMin;
+                                    deferredMinPart = -1;
+                                }
+                                maxTs = rgMax;
+                                deferredMaxPart = -1;
+                            } else {
+                                // Straddling Parquet row group: fall back to full scan to avoid decoding data pages here.
+                                return false;
+                            }
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            if (!hasRows) {
+                out[0] = 0;
+                out[1] = Numbers.LONG_NULL;
+                out[2] = Numbers.LONG_NULL;
+                out[3] = isBackward ? 1L : 0L;
+                return true;
+            }
+            // Resolve at most 2 deferred completely-inside endpoint partitions (never opens interior partitions).
+            if (deferredMinPart >= 0) {
+                final byte fmt = reader.getPartitionFormat(deferredMinPart);
+                if (fmt == PartitionFormat.NATIVE) {
+                    if (!canReadNativeTimestampFile(deferredMinPart, deferredMinPartRows, tableTsIdx)) {
+                        return false;
+                    }
+                    if (rawBuf == 0) {
+                        rawBufSize = isDirectIo ? blockBufSize : Long.BYTES;
+                        rawBuf = Unsafe.malloc(rawBufSize, MemoryTag.NATIVE_TABLE_READER, tracker);
+                        bufAddr = isDirectIo ? ((rawBuf + Files.DIRECT_IO_ALIGNMENT - 1) & -Files.DIRECT_IO_ALIGNMENT) : rawBuf;
+                    }
+                    if (openNativePart != deferredMinPart) {
+                        if (openFd != -1) {
+                            final long closed = openFd;
+                            openFd = -1;
+                            openNativePart = -1;
+                            cachedBlockOff = -1;
+                            if (!ff.close(closed)) {
+                                throw CairoException.critical(ff.errno()).put("could not close column file [fd=").put(closed).put(']');
+                            }
+                        }
+                        openFd = openNativeTimestampFile(ff, path, deferredMinPart, tableTsIdx);
+                        openNativePart = deferredMinPart;
+                        cachedBlockOff = -1;
+                    }
+                    minTs = readSingleNativeTimestamp(ff, openFd, bufAddr, deferredMinPart, 0);
+                } else if (fmt == PartitionFormat.PARQUET) {
+                    if (openPqPart != deferredMinPart) {
+                        if (openPq != null) {
+                            final CairoException closeErr = openPq.close();
+                            openPqPart = -1;
+                            if (closeErr != null) {
+                                throw closeErr;
+                            }
+                        } else {
+                            openPq = new ParquetFile(ff);
+                        }
+                        readParquetEndpointMetadata(path, openPq, deferredMinPart);
+                        openPqPart = deferredMinPart;
+                    }
+                    minTs = readParquetTimestampEndpoint(openPq.getMetadata(), tsType, false);
+                } else {
+                    return false;
+                }
+                if (minTs == Numbers.LONG_NULL) {
+                    return false;
+                }
+            }
+            if (deferredMaxPart >= 0) {
+                final byte fmt = reader.getPartitionFormat(deferredMaxPart);
+                if (fmt == PartitionFormat.NATIVE) {
+                    if (!canReadNativeTimestampFile(deferredMaxPart, deferredMaxPartRows, tableTsIdx)) {
+                        return false;
+                    }
+                    if (rawBuf == 0) {
+                        rawBufSize = isDirectIo ? blockBufSize : Long.BYTES;
+                        rawBuf = Unsafe.malloc(rawBufSize, MemoryTag.NATIVE_TABLE_READER, tracker);
+                        bufAddr = isDirectIo ? ((rawBuf + Files.DIRECT_IO_ALIGNMENT - 1) & -Files.DIRECT_IO_ALIGNMENT) : rawBuf;
+                    }
+                    if (openNativePart != deferredMaxPart) {
+                        if (openFd != -1) {
+                            final long closed = openFd;
+                            openFd = -1;
+                            openNativePart = -1;
+                            cachedBlockOff = -1;
+                            if (!ff.close(closed)) {
+                                throw CairoException.critical(ff.errno()).put("could not close column file [fd=").put(closed).put(']');
+                            }
+                        }
+                        openFd = openNativeTimestampFile(ff, path, deferredMaxPart, tableTsIdx);
+                        openNativePart = deferredMaxPart;
+                        cachedBlockOff = -1;
+                    }
+                    maxTs = (deferredMaxPart == deferredMinPart && deferredMaxPartRows == 1)
+                            ? minTs
+                            : readSingleNativeTimestamp(ff, openFd, bufAddr, deferredMaxPart, deferredMaxPartRows - 1);
+                } else if (fmt == PartitionFormat.PARQUET) {
+                    if (openPqPart != deferredMaxPart) {
+                        if (openPq != null) {
+                            final CairoException closeErr = openPq.close();
+                            openPqPart = -1;
+                            if (closeErr != null) {
+                                throw closeErr;
+                            }
+                        } else {
+                            openPq = new ParquetFile(ff);
+                        }
+                        readParquetEndpointMetadata(path, openPq, deferredMaxPart);
+                        openPqPart = deferredMaxPart;
+                    }
+                    maxTs = readParquetTimestampEndpoint(openPq.getMetadata(), tsType, true);
+                } else {
+                    return false;
+                }
+                if (maxTs == Numbers.LONG_NULL) {
+                    return false;
+                }
+            }
+        } catch (Throwable th) {
+            failure = th;
+            throw th;
+        } finally {
+            Throwable cleanup = failure;
+            if (openFd != -1) {
+                final long closed = openFd;
+                openFd = -1;
+                if (!ff.close(closed)) {
+                    cleanup = Misc.foldCleanupFailure(
+                            cleanup,
+                            CairoException.critical(ff.errno()).put("could not close column file [fd=").put(closed).put(']')
+                    );
+                }
+            }
+            if (openPq != null) {
+                final CairoException pqErr = openPq.close();
+                if (pqErr != null) {
+                    cleanup = Misc.foldCleanupFailure(cleanup, pqErr);
+                }
+            }
+            if (rawBuf != 0) {
+                Unsafe.free(rawBuf, rawBufSize, MemoryTag.NATIVE_TABLE_READER, tracker);
+            }
+            if (failure == null && cleanup != null) {
+                CairoException.rethrowCleanupFailure(cleanup);
+            }
+        }
+        if (minTs == Numbers.LONG_NULL || maxTs == Numbers.LONG_NULL || minTs > maxTs) {
+            return false;
+        }
+        out[0] = totalRows;
+        out[1] = minTs;
+        out[2] = maxTs;
+        out[3] = isBackward ? 1L : 0L;
+        return true;
+    }
+
+    private long readNativeAlignedBlock(FilesFacade ff, long fd, long bufAddr, int partitionIndex, long alignedOffset, long requiredBytes) {
+        final long bytes = ff.read(fd, bufAddr, Files.DIRECT_IO_ALIGNMENT, alignedOffset);
+        if (bytes < requiredBytes) {
+            throw shortTimestampRead(partitionIndex, alignedOffset, bytes);
+        }
+        recordEndpointRead(bytes, Long.BYTES, false);
+        return bytes;
+    }
+
+    private CairoException shortTimestampRead(int partitionIndex, long offset, long bytesRead) {
+        return CairoException.critical(bytesRead < 0 ? configuration.getFilesFacade().errno() : 0)
+                .put("could not read designated timestamp [table=").put(reader.getTableToken().getTableName())
+                .put(", partitionIndex=").put(partitionIndex)
+                .put(", offset=").put(offset)
+                .put(", size=").put(Files.DIRECT_IO_ALIGNMENT)
+                .put(", read=").put(bytesRead)
+                .put(']');
+    }
+
+    @Override
+    public void setScanPrefilter(@Nullable ScanPrefilter prefilter) {
+        this.scanPrefilter = prefilter;
+    }
+
+    @Override
+    public void setSinkAdmitting(boolean admitting) {
+        this.isSinkAdmitting = admitting;
+    }
+
+    @Nullable ScanPrefilter getScanPrefilter() {
+        return scanPrefilter;
+    }
+
+    boolean isSinkAdmitting() {
+        return isSinkAdmitting;
     }
 
     @Override
@@ -808,6 +1590,10 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
 
     boolean isLateRead() {
         return isLateRead;
+    }
+
+    boolean isLateMaterializationEnabled() {
+        return configuration.isBatchReadLateMaterializationEnabled();
     }
 
     /**
@@ -1434,7 +2220,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
             failure = retainer.release(failure);
         }
         if (activeAnalysis != null) {
-            long bytesRead = 0;
+            long bytesRead = directEndpointReadBytes;
             for (int i = 0, n = readers.size(); i < n; i++) {
                 bytesRead += readers.get(i).getReadBytes();
             }
@@ -1443,6 +2229,10 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
             }
             recordFrameAnalysis(activeAnalysis, isDirectIo() || hasAnalyzedDirectIo ? "direct_io" : "io", bytesRead, skippedRgs);
         }
+        metrics = null;
+        directEndpointReadBytes = 0;
+        isSinkAdmitting = false;
+        scanPrefilter = null;
         failure = chunkStorages.release(failure);
         resetHeldRowGroupState();
         tracker = null;
@@ -1516,7 +2306,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
      */
     private void preopenAhead(IoMorselReader target) {
         if (claimedPartitions <= 1 || isClaimBackward != isBackward || rowsLeft != Long.MAX_VALUE
-                || skipLeft != 0 || retainer != null || isMemoryLimited()
+                || skipLeft != 0 || retainer != null || isMemoryLimited() || isSinkAdmitting
                 || queue == null || !queue.isAsync() || target.isBriefConsumer()) {
             return;
         }

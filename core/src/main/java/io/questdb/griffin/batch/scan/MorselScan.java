@@ -35,10 +35,12 @@ import io.questdb.griffin.batch.plan.PhysicalSegmentInput;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.BitSet;
 import io.questdb.std.LongList;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Numbers;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
@@ -90,6 +92,19 @@ public interface MorselScan extends QuietCloseable {
     }
 
     /**
+     * Installs or clears an immutable single-column prefilter pushed down from a terminal sink.
+     */
+    default void setScanPrefilter(@Nullable ScanPrefilter prefilter) {
+    }
+
+    /**
+     * Marks whether a terminal sink is in its initial admission lead phase so explicit-IO scans can
+     * avoid speculative multi-partition pre-opens and oversized read-ahead until admission decides.
+     */
+    default void setSinkAdmitting(boolean admitting) {
+    }
+
+    /**
      * About how many rows the open scan delivers, which sizes its morsels, or -1. A scan tells the same however it reads
      * them, see {@link PhysicalSegmentInput#fixMorsels}.
      */
@@ -102,6 +117,20 @@ public interface MorselScan extends QuietCloseable {
      */
     default long fallingRowIdBits() {
         return 0L;
+    }
+
+    /**
+     * Reads exact row count and designated-timestamp endpoints directly without scanning interior rows.
+     * Writes {@code [rowCount, minTs, maxTs, isBackward ? 1 : 0]} into {@code out} when direct access
+     * succeeds, or returns false so the caller falls back to batch execution.
+     */
+    default boolean tryReadTimestampEndpoints(
+            long[] out,
+            TableScan.ParquetSliceScratch sliceScratch,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            @Nullable MemoryTracker tracker
+    ) {
+        return false;
     }
 
     /**

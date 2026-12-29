@@ -443,6 +443,16 @@ public final class BatchPipeline extends StageChain implements BatchSource {
         }
 
         @Override
+        public boolean tryReadTimestampEndpoints(
+                long[] out,
+                TableScan.ParquetSliceScratch sliceScratch,
+                SqlExecutionCircuitBreaker circuitBreaker,
+                @Nullable MemoryTracker tracker
+        ) {
+            return traits.isColumnSelection() && scan().tryReadTimestampEndpoints(out, sliceScratch, circuitBreaker, tracker);
+        }
+
+        @Override
         public void limitRows(long lo, long hi) {
             scan().limitRows(lo, hi);
         }

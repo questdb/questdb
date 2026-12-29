@@ -2717,6 +2717,33 @@ impl Grouping {
         }
     }
 
+    /// Returns the input batch column index of the active frozen SIMD prefilter, or `-1` when
+    /// admission has not frozen or all keys are variable-width / boolean.
+    pub fn frozen_prefilter_column(&self) -> i64 {
+        self.capped
+            .as_deref()
+            .and_then(capped::CappedState::frozen)
+            .and_then(capped::FrozenKeySet::prefilter_column)
+            .map_or(-1, i64::from)
+    }
+
+    /// Scans `rows` contiguous fixed-width values (or canonical NULL when `is_absent` is true)
+    /// through the immutable frozen SIMD prefilter, writing strictly ascending matching row
+    /// offsets `0..rows` into `out`.
+    pub fn scan_frozen_prefilter(
+        &self,
+        bytes: &[u8],
+        col_type: i32,
+        rows: usize,
+        is_absent: bool,
+        out: &mut [u32],
+    ) -> KernelResult<i64> {
+        let Some(frozen) = self.capped.as_deref().and_then(capped::CappedState::frozen) else {
+            return Ok(capped::PREFILTER_SCAN_UNSUPPORTED);
+        };
+        frozen.scan_prefilter_column(Tier::detect(), bytes, col_type, rows, is_absent, out)
+    }
+
     #[cfg(test)]
     pub(super) fn capped_state_for_test(&self) -> u8 {
         self.capped

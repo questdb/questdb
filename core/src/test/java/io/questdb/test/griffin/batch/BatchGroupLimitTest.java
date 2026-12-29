@@ -39,19 +39,25 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.MemoryTracker;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -675,6 +681,305 @@ public class BatchGroupLimitTest extends AbstractCairoTest {
                 pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
             }
         }, configuration, LOG));
+    }
+
+    @Test
+    public void testExplicitIoFrozenPrefilterSkipsPayloadReadBytes() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 16_384);
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            try {
+                // 160_000 rows across 8 daily partitions with a wide SearchPhrase VARCHAR (~110B/row)
+                // and high-cardinality UserID (8B/row).
+                engine.execute(
+                        "CREATE TABLE hits_io AS ("
+                                + "SELECT "
+                                + "  ((x * 6364136223846793005L + 1442695040888963407L) % 80_000) UserID, "
+                                + "  ('very_long_clickbench_search_phrase_payload_for_explicit_io_read_bytes_verification_' || (x % 40_000))::VARCHAR SearchPhrase, "
+                                + "  (x % 1_000)::LONG v, "
+                                + "  ('2024-01-01'::TIMESTAMP + ((x - 1) / 20_000) * 86_400_000_000L + ((x - 1) % 20_000) * 1_000L)::TIMESTAMP ts "
+                                + "FROM long_sequence(160_000)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        context
+                );
+                final String baseSql = "SELECT UserID, SearchPhrase, count(*) c FROM hits_io GROUP BY UserID, SearchPhrase";
+                final String sumSql = "SELECT UserID, SearchPhrase, count(*) c, sum(v) s FROM hits_io GROUP BY UserID, SearchPhrase";
+                final HashMap<String, String> baseRef = buildFullGroupOracle(compiler, context, baseSql, 2);
+                final HashMap<String, String> sumRef = buildFullGroupOracle(compiler, context, sumSql, 2);
+
+                final SqlExecutionContext serialCtx = TestUtils.createSqlExecutionCtx(engine, 1);
+                for (ScanReadMode mode : new ScanReadMode[]{ScanReadMode.IO, ScanReadMode.DIRECT_IO}) {
+                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode.getName());
+
+                    // Uncapped full scan reads UserID + SearchPhrase.i + SearchPhrase.d (~20 MB).
+                    final long uncappedReadBytes = measureExplicitReadBytes(compiler, context, baseSql, 2, baseRef.size(), baseRef);
+                    // Capped LIMIT 10 pushes frozen prefilter into IoTableScan/IoMorselSource and skips SearchPhrase!
+                    final long cappedReadBytes = measureExplicitReadBytes(compiler, context, baseSql + " LIMIT 10", 2, 10, baseRef);
+                    Assert.assertTrue(
+                            "mode=" + mode + " expected LIMIT 10 READ_BYTES (" + cappedReadBytes
+                                    + ") < uncapped/3 (" + (uncappedReadBytes / 3) + ")",
+                            cappedReadBytes > 0 && cappedReadBytes < uncappedReadBytes / 3
+                    );
+
+                    // Verify single-worker (Mode.ALONE), multi-worker (Mode.LEADING), Bloom (LIMIT 32), and sum(v).
+                    for (SqlExecutionContext ctx : new SqlExecutionContext[]{context, serialCtx}) {
+                        assertUnorderedMatchesOracle(compiler, ctx, baseSql + " LIMIT 1", 2, 1, baseRef);
+                        assertUnorderedMatchesOracle(compiler, ctx, baseSql + " LIMIT 10", 2, 10, baseRef);
+                        assertUnorderedMatchesOracle(compiler, ctx, baseSql + " LIMIT 16", 2, 16, baseRef);
+                        assertUnorderedMatchesOracle(compiler, ctx, baseSql + " LIMIT 17", 2, 17, baseRef);
+                        assertUnorderedMatchesOracle(compiler, ctx, baseSql + " LIMIT 64", 2, 64, baseRef);
+                        assertUnorderedMatchesOracle(compiler, ctx, sumSql + " LIMIT 10", 2, 10, sumRef);
+                    }
+                    assertExplainAnalyzeRunsCleanly(compiler, context, "EXPLAIN ANALYZE " + baseSql + " LIMIT 10");
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, ScanReadMode.MMAP.getName());
+                pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testExplicitIoFrozenPrefilterAbsentSkewedLowCardAndFaults() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 8_192);
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
+        final AtomicBoolean failNextPayloadRead = new AtomicBoolean();
+        final ConcurrentHashMap<Long, Boolean> openColumnFds = new ConcurrentHashMap<>();
+        final TestFilesFacadeImpl faultFf = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                openColumnFds.remove(fd);
+                return super.close(fd);
+            }
+
+            @Override
+            public long openRODirect(LPSZ name) {
+                final long fd = super.openRODirect(name);
+                if (fd >= 0 && (Utf8s.endsWithAscii(name, ".d") || Utf8s.endsWithAscii(name, ".i"))) {
+                    openColumnFds.put(fd, Utf8s.containsAscii(name, "SearchPhrase"));
+                }
+                return fd;
+            }
+
+            @Override
+            public long openRONoCache(LPSZ name) {
+                final long fd = super.openRONoCache(name);
+                if (fd >= 0 && (Utf8s.endsWithAscii(name, ".d") || Utf8s.endsWithAscii(name, ".i"))) {
+                    openColumnFds.put(fd, Utf8s.containsAscii(name, "SearchPhrase"));
+                }
+                return fd;
+            }
+
+            @Override
+            public long read(long fd, long buf, long len, long offset) {
+                if (Boolean.TRUE.equals(openColumnFds.get(fd)) && failNextPayloadRead.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.read(fd, buf, len, offset);
+            }
+        };
+
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(faultFf, () -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            try {
+                // 1. Table with ALTER TABLE ADD COLUMN: earlier partitions have absent key column (NULL)!
+                engine.execute(
+                        "CREATE TABLE absent_io AS ("
+                                + "SELECT ('payload_' || (x % 500))::VARCHAR SearchPhrase, "
+                                + "  (x % 100)::LONG v, "
+                                + "  ('2024-01-01'::TIMESTAMP + ((x - 1) / 10_000) * 86_400_000_000L + ((x - 1) % 10_000) * 1_000L)::TIMESTAMP ts "
+                                + "FROM long_sequence(20_000)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        context
+                );
+                engine.execute("ALTER TABLE absent_io ADD COLUMN UserID LONG", context);
+                // Append partition 3 with populated UserID (both NULL and non-NULL) so frozen keys can contain NULL or not.
+                engine.execute(
+                        "INSERT INTO absent_io "
+                                + "SELECT ('payload_p3_' || (x % 500))::VARCHAR, (x % 100)::LONG, "
+                                + "  ('2024-01-03'::TIMESTAMP + (x - 1) * 1_000L)::TIMESTAMP, "
+                                + "  CASE WHEN x % 50 = 0 THEN NULL::LONG ELSE x % 5_000 END "
+                                + "FROM long_sequence(20_000)",
+                        context
+                );
+                final String absentSql = "SELECT UserID, SearchPhrase, count(*) c, sum(v) s FROM absent_io GROUP BY UserID, SearchPhrase";
+                final HashMap<String, String> absentRef = buildFullGroupOracle(compiler, context, absentSql, 2);
+
+                // 2. Skewed high-hit-rate table (UserID always 7 -> triggers adaptive dense fallback!).
+                engine.execute(
+                        "CREATE TABLE skewed_io AS ("
+                                + "SELECT 7L UserID, ('skew_phrase_' || (x % 500))::VARCHAR SearchPhrase, "
+                                + "  x::LONG v, "
+                                + "  ('2024-01-01'::TIMESTAMP + ((x - 1) / 10_000) * 86_400_000_000L + ((x - 1) % 10_000) * 1_000L)::TIMESTAMP ts "
+                                + "FROM long_sequence(40_000)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        context
+                );
+                final String skewedSql = "SELECT UserID, SearchPhrase, count(*) c, sum(v) s FROM skewed_io GROUP BY UserID, SearchPhrase";
+                final HashMap<String, String> skewedRef = buildFullGroupOracle(compiler, context, skewedSql, 2);
+
+                // 3. Low-cardinality table (< cap distinct groups across > ADMISSION_SCAN_ROWS -> STATE_DISABLED fallback).
+                engine.execute(
+                        "CREATE TABLE lowcard_io AS ("
+                                + "SELECT (x % 4)::LONG UserID, ('low_' || (x % 4))::VARCHAR SearchPhrase, "
+                                + "  ('2024-01-01'::TIMESTAMP + ((x - 1) / 25_000) * 86_400_000_000L + ((x - 1) % 25_000) * 1_000L)::TIMESTAMP ts "
+                                + "FROM long_sequence(75_000)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        context
+                );
+                final String lowCardSql = "SELECT UserID, SearchPhrase, count(*) c FROM lowcard_io GROUP BY UserID, SearchPhrase";
+                final HashMap<String, String> lowCardRef = buildFullGroupOracle(compiler, context, lowCardSql, 2);
+
+                // 4. Mixed native + Parquet partitions table.
+                engine.execute(
+                        "CREATE TABLE mix_q17 AS ("
+                                + "SELECT (x % 3_000)::LONG UserID, ('mix_phrase_long_value_' || (x % 1_500))::VARCHAR SearchPhrase, "
+                                + "  ('2024-01-01'::TIMESTAMP + ((x - 1) / 10_000) * 86_400_000_000L + ((x - 1) % 10_000) * 1_000L)::TIMESTAMP ts "
+                                + "FROM long_sequence(40_000)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        context
+                );
+                engine.execute("ALTER TABLE mix_q17 CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-03'", context);
+                final String mixSql = "SELECT UserID, SearchPhrase, count(*) c FROM mix_q17 GROUP BY UserID, SearchPhrase";
+                final HashMap<String, String> mixRef = buildFullGroupOracle(compiler, context, mixSql, 2);
+
+                // 5. Sparse multi-partition native table for sparse-payload OOM, fault injection, and backward-scan coverage.
+                engine.execute(
+                        "CREATE TABLE sparse_io AS ("
+                                + "SELECT ((x * 6364136223846793005L + 1442695040888963407L) % 20_000) UserID, "
+                                + "  ('sparse_search_phrase_payload_for_fault_and_oom_tests_' || (x % 10_000))::VARCHAR SearchPhrase, "
+                                + "  ('2024-01-01'::TIMESTAMP + ((x - 1) / 10_000) * 86_400_000_000L + ((x - 1) % 10_000) * 1_000L)::TIMESTAMP ts "
+                                + "FROM long_sequence(60_000)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        context
+                );
+                final String sparseSql = "SELECT UserID, SearchPhrase, count(*) c FROM sparse_io GROUP BY UserID, SearchPhrase";
+                final HashMap<String, String> sparseRef = buildFullGroupOracle(compiler, context, sparseSql, 2);
+
+                for (ScanReadMode mode : new ScanReadMode[]{ScanReadMode.IO, ScanReadMode.DIRECT_IO}) {
+                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode.getName());
+                    assertUnorderedMatchesOracle(compiler, context, absentSql + " LIMIT 10", 2, 10, absentRef);
+                    assertUnorderedMatchesOracle(compiler, context, skewedSql + " LIMIT 10", 2, 10, skewedRef);
+                    assertUnorderedMatchesOracle(compiler, context, lowCardSql + " LIMIT 10", 2, 4, lowCardRef);
+                    assertUnorderedMatchesOracle(compiler, context, mixSql + " LIMIT 10", 2, 10, mixRef);
+                    assertUnorderedMatchesOracle(compiler, context, sparseSql + " LIMIT 10", 2, 10, sparseRef);
+
+                    // Tight MemoryTracker OOM under explicit IO on BOTH sparse prefilter and skewed dense fallback: 0 leaked memory, 0 leaked FDs!
+                    final long savedLimit = configuration.getQueryMemoryLimitBytes();
+                    try {
+                        for (String oomSql : new String[]{sparseSql + " LIMIT 10", skewedSql + " LIMIT 10"}) {
+                            final HashMap<String, String> targetRef = oomSql.startsWith("SELECT UserID, SearchPhrase, count(*) c FROM sparse_io") ? sparseRef : skewedRef;
+                            for (long limitBytes : new long[]{32 * 1024L, 128 * 1024L, 512 * 1024L}) {
+                                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limitBytes);
+                                final SqlExecutionContext oomCtx = TestUtils.createSqlExecutionCtx(engine, 4);
+                                oomCtx.setQueryEngine(QueryEngine.BATCH);
+                                try (RecordCursorFactory factory = compiler.compile(oomSql, oomCtx).getRecordCursorFactory()) {
+                                    assertCursorMatchesOracle(factory, oomCtx, 2, 10, targetRef, mode + " limit=" + limitBytes);
+                                } catch (CairoException e) {
+                                    Assert.assertTrue("expected OOM, got: " + e.getMessage(), e.isOutOfMemory() || e.getMessage().contains("memory"));
+                                }
+                                assertZeroTrackedMemory(oomCtx);
+                                Assert.assertTrue(engine.getFileReadPool().awaitIdle(10_000));
+                                Assert.assertTrue("leaked FDs after OOM: " + openColumnFds, openColumnFds.isEmpty());
+                            }
+                        }
+                    } finally {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, savedLimit);
+                    }
+
+                    // Injected payload read failure under explicit IO on BOTH sparse prefilter and skewed dense fallback: 0 FDs & 0 memory leaked!
+                    for (String faultSql : new String[]{sparseSql + " LIMIT 10", skewedSql + " LIMIT 10"}) {
+                        failNextPayloadRead.set(true);
+                        context.setQueryEngine(QueryEngine.BATCH);
+                        try (RecordCursorFactory factory = compiler.compile(faultSql, context).getRecordCursorFactory()) {
+                            try (RecordCursor cursor = factory.getCursor(context)) {
+                                while (cursor.hasNext()) {
+                                    // drain until read fault fires
+                                }
+                            }
+                            Assert.fail("expected injected read failure on " + mode + " sql=" + faultSql);
+                        } catch (CairoException e) {
+                            Assert.assertTrue(e.getMessage().contains("could not read column file"));
+                        } finally {
+                            failNextPayloadRead.set(false);
+                        }
+                        assertZeroTrackedMemory(context);
+                        Assert.assertTrue(engine.getFileReadPool().awaitIdle(10_000));
+                        Assert.assertTrue("leaked FDs after read fault: " + openColumnFds, openColumnFds.isEmpty());
+                    }
+
+                    // Mid-scan cancellation under explicit-IO prefilter: 0 FDs & 0 memory leaked!
+                    final AtomicInteger cancelReadBudget = new AtomicInteger(3);
+                    final AtomicBoolean cancelTripped = new AtomicBoolean();
+                    final io.questdb.cairo.sql.SqlExecutionCircuitBreaker cancelBreaker = new AtomicBooleanCircuitBreaker(engine) {
+                        @Override
+                        public boolean checkIfTripped() {
+                            return cancelTripped.get() || super.checkIfTripped();
+                        }
+
+                        @Override
+                        public int getState() {
+                            return cancelTripped.get() ? STATE_CANCELLED : super.getState();
+                        }
+
+                        @Override
+                        public void statefulThrowExceptionIfTrippedNoThrottle() {
+                            if (cancelTripped.get() || cancelReadBudget.decrementAndGet() <= 0) {
+                                cancelTripped.set(true);
+                                throw CairoException.queryCancelled(-1);
+                            }
+                            super.statefulThrowExceptionIfTrippedNoThrottle();
+                        }
+                    };
+                    final SqlExecutionContextImpl cancelCtx = new SqlExecutionContextImpl(engine, 4);
+                    cancelCtx.with(context.getSecurityContext(), null, null, -1, cancelBreaker);
+                    cancelCtx.setQueryEngine(QueryEngine.BATCH);
+                    try (RecordCursorFactory factory = compiler.compile(sparseSql + " LIMIT 10", cancelCtx).getRecordCursorFactory()) {
+                        try (RecordCursor cursor = factory.getCursor(cancelCtx)) {
+                            while (cursor.hasNext()) {
+                                // drain until cancelled
+                            }
+                        }
+                        Assert.fail("expected cancellation on " + mode);
+                    } catch (CairoException e) {
+                        Assert.assertTrue("expected interruption, got: " + e.getMessage(), e.isInterruption());
+                    }
+                    assertZeroTrackedMemory(cancelCtx);
+                    Assert.assertTrue(engine.getFileReadPool().awaitIdle(10_000));
+                    Assert.assertTrue("leaked FDs after cancel: " + openColumnFds, openColumnFds.isEmpty());
+
+                    // Tables remain healthy after fault injection and cancellation.
+                    assertUnorderedMatchesOracle(compiler, context, sparseSql + " LIMIT 10", 2, 10, sparseRef);
+                    assertUnorderedMatchesOracle(compiler, context, skewedSql + " LIMIT 10", 2, 10, skewedRef);
+                }
+            } finally {
+                failNextPayloadRead.set(false);
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, ScanReadMode.MMAP.getName());
+                pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        }, configuration, LOG));
+    }
+
+    private static long measureExplicitReadBytes(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            int keyColumnCount,
+            int expectedRowCount,
+            HashMap<String, String> oracle
+    ) throws Exception {
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (
+                BatchMetrics metrics = BatchMetrics.open();
+                RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
+            verifyCursorPass(cursor, factory.getMetadata(), keyColumnCount, expectedRowCount, oracle, sql);
+            return metrics.metrics().getMetric(PlanAnalysis.Metric.READ_BYTES);
+        } finally {
+            assertZeroTrackedMemory(context);
+        }
     }
 
     private static void assertCursorMatchesOracle(

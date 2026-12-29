@@ -342,7 +342,7 @@ public final class IoTableReader implements QuietCloseable {
      * cache in either case: the reads share no mapping with other readers of the file, and the cache would copy the
      * path of every file it holds no descriptor of yet, which an execution opens anew.
      */
-    static long open(FilesFacade ff, LPSZ file, boolean isDirect) {
+    public static long open(FilesFacade ff, LPSZ file, boolean isDirect) {
         final long fd = isDirect ? ff.openRODirect(file) : ff.openRONoCache(file);
         if (fd < 0) {
             throw CairoException.critical(ff.errno()).put("could not open column file [path=").put(file).put(']');

@@ -87,6 +87,13 @@ pub(super) const STATE_ADMITTING: u8 = 1;
 /// Phase 2: `FrozenKeySet` is immutable and all drivers probe lock-free in parallel.
 pub(super) const STATE_FROZEN: u8 = 2;
 
+/// Return code of [`FrozenKeySet::scan_prefilter_column`] when the prefilter cannot run on the
+/// supplied column (e.g., not frozen, no fixed-width prefilter, or column type mismatch).
+pub(super) const PREFILTER_SCAN_UNSUPPORTED: i64 = -1;
+/// Return code of [`FrozenKeySet::scan_prefilter_column`] when an absent column's canonical NULL
+/// matches the frozen key set so every row in the window survives.
+pub(super) const PREFILTER_SCAN_MATCH_ALL: i64 = -2;
+
 /// Maximum distinct pre-filter values handled by exact SIMD register equality.
 const MAX_EXACT_VALUES: usize = 16;
 
@@ -504,6 +511,93 @@ impl FrozenKeySet {
 
     pub(super) fn key_stride(&self) -> usize {
         self.keys.stride()
+    }
+
+    /// Returns the input batch column index of the active fixed-width SIMD prefilter, or `None`
+    /// when all keys are variable-width / boolean (`Prefilter::None`).
+    pub(super) fn prefilter_column(&self) -> Option<u32> {
+        match &self.prefilter {
+            Prefilter::None => None,
+            Prefilter::ExactU64 { batch_col, .. }
+            | Prefilter::ExactU32 { batch_col, .. }
+            | Prefilter::ExactU16 { batch_col, .. }
+            | Prefilter::ExactU8 { batch_col, .. }
+            | Prefilter::BitsetU8 { batch_col, .. }
+            | Prefilter::Bloom { batch_col, .. } => Some(*batch_col),
+        }
+    }
+
+    /// Scans `rows` contiguous fixed-width values in `bytes` (or canonical NULL for every row when
+    /// `is_absent` is true) through the immutable frozen SIMD prefilter, writing strictly ascending
+    /// matching row offsets `0..rows` into `out`.
+    pub(super) fn scan_prefilter_column(
+        &self,
+        tier: Tier,
+        bytes: &[u8],
+        col_type: i32,
+        rows: usize,
+        is_absent: bool,
+        out: &mut [u32],
+    ) -> KernelResult<i64> {
+        let (ty, width, pf) = match &self.prefilter {
+            Prefilter::None => return Ok(PREFILTER_SCAN_UNSUPPORTED),
+            Prefilter::ExactU64 { ty, count, vals, .. } => {
+                (*ty, 8usize, PrefilterDispatch::ExactU64 { count: *count, vals })
+            }
+            Prefilter::ExactU32 { ty, count, vals, .. } => {
+                (*ty, 4usize, PrefilterDispatch::ExactU32 { count: *count, vals })
+            }
+            Prefilter::ExactU16 { ty, count, vals, .. } => {
+                (*ty, 2usize, PrefilterDispatch::ExactU16 { count: *count, vals })
+            }
+            Prefilter::ExactU8 { ty, count, vals, .. } => {
+                (*ty, 1usize, PrefilterDispatch::ExactU8 { count: *count, vals })
+            }
+            Prefilter::BitsetU8 { ty, table, .. } => {
+                (*ty, 1usize, PrefilterDispatch::BitsetU8 { table })
+            }
+            Prefilter::Bloom { ty, width, block_mask, blocks, .. } => (
+                *ty,
+                *width,
+                PrefilterDispatch::Bloom {
+                    width: *width,
+                    block_mask: *block_mask,
+                    blocks,
+                },
+            ),
+        };
+        if col_type != ty.code() {
+            return Ok(PREFILTER_SCAN_UNSUPPORTED);
+        }
+        if rows == 0 {
+            return Ok(0);
+        }
+        if is_absent {
+            let Some(null_raw) = crate::kernel::expr::types::null_bytes(ty) else {
+                return Ok(PREFILTER_SCAN_UNSUPPORTED);
+            };
+            let (is_hit, _) = pf.test_scalar(&null_raw[..width], false)?;
+            return Ok(if is_hit { PREFILTER_SCAN_MATCH_ALL } else { 0 });
+        }
+        let needed_bytes = rows
+            .checked_mul(width)
+            .ok_or_else(|| KernelError::invalid("prefilter row byte count overflow"))?;
+        if bytes.len() < needed_bytes {
+            return Err(KernelError::invalid(
+                "prefilter data buffer shorter than rows * width",
+            ));
+        }
+        // `scan_bytes` may write up to `WORD` trailing lanes past `rows` via SIMD stores.
+        let required_out = rows
+            .checked_add(WORD)
+            .ok_or_else(|| KernelError::invalid("prefilter output capacity overflow"))?;
+        if out.len() < required_out {
+            return Err(KernelError::invalid(
+                "prefilter output buffer smaller than rows + WORD",
+            ));
+        }
+        let matched = pf.scan_bytes(tier, &bytes[..needed_bytes], rows, 0, out);
+        Ok(matched as i64)
     }
 }
 

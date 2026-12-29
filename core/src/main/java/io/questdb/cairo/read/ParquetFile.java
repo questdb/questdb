@@ -95,6 +95,10 @@ public final class ParquetFile {
         return fd;
     }
 
+    public long getMetadataSize() {
+        return metadataSize;
+    }
+
     public long getOpenId() {
         return openId;
     }

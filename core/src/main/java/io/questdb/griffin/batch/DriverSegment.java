@@ -31,12 +31,14 @@ import io.questdb.griffin.batch.scan.IndexScan;
 import io.questdb.griffin.batch.scan.MorselReader;
 import io.questdb.griffin.batch.scan.MorselScan;
 import io.questdb.griffin.batch.scan.MorselSource;
+import io.questdb.griffin.batch.scan.ScanPrefilter;
 import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.async.AsyncQueryErrorState;
 import io.questdb.cairo.sql.async.QueryParallelFiberDispatcher;
@@ -78,6 +80,9 @@ import java.lang.invoke.VarHandle;
 public final class DriverSegment extends QueryTaskGroup implements BatchSource, ScanAccess {
     // Maximum raw input rows driver 0 scans alone during sink-requested admission lead before releasing peers.
     static final long ADMISSION_LEAD_INPUT_ROWS = 262_144L;
+    // Read-wait budget during sink-requested admission lead so multi-phase explicit-IO / Parquet opens do not
+    // prematurely disable admission capping before ADMISSION_LEAD_INPUT_ROWS or Rust ADMISSION_SCAN_ROWS.
+    private static final int ADMISSION_LEAD_READ_WAITS = 64;
     // the rows of the first batches of a driver whose operators write values of a width they cannot tell
     static final int FIRST_BATCH_ROWS = 32;
     private static final VarHandle PEER_LAUNCH_DEFERRED;
@@ -207,6 +212,10 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     private boolean isDriver0LaunchDeferred;
     // whether peer drivers 1..activeDriverCount-1 stay parked until driver 0 finishes sink-requested admission lead
     private volatile boolean isPeerLaunchDeferred;
+    // async RunEnd.WAIT count observed by driver 0 while peer launch is deferred
+    private int deferredPeerWaits;
+    // whether driver 0 is waiting for a lead-requesting sink to decide so its prefilter can be pushed to the scan
+    private volatile boolean isWaitingForSinkLead;
     // whether the delivery was opened for this execution
     private boolean isDeliveryOpen;
     // whether a consumer retains output buffers across next() calls (default true until BatchPipeline says otherwise)
@@ -531,6 +540,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         activeDriverCount = openDriverCount = lastOpenDriverCount = taskCount = 0;
         hasLeftAlone = isResumingAfterErrors = isDriver0LaunchDeferred = false;
         isPeerLaunchDeferred = false;
+        deferredPeerWaits = 0;
+        isWaitingForSinkLead = false;
         isSmallLimitRamp = false;
         launchedDriverCount = 0;
         rampAtOrdinal = Integer.MAX_VALUE;
@@ -781,7 +792,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             }
             if (scheduler.getClaimedRows() >= ADMISSION_LEAD_INPUT_ROWS
                     || leadWaits > LEAD_WAITS
-                    || leadReadWaits > LEAD_READ_WAITS) {
+                    || leadReadWaits > ADMISSION_LEAD_READ_WAITS) {
                 local.endLead();
                 return true;
             }
@@ -824,6 +835,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
      * Has the other drivers join the first one, which goes on from where it is, now with a task as they do.
      */
     private void endLead() {
+        onSinkLeadDecided();
         transitionMode(Mode.PARALLEL);
         rows.setLeading(false);
         drivers.getQuick(0).limitBatchRows(BatchRuntime.BATCH_ROW_COUNT);
@@ -902,6 +914,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         isResumingAfterErrors = false;
         isDriver0LaunchDeferred = false;
         isPeerLaunchDeferred = false;
+        deferredPeerWaits = 0;
+        isWaitingForSinkLead = false;
         isSmallLimitRamp = false;
         launchedDriverCount = 0;
         rampAtOrdinal = Integer.MAX_VALUE;
@@ -1133,6 +1147,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         hasSeededFirstObservations = false;
         isDriver0LaunchDeferred = false;
         isPeerLaunchDeferred = false;
+        deferredPeerWaits = 0;
+        isWaitingForSinkLead = false;
         isSmallLimitRamp = false;
         launchedDriverCount = 0;
         rampAtOrdinal = Integer.MAX_VALUE;
@@ -1247,10 +1263,50 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         return isPeerLaunchDeferred;
     }
 
+    boolean onDeferredPeerWaitOver() {
+        return ++deferredPeerWaits > ADMISSION_LEAD_READ_WAITS;
+    }
+
+    boolean isWaitingForSinkLead() {
+        return isWaitingForSinkLead;
+    }
+
+    void checkSinkLeadDecided() {
+        if (isWaitingForSinkLead && local != null && local.isLeadComplete()) {
+            onSinkLeadDecided();
+        }
+    }
+
+    private boolean canPushScanPrefilter() {
+        return scan != null
+                && scan.isExplicitIo()
+                && handedInput == null
+                && openDriverCount > 0
+                && drivers.getQuick(0).getPipeline().hasNoStages()
+                && columnCount > 1;
+    }
+
+    private void onSinkLeadDecided() {
+        if (!isWaitingForSinkLead) {
+            return;
+        }
+        isWaitingForSinkLead = false;
+        if (scan != null) {
+            final ScanPrefilter prefilter = local != null && canPushScanPrefilter() ? local.getScanPrefilter() : null;
+            if (prefilter != null) {
+                scan.setScanPrefilter(prefilter);
+            }
+            scan.setSinkAdmitting(false);
+        }
+    }
+
     void launchDeferredPeers() {
-        if (PEER_LAUNCH_DEFERRED.compareAndSet(this, true, false) && !isStopped) {
-            launchedDriverCount = activeDriverCount;
-            launchChainedTasks(1, activeDriverCount);
+        if (PEER_LAUNCH_DEFERRED.compareAndSet(this, true, false)) {
+            onSinkLeadDecided();
+            if (!isStopped) {
+                launchedDriverCount = activeDriverCount;
+                launchChainedTasks(1, activeDriverCount);
+            }
         }
     }
 
@@ -1259,6 +1315,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             if (local != null) {
                 local.endLead();
             }
+            onSinkLeadDecided();
             if (!isStopped) {
                 launchedDriverCount = activeDriverCount;
                 launchChainedTasks(1, activeDriverCount);
@@ -1591,6 +1648,10 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         if (sink.readsLongBatches()) {
             serveLongBatches();
         }
+        if (sink.wantsLead() && canPushScanPrefilter()) {
+            isWaitingForSinkLead = true;
+            scan.setSinkAdmitting(true);
+        }
     }
 
     private void setCountOnly() {
@@ -1686,6 +1747,16 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     @Override
     public @Nullable TableScan frameScan() {
         return isFrameColumnSelection ? scan.getFrameScan() : null;
+    }
+
+    @Override
+    public boolean tryReadTimestampEndpoints(
+            long[] out,
+            TableScan.ParquetSliceScratch sliceScratch,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            @Nullable MemoryTracker tracker
+    ) {
+        return isFrameColumnSelection && scan.tryReadTimestampEndpoints(out, sliceScratch, circuitBreaker, tracker);
     }
 
     @Override

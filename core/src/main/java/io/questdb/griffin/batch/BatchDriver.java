@@ -1400,6 +1400,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
     private void acceptLocal(BatchView batch) {
         assert local != null;
         local.accept(driverIndex, ordinal, batch);
+        if (driverIndex == 0 && segment.isWaitingForSinkLead()) {
+            segment.checkSinkLeadDecided();
+        }
         if (metrics != null) {
             metrics.addMetric(PlanAnalysis.Metric.SINK_BATCHES, 1);
         }
@@ -1838,7 +1841,9 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                     }
                 }
                 end = step(isConsumer);
-                if (driverIndex == 0 && end != RunEnd.YIELDED && segment.hasDeferredPeers()) {
+                if (driverIndex == 0 && segment.hasDeferredPeers()
+                        && (end == RunEnd.DONE || end == RunEnd.PARKED
+                        || (end == RunEnd.WAIT && segment.onDeferredPeerWaitOver()))) {
                     segment.endLeadAndLaunchDeferredPeers();
                 }
                 if (end == RunEnd.WAIT) {

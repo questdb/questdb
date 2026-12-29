@@ -48,6 +48,8 @@ import io.questdb.griffin.batch.kernel.NativeExpressions;
 import io.questdb.griffin.batch.kernel.NativeGroups;
 import io.questdb.griffin.batch.kernel.NativeJoins;
 import io.questdb.griffin.batch.kernel.NativeRowBatch;
+import io.questdb.griffin.batch.scan.ScanPrefilter;
+import io.questdb.std.DirectIntList;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
@@ -281,6 +283,19 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
     @Override
     public boolean isLeadComplete() {
         return !isAdmissionCapped || NativeGroups.isAdmissionDecided(sets.getQuick(0).address);
+    }
+
+    @Override
+    public @Nullable ScanPrefilter getScanPrefilter() {
+        if (!isAdmissionCapped || sets.size() != 1) {
+            return null;
+        }
+        final long address = sets.getQuick(0).address;
+        if (address == 0) {
+            return null;
+        }
+        final int column = NativeGroups.frozenPrefilterColumn(address);
+        return column >= 0 ? new FrozenScanPrefilter(address, column) : null;
     }
 
     @Override
@@ -927,6 +942,44 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
                 }
             }
             morselCount = 0;
+        }
+    }
+
+    /**
+     * Immutable scan prefilter backed by the frozen key set of an admission-capped {@link Grouping}.
+     */
+    private static final class FrozenScanPrefilter implements ScanPrefilter {
+        private final int column;
+        private final long grouping;
+
+        private FrozenScanPrefilter(long grouping, int column) {
+            this.grouping = grouping;
+            this.column = column;
+        }
+
+        @Override
+        public int columnIndex() {
+            return column;
+        }
+
+        @Override
+        public int scan(long dataAddr, long dataSize, int columnType, int rows, boolean isAbsent, DirectIntList outRows) {
+            final long outAddr = isAbsent || rows == 0 ? 0L : outRows.getAddress();
+            final long outCap = isAbsent || rows == 0 ? 0L : outRows.getCapacity();
+            final int n = NativeGroups.frozenPrefilterScan(
+                    grouping,
+                    dataAddr,
+                    dataSize,
+                    columnType,
+                    rows,
+                    isAbsent,
+                    outAddr,
+                    outCap
+            );
+            if (n >= 0) {
+                outRows.setPos(n);
+            }
+            return n;
         }
     }
 

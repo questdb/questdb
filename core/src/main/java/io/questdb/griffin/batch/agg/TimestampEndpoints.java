@@ -55,9 +55,9 @@ import org.jetbrains.annotations.Nullable;
  * ({@code min(ts)}, {@code max(ts)}, {@code first(ts)}, {@code last(ts)}, {@code first_not_null(ts)},
  * {@code last_not_null(ts)}, {@code count(*)}, {@code count(ts)}), see {@link GroupSpec#isTimestampEndpoints()}.
  * <p>
- * Over an unfiltered mapped {@link TableScan}, answers directly in {@link #beginOpen} from partition/frame endpoints
- * (O(1) on full scans, O(frames) on interval scans) without launching drivers or scanning interior rows. Otherwise
- * falls back to reading only the first and last timestamp of each ordered input batch.
+ * Over an unfiltered mapped {@link TableScan} or explicit-IO {@code IoTableScan}, answers directly in {@link #beginOpen}
+ * from partition/frame endpoints (O(1) on full scans, O(frames) on interval scans) without launching drivers or scanning
+ * interior rows. Otherwise falls back to reading only the first and last timestamp of each ordered input batch.
  */
 final class TimestampEndpoints implements BatchOperator {
     private static final byte KIND_COUNT = 6;
@@ -118,11 +118,11 @@ final class TimestampEndpoints implements BatchOperator {
         serialOrdinal = 0;
         final PlanAnalysis analysis = PlanAnalysis.of(open.getExecutionContext());
         final ScanAccess access = open.getInputScanAccess();
-        final TableScan frameScan = segment != null ? segment.frameScan() : (access != null ? access.frameScan() : null);
-        if (frameScan != null) {
+        final ScanAccess endpointAccess = segment != null ? segment : access;
+        if (endpointAccess != null) {
             final boolean isDirect;
             try {
-                isDirect = frameScan.tryReadTimestampEndpoints(directOut, sliceScratch, circuitBreaker, tracker);
+                isDirect = endpointAccess.tryReadTimestampEndpoints(directOut, sliceScratch, circuitBreaker, tracker);
             } finally {
                 sliceScratch.release();
             }

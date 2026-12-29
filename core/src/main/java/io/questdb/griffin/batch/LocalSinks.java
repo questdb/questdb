@@ -25,6 +25,7 @@
 package io.questdb.griffin.batch;
 
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.batch.scan.ScanPrefilter;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.ObjList;
@@ -286,6 +287,10 @@ final class LocalSinks extends SegmentDelivery.Headless {
         if (sink != null) {
             sink.endLead();
         }
+    }
+
+    @Nullable ScanPrefilter getScanPrefilter() {
+        return sink != null ? sink.getScanPrefilter() : null;
     }
 
     @Nullable PipelineSink getSink() {

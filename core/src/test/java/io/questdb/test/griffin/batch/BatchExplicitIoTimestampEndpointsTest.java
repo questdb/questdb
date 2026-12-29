@@ -1,0 +1,689 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.griffin.batch;
+
+import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.Files;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8s;
+import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.TestUtils;
+import org.junit.After;
+import org.junit.Assert;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
+
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * Exhaustive tests for direct designated-timestamp endpoint aggregates ({@code MIN/MAX/FIRST/LAST/COUNT})
+ * over explicit-IO ({@code io} and {@code direct_io}) scans: verifies O(1) partition opens, tiny
+ * {@code READ_BYTES}, zero mmaps, exact LEGACY parity across native/Parquet/mixed/interval/composite/empty
+ * shapes, and zero FD or native memory leaks under I/O failures, OOM, and cancellation.
+ */
+@RunWith(Parameterized.class)
+public class BatchExplicitIoTimestampEndpointsTest extends AbstractCairoTest {
+    private final boolean isDirect;
+
+    public BatchExplicitIoTimestampEndpointsTest(boolean isDirect) {
+        this.isDirect = isDirect;
+    }
+
+    @Parameterized.Parameters(name = "direct={0}")
+    public static Collection<Object[]> data() {
+        return Arrays.asList(new Object[][]{{false}, {true}});
+    }
+
+    @Override
+    @Before
+    public void setUp() {
+        super.setUp();
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, isDirect ? "direct_io" : "io");
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
+    }
+
+    @After
+    @Override
+    public void tearDown() throws Exception {
+        sqlExecutionContext.setQueryEngine(configuration.getSqlQueryEngine());
+        super.tearDown();
+    }
+
+    @Test
+    public void testCompositeUnpartitionedAndEmptyTableEndpoints() throws Exception {
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            try {
+                // 1. Empty table
+                engine.execute("CREATE TABLE empty_t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", context);
+                assertMatchesLegacy(
+                        compiler,
+                        context,
+                        "SELECT min(ts), max(ts), first(ts), last(ts), first_not_null(ts), last_not_null(ts), count(*), count(ts) FROM empty_t"
+                );
+                assertMatchesLegacy(
+                        compiler,
+                        context,
+                        "SELECT min(ts), max(ts), count(*) FROM empty_t WHERE ts BETWEEN '2024-01-01' AND '2024-01-05'"
+                );
+
+                // 2. Single-row table
+                engine.execute("INSERT INTO empty_t VALUES ('2024-06-15T12:34:56.789000Z', 1)", context);
+                final PlanAnalysis singleEv = assertMatchesLegacy(
+                        compiler,
+                        context,
+                        "SELECT min(ts), max(ts), first(ts), last(ts), count(*), count(ts) FROM empty_t"
+                );
+                final long maxSingleRead = isDirect ? Files.DIRECT_IO_ALIGNMENT : Long.BYTES;
+                Assert.assertTrue(
+                        "single-row direct read should read at most 1 block/long, got " + singleEv.getMetric(PlanAnalysis.Metric.READ_BYTES),
+                        singleEv.getMetric(PlanAnalysis.Metric.READ_BYTES) > 0
+                                && singleEv.getMetric(PlanAnalysis.Metric.READ_BYTES) <= maxSingleRead
+                );
+
+                // 3. Unpartitioned table (PARTITION BY NONE), unfiltered and interval
+                engine.execute(
+                        "CREATE TABLE unpart_t AS ("
+                                + "SELECT timestamp_sequence('2024-01-01'::TIMESTAMP, 1_000_000L) ts, x v FROM long_sequence(50_000)"
+                                + ") TIMESTAMP(ts) PARTITION BY NONE BYPASS WAL",
+                        context
+                );
+                final PlanAnalysis unpartEv = assertMatchesLegacy(
+                        compiler,
+                        context,
+                        "SELECT min(ts), max(ts), first(ts), last(ts), count(*) FROM unpart_t"
+                );
+                final long maxUnpartRead = isDirect ? 2L * Files.DIRECT_IO_ALIGNMENT : 2L * Long.BYTES;
+                Assert.assertTrue(
+                        "unpartitioned direct read bytes too large: " + unpartEv.getMetric(PlanAnalysis.Metric.READ_BYTES),
+                        unpartEv.getMetric(PlanAnalysis.Metric.READ_BYTES) > 0
+                                && unpartEv.getMetric(PlanAnalysis.Metric.READ_BYTES) <= maxUnpartRead
+                );
+                assertMatchesLegacy(
+                        compiler,
+                        context,
+                        "SELECT min(ts), max(ts), count(*) FROM unpart_t WHERE ts BETWEEN '2024-01-01T00:05:00' AND '2024-01-01T00:10:00'"
+                );
+
+                // 4. Composite partition via O3 split (falls back cleanly and matches LEGACY)
+                setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 1024);
+                engine.execute("CREATE TABLE comp_t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", context);
+                engine.execute(
+                        "INSERT INTO comp_t SELECT timestamp_sequence('2024-01-01T00:00:00', 1_000_000L), x FROM long_sequence(5_000)",
+                        context
+                );
+                engine.execute(
+                        "INSERT INTO comp_t SELECT timestamp_sequence('2024-01-01T00:00:05', 1_000_000L), x FROM long_sequence(100)",
+                        context
+                );
+                assertMatchesLegacy(
+                        compiler,
+                        context,
+                        "SELECT min(ts), max(ts), first(ts), last(ts), count(*), count(ts) FROM comp_t"
+                );
+                assertMatchesLegacy(
+                        compiler,
+                        context,
+                        "SELECT min(ts), max(ts), count(*) FROM comp_t WHERE ts BETWEEN '2024-01-01T00:01:00' AND '2024-01-01T00:20:00'"
+                );
+
+                // 5. Nanosecond designated timestamp precision
+                engine.execute(
+                        "CREATE TABLE ns_t AS ("
+                                + "SELECT ('2024-03-01T00:00:00.000000000Z'::TIMESTAMP_NS + ((x - 1) / 5_000) * 86_400_000_000_000L + ((x - 1) % 5_000) * 1_000_000L)::TIMESTAMP_NS ts, x v "
+                                + "FROM long_sequence(25_000)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        context
+                );
+                final PlanAnalysis nsEv = assertMatchesLegacy(
+                        compiler,
+                        context,
+                        "SELECT min(ts), max(ts), first(ts), last(ts), first_not_null(ts), last_not_null(ts), count(*) FROM ns_t"
+                );
+                Assert.assertTrue(
+                        "nanosecond direct read bytes too large: " + nsEv.getMetric(PlanAnalysis.Metric.READ_BYTES),
+                        nsEv.getMetric(PlanAnalysis.Metric.READ_BYTES) > 0
+                                && nsEv.getMetric(PlanAnalysis.Metric.READ_BYTES) <= maxUnpartRead
+                );
+                assertMatchesLegacy(compiler, context, "SELECT min(ts), max(ts), count(ts) FROM ns_t");
+            } finally {
+                pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testIoFailureOomAndCircuitBreakerZeroLeaks() throws Exception {
+        final AtomicBoolean failNextOpen = new AtomicBoolean();
+        final AtomicBoolean failNextRead = new AtomicBoolean();
+        final AtomicBoolean failNextClose = new AtomicBoolean();
+        final ConcurrentHashMap<Long, Boolean> openColumnFds = new ConcurrentHashMap<>();
+        final TestFilesFacadeImpl trackingFf = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                final boolean tracked = openColumnFds.remove(fd) != null;
+                final boolean ok = super.close(fd);
+                if (tracked && failNextClose.compareAndSet(true, false)) {
+                    return false;
+                }
+                return ok;
+            }
+
+            @Override
+            public long openRODirect(LPSZ name) {
+                if (Utf8s.endsWithAscii(name, "ts.d") && failNextOpen.compareAndSet(true, false)) {
+                    return -1;
+                }
+                final long fd = super.openRODirect(name);
+                if (fd >= 0 && Utf8s.endsWithAscii(name, "ts.d")) {
+                    openColumnFds.put(fd, Boolean.TRUE);
+                }
+                return fd;
+            }
+
+            @Override
+            public long openRONoCache(LPSZ name) {
+                if (Utf8s.endsWithAscii(name, "ts.d") && failNextOpen.compareAndSet(true, false)) {
+                    return -1;
+                }
+                final long fd = super.openRONoCache(name);
+                if (fd >= 0 && Utf8s.endsWithAscii(name, "ts.d")) {
+                    openColumnFds.put(fd, Boolean.TRUE);
+                }
+                return fd;
+            }
+
+            @Override
+            public long read(long fd, long buf, long len, long offset) {
+                if (openColumnFds.containsKey(fd) && failNextRead.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.read(fd, buf, len, offset);
+            }
+        };
+
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(trackingFf, () -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            try {
+                engine.execute(
+                        "CREATE TABLE fail_t AS ("
+                                + "SELECT ('2024-01-01'::TIMESTAMP + ((x - 1) / 5_000) * 86_400_000_000L + ((x - 1) % 5_000) * 1_000L)::TIMESTAMP ts, x v "
+                                + "FROM long_sequence(25_000)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        context
+                );
+                final String sql = "SELECT min(ts), max(ts), count(*) FROM fail_t";
+                final String intervalSql = "SELECT min(ts), max(ts), count(*) FROM fail_t WHERE ts BETWEEN '2024-01-01T00:00:01' AND '2024-01-05T00:00:01'";
+                context.setQueryEngine(QueryEngine.BATCH);
+
+                // 1. Open failure: error propagates, 0 FDs leaked, 0 tracked memory leaked.
+                for (String q : new String[]{sql, intervalSql}) {
+                    failNextOpen.set(true);
+                    try (RecordCursorFactory factory = compiler.compile(q, context).getRecordCursorFactory()) {
+                        try (RecordCursor ignored = factory.getCursor(context)) {
+                            Assert.fail("expected open failure for " + q);
+                        }
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.getMessage().contains("could not open column file"));
+                    } finally {
+                        failNextOpen.set(false);
+                    }
+                    Assert.assertTrue("leaked FDs after open failure: " + openColumnFds, openColumnFds.isEmpty());
+                    assertZeroTrackedMemory(context);
+                }
+
+                // 2. Read failure: error propagates, 0 FDs leaked, 0 tracked memory leaked.
+                for (String q : new String[]{sql, intervalSql}) {
+                    failNextRead.set(true);
+                    try (RecordCursorFactory factory = compiler.compile(q, context).getRecordCursorFactory()) {
+                        try (RecordCursor ignored = factory.getCursor(context)) {
+                            Assert.fail("expected read failure for " + q);
+                        }
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.getMessage().contains("could not read designated timestamp"));
+                    } finally {
+                        failNextRead.set(false);
+                    }
+                    Assert.assertTrue("leaked FDs after read failure: " + openColumnFds, openColumnFds.isEmpty());
+                    assertZeroTrackedMemory(context);
+                }
+
+                // 3. Close failure: error propagates, 0 FDs leaked, 0 tracked memory leaked.
+                failNextClose.set(true);
+                try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                    try (RecordCursor ignored = factory.getCursor(context)) {
+                        Assert.fail("expected close failure");
+                    }
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.getMessage().contains("could not close column file"));
+                } finally {
+                    failNextClose.set(false);
+                }
+                Assert.assertTrue("leaked FDs after close failure: " + openColumnFds, openColumnFds.isEmpty());
+                assertZeroTrackedMemory(context);
+
+                // 4. Tight MemoryTracker OOM: fails cleanly before/without FD leak and tracker returns to 0.
+                final long savedLimit = configuration.getQueryMemoryLimitBytes();
+                try {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, isDirect ? 4_096L : 4L);
+                    final SqlExecutionContext oomCtx = TestUtils.createSqlExecutionCtx(engine, 4);
+                    oomCtx.setQueryEngine(QueryEngine.BATCH);
+                    try (RecordCursorFactory factory = compiler.compile(sql, oomCtx).getRecordCursorFactory()) {
+                        try (RecordCursor ignored = factory.getCursor(oomCtx)) {
+                            Assert.fail("expected OOM under tight memory limit");
+                        }
+                    } catch (CairoException e) {
+                        Assert.assertTrue("expected OOM, got: " + e.getMessage(), e.isOutOfMemory() || e.getMessage().contains("memory"));
+                    }
+                    Assert.assertTrue("leaked FDs after OOM: " + openColumnFds, openColumnFds.isEmpty());
+                    assertZeroTrackedMemory(oomCtx);
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, savedLimit);
+                }
+
+                // 5. Tripped circuit breaker: interrupts immediately without opening any file.
+                final AtomicBoolean cancelTripped = new AtomicBoolean(true);
+                final SqlExecutionCircuitBreaker cancelBreaker = new AtomicBooleanCircuitBreaker(engine) {
+                    @Override
+                    public boolean checkIfTripped() {
+                        return cancelTripped.get() || super.checkIfTripped();
+                    }
+
+                    @Override
+                    public int getState() {
+                        return cancelTripped.get() ? STATE_CANCELLED : super.getState();
+                    }
+
+                    @Override
+                    public void statefulThrowExceptionIfTrippedNoThrottle() {
+                        if (cancelTripped.get()) {
+                            throw CairoException.queryCancelled(-1);
+                        }
+                        super.statefulThrowExceptionIfTrippedNoThrottle();
+                    }
+                };
+                final SqlExecutionContextImpl cancelCtx = new SqlExecutionContextImpl(engine, 4);
+                cancelCtx.with(context.getSecurityContext(), null, null, -1, cancelBreaker);
+                cancelCtx.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory factory = compiler.compile(sql, cancelCtx).getRecordCursorFactory()) {
+                    try (RecordCursor ignored = factory.getCursor(cancelCtx)) {
+                        Assert.fail("expected cancellation exception");
+                    }
+                } catch (CairoException e) {
+                    Assert.assertTrue("expected interruption, got: " + e.getMessage(), e.isInterruption());
+                }
+                Assert.assertTrue("leaked FDs after cancel: " + openColumnFds, openColumnFds.isEmpty());
+                assertZeroTrackedMemory(cancelCtx);
+
+                // 6. Table remains completely healthy after every fault.
+                assertMatchesLegacy(compiler, context, sql);
+                assertMatchesLegacy(compiler, context, intervalSql);
+                Assert.assertTrue("leaked FDs after healthy re-run: " + openColumnFds, openColumnFds.isEmpty());
+            } finally {
+                pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testMultiPartitionNativeUnfilteredAndIntervalEndpointsNeverOpenInteriorPartitions() throws Exception {
+        final AtomicInteger tsOpens = new AtomicInteger();
+        final AtomicInteger tsMmaps = new AtomicInteger();
+        final AtomicBoolean counting = new AtomicBoolean();
+        final TestFilesFacadeImpl countingFf = new TestFilesFacadeImpl() {
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                if (counting.get()) {
+                    tsMmaps.incrementAndGet();
+                }
+                return super.mmap(fd, len, offset, flags, memoryTag);
+            }
+
+            @Override
+            public long openRODirect(LPSZ name) {
+                if (counting.get() && Utf8s.endsWithAscii(name, "ts.d")) {
+                    tsOpens.incrementAndGet();
+                }
+                return super.openRODirect(name);
+            }
+
+            @Override
+            public long openRONoCache(LPSZ name) {
+                if (counting.get() && Utf8s.endsWithAscii(name, "ts.d")) {
+                    tsOpens.incrementAndGet();
+                }
+                return super.openRONoCache(name);
+            }
+        };
+
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(countingFf, () -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            try {
+                // 12 partitions of 50_000 rows each (600_000 rows total, ~4.8 MB of ts.d alone).
+                engine.execute(
+                        "CREATE TABLE hits_ts AS ("
+                                + "SELECT ('2024-01-01'::TIMESTAMP + ((x - 1) / 50_000) * 86_400_000_000L + ((x - 1) % 50_000) * 1_000L)::TIMESTAMP ts, "
+                                + "x::LONG v "
+                                + "FROM long_sequence(600_000)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        context
+                );
+
+                final String allAggsSql = "SELECT min(ts), max(ts), first(ts), last(ts), first_not_null(ts), last_not_null(ts), count(*) FROM hits_ts";
+                final String q06Sql = "SELECT min(ts), max(ts) FROM hits_ts";
+
+                // 1. Unfiltered full scan across 12 partitions: must open ONLY first & last partition (<= 2 opens),
+                // zero mmaps, and READ_BYTES <= 16B (io) or <= 8192B (direct_io)!
+                tsOpens.set(0);
+                tsMmaps.set(0);
+                final PlanAnalysis q06Ev = assertMatchesLegacyCounting(compiler, context, q06Sql, counting);
+                final long maxExpectedReadBytes = isDirect ? 2L * Files.DIRECT_IO_ALIGNMENT : 2L * Long.BYTES;
+                Assert.assertEquals("expected exactly 2 partition ts.d opens for 12-partition table", 2, tsOpens.get());
+                Assert.assertEquals("explicit-IO endpoint read must never mmap", 0, tsMmaps.get());
+                Assert.assertTrue(
+                        "READ_BYTES too high for Q06 direct endpoint read: " + q06Ev.getMetric(PlanAnalysis.Metric.READ_BYTES),
+                        q06Ev.getMetric(PlanAnalysis.Metric.READ_BYTES) > 0
+                                && q06Ev.getMetric(PlanAnalysis.Metric.READ_BYTES) <= maxExpectedReadBytes
+                );
+                Assert.assertEquals(2L * Long.BYTES, q06Ev.getMetric(PlanAnalysis.Metric.NEEDED_READ_BYTES));
+
+                // All 7 direct endpoint aggregate families together
+                tsOpens.set(0);
+                tsMmaps.set(0);
+                assertMatchesLegacyCounting(compiler, context, allAggsSql, counting);
+                Assert.assertEquals(2, tsOpens.get());
+                Assert.assertEquals(0, tsMmaps.get());
+                // count(ts) implicitly casts ts::LONG so it falls back to HashGroups; verify exact LEGACY parity.
+                assertMatchesLegacy(compiler, context, "SELECT min(ts), max(ts), count(ts) FROM hits_ts");
+
+                // 2. Interval spanning 10 whole partitions (days 2..11): must NEVER open the 8 interior partitions!
+                final String wholeSpanSql = "SELECT min(ts), max(ts), count(*) FROM hits_ts WHERE ts >= '2024-01-02' AND ts < '2024-01-12'";
+                tsOpens.set(0);
+                tsMmaps.set(0);
+                final PlanAnalysis wholeSpanEv = assertMatchesLegacyCounting(compiler, context, wholeSpanSql, counting);
+                Assert.assertTrue("interior partitions should stay closed, opened=" + tsOpens.get(), tsOpens.get() <= 2);
+                Assert.assertEquals(0, tsMmaps.get());
+                Assert.assertTrue(
+                        "whole-partition interval read bytes too high: " + wholeSpanEv.getMetric(PlanAnalysis.Metric.READ_BYTES),
+                        wholeSpanEv.getMetric(PlanAnalysis.Metric.READ_BYTES) > 0
+                                && wholeSpanEv.getMetric(PlanAnalysis.Metric.READ_BYTES) <= maxExpectedReadBytes
+                );
+
+                // 3. Interval with partial boundary partitions on both ends spanning 10 partitions: still opens ONLY 2 partitions!
+                final String boundarySpanSql = "SELECT min(ts), max(ts), first(ts), last(ts), count(*) FROM hits_ts "
+                        + "WHERE ts BETWEEN '2024-01-02T00:00:10.000000Z' AND '2024-01-11T00:00:25.000000Z'";
+                tsOpens.set(0);
+                tsMmaps.set(0);
+                final PlanAnalysis boundaryEv = assertMatchesLegacyCounting(compiler, context, boundarySpanSql, counting);
+                Assert.assertEquals("boundary interval across 10 partitions must open only the 2 boundary partitions", 2, tsOpens.get());
+                Assert.assertEquals(0, tsMmaps.get());
+                Assert.assertTrue(
+                        "boundary interval binary search read bytes unexpectedly huge: " + boundaryEv.getMetric(PlanAnalysis.Metric.READ_BYTES),
+                        boundaryEv.getMetric(PlanAnalysis.Metric.READ_BYTES) > 0
+                                && boundaryEv.getMetric(PlanAnalysis.Metric.READ_BYTES) < 256_000L
+                );
+
+                // 4. Disjoint multi-interval within same partition & across partitions, plus empty interval
+                assertMatchesLegacy(
+                        compiler,
+                        context,
+                        "SELECT min(ts), max(ts), count(*) FROM hits_ts WHERE ts IN ('2024-01-03T00:00:05.000000Z', '2024-01-03T00:00:40.000000Z', '2024-01-09T00:00:12.000000Z')"
+                );
+                tsOpens.set(0);
+                tsMmaps.set(0);
+                assertMatchesLegacyCounting(
+                        compiler,
+                        context,
+                        "SELECT min(ts), max(ts), count(*) FROM hits_ts WHERE ts BETWEEN '2025-01-01' AND '2025-01-02'",
+                        counting
+                );
+                Assert.assertEquals("empty interval must open 0 partitions", 0, tsOpens.get());
+                Assert.assertEquals(0, tsMmaps.get());
+
+                // 5. EXPLAIN ANALYZE + cached factory reuse across INSERT of a new partition and cursor.toTop()
+                final StringSink explainOut = new StringSink();
+                context.setQueryEngine(QueryEngine.BATCH);
+                TestUtils.printSql(compiler, context, "EXPLAIN ANALYZE " + q06Sql, explainOut);
+                Assert.assertTrue(explainOut.toString().contains(isDirect ? "direct_io" : "io"));
+                assertZeroTrackedMemory(context);
+
+                try (RecordCursorFactory factory = compiler.compile(q06Sql, context).getRecordCursorFactory()) {
+                    assertFactoryMatchesLegacy(factory, compiler, context, q06Sql);
+                    engine.execute("INSERT INTO hits_ts VALUES ('2024-01-20T05:06:07.000000Z', 999999)", context);
+                    assertFactoryMatchesLegacy(factory, compiler, context, q06Sql);
+                }
+            } finally {
+                counting.set(false);
+                pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testParquetAndMixedNativeParquetTimestampEndpoints() throws Exception {
+        final AtomicInteger pmOpens = new AtomicInteger();
+        final AtomicInteger tsOpens = new AtomicInteger();
+        final AtomicInteger anyMmaps = new AtomicInteger();
+        final AtomicBoolean counting = new AtomicBoolean();
+        final TestFilesFacadeImpl countingFf = new TestFilesFacadeImpl() {
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                if (counting.get()) {
+                    anyMmaps.incrementAndGet();
+                }
+                return super.mmap(fd, len, offset, flags, memoryTag);
+            }
+
+            @Override
+            public long openRODirect(LPSZ name) {
+                if (counting.get()) {
+                    if (Utf8s.endsWithAscii(name, "ts.d")) {
+                        tsOpens.incrementAndGet();
+                    } else if (Utf8s.endsWithAscii(name, "_pm")) {
+                        pmOpens.incrementAndGet();
+                    }
+                }
+                return super.openRODirect(name);
+            }
+
+            @Override
+            public long openRONoCache(LPSZ name) {
+                if (counting.get()) {
+                    if (Utf8s.endsWithAscii(name, "ts.d")) {
+                        tsOpens.incrementAndGet();
+                    } else if (Utf8s.endsWithAscii(name, "_pm")) {
+                        pmOpens.incrementAndGet();
+                    }
+                }
+                return super.openRONoCache(name);
+            }
+        };
+
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(countingFf, () -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            try {
+                // 6 daily partitions of 10_000 rows each
+                engine.execute(
+                        "CREATE TABLE mix_ts AS ("
+                                + "SELECT ('2024-02-01'::TIMESTAMP + ((x - 1) / 10_000) * 86_400_000_000L + ((x - 1) % 10_000) * 1_000L)::TIMESTAMP ts, "
+                                + "x::LONG v "
+                                + "FROM long_sequence(60_000)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        context
+                );
+                // Convert first 4 partitions to Parquet, leaving last 2 native (Parquet first, native last).
+                engine.execute("ALTER TABLE mix_ts CONVERT PARTITION TO PARQUET WHERE ts < '2024-02-05'", context);
+
+                final String q06Sql = "SELECT min(ts), max(ts), first(ts), last(ts), first_not_null(ts), last_not_null(ts), count(*) FROM mix_ts";
+                pmOpens.set(0);
+                tsOpens.set(0);
+                anyMmaps.set(0);
+                assertMatchesLegacyCounting(compiler, context, q06Sql, counting);
+                Assert.assertEquals("expected 1 Parquet _pm open (first partition)", 1, pmOpens.get());
+                Assert.assertEquals("expected 1 native ts.d open (last partition)", 1, tsOpens.get());
+                Assert.assertEquals("explicit-IO Parquet/native endpoint read must never mmap", 0, anyMmaps.get());
+
+                // Interval covering whole Parquet partitions (days 2..4) -> opens at most 2 _pm files, 0 mmaps!
+                pmOpens.set(0);
+                tsOpens.set(0);
+                anyMmaps.set(0);
+                assertMatchesLegacyCounting(
+                        compiler,
+                        context,
+                        "SELECT min(ts), max(ts), count(*) FROM mix_ts WHERE ts >= '2024-02-02' AND ts < '2024-02-05'",
+                        counting
+                );
+                Assert.assertEquals("whole Parquet interval must open only first & last _pm", 2, pmOpens.get());
+                Assert.assertEquals(0, tsOpens.get());
+                Assert.assertEquals(0, anyMmaps.get());
+
+                // Interval straddling a Parquet row group (falls back cleanly to full explicit-IO scan, exact LEGACY parity)
+                assertMatchesLegacy(
+                        compiler,
+                        context,
+                        "SELECT min(ts), max(ts), count(*) FROM mix_ts WHERE ts BETWEEN '2024-02-02T00:00:01' AND '2024-02-02T00:00:05'"
+                );
+
+                // Convert days 5..6 to Parquet by appending a trailing partition and dropping it so all 6 partitions are Parquet.
+                engine.execute("INSERT INTO mix_ts VALUES ('2024-02-07T00:00:00.000000Z', 999999)", context);
+                engine.execute("ALTER TABLE mix_ts CONVERT PARTITION TO PARQUET WHERE ts < '2024-02-07'", context);
+                engine.execute("ALTER TABLE mix_ts DROP PARTITION LIST '2024-02-07'", context);
+                pmOpens.set(0);
+                tsOpens.set(0);
+                anyMmaps.set(0);
+                assertMatchesLegacyCounting(compiler, context, q06Sql, counting);
+                Assert.assertEquals("all-Parquet 6-partition table must open only 2 _pm files", 2, pmOpens.get());
+                Assert.assertEquals(0, tsOpens.get());
+                Assert.assertEquals(0, anyMmaps.get());
+
+                // Single-partition Parquet table: opens _pm ONCE!
+                engine.execute(
+                        "CREATE TABLE single_pq AS ("
+                                + "SELECT timestamp_sequence('2024-05-01'::TIMESTAMP, 1_000L) ts, x v FROM long_sequence(5_000)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        context
+                );
+                engine.execute("INSERT INTO single_pq VALUES ('2024-05-02T00:00:00.000000Z', 999999)", context);
+                engine.execute("ALTER TABLE single_pq CONVERT PARTITION TO PARQUET WHERE ts < '2024-05-02'", context);
+                engine.execute("ALTER TABLE single_pq DROP PARTITION LIST '2024-05-02'", context);
+                pmOpens.set(0);
+                tsOpens.set(0);
+                anyMmaps.set(0);
+                assertMatchesLegacyCounting(compiler, context, "SELECT min(ts), max(ts), count(*) FROM single_pq", counting);
+                Assert.assertEquals("single-partition Parquet must open _pm once", 1, pmOpens.get());
+                Assert.assertEquals(0, tsOpens.get());
+                Assert.assertEquals(0, anyMmaps.get());
+            } finally {
+                counting.set(false);
+                pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        }, configuration, LOG));
+    }
+
+    private static void assertFactoryMatchesLegacy(
+            RecordCursorFactory factory,
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql
+    ) throws Exception {
+        final StringSink expected = new StringSink();
+        context.setQueryEngine(QueryEngine.LEGACY);
+        TestUtils.printSql(compiler, context, sql, expected);
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (RecordCursor cursor = factory.getCursor(context)) {
+            TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+            cursor.toTop();
+            TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+        }
+        assertZeroTrackedMemory(context);
+    }
+
+    private static PlanAnalysis assertMatchesLegacy(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql
+    ) throws Exception {
+        return assertMatchesLegacyCounting(compiler, context, sql, null);
+    }
+
+    private static PlanAnalysis assertMatchesLegacyCounting(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String sql,
+            AtomicBoolean counting
+    ) throws Exception {
+        final StringSink expected = new StringSink();
+        context.setQueryEngine(QueryEngine.LEGACY);
+        TestUtils.printSql(compiler, context, sql, expected);
+
+        context.setQueryEngine(QueryEngine.BATCH);
+        if (counting != null) {
+            counting.set(true);
+        }
+        try (
+                BatchMetrics metrics = BatchMetrics.open();
+                RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
+            TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+            return metrics.metrics();
+        } finally {
+            if (counting != null) {
+                counting.set(false);
+            }
+            assertZeroTrackedMemory(context);
+        }
+    }
+
+    private static void assertZeroTrackedMemory(SqlExecutionContext context) {
+        final MemoryTracker tracker = context.getMemoryTracker();
+        if (tracker != null) {
+            Assert.assertEquals("leaked query tracked memory", 0L, tracker.getUsed());
+        }
+    }
+}

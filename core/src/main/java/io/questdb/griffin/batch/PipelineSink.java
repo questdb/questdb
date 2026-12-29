@@ -26,6 +26,7 @@ package io.questdb.griffin.batch;
 
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.batch.expr.NativeRun;
+import io.questdb.griffin.batch.scan.ScanPrefilter;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -112,6 +113,14 @@ public interface PipelineSink {
      */
     default boolean isLeadComplete() {
         return true;
+    }
+
+    /**
+     * Returns an immutable, thread-safe single-column scan prefilter once a sink-requested lead
+     * phase freezes its key set, or null when none applies.
+     */
+    default @Nullable ScanPrefilter getScanPrefilter() {
+        return null;
     }
 
     /**

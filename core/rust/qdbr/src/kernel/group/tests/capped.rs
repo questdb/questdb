@@ -1554,3 +1554,240 @@ fn capped_absent_key_with_identity_step_and_index_exercises_scalar_paths() {
         assert_eq!(got.get(&(i64::MIN, 2)), Some(&(11, exp2)));
     }
 }
+
+#[test]
+fn scan_frozen_prefilter_exact_bloom_bitset_absent_and_mismatch() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let count_call = AggregateCall {
+            function: Function::CountStar,
+            args: &[],
+            result: SqlType::LONG,
+            params: &[],
+            condition: None,
+            position: 0,
+        };
+        let mut out = vec![0u32; 4_096 + 64];
+
+        // 1. ExactU64 (cap=10): before freeze -> -1; after freeze -> col 0, exact matching offsets.
+        {
+            let spec = shared(
+                GroupSpec::new(
+                    &[(0, SqlType::LONG), (1, SqlType::VARCHAR)],
+                    &[count_call],
+                    &allocator,
+                )
+                .unwrap(),
+                &allocator,
+            )
+            .unwrap();
+            let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, &allocator).unwrap();
+            grouping.set_admission_cap(10).unwrap();
+            assert_eq!(grouping.frozen_prefilter_column(), -1);
+            assert_eq!(
+                grouping
+                    .scan_frozen_prefilter(&[], SqlType::LONG.code(), 0, false, &mut [])
+                    .unwrap(),
+                -1
+            );
+
+            let mut d0 = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
+            let init_k0: Vec<i64> = (0..10).map(|i| i * 100).collect();
+            let descs = [
+                ColumnDesc {
+                    layout: layout::FIXED,
+                    ty: SqlType::LONG.code(),
+                    data: init_k0.as_ptr() as u64,
+                    data_size: (init_k0.len() * 8) as u64,
+                    identity_start: 0,
+                    identity_step: 1,
+                    ..ColumnDesc::default()
+                },
+                ColumnDesc {
+                    layout: layout::ABSENT,
+                    ty: SqlType::VARCHAR.code(),
+                    identity_start: 0,
+                    identity_step: 0,
+                    ..ColumnDesc::default()
+                },
+            ];
+            unsafe {
+                d0.push(
+                    &grouping,
+                    &GroupInput {
+                        columns: &descs,
+                        rows: init_k0.len(),
+                        tokens: Tokens::From(0),
+                        lasting: &[],
+                    },
+                )
+            }
+            .unwrap();
+            assert_eq!(grouping.frozen_prefilter_column(), 0);
+
+            // Probe 1000 values with known hits at 7, 123, 999.
+            let mut probe = vec![-1i64; 1_000];
+            probe[7] = 0;
+            probe[123] = 500;
+            probe[999] = 900;
+            let bytes = unsafe {
+                std::slice::from_raw_parts(probe.as_ptr() as *const u8, probe.len() * 8)
+            };
+            let n = grouping
+                .scan_frozen_prefilter(bytes, SqlType::LONG.code(), probe.len(), false, &mut out)
+                .unwrap();
+            assert_eq!(n, 3);
+            assert_eq!(&out[..3], &[7, 123, 999]);
+
+            // Absent column without NULL in frozen keys -> 0 matches.
+            let absent_miss = grouping
+                .scan_frozen_prefilter(&[], SqlType::LONG.code(), 100, true, &mut [])
+                .unwrap();
+            assert_eq!(absent_miss, 0);
+
+            // Column type mismatch -> PREFILTER_SCAN_UNSUPPORTED (-1).
+            let mismatch = grouping
+                .scan_frozen_prefilter(bytes, SqlType::INT.code(), 10, false, &mut out)
+                .unwrap();
+            assert_eq!(mismatch, -1);
+
+            // Short output buffer -> error.
+            assert!(grouping
+                .scan_frozen_prefilter(bytes, SqlType::LONG.code(), 100, false, &mut out[..100])
+                .is_err());
+
+            // Short data buffer -> error.
+            assert!(grouping
+                .scan_frozen_prefilter(&bytes[..40], SqlType::LONG.code(), 10, false, &mut out)
+                .is_err());
+        }
+
+        // 2. Absent column WITH NULL (LONG_NULL = i64::MIN) in frozen keys -> PREFILTER_SCAN_MATCH_ALL (-2).
+        {
+            let spec = shared(
+                GroupSpec::new(&[(0, SqlType::LONG)], &[count_call], &allocator).unwrap(),
+                &allocator,
+            )
+            .unwrap();
+            let mut grouping = Grouping::new(Arc::clone(&spec), 1, 0, 0, &allocator).unwrap();
+            grouping.set_admission_cap(2).unwrap();
+            let mut d0 = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
+            let init = [i64::MIN, 42i64];
+            let descs = [ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::LONG.code(),
+                data: init.as_ptr() as u64,
+                data_size: (init.len() * 8) as u64,
+                identity_start: 0,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            }];
+            unsafe {
+                d0.push(
+                    &grouping,
+                    &GroupInput {
+                        columns: &descs,
+                        rows: init.len(),
+                        tokens: Tokens::From(0),
+                        lasting: &[],
+                    },
+                )
+            }
+            .unwrap();
+            assert_eq!(grouping.frozen_prefilter_column(), 0);
+            assert_eq!(
+                grouping
+                    .scan_frozen_prefilter(&[], SqlType::LONG.code(), 50, true, &mut [])
+                    .unwrap(),
+                -2
+            );
+        }
+
+        // 3. Bloom (cap=32 > 16 on INT) and BitsetU8 (cap=20 > 16 on BYTE): zero false negatives.
+        {
+            let spec = shared(
+                GroupSpec::new(&[(0, SqlType::INT)], &[count_call], &allocator).unwrap(),
+                &allocator,
+            )
+            .unwrap();
+            let mut grouping = Grouping::new(Arc::clone(&spec), 1, 0, 0, &allocator).unwrap();
+            grouping.set_admission_cap(32).unwrap();
+            let mut d0 = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
+            let init: Vec<i32> = (0..32).map(|i| i * 10 + 1).collect();
+            let descs = [ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::INT.code(),
+                data: init.as_ptr() as u64,
+                data_size: (init.len() * 4) as u64,
+                identity_start: 0,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            }];
+            unsafe {
+                d0.push(
+                    &grouping,
+                    &GroupInput {
+                        columns: &descs,
+                        rows: init.len(),
+                        tokens: Tokens::From(0),
+                        lasting: &[],
+                    },
+                )
+            }
+            .unwrap();
+            assert_eq!(grouping.frozen_prefilter_column(), 0);
+            let mut probe = vec![999_999i32; 500];
+            probe[5] = 1;
+            probe[250] = 311;
+            let bytes = unsafe {
+                std::slice::from_raw_parts(probe.as_ptr() as *const u8, probe.len() * 4)
+            };
+            let n = grouping
+                .scan_frozen_prefilter(bytes, SqlType::INT.code(), probe.len(), false, &mut out)
+                .unwrap() as usize;
+            assert!(out[..n].contains(&5));
+            assert!(out[..n].contains(&250));
+            assert!(n < 20, "Bloom false-positive rate unexpectedly high: {n}");
+        }
+
+        {
+            let spec = shared(
+                GroupSpec::new(&[(0, SqlType::BYTE)], &[count_call], &allocator).unwrap(),
+                &allocator,
+            )
+            .unwrap();
+            let mut grouping = Grouping::new(Arc::clone(&spec), 1, 0, 0, &allocator).unwrap();
+            grouping.set_admission_cap(20).unwrap();
+            let mut d0 = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
+            let init: Vec<u8> = (0u8..20).map(|i| i * 3).collect();
+            let descs = [ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::BYTE.code(),
+                data: init.as_ptr() as u64,
+                data_size: init.len() as u64,
+                identity_start: 0,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            }];
+            unsafe {
+                d0.push(
+                    &grouping,
+                    &GroupInput {
+                        columns: &descs,
+                        rows: init.len(),
+                        tokens: Tokens::From(0),
+                        lasting: &[],
+                    },
+                )
+            }
+            .unwrap();
+            assert_eq!(grouping.frozen_prefilter_column(), 0);
+            let mut probe = vec![255u8; 300];
+            probe[11] = 0;
+            probe[200] = 57;
+            let n = grouping
+                .scan_frozen_prefilter(&probe, SqlType::BYTE.code(), probe.len(), false, &mut out)
+                .unwrap() as usize;
+            assert_eq!(&out[..n], &[11, 200]);
+        }
+    }

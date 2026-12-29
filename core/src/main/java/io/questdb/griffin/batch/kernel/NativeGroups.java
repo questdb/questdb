@@ -77,6 +77,10 @@ public final class NativeGroups {
     public static final int ROUND_FAILED_CELL = -2;
     /** Return value of {@link #nextRoundStep} when a bounded merge quantum yielded for cancellation checks. */
     public static final int ROUND_NOT_DONE = -1;
+    /** Return value of {@link #frozenPrefilterScan} when an absent column's NULL matches all rows. */
+    public static final int PREFILTER_SCAN_MATCH_ALL = -2;
+    /** Return value of {@link #frozenPrefilterScan} when the prefilter cannot evaluate the supplied column. */
+    public static final int PREFILTER_SCAN_UNSUPPORTED = -1;
     private static final MethodHandle BEGIN = NativeCalls.bind("qdb_group_begin", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle BEGIN_PART = NativeCalls.bindGetter("qdb_group_reader_begin", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle BYPASSED_ROWS = NativeCalls.bindGetter("qdb_group_bypassed_rows", JAVA_LONG);
@@ -99,6 +103,19 @@ public final class NativeGroups {
     private static final MethodHandle FETCH = NativeCalls.bind("qdb_group_reader_fetch", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle FINISH = NativeCalls.bind("qdb_group_finish", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle FREE_PART = NativeCalls.bind("qdb_group_free_part", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle FROZEN_PREFILTER_COL = NativeCalls.bindGetter("qdb_group_frozen_prefilter_col", JAVA_LONG);
+    private static final MethodHandle FROZEN_PREFILTER_SCAN = NativeCalls.bind(
+            "qdb_group_frozen_prefilter_scan",
+            JAVA_LONG,
+            JAVA_LONG,
+            JAVA_LONG,
+            JAVA_LONG,
+            JAVA_INT,
+            JAVA_LONG,
+            JAVA_INT,
+            JAVA_LONG,
+            JAVA_LONG
+    );
     private static final MethodHandle FUSED_FAILURE = NativeCalls.bindGetter("qdb_group_fused_failure", JAVA_LONG);
     private static final MethodHandle IS_ADMISSION_DECIDED = NativeCalls.bindGetter("qdb_group_is_admission_decided", JAVA_LONG);
     private static final MethodHandle KEEP_TEXTS = NativeCalls.bind("qdb_group_reader_keep_texts", JAVA_LONG, JAVA_LONG, JAVA_INT);
@@ -546,6 +563,49 @@ public final class NativeGroups {
     public static long topNRows(long grouping) {
         try {
             return NativeCalls.check((long) TOPN_ROWS.invokeExact(grouping));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Returns the input batch column index of the active frozen SIMD prefilter, or {@code -1} when
+     * not frozen or when all keys are variable-width / boolean.
+     */
+    public static int frozenPrefilterColumn(long grouping) {
+        try {
+            return (int) NativeCalls.check((long) FROZEN_PREFILTER_COL.invokeExact(grouping));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Scans {@code rows} contiguous fixed-width values at {@code dataAddr} (or canonical NULL when
+     * {@code isAbsent} is true) through the immutable frozen SIMD prefilter, writing strictly
+     * ascending matching row offsets into {@code outRowsAddr} (capacity at least {@code rows + 64}).
+     */
+    public static int frozenPrefilterScan(
+            long grouping,
+            long dataAddr,
+            long dataSize,
+            int columnType,
+            int rows,
+            boolean isAbsent,
+            long outRowsAddr,
+            long outCap
+    ) {
+        try {
+            return (int) NativeCalls.check((long) FROZEN_PREFILTER_SCAN.invokeExact(
+                    grouping,
+                    dataAddr,
+                    dataSize,
+                    columnType,
+                    (long) rows,
+                    isAbsent ? 1 : 0,
+                    outRowsAddr,
+                    outCap
+            ));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

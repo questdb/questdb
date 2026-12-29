@@ -45,7 +45,7 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::agg::create::Function;
 use crate::kernel::boundary::{
-    assert_layout, call, free_handle, live, live_mut, non_negative, read, slice_at_mut,
+    assert_layout, call, free_handle, live, live_mut, non_negative, read, slice_at, slice_at_mut,
 };
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::CellError;
@@ -516,6 +516,55 @@ pub extern "C" fn qdb_group_end_admission(grouping: *const Held<Grouping>) -> i6
         Ok(())
     };
     call(CONTEXT, run)
+}
+
+/// Returns the input batch column index of the active frozen SIMD prefilter, or `-1` when not
+/// frozen or no fixed-width prefilter is active, see [`Grouping::frozen_prefilter_column`].
+#[no_mangle]
+pub extern "C" fn qdb_group_frozen_prefilter_col(grouping: *const Held<Grouping>) -> i64 {
+    read(CONTEXT, || {
+        // SAFETY: Java passes a live grouping; reads atomic state and immutable frozen prefilter.
+        let grouping = unsafe { live(grouping, "grouping") }?;
+        Ok(grouping.value.frozen_prefilter_column())
+    })
+}
+
+/// Scans `rows` contiguous fixed-width values at `data` (or canonical NULL when `is_absent != 0`)
+/// through the immutable frozen SIMD prefilter, writing strictly ascending matching row offsets
+/// `0..rows` into `out_rows`, see [`Grouping::scan_frozen_prefilter`].
+#[no_mangle]
+pub extern "C" fn qdb_group_frozen_prefilter_scan(
+    grouping: *const Held<Grouping>,
+    data: *const u8,
+    data_size: i64,
+    col_type: i32,
+    rows: i64,
+    is_absent: i32,
+    out_rows: *mut u32,
+    out_cap: i64,
+) -> i64 {
+    read(CONTEXT, || {
+        // SAFETY: Java passes a live grouping, readable `data` of `data_size` bytes when present,
+        // and writable `out_rows` of `out_cap` `u32` elements (at least `rows + 64`).
+        let grouping = unsafe { live(grouping, "grouping") }?;
+        let row_count = size(rows, "row count")?;
+        let absent = is_absent != 0;
+        let bytes: &[u8] = if absent || row_count == 0 {
+            &[]
+        } else {
+            let len = size(data_size, "data size")?;
+            unsafe { slice_at(data, len, "prefilter data") }?
+        };
+        let out: &mut [u32] = if absent || row_count == 0 {
+            &mut []
+        } else {
+            let cap = size(out_cap, "output capacity")?;
+            unsafe { slice_at_mut(out_rows, cap, "prefilter output") }?
+        };
+        grouping
+            .value
+            .scan_frozen_prefilter(bytes, col_type, row_count, absent, out)
+    })
 }
 
 #[no_mangle]

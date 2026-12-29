@@ -24,8 +24,10 @@
 
 package io.questdb.griffin.batch.scan;
 
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.std.MemoryTracker;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -75,6 +77,20 @@ public interface ScanAccess {
      */
     default @Nullable TableScan frameScan() {
         return null;
+    }
+
+    /**
+     * Reads exact row count and designated-timestamp endpoints directly from the underlying scan when every
+     * stage before this access keeps every row, without scanning interior rows.
+     */
+    default boolean tryReadTimestampEndpoints(
+            long[] out,
+            TableScan.ParquetSliceScratch sliceScratch,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            @Nullable MemoryTracker tracker
+    ) {
+        final TableScan scan = frameScan();
+        return scan != null && scan.tryReadTimestampEndpoints(out, sliceScratch, circuitBreaker, tracker);
     }
 
     /**
