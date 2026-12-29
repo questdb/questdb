@@ -1362,6 +1362,58 @@ public class CreateMatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateMatViewJoinDroppedOrRenamedToBaseAfterBind() throws Exception {
+        // When a joined table is dropped or renamed over the base table between bind and plan validation,
+        // isBaseTableScan() detects the stale token (both via checkLiveToken() when current == null and via the
+        // same-directory check when a table is renamed to the base name) and retries instead of throwing an NPE.
+        assertMemoryLeak(() -> {
+            final String createViewSql = "CREATE MATERIALIZED VIEW mv_join_stale WITH BASE " + TABLE1
+                    + " AS (SELECT d.name, t.ts, avg(t.v) AS avg_v FROM " + TABLE1
+                    + " t JOIN dim d ON (k) SAMPLE BY 1h) PARTITION BY DAY";
+            for (int mode = 0; mode < 2; mode++) {
+                final boolean isRenameToBase = mode == 1;
+                createTable(TABLE1);
+                execute("CREATE TABLE dim (ts TIMESTAMP, k SYMBOL, name STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final AtomicInteger bindCount = new AtomicInteger();
+                try (
+                        SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+                            @Override
+                            public void setMatViewCompile(boolean isMatViewCompile) {
+                                super.setMatViewCompile(isMatViewCompile);
+                                if (!isMatViewCompile && bindCount.getAndIncrement() == 0) {
+                                    try {
+                                        if (isRenameToBase) {
+                                            execute("DROP TABLE " + TABLE1);
+                                            execute("RENAME TABLE dim TO " + TABLE1);
+                                        } else {
+                                            execute("DROP TABLE dim");
+                                        }
+                                    } catch (Exception e) {
+                                        throw new AssertionError(e);
+                                    }
+                                }
+                            }
+                        };
+                        SqlCompiler compiler = engine.getSqlCompiler();
+                        Operation op = compiler.compile(createViewSql, context).getOperation()
+                ) {
+                    context.with(sqlExecutionContext.getSecurityContext());
+                    try (OperationFuture future = op.execute(context, null)) {
+                        future.await();
+                        Assert.fail("expected SqlException");
+                    } catch (SqlException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "table does not exist [table=dim]");
+                    }
+                }
+                Assert.assertEquals(2, bindCount.get());
+                assertNull(getMatViewDefinition("mv_join_stale"));
+                execute("DROP TABLE " + TABLE1);
+                drainWalQueue();
+            }
+        });
+    }
+
+    @Test
     public void testCreateMatViewJoinSharedTableId() throws Exception {
         // Two live tables can share the same tableId (e.g. after table ID reset or legacy backup/restore).
         // Selecting a plain column from the joined table must treat it as a distinct live table rather than

@@ -5410,11 +5410,20 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             CharSequence sqlText,
             boolean generateProgressLogger
     ) throws SqlException {
+        final SqlExecutionCircuitBreaker circuitBreaker = executionContext.getCircuitBreaker();
+        if (!circuitBreaker.isTimerSet()) {
+            circuitBreaker.resetTimer();
+        }
         final boolean isRejectExpiryOnEntry = executionContext.getExpiryReadPolicy() == ExpiryReadPolicy.REJECT;
         for (int attempt = 0; ; attempt++) {
+            final CharSequence tok = SqlUtil.fetchNext(lexer);
+            if (tok == null) {
+                compiledQuery.ofEmpty();
+                return;
+            }
             final long beginNanos = configuration.getNanosecondClock().getTicks();
             try {
-                compileInnerOneShot(executionContext, sqlText, generateProgressLogger);
+                compileInnerOneShot(executionContext, sqlText, tok, beginNanos, generateProgressLogger);
                 return;
             } catch (TableReferenceOutOfDateException e) {
                 // WAL apply maps the statement to the table's new token before it compiles again, and a caller that
@@ -5439,20 +5448,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     private void compileInnerOneShot(
             @NotNull SqlExecutionContext executionContext,
             CharSequence sqlText,
+            CharSequence tok,
+            long beginNanos,
             boolean generateProgressLogger
     ) throws SqlException {
-        final SqlExecutionCircuitBreaker circuitBreaker = executionContext.getCircuitBreaker();
-        if (!circuitBreaker.isTimerSet()) {
-            circuitBreaker.resetTimer();
-        }
-        final CharSequence tok = SqlUtil.fetchNext(lexer);
-        if (tok == null) {
-            compiledQuery.ofEmpty();
-            return;
-        }
-
         final KeywordBasedExecutor executor = keywordBasedExecutors.get(tok);
-        final long beginNanos = configuration.getNanosecondClock().getTicks();
 
         if (executor != null) {
             // an executor can return compiled query with NONE type as a fallback to execution model

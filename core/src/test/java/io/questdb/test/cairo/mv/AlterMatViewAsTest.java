@@ -3300,6 +3300,7 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createBaseWithRefreshedView("MANUAL");
             final long viewSeqTxn = viewSeqTxn();
+            final long errorsBefore = engine.getMetrics().healthMetrics().queryErrorCounter();
             final AtomicInteger compileCount = new AtomicInteger();
             try {
                 compileAlterWithBaseReplaced("AS (" + TEN_TIMES_MAX_SQL + ")", "base", Integer.MAX_VALUE, compileCount);
@@ -3308,6 +3309,7 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
                 TestUtils.assertContains(e.getFlyweightMessage(), "too many cached query plan cannot be used because table schema has changed [table=base");
             }
             Assert.assertEquals(configuration.getMaxSqlRecompileAttempts() + 1, compileCount.get());
+            Assert.assertEquals(errorsBefore + 1, engine.getMetrics().healthMetrics().queryErrorCounter());
             Assert.assertEquals(viewSeqTxn, viewSeqTxn());
             Assert.assertEquals(VIEW_SQL, viewDefinition().getMatViewSql());
         });

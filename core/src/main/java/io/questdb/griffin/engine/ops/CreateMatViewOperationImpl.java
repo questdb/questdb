@@ -811,10 +811,7 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
     private static void checkLiveToken(CairoEngine engine, TableToken token) {
         final TableToken current = engine.getTableTokenIfExists(token.getTableName());
         if (!token.equals(current)) {
-            if (current != null && current.getTableId() != token.getTableId()) {
-                throw TableReferenceOutOfDateException.ofReplacedTable(token, token.getTableId(), current.getTableId());
-            }
-            throw TableReferenceOutOfDateException.of(token);
+            throw staleTokenException(token, current);
         }
     }
 
@@ -1032,13 +1029,18 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         return floored.getDataType() == floor.getDataType() ? floored : null;
     }
 
-    // Whether scan reads baseTableToken. When the two tokens differ, checks both against the engine's live table
-    // registry and throws TableReferenceOutOfDateException if either has been dropped, renamed, or replaced since it
-    // was resolved, so the caller compiles the statement again.
+    // Whether scan reads baseTableToken. When the two tokens differ, rejects tokens that cannot both be live at once
+    // (same case-insensitive name or same directory) before checking both against the engine's live table registry, so
+    // a concurrent rename between the two lookups cannot hide staleness. Throws TableReferenceOutOfDateException if
+    // either has been dropped, renamed, or replaced since it was resolved, so the caller compiles the statement again.
     private static boolean isBaseTableScan(CairoEngine engine, ScanPlan scan, TableToken baseTableToken) {
         final TableToken scanToken = scan.getTableToken();
         if (scanToken.equals(baseTableToken)) {
             return true;
+        }
+        if (Chars.equalsIgnoreCase(scanToken.getTableName(), baseTableToken.getTableName())
+                || scanToken.getDirName().equals(baseTableToken.getDirName())) {
+            throw staleTokenException(baseTableToken, scanToken);
         }
         checkLiveToken(engine, baseTableToken);
         checkLiveToken(engine, scanToken);
@@ -1227,6 +1229,13 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
                 }
             }
         }
+    }
+
+    private static TableReferenceOutOfDateException staleTokenException(TableToken token, @Nullable TableToken current) {
+        if (current != null && current.getTableId() != token.getTableId()) {
+            return TableReferenceOutOfDateException.ofReplacedTable(token, token.getTableId(), current.getTableId());
+        }
+        return TableReferenceOutOfDateException.of(token);
     }
 
     /**

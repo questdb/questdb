@@ -4062,6 +4062,7 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                     final AtomicBoolean isReplaced = new AtomicBoolean();
                     final AtomicInteger accessCount = new AtomicInteger();
                     final AtomicInteger staleCount = new AtomicInteger();
+                    final long errorsBefore = engine.getMetrics().healthMetrics().queryErrorCounter();
                     try (
                             SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
                                 @Override
@@ -4155,6 +4156,7 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                         Assert.assertTrue(statement, isReplaced.get());
                         Assert.assertNotEquals(statement, initialToken, engine.verifyTableName("t"));
                         Assert.assertTrue(statement, accessCount.get() >= 2);
+                        Assert.assertEquals(statement, errorsBefore, engine.getMetrics().healthMetrics().queryErrorCounter());
                         if (!isTruncate) {
                             Assert.assertEquals(statement, 1, staleCount.get());
                         }
@@ -4177,6 +4179,7 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
             final String createSql = "CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL";
             execute(createSql);
             final AtomicInteger accessCount = new AtomicInteger();
+            final long errorsBefore = engine.getMetrics().healthMetrics().queryErrorCounter();
             try (
                     SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
                         @Override
@@ -4200,6 +4203,7 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                     Assert.fail();
                 } catch (TableReferenceOutOfDateException expected) {
                     Assert.assertEquals(1, accessCount.get());
+                    Assert.assertEquals(errorsBefore + 1, engine.getMetrics().healthMetrics().queryErrorCounter());
                 }
             }
         });
