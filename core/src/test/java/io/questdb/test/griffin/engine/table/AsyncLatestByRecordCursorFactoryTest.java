@@ -32,6 +32,7 @@ import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.mv.MatViewRefreshSqlExecutionContext;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.BindVariableService;
+import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.ParquetDecodeHint;
@@ -53,6 +54,7 @@ import io.questdb.griffin.engine.table.GroupByMapFragment;
 import io.questdb.griffin.engine.table.LatestByAllFilteredRecordCursorFactory;
 import io.questdb.jit.CompiledFilter;
 import io.questdb.jit.JitUtil;
+import io.questdb.mp.Job;
 import io.questdb.mp.Sequence;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolMode;
@@ -1151,6 +1153,201 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMaxInFlightNonFiberAndAdaptiveStealingCompleteWithoutHang() throws Exception {
+        // D1/D2 regression: non-fiber >8-worker queries with >= 17 frames must not miscount owner
+        // reduceLocally() calls as active workers (line 331) or tight-spin when
+        // cairo.sql.parallel.work.stealing.threshold <= 2 (lines 338-339).
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_d1_d2 (v VARCHAR, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            for (int day = 1; day <= 20; day++) {
+                final String dayStr = day < 10 ? "0" + day : String.valueOf(day);
+                execute("INSERT INTO tab_d1_d2 SELECT ('k' || (x % 100))::VARCHAR, x + " + (day * 1_000L)
+                        + ", timestamp_sequence('2024-01-" + dayStr + "', 1_000_000L) FROM long_sequence(100)");
+            }
+            final String query = "SELECT * FROM tab_d1_d2 LATEST ON ts PARTITION BY v";
+            final StringSink expected = new StringSink();
+            try (SqlExecutionContextImpl serialCtx = TestUtils.createSqlExecutionCtx(engine, 16)) {
+                serialCtx.setParallelLatestByEnabled(false);
+                TestUtils.printSql(engine, serialCtx, query, expected);
+            }
+
+            // 1. Default threshold=16, >16 frames, W=16, no worker pool started (canPark=false).
+            for (int threshold : new int[]{16, 2, 1, 0}) {
+                setProperty(PropertyKey.CAIRO_SQL_PARALLEL_WORK_STEALING_THRESHOLD, threshold);
+                try (
+                        NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(
+                                engine,
+                                configuration.getCircuitBreakerConfiguration()
+                        );
+                        SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 16)
+                                .with(configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(), null, null, -1, breaker)
+                ) {
+                    breaker.resetTimer();
+                    breaker.setTimeout(5_000L);
+                    final StringSink actual = new StringSink();
+                    try (RecordCursorFactory factory = select(query, ctx)) {
+                        assertAsync(factory, query);
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                        }
+                    }
+                    TestUtils.assertEquals("threshold=" + threshold, expected, actual);
+                }
+            }
+
+            // 2. Active LEGACY 16-worker pool where workers stop after 1 frame (simulating saturation)
+            // under threshold=1 (AdaptiveWorkStealingStrategy) and threshold=16 (AlwaysWorkStealingStrategy).
+            for (int threshold : new int[]{16, 1}) {
+                setProperty(PropertyKey.CAIRO_SQL_PARALLEL_WORK_STEALING_THRESHOLD, threshold);
+                final WorkerPool busyPool = new TestWorkerPool("busyLegacy", 16, Metrics.DISABLED, WorkerPoolMode.LEGACY);
+                final CountDownLatch workersOccupied = new CountDownLatch(16);
+                final CountDownLatch releaseWorkers = new CountDownLatch(1);
+                busyPool.assign((Job) workerContext -> {
+                    workersOccupied.countDown();
+                    try {
+                        releaseWorkers.await(15, TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                    }
+                    return false;
+                });
+                WorkerPoolUtils.setupQueryJobs(busyPool, engine, false);
+                busyPool.start(LOG);
+                try {
+                    Assert.assertTrue("busy workers did not start", workersOccupied.await(15, TimeUnit.SECONDS));
+                    try (
+                            NetworkSqlExecutionCircuitBreaker breaker = new NetworkSqlExecutionCircuitBreaker(
+                                    engine,
+                                    configuration.getCircuitBreakerConfiguration()
+                            );
+                            SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 16)
+                                    .with(configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(), null, null, -1, breaker)
+                    ) {
+                        breaker.resetTimer();
+                        breaker.setTimeout(5_000L);
+                        final StringSink actual = new StringSink();
+                        try (RecordCursorFactory factory = select(query, ctx)) {
+                            assertAsync(factory, query);
+                            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                            }
+                        }
+                        TestUtils.assertEquals("busy LEGACY threshold=" + threshold, expected, actual);
+                    }
+                } finally {
+                    releaseWorkers.countDown();
+                    busyPool.halt();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testMaxInFlightLegacyQueryPoolYieldsProtocolFiberCarrier() throws Exception {
+        // D3 regression: when protocol fibers are enabled (FIBER_HOST owner) and shared query
+        // pool runs in LEGACY mode with > 8 workers (dispatcher == null, maxInFlight == 8),
+        // maxInFlight throttling must call yieldOrPause(isFiberSuspendable) so sibling protocol
+        // fibers on the same carrier run instead of stalling until query workers release.
+        // Setting work stealing threshold=1 also ensures the owner waits rather than stealing
+        // frames 0..7 before all 8 legacy workers acquire their slots (covering both lines 336 and 340).
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_WORK_STEALING_THRESHOLD, 1);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_d3 (v VARCHAR, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            for (int day = 1; day <= 40; day++) {
+                execute("INSERT INTO tab_d3 SELECT ('k' || (x % 50))::VARCHAR, x,"
+                        + " timestamp_sequence(" + ((day - 1) * 86_400_000_000L) + "L, 1_000_000L) FROM long_sequence(100)");
+            }
+            final String query = "SELECT * FROM tab_d3 LATEST ON ts PARTITION BY v";
+            final StringSink expected = new StringSink();
+            try (SqlExecutionContextImpl serialCtx = TestUtils.createSqlExecutionCtx(engine, 16)) {
+                serialCtx.setParallelLatestByEnabled(false);
+                TestUtils.printSql(engine, serialCtx, query, expected);
+            }
+
+            final WorkerPool queryPool = new TestWorkerPool("legacyQ", 16, Metrics.DISABLED, WorkerPoolMode.LEGACY);
+            WorkerPoolUtils.setupQueryJobs(queryPool, engine, false);
+            queryPool.start(LOG);
+            final WorkerPool ownerPool = new TestWorkerPool("protoF", 1, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+            ownerPool.start(LOG);
+            try (
+                    SqlExecutionContextImpl ctx = TestUtils.createSqlExecutionCtx(engine, 16);
+                    RecordCursorFactory factory = select(query, ctx)
+            ) {
+                assertAsync(factory, query);
+                Assert.assertNull(engine.getMessageBus().getPageFrameReduceDispatcher());
+                final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, query);
+                final PerWorkerLocks locks = atom.getPerWorkerLocks();
+
+                final CountDownLatch eightWorkersHeld = new CountDownLatch(8);
+                final CountDownLatch releaseWorkers = new CountDownLatch(1);
+                final CountDownLatch siblingRan = new CountDownLatch(1);
+                final CountDownLatch ownerDone = new CountDownLatch(1);
+                final AtomicReference<Throwable> ownerError = new AtomicReference<>();
+                final StringSink actual = new StringSink();
+
+                locks.setTestBeforeSlotRelease(() -> {
+                    eightWorkersHeld.countDown();
+                    try {
+                        releaseWorkers.await(15, TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                    }
+                });
+                try {
+                    final FiberTask ownerTask = new FiberTask() {
+                        @Override
+                        protected void onDone() {
+                            ownerDone.countDown();
+                        }
+
+                        @Override
+                        protected void onError(Throwable th) {
+                            ownerError.compareAndSet(null, th);
+                        }
+
+                        @Override
+                        protected boolean runStep() {
+                            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                            } catch (Throwable th) {
+                                ownerError.compareAndSet(null, th);
+                            }
+                            return true;
+                        }
+                    };
+                    Assert.assertSame(LaunchResult.LAUNCHED, ownerPool.getFiberRuntime().launch(ownerTask));
+                    Assert.assertTrue("expected 8 legacy workers held in slots", eightWorkersHeld.await(15, TimeUnit.SECONDS));
+
+                    // Launch sibling fiber on the same 1-carrier protocol FIBER_HOST while all 8
+                    // maxInFlight query workers are held; it must run BEFORE releaseWorkers opens.
+                    final FiberTask siblingTask = new FiberTask() {
+                        @Override
+                        protected boolean runStep() {
+                            siblingRan.countDown();
+                            return true;
+                        }
+                    };
+                    Assert.assertSame(LaunchResult.LAUNCHED, ownerPool.getFiberRuntime().launch(siblingTask));
+                    Assert.assertTrue(
+                            "protocol fiber carrier was pinned by maxInFlight throttling instead of yielding",
+                            siblingRan.await(5, TimeUnit.SECONDS)
+                    );
+                } finally {
+                    releaseWorkers.countDown();
+                    locks.setTestBeforeSlotRelease(null);
+                }
+                Assert.assertTrue("owner fiber timed out", ownerDone.await(15, TimeUnit.SECONDS));
+                if (ownerError.get() != null) {
+                    throw new AssertionError("owner fiber failed", ownerError.get());
+                }
+                TestUtils.assertEquals(expected, actual);
+                Assert.assertEquals(0, locks.getAcquiredSlotCount());
+            } finally {
+                ownerPool.halt();
+                queryPool.halt();
+            }
+        });
+    }
+
+    @Test
     public void testMemoryLimitAtEveryStage() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 10);
         assertMemoryLeak(() -> {
@@ -1313,6 +1510,136 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                         ctx.setMemoryTracker(null);
                     }
                     Assert.assertEquals(0L, tight.getUsed());
+                }
+            });
+        });
+    }
+
+    @Test
+    public void testOomFallbackMatchesSerialVarcharFootprintAndSkipsRepeatedParallelBreaches() throws Exception {
+        // D4/D5 regression:
+        // - D4: local OOM fallback uses key-only OrderedMap so high-cardinality VARCHAR queries
+        //   succeed at the serial memory footprint (where UnorderedVarcharMap rehashing breaches).
+        // - D5: after a cached factory falls back on OOM, subsequent executions at the same or
+        //   tighter memory limit skip the doomed parallel pass (0 dispatches), and resume
+        //   parallel execution once headroom rises.
+        setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, 32 * 1024);
+        setProperty(PropertyKey.CAIRO_SQL_UNORDERED_MAP_MAX_ENTRY_SIZE, 32);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 10_000);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_d4_d5 AS (SELECT ('ORD-' || (x % 100_000))::VARCHAR k, x,"
+                    + " timestamp_sequence('2024-01-01', 432_000L) ts FROM long_sequence(400_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            final String[] queries = {
+                    "SELECT * FROM tab_d4_d5 LATEST ON ts PARTITION BY k",
+                    "SELECT * FROM tab_d4_d5 WHERE x > 0 LATEST ON ts PARTITION BY k"
+            };
+
+            withPool(ctx -> {
+                for (String query : queries) {
+                    final StringSink expected = new StringSink();
+                    // Measure exact serial peak memory for the 100K-key VARCHAR query.
+                    long lo = 1024 * 1024L;
+                    long hi = 32 * 1024 * 1024L;
+                    ctx.setParallelLatestByEnabled(false);
+                    try {
+                        TestUtils.printSql(engine, ctx, query, expected);
+                        while (hi - lo > 64 * 1024L) {
+                            final long mid = (lo + hi) >>> 1;
+                            boolean isOk;
+                            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(mid)) {
+                                ctx.setMemoryTracker(tracker);
+                                try (RecordCursorFactory f = select(query, ctx)) {
+                                    final RecordCursorFactory inner = f instanceof QueryProgress ? f.getBaseFactory() : f;
+                                    try (RecordCursor c = inner.getCursor(ctx)) {
+                                        //noinspection StatementWithEmptyBody
+                                        while (c.hasNext()) {
+                                        }
+                                        isOk = true;
+                                    }
+                                } catch (CairoException e) {
+                                    Assert.assertTrue(e.isOutOfMemory());
+                                    isOk = false;
+                                } finally {
+                                    ctx.setMemoryTracker(null);
+                                }
+                                Assert.assertEquals(0L, tracker.getUsed());
+                            }
+                            if (isOk) {
+                                hi = mid;
+                            } else {
+                                lo = mid;
+                            }
+                        }
+                    } finally {
+                        ctx.setParallelLatestByEnabled(true);
+                    }
+
+                    final long tightLimit = hi + 256 * 1024L;
+                    final Sequence reducePubSeq = engine.getMessageBus().getUnorderedPageFrameReducePubSeq();
+                    try (RecordCursorFactory factory = select(query, ctx)) {
+                        assertAsync(factory, query);
+                        final RecordCursorFactory inner = factory instanceof QueryProgress ? factory.getBaseFactory() : factory;
+
+                        // Run 1 at tightLimit (~1.03x serial peak): parallel breaches OOM, falls back to
+                        // key-only OrderedMap, and succeeds matching serial (D4).
+                        final long pubBeforeRun1 = reducePubSeq.current();
+                        try (LimitedMemoryTracker tight = new LimitedMemoryTracker(tightLimit)) {
+                            ctx.setMemoryTracker(tight);
+                            try (RecordCursor cursor = inner.getCursor(ctx)) {
+                                final StringSink actual = new StringSink();
+                                CursorPrinter.println(cursor, inner.getMetadata(), actual);
+                                TestUtils.assertEquals(expected, actual);
+                            } finally {
+                                ctx.setMemoryTracker(null);
+                            }
+                            Assert.assertEquals(0L, tight.getUsed());
+                        }
+                        Assert.assertTrue("Run 1 should attempt parallel dispatch before OOM fallback", reducePubSeq.current() > pubBeforeRun1);
+
+                        // Runs 2..4 on the same cached factory at the same limit must skip parallel dispatch
+                        // altogether instead of repeating failed parallel passes (D5).
+                        final long pubBeforeCached = reducePubSeq.current();
+                        for (int run = 0; run < 3; run++) {
+                            try (LimitedMemoryTracker tight = new LimitedMemoryTracker(tightLimit)) {
+                                ctx.setMemoryTracker(tight);
+                                try (RecordCursor cursor = inner.getCursor(ctx)) {
+                                    long count = 0;
+                                    while (cursor.hasNext()) {
+                                        count++;
+                                    }
+                                    Assert.assertEquals(100_000L, count);
+                                } finally {
+                                    ctx.setMemoryTracker(null);
+                                }
+                                Assert.assertEquals(0L, tight.getUsed());
+                            }
+                        }
+                        Assert.assertEquals(
+                                "cached executions at the same tight limit must skip doomed parallel dispatch",
+                                pubBeforeCached,
+                                reducePubSeq.current()
+                        );
+
+                        // Run 5 with generous headroom must resume parallel execution cleanly.
+                        final long pubBeforeGenerous = reducePubSeq.current();
+                        try (LimitedMemoryTracker generous = new LimitedMemoryTracker(128L * 1024 * 1024)) {
+                            ctx.setMemoryTracker(generous);
+                            try (RecordCursor cursor = inner.getCursor(ctx)) {
+                                long count = 0;
+                                while (cursor.hasNext()) {
+                                    count++;
+                                }
+                                Assert.assertEquals(100_000L, count);
+                            } finally {
+                                ctx.setMemoryTracker(null);
+                            }
+                            Assert.assertEquals(0L, generous.getUsed());
+                        }
+                        Assert.assertTrue(
+                                "increasing memory headroom must resume parallel dispatch",
+                                reducePubSeq.current() > pubBeforeGenerous
+                        );
+                    }
                 }
             });
         });
@@ -2664,7 +2991,7 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                         Assert.assertEquals(3_000L, count);
                     }
                     // Run 2 (warm): single pass local retained, 0 async reduce dispatches
-                    final long reduceBefore = reducePubSeq.current();
+                    final long reduceBeforeRun2 = reducePubSeq.current();
                     try (RecordCursor cursor = factory.getCursor(ctx)) {
                         long count = 0;
                         while (cursor.hasNext()) {
@@ -2673,7 +3000,19 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                         Assert.assertEquals(3_000L, count);
                         Assert.assertEquals("warm high-cardinality 3-frame Parquet should decode once", 3L, ownerPool.getDecodeCount());
                     }
-                    Assert.assertEquals("warm high-cardinality 3-frame Parquet should stay local", reduceBefore, reducePubSeq.current());
+                    Assert.assertEquals("warm high-cardinality 3-frame Parquet should stay local", reduceBeforeRun2, reducePubSeq.current());
+
+                    // Run 3 (warm): preferLocalSmallDecoded must persist across local runs so odd warm runs do not double-decode (M1).
+                    final long reduceBeforeRun3 = reducePubSeq.current();
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        long count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertEquals(3_000L, count);
+                        Assert.assertEquals("Run 3 high-cardinality 3-frame Parquet should still decode once", 3L, ownerPool.getDecodeCount());
+                    }
+                    Assert.assertEquals("Run 3 high-cardinality 3-frame Parquet should still stay local", reduceBeforeRun3, reducePubSeq.current());
                     assertFactoryMatchesSerial(factory, ctx, wideQuery);
                 }
             });

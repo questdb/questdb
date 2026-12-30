@@ -52,6 +52,7 @@ import io.questdb.mp.SOUnboundedCountDownLatch;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
 import org.jetbrains.annotations.NotNull;
@@ -396,7 +397,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
                         filteredRecord = null;
                     }
                     if (map == null) {
-                        map = shardingCtx.getFragment(-1).reopenMap(maxRows);
+                        map = isOomFallback ? atom.reopenOomFallbackMap() : shardingCtx.getFragment(-1).reopenMap(maxRows);
                     }
                     final PageFrameMemoryRecord keyRecord = filteredRecord != null ? filteredRecord : recordA;
                     try {
@@ -423,7 +424,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
                     }
                 } else {
                     if (map == null) {
-                        map = shardingCtx.getFragment(-1).reopenMap(maxRows);
+                        map = isOomFallback ? atom.reopenOomFallbackMap() : shardingCtx.getFragment(-1).reopenMap(maxRows);
                     }
                     for (long r = frameRowCount - 1; r >= 0; r--) {
                         if ((r & CIRCUIT_BREAKER_CHECK_MASK) == 0) {
@@ -521,6 +522,12 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
             finishLocalBuild(atom, shardingCtx, frameCount, maxTotalRows, false);
             return;
         }
+        final MemoryTracker memoryTracker = frameSequence.getMemoryTracker();
+        if (atom.shouldSkipParallelAfterOom(memoryTracker, maxTotalRows)) {
+            finishLocalBuild(atom, shardingCtx, frameCount, maxTotalRows, true);
+            return;
+        }
+        final long availableBytesBeforeDispatch = memoryTracker != null ? memoryTracker.getAvailableBytes() : Long.MAX_VALUE;
         if (maxTotalRows <= shardingThreshold) {
             // Total input rows cannot exceed the sharding threshold, so suppress a stale shardedHint
             // carried over from an earlier high-cardinality execution on this cached factory.
@@ -579,6 +586,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
                 }
             }
             atom.releaseMaps();
+            atom.clearParallelOomHint();
             atom.setPreferLocalSmallDecoded(isDecodedSmallScan && rows.size() * 2L >= maxTotalRows);
             circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
         } catch (Throwable th) {
@@ -597,6 +605,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
                 circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
                 rows.clear();
                 finishLocalBuild(atom, shardingCtx, frameCount, maxTotalRows, true);
+                atom.recordParallelOom(availableBytesBeforeDispatch, maxTotalRows);
                 return;
             }
             throw th;
@@ -643,12 +652,11 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
             long maxRows,
             boolean isOomFallback
     ) {
-        final boolean hadPresizeStats = !isOomFallback && shardingCtx.hasOwnerPresizeStats();
         boolean isRetained;
         try {
             isRetained = buildLocalFrames(atom, shardingCtx, frameCount, maxRows, isOomFallback);
         } catch (CairoException e) {
-            if (hadPresizeStats && e.isOutOfMemory()) {
+            if (!isOomFallback && e.isOutOfMemory()) {
                 atom.releaseMaps();
                 shardingCtx.resetPresizeState();
                 circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();

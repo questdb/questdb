@@ -33,6 +33,8 @@ import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.Reopenable;
+import io.questdb.cairo.map.Map;
+import io.questdb.cairo.map.MapFactory;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -51,6 +53,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 /**
@@ -60,11 +63,15 @@ import org.jetbrains.annotations.TestOnly;
  * The atom also holds the filter and the two records that read the winning rows back.
  */
 public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reopenable, Plannable {
+    // Backoff window after an unbounded/global-RSS OOM before probing parallel execution again.
+    private static final int GLOBAL_OOM_BACKOFF_RUNS = 8;
     // A shard map starts at this fraction of the page and the key capacity of a whole map, see shardPageSize()
     private static final int SHARD_SIZE_DIVISOR = 16;
+    private final CairoConfiguration configuration;
     private final AsyncFilterContext filterCtx;
     // The key columns, which are all a worker reads when there is no filter.
     private final IntHashSet keyColumnIndexes;
+    private final ArrayColumnTypes keyTypes;
     // Columns a late-materialized frame leaves undecoded: everything except the keys that the filter did not decode.
     private final IntHashSet lateMaterializationSkipColumnIndexes;
     private final RecordSink ownerMapSink;
@@ -75,8 +82,12 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
     // The key and the filter columns, which are all a worker reads from a frame it filters.
     private final IntHashSet scanColumnIndexes;
     private final GroupByShardingContext shardingCtx;
+    private int globalOomBackoffRemaining;
     private boolean isPreferLocalSmallDecoded;
     private MemoryTracker memoryTracker;
+    private long oomFallbackAvailableBytes = -1L;
+    private @Nullable Map oomFallbackMap;
+    private long oomFallbackMinRows = Long.MAX_VALUE;
 
     public AsyncLatestByAtom(
             @Transient @NotNull BytecodeAssembler asm,
@@ -88,6 +99,8 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
             int workerCount
     ) {
         try {
+            this.configuration = configuration;
+            this.keyTypes = new ArrayColumnTypes().addAll(keyTypes);
             final int perWorkerFilterCount = filterResources.getPerWorkerFilters() != null
                     ? filterResources.getPerWorkerFilters().size()
                     : -1;
@@ -126,7 +139,7 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
             valueTypes.add(LatestByRowIdUpdater.ROW_ID_VALUE_INDEX, ColumnType.LONG);
             shardingCtx = new GroupByShardingContext(
                     configuration,
-                    new ArrayColumnTypes().addAll(keyTypes),
+                    this.keyTypes,
                     valueTypes,
                     LatestByRowIdUpdater.INSTANCE,
                     null,
@@ -169,6 +182,7 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
     public void clear() {
         Throwable cleanupFailure = null;
         cleanupFailure = Misc.clearBestEffort(cleanupFailure, shardingCtx);
+        cleanupFailure = closeOomFallbackMap(cleanupFailure);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, ownerRecordA);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, ownerRecordB);
         cleanupFailure = Misc.clearBestEffort(cleanupFailure, filterCtx);
@@ -176,10 +190,17 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
         CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
+    public void clearParallelOomHint() {
+        oomFallbackAvailableBytes = -1L;
+        oomFallbackMinRows = Long.MAX_VALUE;
+        globalOomBackoffRemaining = 0;
+    }
+
     @Override
     public void close() {
         Throwable cleanupFailure = null;
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, shardingCtx);
+        cleanupFailure = closeOomFallbackMap(cleanupFailure);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, ownerRecordA);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, ownerRecordB);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, filterCtx);
@@ -273,6 +294,19 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
         return shardingCtx.isSharded();
     }
 
+    public void recordParallelOom(long availableBytes, long maxTotalRows) {
+        if (availableBytes == Long.MAX_VALUE) {
+            globalOomBackoffRemaining = GLOBAL_OOM_BACKOFF_RUNS;
+        } else {
+            if (availableBytes > oomFallbackAvailableBytes) {
+                oomFallbackAvailableBytes = availableBytes;
+            }
+            if (maxTotalRows < oomFallbackMinRows) {
+                oomFallbackMinRows = maxTotalRows;
+            }
+        }
+    }
+
     public void release(int slotId) {
         perWorkerLocks.releaseSlot(slotId);
     }
@@ -282,7 +316,9 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
      * memory while the rows are read back. Must not run while a task of the query may still use a map.
      */
     public void releaseMaps() {
-        shardingCtx.clear();
+        Throwable cleanupFailure = Misc.clearBestEffort(null, shardingCtx);
+        cleanupFailure = closeOomFallbackMap(cleanupFailure);
+        CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
     @Override
@@ -292,13 +328,48 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
         shardingCtx.reopen();
     }
 
+    /**
+     * Lazily opens a key-only {@link io.questdb.cairo.map.OrderedMap} matching serial
+     * {@link LatestByAllFilteredRecordCursorFactory}'s peak footprint for local OOM-fallback scans.
+     */
+    public Map reopenOomFallbackMap() {
+        if (oomFallbackMap == null) {
+            oomFallbackMap = MapFactory.createOrderedMap(configuration, keyTypes, null, false);
+        }
+        oomFallbackMap.setMemoryTracker(memoryTracker);
+        oomFallbackMap.reopen();
+        return oomFallbackMap;
+    }
+
     public void setPreferLocalSmallDecoded(boolean isPreferLocalSmallDecoded) {
         this.isPreferLocalSmallDecoded = isPreferLocalSmallDecoded;
+    }
+
+    public boolean shouldSkipParallelAfterOom(@Nullable MemoryTracker tracker, long maxTotalRows) {
+        final long availableBytes = tracker != null ? tracker.getAvailableBytes() : Long.MAX_VALUE;
+        if (availableBytes != Long.MAX_VALUE) {
+            return oomFallbackAvailableBytes >= 0
+                    && availableBytes <= oomFallbackAvailableBytes
+                    && maxTotalRows >= (oomFallbackMinRows >>> 1);
+        }
+        if (globalOomBackoffRemaining > 0) {
+            globalOomBackoffRemaining--;
+            return true;
+        }
+        return false;
     }
 
     @Override
     public void toPlan(PlanSink sink) {
         filterCtx.toPlan(sink);
+    }
+
+    private Throwable closeOomFallbackMap(@Nullable Throwable cleanupFailure) {
+        if (oomFallbackMap != null) {
+            cleanupFailure = Misc.freeBestEffort(cleanupFailure, oomFallbackMap);
+            oomFallbackMap.setMemoryTracker(null);
+        }
+        return cleanupFailure;
     }
 
     /**
