@@ -532,7 +532,7 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
                 if (parquetMetaReader == null) {
                     parquetMetaReader = new ParquetMetaFileReader();
                 }
-                final long fd = TableUtils.openRO(ff, partitionDirPath.$(), LOG);
+                final long fd = TableUtils.openRONoCache(ff, partitionDirPath.$(), LOG);
                 try {
                     final long available = ff.length(fd);
                     if (committedBytes <= 0 || available < committedBytes) {
