@@ -252,6 +252,11 @@ public class SwitchFunctionFactory implements FunctionFactory {
         return "switch(V)";
     }
 
+    @Override
+    public boolean isInAllFoldedManaged() {
+        return true;
+    }
+
     /**
      * Marks the branches the switch discards, see {@link #newInstance}: the THEN value and its WHEN constant when no key
      * value equals the constant, and the ELSE of a BOOLEAN key that has both a TRUE and a FALSE branch. The keys read as

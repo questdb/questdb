@@ -1505,25 +1505,25 @@ public class InAllTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createT();
             // Constant-slot factories (!~(Ss), !~(Øs), timestamp_shuffle(nn), make_geohash(DDi))
-            // must not throw ClassCastException when FunctionBinder probes IN ALL-folded arguments
+            // must not throw ClassCastException when FunctionBinder probes IN ALL-folded NULL/constant arguments
             // during CREATE VIEW compilation.
             execute("""
                     CREATE VIEW v_const_slot_not_match_str AS (
                         DECLARE OVERRIDABLE @s := ALL
-                        SELECT x FROM t WHERE cast(s AS STRING) !~ (CASE WHEN s IN @s THEN 'a' ELSE 'b' END) OR x = 1
+                        SELECT x FROM t WHERE cast(s AS STRING) !~ (CASE WHEN s IN @s THEN NULL::STRING ELSE 'b' END) OR x = 1
                     )""");
             execute("""
                     CREATE VIEW v_const_slot_not_match_varchar AS (
                         DECLARE OVERRIDABLE @s := ALL
-                        SELECT x FROM t WHERE cast(s AS VARCHAR) !~ (CASE WHEN s IN @s THEN 'a' ELSE 'b' END) OR x = 1
+                        SELECT x FROM t WHERE cast(s AS VARCHAR) !~ (CASE WHEN s IN @s THEN NULL::STRING ELSE 'b' END) OR x = 1
                     )""");
             execute("""
                     CREATE VIEW v_const_slot_ts_shuffle AS (
                         DECLARE OVERRIDABLE @s := ALL
                         SELECT x, timestamp_shuffle(
-                            CASE WHEN s IN @s THEN '2024-01-01T00:00:00.000000Z'::TIMESTAMP ELSE '2024-01-01T00:00:01.000000Z'::TIMESTAMP END,
+                            CASE WHEN s IN @s THEN NULL::TIMESTAMP ELSE '2024-01-01T00:00:01.000000Z'::TIMESTAMP END,
                             '2024-01-01T00:00:02.000000Z'::TIMESTAMP
-                        ) IS NOT NULL AS ok FROM t
+                        ) IS NULL AS is_null FROM t
                     )""");
             execute("""
                     CREATE VIEW v_const_slot_geohash AS (
@@ -1532,9 +1532,9 @@ public class InAllTest extends AbstractCairoTest {
                     )""");
             drainWalAndViewQueues();
 
-            assertSqlCursors("SELECT x FROM t WHERE cast(s AS STRING) !~ 'a' OR x = 1", "SELECT * FROM v_const_slot_not_match_str");
-            assertSqlCursors("SELECT x FROM t WHERE cast(s AS VARCHAR) !~ 'a' OR x = 1", "SELECT * FROM v_const_slot_not_match_varchar");
-            assertQuery("SELECT count() FROM v_const_slot_ts_shuffle WHERE ok").noLeakCheck().noRandomAccess().expectSize().returns("""
+            assertSqlCursors("SELECT x FROM t WHERE cast(s AS STRING) !~ NULL::STRING OR x = 1", "SELECT * FROM v_const_slot_not_match_str");
+            assertSqlCursors("SELECT x FROM t WHERE cast(s AS VARCHAR) !~ NULL::STRING OR x = 1", "SELECT * FROM v_const_slot_not_match_varchar");
+            assertQuery("SELECT count() FROM v_const_slot_ts_shuffle WHERE is_null").noLeakCheck().noRandomAccess().expectSize().returns("""
                     count
                     4
                     """);
@@ -1542,6 +1542,20 @@ public class InAllTest extends AbstractCairoTest {
                     count
                     4
                     """);
+
+            // Table functions in SELECT list must reject row columns even inside IN ALL / IN @x (matching list defaults).
+            assertQuery("""
+                    CREATE VIEW v_bad_cursor_list AS (
+                        DECLARE OVERRIDABLE @x := (1, 2)
+                        SELECT table_partitions(CASE WHEN x IN @x THEN 't' ELSE 't' END) FROM t
+                    )""").noLeakCheck().failsWith("constant expected");
+            assertQuery("""
+                    CREATE VIEW v_bad_cursor_all AS (
+                        DECLARE OVERRIDABLE @x := ALL
+                        SELECT table_partitions(CASE WHEN x IN @x THEN 't' ELSE 't' END) FROM t
+                    )""").noLeakCheck().failsWith("constant expected");
+            assertQuery("SELECT table_partitions(CASE WHEN x IN ALL THEN 't' ELSE 't' END) FROM t")
+                    .noLeakCheck().failsWith("constant expected");
         });
     }
 

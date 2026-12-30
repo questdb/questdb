@@ -67,7 +67,16 @@ public class SubStringFunctionFactory implements FunctionFactory {
                     || isNullStart && !((ConstantExpression) startArg).isInAllFolded()
                     || isNullLen && !((ConstantExpression) lenArg).isInAllFolded();
             final ConstantExpression result = bindContext.nullConstant(ColumnType.STRING, position);
-            return isPlainNull ? result : result.markInAllFolded();
+            if (isPlainNull) {
+                return result;
+            }
+            if (lenArg instanceof ConstantExpression l && l.getInt() == 0 && !l.isInAllFolded()) {
+                // Plain len == 0 short-circuits to "" whenever an IN ALL-folded NULL stops being NULL, so
+                // strArg and startArg stay dead under every override while enclosing predicates still observe
+                // the NULL-vs-"" value change.
+                bindContext.markInAllFoldedValueOnly();
+            }
+            return result.markInAllFolded();
         }
         if (lenArg instanceof ConstantExpression l) {
             final int len = l.getInt();

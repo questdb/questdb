@@ -108,6 +108,7 @@ final class FilterPushdown implements OptimiserPass {
     private final IntList equivalentTargetIds = new IntList();
     private final ObjList<JoinInput> equivalentTargets = new ObjList<>();
     private final ObjectPool<FilterPlan> filters;
+    private final IntList foreignInAllColumnIds = new IntList();
     // the conjuncts under the guard of a guarded filter a split reads, and where each goes, see splitGuardedConjunctions()
     private final IntList guardedConjunctTargets = new IntList();
     private final ObjList<BoundExpression> guardedConjuncts = new ObjList<>();
@@ -309,6 +310,7 @@ final class FilterPushdown implements OptimiserPass {
     public void clear() {
         conjunctScope = null;
         conjunctSplit.clear();
+        foreignInAllColumnIds.clear();
         guardedConjuncts.clear();
         guardedConjunctTargets.clear();
         guardedPartIndexes.clear();
@@ -1986,9 +1988,49 @@ final class FilterPushdown implements OptimiserPass {
             joinConjunctTargets.add(target);
         }
         tmpExpressions.clear();
-        final BoundExpression residual = selectJoinConjuncts(predicate, base, -1);
+        BoundExpression residual = selectJoinConjuncts(predicate, base, -1);
+        final BoundExpressionRewriter rewriter = context.getRewriter();
+        final int foreignBase = foreignInAllColumnIds.size();
+        final boolean isPreservingView = rewriter.isPreservingViewSubqueries();
         for (int i = 0, n = join.getInputs().size(); i < n; i++) {
-            pushSourceJoinFilter(join.getInputs().getQuick(i), selectJoinConjuncts(predicate, base, i));
+            BoundExpression pushed = selectJoinConjuncts(predicate, base, i);
+            if (isPreservingView && pushed != null && rewriter.hasAnyInAllFoldedColumns(pushed)) {
+                pushed = rewriter.copy(pushed);
+                rewriter.extractForeignInAllColumns(pushed, join, i, foreignInAllColumnIds);
+            }
+            pushSourceJoinFilter(join.getInputs().getQuick(i), pushed);
+        }
+        if (foreignInAllColumnIds.size() > foreignBase) {
+            final int inputCount = join.getInputs().size();
+            ConstantExpression outerCarrier = null;
+            for (int owner = 0; owner < inputCount; owner++) {
+                ConstantExpression ownerCarrier = null;
+                for (int k = foreignBase, m = foreignInAllColumnIds.size(); k < m; k++) {
+                    final int colId = foreignInAllColumnIds.getQuick(k);
+                    if (LogicalPlans.joinColumnSource(join, colId) == owner) {
+                        if (ownerCarrier == null) {
+                            ownerCarrier = rewriter.newInAllCarrier(predicate.getPosition());
+                        }
+                        ownerCarrier.addInAllFoldedColumn(colId);
+                    }
+                }
+                if (ownerCarrier != null) {
+                    pushSourceJoinFilter(join.getInputs().getQuick(owner), ownerCarrier);
+                }
+            }
+            for (int k = foreignBase, m = foreignInAllColumnIds.size(); k < m; k++) {
+                final int colId = foreignInAllColumnIds.getQuick(k);
+                if (LogicalPlans.joinColumnSource(join, colId) < 0) {
+                    if (outerCarrier == null) {
+                        outerCarrier = rewriter.newInAllCarrier(predicate.getPosition());
+                    }
+                    outerCarrier.addInAllFoldedColumn(colId);
+                }
+            }
+            foreignInAllColumnIds.setPos(foreignBase);
+            if (outerCarrier != null) {
+                residual = rewriter.combineConstantFilter(residual, outerCarrier, predicate.getPosition());
+            }
         }
         joinConjunctTargets.setPos(base);
         return residual;

@@ -96,10 +96,19 @@ public class AndFunctionFactory implements FunctionFactory {
         final BoundExpression right = args.getQuick(1);
         if (left instanceof ConstantExpression leftConst) {
             if (leftConst.getBooleanValue()) {
-                if (leftConst.isInAllFolded() && right instanceof ConstantExpression rightConst && !rightConst.isInAllFolded()) {
-                    return rightConst.getBooleanValue()
-                            ? bindContext.nextConstant().ofBoolean(true, position).markInAllFolded()
-                            : right;
+                if (right instanceof ConstantExpression rightConst) {
+                    if (leftConst.isInAllFolded() && !rightConst.isInAllFolded()) {
+                        return rightConst.getBooleanValue()
+                                ? bindContext.nextConstant().ofBoolean(true, position).markInAllFolded()
+                                : right;
+                    }
+                    if (rightConst.getBooleanValue() && leftConst.isInAllFolded() && rightConst.isInAllFolded()
+                            && leftConst.getInAllFoldedColumnCount() >= rightConst.getInAllFoldedColumnCount()) {
+                        if (rightConst.hasInAllFoldedColumns()) {
+                            bindContext.markInAllFoldedDecision();
+                        }
+                        return left;
+                    }
                 }
                 if (leftConst.hasInAllFoldedColumns()
                         && !(right instanceof ConstantExpression rightConst && !rightConst.getBooleanValue() && !rightConst.isInAllFolded())) {

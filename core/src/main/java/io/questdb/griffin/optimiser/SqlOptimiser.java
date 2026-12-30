@@ -235,11 +235,7 @@ public final class SqlOptimiser implements Mutable {
         }
         LogicalPlan plan = root;
         for (int i = 0, n = passes.size(); i < n; i++) {
-            final OptimiserPass pass = passes.getQuick(i);
-            if (pass instanceof ColumnPruning && rewriter.isPreservingViewSubqueries()) {
-                rewriter.harvestAndMarkInAllColumns(plan);
-            }
-            plan = apply(activeVerifier, pass, plan);
+            plan = apply(activeVerifier, passes.getQuick(i), plan);
         }
         if (rewriter.isPreservingViewSubqueries()) {
             rewriter.harvestAndMarkInAllColumns(plan);

@@ -55,7 +55,6 @@ import io.questdb.griffin.SubsampleValidator;
 import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.TypeConstant;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
-import io.questdb.griffin.engine.functions.bool.InAllFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastNullTypeFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.ArrayConstant;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
@@ -142,13 +141,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     private final LongList foldedReferences;
     private final ExpressionVisitor foldedReferenceRecorder;
     private final ExpressionVisitor foldedSubqueryCollector;
-    /**
-     * The column ids dropped by folding {@code x IN ALL} (and boolean connectives it decides) during a view
-     * definition compile, so the view still lends those columns to readers that set a list for the variable.
-     */
-    private final IntList inAllFoldedColumnIds;
     private final ExpressionVisitor inAllFoldedColumnCollector;
-    private final ExpressionVisitor inAllFoldedColumnRecorder;
     private final ExpressionVisitor inAllFoldedDetector;
     private final ObjList<BoundExpression> inAllProbeArguments = new ObjList<>();
     private final BindCallContext inAllProbeBindContext = new BindCallContext() {
@@ -239,24 +232,12 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             foldedSubqueryTarget.copyFoldedSubqueriesFrom(expression);
             return TreeWalk.CONTINUE;
         };
-        this.inAllFoldedColumnIds = temporaries.newIntList();
         this.inAllFoldedColumnCollector = expression -> {
             final int columnId = ReferencedColumns.referencedColumnId(expression);
             if (columnId > -1) {
                 inAllFoldedColumnTarget.addInAllFoldedColumn(columnId);
             }
             inAllFoldedColumnTarget.copyInAllFoldedColumnsFrom(expression);
-            return TreeWalk.CONTINUE;
-        };
-        this.inAllFoldedColumnRecorder = expression -> {
-            final int columnId = ReferencedColumns.referencedColumnId(expression);
-            if (columnId > -1) {
-                inAllFoldedColumnIds.add(columnId);
-            }
-            final IntList nested = expression.getInAllFoldedColumns();
-            if (nested != null && nested.size() > 0) {
-                inAllFoldedColumnIds.addAll(nested);
-            }
             return TreeWalk.CONTINUE;
         };
         this.inAllFoldedDetector = expression -> {
@@ -590,7 +571,6 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         conversionArguments.clear();
         conversionPositions.clear();
         foldedReferences.clear();
-        inAllFoldedColumnIds.clear();
         inAllFoldedColumnTarget = null;
         inAllProbeArguments.clear();
         isBindCallInAllFolded = false;
@@ -1246,7 +1226,9 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         }
         final int columnIndex = checkColumn(node, index, input, null);
         final ExpressionNode parent = traverseAlgo.peek();
-        if (parent == null || parent.type != ExpressionNode.FUNCTION || !isArgumentIgnoring(parent.token)) {
+        if (parent == null || parent.type != ExpressionNode.FUNCTION
+                || SqlKeywords.isInAllFunction(parent.token)
+                || !isArgumentIgnoring(parent.token)) {
             throw SqlException.$(node.position, "constant expected");
         }
         recordFoldedReference(input.getColumnId(columnIndex), node.position);
@@ -1444,14 +1426,12 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         }
         if (temporalFold != TemporalLiteralBinder.FOLD_NONE) {
             final boolean isTrackingViewSubqueries = ctx.isViewDefinitionCompile && ctx.valueSubqueryDepth == 0;
-            boolean isInAllFold = false;
             for (int i = 0, n = arguments.size(); i < n; i++) {
-                final BoundExpression arg = arguments.getQuick(i);
-                recordFoldedReferences(arg);
-                if (isTrackingViewSubqueries && !isInAllFold && hasInAllFolded(arg)) {
-                    isInAllFold = true;
-                }
+                recordFoldedReferences(arguments.getQuick(i));
             }
+            final boolean isInAllFold = isTrackingViewSubqueries && (isEmptyIntervalIn
+                    ? arguments.getQuick(1) instanceof ConstantExpression c && c.isInAllFolded()
+                    : temporalLiteralBinder.isLastFoldInAll());
             if (isEmptyIntervalIn) {
                 argumentPositions.clear();
                 if (positions != null) {
@@ -1875,7 +1855,6 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             }
             return result;
         }
-        final boolean isDirectInAll = isTrackingViewSubqueries && factory instanceof InAllFunctionFactory;
         boolean isInAllFold = false;
         if (isTrackingViewSubqueries && simplified instanceof ConstantExpression constant) {
             if (constant.isInAllFolded()) {
@@ -1887,16 +1866,12 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             }
         }
         for (int i = 0, n = arguments.size(); i < n; i++) {
-            final BoundExpression arg = arguments.getQuick(i);
-            arg.walk(foldedReferenceRecorder);
-            if (isDirectInAll) {
-                arg.walk(inAllFoldedColumnRecorder);
-            }
+            arguments.getQuick(i).walk(foldedReferenceRecorder);
         }
         final BoundExpression result = simplified instanceof ConstantExpression constant
                 ? markSource(constant, describeCall(overload, name, constant.getDataType(), constant.getFunctionFlags(), position))
                 : simplified;
-        if (isInAllFold && !isDirectInAll && !isBindCallInAllValueOnly) {
+        if (isInAllFold && !isBindCallInAllValueOnly) {
             collectDroppedInAllColumns(result, null);
         }
         if (isTrackingViewSubqueries) {
@@ -2656,21 +2631,17 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         return Numbers.decodeLowInt(foldedReferences.getQuick(index));
     }
 
-    void collectInAllFoldedColumns(BoundExpression target, BoundExpression source) {
+    @Override
+    public void collectInAllFoldedColumns(BoundExpression target, BoundExpression source) {
+        if (!ctx.isViewDefinitionCompile || ctx.valueSubqueryDepth != 0) {
+            return;
+        }
         inAllFoldedColumnTarget = target;
         try {
             source.walk(inAllFoldedColumnCollector);
         } finally {
             inAllFoldedColumnTarget = null;
         }
-    }
-
-    int getInAllFoldedColumnCount() {
-        return inAllFoldedColumnIds.size();
-    }
-
-    int getInAllFoldedColumnId(int index) {
-        return inAllFoldedColumnIds.getQuick(index);
     }
 
     boolean hasInAllFolded(BoundExpression expression) {

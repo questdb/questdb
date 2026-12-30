@@ -66,6 +66,7 @@ public class ReplaceStrFunctionFactory implements FallibleFunctionFactory {
         final boolean isNull0 = arg0 instanceof ConstantExpression c && c.getStr() == null;
         final boolean isEmpty0 = arg0 instanceof ConstantExpression c && c.getStr() != null && c.getStr().isEmpty();
         final boolean isPlainEmpty0 = isEmpty0 && !((ConstantExpression) arg0).isInAllFolded();
+        final boolean isPlainEmpty1 = arg1 instanceof ConstantExpression c && c.getStr() != null && c.getStr().isEmpty() && !c.isInAllFolded();
         if (isNull2 || isNull1 || isNull0) {
             final boolean isPlainNull = isNull2 && !((ConstantExpression) arg2).isInAllFolded()
                     || isNull1 && !((ConstantExpression) arg1).isInAllFolded()
@@ -76,14 +77,13 @@ public class ReplaceStrFunctionFactory implements FallibleFunctionFactory {
             }
             if (isPlainEmpty0) {
                 // Plain '' short-circuits to '' whenever an IN ALL-folded NULL stops being NULL, so
-                // un-folded sibling arguments stay dead while enclosing predicates still observe the
-                // NULL-vs-'' value change and any columns folded into the NULL arguments remain live.
-                if (isNull1) {
-                    result.copyInAllFoldedColumnsFrom(arg1);
-                }
-                if (isNull2) {
-                    result.copyInAllFoldedColumnsFrom(arg2);
-                }
+                // arg1 and arg2 stay dead under every override while enclosing predicates still observe
+                // the NULL-vs-'' value change.
+                bindContext.markInAllFoldedValueOnly();
+            } else if (isPlainEmpty1) {
+                // Plain empty search term short-circuits to arg0 whenever an IN ALL-folded NULL stops
+                // being NULL, so arg0 remains live while arg2 stays dead under every override.
+                bindContext.collectInAllFoldedColumns(result, arg0);
                 bindContext.markInAllFoldedValueOnly();
             }
             return result.markInAllFolded();

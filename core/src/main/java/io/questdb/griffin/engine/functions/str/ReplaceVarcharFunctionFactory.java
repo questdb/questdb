@@ -65,12 +65,22 @@ public class ReplaceVarcharFunctionFactory implements FallibleFunctionFactory {
         final boolean isNull2 = arg2 instanceof ConstantExpression c && c.getUtf8() == null;
         final boolean isNull1 = arg1 instanceof ConstantExpression c && c.getUtf8() == null;
         final boolean isNull0 = arg0 instanceof ConstantExpression c && c.getUtf8() == null;
+        final boolean isPlainEmpty1 = arg1 instanceof ConstantExpression c && c.getUtf8() != null && c.getUtf8().size() == 0 && !c.isInAllFolded();
         if (isNull2 || isNull1 || isNull0) {
             final boolean isPlainNull = isNull2 && !((ConstantExpression) arg2).isInAllFolded()
                     || isNull1 && !((ConstantExpression) arg1).isInAllFolded()
                     || isNull0 && !((ConstantExpression) arg0).isInAllFolded();
             final ConstantExpression result = bindContext.nullConstant(ColumnType.VARCHAR, position);
-            return isPlainNull ? result : result.markInAllFolded();
+            if (isPlainNull) {
+                return result;
+            }
+            if (isPlainEmpty1) {
+                // Plain empty search term short-circuits to arg0 whenever an IN ALL-folded NULL stops
+                // being NULL, so arg0 remains live while arg2 stays dead under every override.
+                bindContext.collectInAllFoldedColumns(result, arg0);
+                bindContext.markInAllFoldedValueOnly();
+            }
+            return result.markInAllFolded();
         }
         if (arg1 instanceof ConstantExpression lookFor && lookFor.getUtf8().size() == 0) {
             if (lookFor.isInAllFolded() || lookFor.hasInAllFoldedColumns()) {

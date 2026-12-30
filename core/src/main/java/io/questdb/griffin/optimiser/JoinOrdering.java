@@ -281,17 +281,8 @@ final class JoinOrdering implements OptimiserPass {
         if (hasBarriers) {
             final ObjList<JoinInput> ordered = join.getOrderedInputs();
             final int origin = orderedPosition(join, graph.getConstantFilterOrigin(constantIndex));
-            if (origin >= 0) {
-                if (!isTemporalAnchor(ordered, target, origin)) {
-                    target = Math.max(target, origin);
-                }
-            } else {
-                final int last = ordered.size() - 1;
-                for (int k = target + 1; k <= last; k++) {
-                    if (ordered.getQuick(k).getJoinType().isMasterNulling()) {
-                        target = k;
-                    }
-                }
+            if (origin >= 0 && !isTemporalAnchor(ordered, target, origin)) {
+                target = Math.max(target, origin);
             }
         }
         return Math.min(target, defaultTarget);

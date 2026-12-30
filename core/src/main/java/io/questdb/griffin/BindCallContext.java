@@ -57,6 +57,14 @@ public interface BindCallContext {
     boolean isSymbolTableStatic(BoundExpression expression);
 
     /**
+     * Collects any live or {@code IN ALL}-folded column dependencies of {@code source} onto {@code target} during a
+     * view definition compile (for example when a {@link FunctionFactory#bindCall} short-circuit drops one sibling
+     * argument while another sibling remains live under override).
+     */
+    default void collectInAllFoldedColumns(BoundExpression target, BoundExpression source) {
+    }
+
+    /**
      * Marks that a simplification returned from {@link FunctionFactory#bindCall} (when returning one of the existing
      * arguments) depended on an {@code IN ALL}-folded value or dropped an {@code IN ALL}-folded neutral constant
      * carrying folded column dependencies, so the binder must preserve those dropped sibling column dependencies.

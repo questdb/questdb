@@ -133,6 +133,17 @@ public final class BoundExpressionRewriter implements Mutable {
         return TreeWalk.CONTINUE;
     };
     private final ExpressionVisitor inAllColumnCollector = this::collectInAllColumn;
+    private final ExpressionVisitor inAllClearer = expression -> {
+        expression.clearInAllFoldedColumns();
+        return TreeWalk.CONTINUE;
+    };
+    private final ExpressionVisitor inAllFoldedColumnDetector = expression -> {
+        if (expression.hasInAllFoldedColumns()) {
+            isInAllFoldedColumnFound = true;
+            return TreeWalk.STOP;
+        }
+        return TreeWalk.CONTINUE;
+    };
     private final ExpressionVisitor inAllHarvester = expression -> {
         final IntList cols = expression.getInAllFoldedColumns();
         if (cols != null && cols.size() > 0) {
@@ -153,10 +164,8 @@ public final class BoundExpressionRewriter implements Mutable {
             return expression;
         }
     };
-    private final PlanVisitor inAllHarvestPlanVisitor = plan -> {
-        plan.visitReads(inAllHarvestExpressionVisitor);
-        return TreeWalk.CONTINUE;
-    };
+    private final PlanVisitor inAllHarvestPlanVisitor = this::harvestPlanInAllColumns;
+    private final ExpressionVisitor foreignInAllExtractor = this::extractForeignInAllColumn;
     private final IntHashSet inAllIds = new IntHashSet();
     private final RetainedRoom inAllIdsRoom = new RetainedRoom(OutputSchema.MAX_RETAINED_CAPACITY);
     private final IntHashSet matchedInAllIds = new IntHashSet();
@@ -182,7 +191,12 @@ public final class BoundExpressionRewriter implements Mutable {
         }
     };
     private BoundExpression foldedSubqueryTarget;
+    private IntList foreignInAllSink;
+    private JoinPlan foreignJoin;
+    private int foreignTargetInput;
+    private @Nullable IntHashSet harvestLiveColumnIds;
     private BoundExpression inAllFoldedColumnTarget;
+    private boolean isInAllFoldedColumnFound;
     // Records expression sub-queries dropped by false-conjunction folds onto the resulting ConstantExpression during a
     // view definition compile so surviving WHERE clauses lend their columns while pruned expressions still drop them.
     // clear() leaves this unchanged; the caller that sets it resets it.
@@ -251,9 +265,31 @@ public final class BoundExpressionRewriter implements Mutable {
         matchedInAllIdsRoom.clearAndTrim(matchedInAllIds);
     }
 
+    /**
+     * Removes any {@code IN ALL}-folded column ids attached to {@code expression} (or its descendants) whose owning
+     * join input differs from {@code targetInput}, appending those foreign column ids into {@code foreignIdsSink}.
+     */
+    public void extractForeignInAllColumns(BoundExpression expression, JoinPlan join, int targetInput, IntList foreignIdsSink) {
+        foreignJoin = join;
+        foreignTargetInput = targetInput;
+        foreignInAllSink = foreignIdsSink;
+        try {
+            expression.walk(foreignInAllExtractor);
+        } finally {
+            foreignJoin = null;
+            foreignInAllSink = null;
+        }
+    }
+
     @TestOnly
     public int getInAllFoldedColumnIdsCapacity() {
         return inAllFoldedColumnIds.capacity();
+    }
+
+    public boolean hasAnyInAllFoldedColumns(BoundExpression expression) {
+        isInAllFoldedColumnFound = false;
+        expression.walk(inAllFoldedColumnDetector);
+        return isInAllFoldedColumnFound;
     }
 
     /**
@@ -262,8 +298,22 @@ public final class BoundExpressionRewriter implements Mutable {
      * references harvested inside a correlated sub-query) remain queued for the enclosing query level.
      */
     public void harvestAndMarkInAllColumns(LogicalPlan plan) {
+        harvestAndMarkInAllColumns(plan, null);
+    }
+
+    /**
+     * As {@link #harvestAndMarkInAllColumns(LogicalPlan)}, but when {@code liveColumnIds} is non-null, harvests only
+     * from expressions belonging to live outputs (skipping unselected projections, windows, aggregates, and fills that
+     * column pruning is about to drop) while clearing their folded column lists.
+     */
+    public void harvestAndMarkInAllColumns(LogicalPlan plan, @Nullable IntHashSet liveColumnIds) {
         if (isPreservingViewSubqueries) {
-            plan.walkTopDown(inAllHarvestPlanVisitor);
+            harvestLiveColumnIds = liveColumnIds;
+            try {
+                plan.walkTopDown(inAllHarvestPlanVisitor);
+            } finally {
+                harvestLiveColumnIds = null;
+            }
         }
         final int count = inAllFoldedColumnIds.size();
         if (count == 0) {
@@ -532,6 +582,13 @@ public final class BoundExpressionRewriter implements Mutable {
                 .markInAllFolded();
         carrier.copyInAllFoldedColumnsFrom(source);
         return carrier;
+    }
+
+    /**
+     * An empty {@code IN ALL}-folded {@code TRUE} constant carrier at {@code position}.
+     */
+    public ConstantExpression newInAllCarrier(int position) {
+        return constants.next().ofBoolean(true, position).markInAllFolded();
     }
 
     /**
@@ -1148,6 +1205,110 @@ public final class BoundExpressionRewriter implements Mutable {
             }
         }
         return false;
+    }
+
+    private TreeWalk extractForeignInAllColumn(BoundExpression expression) {
+        final IntList cols = expression.getInAllFoldedColumns();
+        if (cols != null && cols.size() > 0) {
+            final int base = inAllRemapScratch.size();
+            boolean hasForeign = false;
+            for (int i = 0, n = cols.size(); i < n; i++) {
+                final int id = cols.getQuick(i);
+                if (LogicalPlans.joinColumnSource(foreignJoin, id) != foreignTargetInput) {
+                    foreignInAllSink.add(id);
+                    hasForeign = true;
+                } else {
+                    inAllRemapScratch.add(id);
+                }
+            }
+            if (hasForeign) {
+                expression.clearInAllFoldedColumns();
+                for (int i = base, n = inAllRemapScratch.size(); i < n; i++) {
+                    expression.addInAllFoldedColumn(inAllRemapScratch.getQuick(i));
+                }
+            }
+            inAllRemapScratch.setPos(base);
+        }
+        return TreeWalk.CONTINUE;
+    }
+
+    private TreeWalk harvestPlanInAllColumns(LogicalPlan plan) {
+        if (harvestLiveColumnIds == null) {
+            plan.visitReads(inAllHarvestExpressionVisitor);
+            return TreeWalk.CONTINUE;
+        }
+        switch (plan) {
+            case ProjectPlan project -> {
+                final OutputSchema output = project.getOutput();
+                final ObjList<BoundExpression> expressions = project.getExpressions();
+                for (int i = 0, n = expressions.size(); i < n; i++) {
+                    expressions.getQuick(i).walk(
+                            harvestLiveColumnIds.contains(output.getColumnId(i)) ? inAllHarvester : inAllClearer
+                    );
+                }
+            }
+            case WindowPlan window -> {
+                final IntList columnIds = window.getFunctionColumnIds();
+                final ObjList<FunctionExpression> functions = window.getFunctions();
+                final ObjList<WindowSpec> specs = window.getSpecs();
+                for (int i = 0, n = functions.size(); i < n; i++) {
+                    final ExpressionVisitor visitor = harvestLiveColumnIds.contains(columnIds.getQuick(i))
+                            ? inAllHarvester : inAllClearer;
+                    functions.getQuick(i).walk(visitor);
+                    final WindowSpec spec = specs.getQuick(i);
+                    if (spec.getAnchor() != null) {
+                        spec.getAnchor().walk(visitor);
+                    }
+                    final ObjList<BoundExpression> partitionBy = spec.getPartitionBy();
+                    for (int j = 0, m = partitionBy.size(); j < m; j++) {
+                        partitionBy.getQuick(j).walk(visitor);
+                    }
+                }
+            }
+            case GroupingPlan grouping -> {
+                final OutputSchema output = grouping.getOutput();
+                final ObjList<BoundExpression> keys = grouping.getGroupingExpressions();
+                final int keyCount = keys.size();
+                for (int i = 0; i < keyCount; i++) {
+                    keys.getQuick(i).walk(
+                            harvestLiveColumnIds.contains(output.getColumnId(i)) ? inAllHarvester : inAllClearer
+                    );
+                }
+                final ObjList<FunctionExpression> aggregates = grouping.getAggregates();
+                for (int i = 0, n = aggregates.size(); i < n; i++) {
+                    aggregates.getQuick(i).walk(
+                            harvestLiveColumnIds.contains(output.getColumnId(keyCount + i)) ? inAllHarvester : inAllClearer
+                    );
+                }
+                if (grouping instanceof SampleByPlan sample) {
+                    if (sample.getFrom() != null) {
+                        sample.getFrom().walk(inAllHarvester);
+                    }
+                    if (sample.getTo() != null) {
+                        sample.getTo().walk(inAllHarvester);
+                    }
+                    final ObjList<BoundExpression> fillValues = sample.getFillValues();
+                    for (int i = 0, n = fillValues.size(); i < n; i++) {
+                        final BoundExpression v = fillValues.getQuick(i);
+                        if (v != null) {
+                            v.walk(inAllHarvester);
+                        }
+                    }
+                }
+            }
+            case FillPlan fill -> {
+                final IntList targets = fill.getTargetColumnIds();
+                final ObjList<BoundExpression> values = fill.getValues();
+                for (int i = 0, n = targets.size(); i < n; i++) {
+                    final BoundExpression v = values.getQuick(i);
+                    if (v != null) {
+                        v.walk(harvestLiveColumnIds.contains(targets.getQuick(i)) ? inAllHarvester : inAllClearer);
+                    }
+                }
+            }
+            default -> plan.visitReads(inAllHarvestExpressionVisitor);
+        }
+        return TreeWalk.CONTINUE;
     }
 
     private TreeWalk collectInAllColumn(BoundExpression expression) {

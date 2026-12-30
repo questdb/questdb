@@ -82,6 +82,7 @@ final class TemporalLiteralBinder implements Mutable {
     private final LongList memberIntervals;
     private final StringSink memberSink = new StringSink();
     private final FunctionResolver resolver;
+    private boolean isLastFoldInAll;
     private int peakInstants;
 
     TemporalLiteralBinder(
@@ -111,8 +112,13 @@ final class TemporalLiteralBinder implements Mutable {
 
     void reset() {
         droppedMembers.clear();
+        isLastFoldInAll = false;
         memberIntervals.clear();
         memberSink.clear();
+    }
+
+    boolean isLastFoldInAll() {
+        return isLastFoldInAll;
     }
 
     static boolean isCaseText(int type) {
@@ -417,7 +423,22 @@ final class TemporalLiteralBinder implements Mutable {
             }
         }
         if (droppedMembers.size() > 0) {
+            if (!isMatchable) {
+                for (int i = 0, n = droppedMembers.size(); i < n; i++) {
+                    if (arguments.getQuick(droppedMembers.getQuick(i)) instanceof ConstantExpression c && c.isInAllFolded()) {
+                        isLastFoldInAll = true;
+                        break;
+                    }
+                }
+            }
             dropMembers(positions);
+        } else if (!isMatchable) {
+            for (int i = 1, n = arguments.size(); i < n; i++) {
+                if (arguments.getQuick(i) instanceof ConstantExpression c && c.isInAllFolded()) {
+                    isLastFoldInAll = true;
+                    break;
+                }
+            }
         }
         return isMatchable ? FOLD_NONE : FOLD_FALSE;
     }
@@ -655,6 +676,7 @@ final class TemporalLiteralBinder implements Mutable {
             @Nullable IntList positions,
             SqlExecutionContext executionContext
     ) throws SqlException {
+        isLastFoldInAll = false;
         final int count = arguments.size();
         final FunctionFactory factory = overload.getFactory();
         if (factory.isMembershipTest()) {
@@ -671,14 +693,19 @@ final class TemporalLiteralBinder implements Mutable {
             final int folded;
             if (reading != TemporalReading.SYMMETRIC) {
                 folded = canonicalizeTemporalConstant(operator, operandIndex, i, reading);
+                if (folded != FOLD_NONE) {
+                    isLastFoldInAll = arguments.getQuick(i) instanceof ConstantExpression c && c.isInAllFolded();
+                    return folded;
+                }
             } else if (bound < 0) {
                 bound = i;
-                continue;
             } else {
                 folded = canonicalizeTemporalBounds(operator, operandIndex, bound, i);
-            }
-            if (folded != FOLD_NONE) {
-                return folded;
+                if (folded != FOLD_NONE) {
+                    isLastFoldInAll = arguments.getQuick(bound) instanceof ConstantExpression c && c.isInAllFolded()
+                            || arguments.getQuick(i) instanceof ConstantExpression c2 && c2.isInAllFolded();
+                    return folded;
+                }
             }
         }
         return FOLD_NONE;

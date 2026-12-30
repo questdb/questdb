@@ -1045,9 +1045,9 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
             for (int i = 0; i < 12; i++) {
                 inner = "SELECT a + a + a + a AS a, b + b + b + b AS b, k FROM (" + inner + ")";
             }
-            final String viewSql = "CREATE VIEW v_in_all_chain AS (DECLARE OVERRIDABLE @b := ALL SELECT a FROM ("
+            final String viewSql = "CREATE VIEW v_in_all_chain AS (DECLARE OVERRIDABLE @k := ALL SELECT a FROM ("
                     + inner
-                    + ") WHERE (b IN @b OR k = 'k1') AND a > 0)";
+                    + ") WHERE (k IN @k OR b > 0) AND a > 0)";
 
             try (
                     SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
@@ -1072,15 +1072,22 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
     @Test
     public void testInAllFoldedColumnsCopyDoesNotPinOversizedCapacity() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE in_all_copy_t (a LONG, b LONG)");
-            final int terms = OutputSchema.MAX_RETAINED_CAPACITY + 100;
+            final int colCount = OutputSchema.MAX_RETAINED_CAPACITY + 100;
+            final StringSink create = new StringSink();
+            create.put("CREATE TABLE in_all_copy_t (a LONG, b LONG");
+            for (int i = 0; i < colCount; i++) {
+                create.put(", c").put(i).put(" LONG");
+            }
+            create.put(')');
+            execute(create);
+
             final StringSink viewSql = new StringSink();
             viewSql.put("CREATE VIEW v_in_all_copy AS (DECLARE OVERRIDABLE @x := ALL SELECT a FROM in_all_copy_t WHERE a > 0 AND (");
-            for (int i = 0; i < terms; i++) {
+            for (int i = 0; i < colCount; i++) {
                 if (i > 0) {
                     viewSql.put(" + ");
                 }
-                viewSql.put('a');
+                viewSql.put('c').put(i);
             }
             viewSql.put(" > 0 OR b IN @x))");
 
@@ -1089,6 +1096,10 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                     var op = compiler.compile(viewSql, sqlExecutionContext).getOperation()
             ) {
                 compiler.execute(op, sqlExecutionContext);
+                Assert.assertTrue(
+                        "test must collect > MAX_RETAINED_CAPACITY distinct columns into inAllFoldedColumns",
+                        compiler.getRewriterInAllFoldedColumnIdsCapacity() > OutputSchema.MAX_RETAINED_CAPACITY
+                );
                 compiler.clear();
                 final int maxCapacity = compiler.getMaxExpressionInAllFoldedColumnsCapacity();
                 Assert.assertTrue(

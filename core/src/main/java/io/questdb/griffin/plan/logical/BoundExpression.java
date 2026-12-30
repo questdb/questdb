@@ -25,6 +25,7 @@
 package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
@@ -117,6 +118,7 @@ public abstract sealed class BoundExpression implements Mutable
      * not report it.
      */
     public static final int VECTOR_AGGREGATE = 524288;
+    private static final int IN_ALL_SET_THRESHOLD = 16;
     private int dataType = ColumnType.UNDEFINED;
     // Expression sub-queries dropped by folding into this expression during a view definition compile.
     // Lazily created only on that path; clear() empties the list for pooled reuse.
@@ -125,6 +127,7 @@ public abstract sealed class BoundExpression implements Mutable
     // Column ids dropped by folding an IN ALL-dependent expression into this expression during a view definition
     // compile. Discarded automatically if an enclosing plain constant absorbs this expression.
     private @Nullable IntList inAllFoldedColumns;
+    private @Nullable IntHashSet inAllFoldedColumnSet;
     private int position = -1;
 
     /**
@@ -161,8 +164,24 @@ public abstract sealed class BoundExpression implements Mutable
     public void addInAllFoldedColumn(int columnId) {
         if (inAllFoldedColumns == null) {
             inAllFoldedColumns = new IntList(2);
+            inAllFoldedColumns.add(columnId);
+            return;
         }
-        if (inAllFoldedColumns.indexOf(columnId, 0, inAllFoldedColumns.size()) < 0) {
+        if (inAllFoldedColumnSet != null && inAllFoldedColumnSet.size() > 0) {
+            if (inAllFoldedColumnSet.add(columnId)) {
+                inAllFoldedColumns.add(columnId);
+            }
+            return;
+        }
+        final int size = inAllFoldedColumns.size();
+        if (size >= IN_ALL_SET_THRESHOLD) {
+            populateInAllColumnSet();
+            if (inAllFoldedColumnSet.add(columnId)) {
+                inAllFoldedColumns.add(columnId);
+            }
+            return;
+        }
+        if (inAllFoldedColumns.indexOf(columnId, 0, size) < 0) {
             inAllFoldedColumns.add(columnId);
         }
     }
@@ -181,6 +200,13 @@ public abstract sealed class BoundExpression implements Mutable
     public void clearInAllFoldedColumns() {
         if (inAllFoldedColumns != null) {
             inAllFoldedColumns.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
+        }
+        if (inAllFoldedColumnSet != null) {
+            if (inAllFoldedColumnSet.capacity() > OutputSchema.MAX_RETAINED_CAPACITY) {
+                inAllFoldedColumnSet = null;
+            } else {
+                inAllFoldedColumnSet.clear();
+            }
         }
     }
 
@@ -203,14 +229,17 @@ public abstract sealed class BoundExpression implements Mutable
 
     public void copyInAllFoldedColumnsFrom(BoundExpression other) {
         final IntList source = other.inAllFoldedColumns;
-        if (source != null && source.size() > 0) {
-            if (inAllFoldedColumns == null) {
-                inAllFoldedColumns = new IntList(Math.min(source.size(), OutputSchema.MAX_RETAINED_CAPACITY));
-                inAllFoldedColumns.addAll(source);
-            } else {
-                for (int i = 0, n = source.size(); i < n; i++) {
-                    addInAllFoldedColumn(source.getQuick(i));
-                }
+        if (source == null || source.size() == 0) {
+            return;
+        }
+        if (inAllFoldedColumns == null) {
+            inAllFoldedColumns = new IntList(Math.min(source.size(), OutputSchema.MAX_RETAINED_CAPACITY));
+            inAllFoldedColumns.addAll(source);
+        } else if (inAllFoldedColumns.size() == 0) {
+            inAllFoldedColumns.addAll(source);
+        } else {
+            for (int i = 0, n = source.size(); i < n; i++) {
+                addInAllFoldedColumn(source.getQuick(i));
             }
         }
     }
@@ -235,8 +264,21 @@ public abstract sealed class BoundExpression implements Mutable
         return functionFlags;
     }
 
+    public int getInAllFoldedColumnCount() {
+        return inAllFoldedColumns != null ? inAllFoldedColumns.size() : 0;
+    }
+
     public @Nullable IntList getInAllFoldedColumns() {
         return inAllFoldedColumns;
+    }
+
+    private void populateInAllColumnSet() {
+        if (inAllFoldedColumnSet == null) {
+            inAllFoldedColumnSet = new IntHashSet(Math.min(Math.max(inAllFoldedColumns.size() * 2, 32), OutputSchema.MAX_RETAINED_CAPACITY));
+        }
+        for (int i = 0, n = inAllFoldedColumns.size(); i < n; i++) {
+            inAllFoldedColumnSet.add(inAllFoldedColumns.getQuick(i));
+        }
     }
 
     public boolean hasFoldedSubqueries() {

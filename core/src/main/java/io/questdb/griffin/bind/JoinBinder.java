@@ -2045,8 +2045,7 @@ final class JoinBinder implements Mutable {
             final BoundExpression bound = ctx.functionBinder.bind(expression, join.getOutput(), sourceAlias(source), executionContext);
             if (bound instanceof ConstantExpression constant
                     && constant.isInAllFolded()
-                    && constant.getLongValue() != 0
-                    && (!executionContext.isViewMetadataSubquery() || constant.getAdministrativeFact() == null)) {
+                    && constant.getLongValue() != 0) {
                 return;
             }
         }

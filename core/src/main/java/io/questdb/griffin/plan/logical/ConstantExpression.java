@@ -626,7 +626,8 @@ public final class ConstantExpression extends BoundExpression {
         return getDataType() == that.getDataType() && longValue == that.longValue && hh == that.hh && hl == that.hl && lh == that.lh
                 && (value == that.value
                 || value instanceof CharSequence text && that.value instanceof CharSequence other && Chars.equals(text, other)
-                || value instanceof Utf8Sequence text && that.value instanceof Utf8Sequence other && Utf8s.equals(text, other));
+                || value instanceof Utf8Sequence text && that.value instanceof Utf8Sequence other && Utf8s.equals(text, other)
+                || value instanceof Long256 a && that.value instanceof Long256 b && a.equals(b));
     }
 
     /**

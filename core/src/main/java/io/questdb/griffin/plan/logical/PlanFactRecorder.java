@@ -226,10 +226,22 @@ public final class PlanFactRecorder implements PlanExpressionVisitor, Expression
                 }
             }
             case ConstantExpression constant -> {
-                add(READ, 0, constant);
+                add(READ, constant.getFunctionFlags(), constant);
+                add(READ, (constant.isInAllFolded() ? 1 : 0) | (constant.isLiteral() ? 2 : 0), constant.getIntervalSearch());
                 fact(READ, constant.getAdministrativeFact());
             }
+            case BindVariableExpression parameter -> {
+                add(READ, parameter.getFunctionFlags(), parameter.getName());
+                add(READ, (parameter.isDirectReference() ? 1 : 0) | (parameter.isPredefined() ? 2 : 0), null);
+            }
+            case TypeExpression _ -> add(READ, 0, TypeExpression.class);
             default -> add(READ, 0, expression);
+        }
+        final IntList inAllCols = expression.getInAllFoldedColumns();
+        if (inAllCols != null && inAllCols.size() > 0) {
+            columnIds(READ, inAllCols);
+        } else {
+            add(READ, 0, null);
         }
         add(READ, expression.getDataType(), null);
         add(READ, expression.getPosition(), null);
@@ -249,7 +261,9 @@ public final class PlanFactRecorder implements PlanExpressionVisitor, Expression
     }
 
     private static boolean isSameObject(Object object, Object other) {
-        return object == other || object instanceof CharSequence text && other instanceof CharSequence otherText && Chars.equals(text, otherText);
+        return object == other
+                || object instanceof CharSequence text && other instanceof CharSequence otherText && Chars.equals(text, otherText)
+                || object instanceof ConstantExpression constant && other instanceof ConstantExpression otherConstant && constant.isSameValue(otherConstant);
     }
 
     private void add(String name, long value, Object object) {
