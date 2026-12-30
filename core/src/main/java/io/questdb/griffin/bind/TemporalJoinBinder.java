@@ -1144,6 +1144,7 @@ final class TemporalJoinBinder implements Mutable {
             final CharSequence columnAlias = ctx.selectAlias(model, i);
             final CharSequence columnName = ctx.selectName(model, i);
             if (expression.isWildcard()) {
+                ctx.validateWildcard(expression, output, source);
                 for (int s = 0, m = plan.getSteps().size(); s < m; s++) {
                     final WindowJoinStep step = plan.getSteps().getQuick(s);
                     final OutputSchema slaveOutput = step.getSlave().getOutput();
@@ -1188,7 +1189,7 @@ final class TemporalJoinBinder implements Mutable {
         }
         if (model.isDistinct()) {
             if (isOrderBound) {
-                aggregateBinder.validateDistinctOrder(model, source, plan.getOutput());
+                aggregateBinder.validateDistinctOrder(model, source, plan);
             }
             return orderBinder.bindLimit(aggregateBinder.bindDistinct(model, source, plan, project, executionContext), model, isOrderBound, executionContext);
         }

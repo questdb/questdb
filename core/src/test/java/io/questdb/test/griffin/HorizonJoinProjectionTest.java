@@ -2485,6 +2485,109 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testProjectionOrderByOfSetOperation() throws Exception {
+        // The ORDER BY after the last branch sorts the rows of the set operation by their own columns, whatever columns
+        // the sources of the branch hold
+        assertMemoryLeak(() -> {
+            createTradesAndQuotes();
+            final String branch = " SELECT t.price FROM TaqTrade t HORIZON JOIN TaqQuote q ON (sym) LIST (0s) AS h ";
+            final String[][] queries = {
+                    {"SELECT bid FROM TaqQuote UNION ALL" + branch + "ORDER BY bid", "10.0 10.0 10.0 10.0 14.0 20.0 20.0 22.0 30.0 30.0"},
+                    {"SELECT bid FROM TaqQuote UNION ALL" + branch + "ORDER BY BID DESC LIMIT 3", "30.0 30.0 22.0"},
+                    {"SELECT bid FROM TaqQuote UNION" + branch + "ORDER BY bid DESC", "30.0 22.0 20.0 14.0 10.0"},
+                    {"SELECT bid FROM TaqQuote EXCEPT" + branch + "ORDER BY bid", "14.0 22.0"},
+                    {"SELECT bid FROM TaqQuote INTERSECT" + branch + "ORDER BY bid", "10.0 20.0"},
+                    {"SELECT * FROM (SELECT bid FROM TaqQuote UNION" + branch + "ORDER BY bid LIMIT 2)", "10.0 14.0"},
+            };
+            for (boolean isParallel : MODES) {
+                sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
+                for (String[] query : queries) {
+                    assertQuery(query[0])
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .returns("bid\n" + query[1].replace(' ', '\n') + "\n");
+                }
+                final String unknown = "SELECT bid FROM TaqQuote UNION ALL" + branch + "ORDER BY ";
+                assertQuery(unknown + "price").noLeakCheck().fails(unknown.length(), "Invalid column: price");
+            }
+        });
+    }
+
+    @Test
+    public void testProjectionOrderByWildcardGeneratedName() throws Exception {
+        // q.* and t.sym both output a sym, and the second one takes the name sym1, which the left side holds as well
+        assertMemoryLeak(() -> {
+            createTradesAndQuotes();
+            execute("CREATE TABLE marked AS (SELECT ts, sym, price, CASE WHEN sym = 'B' THEN 1 ELSE 2 END sym1 FROM TaqTrade) TIMESTAMP(ts)");
+            final String horizon = " FROM marked t HORIZON JOIN TaqQuote q ON (sym) LIST (0s) AS h ORDER BY ";
+            for (boolean isParallel : MODES) {
+                sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
+                assertQuery("SELECT DISTINCT q.*, t.sym" + horizon + "sym1 DESC")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                ts\tsym\tbid\task\tsym1
+                                \t\tnull\tnull\tC
+                                2026-01-01T00:00:00.000000Z\tB\t20.0\t22.0\tB
+                                2026-01-01T00:00:00.000000Z\tA\t10.0\t12.0\tA
+                                """);
+                assertQuery("SELECT q.*, t.sym, count() n" + horizon + "sym1 DESC")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                ts\tsym\tbid\task\tsym1\tn
+                                \t\tnull\tnull\tC\t2
+                                2026-01-01T00:00:00.000000Z\tB\t20.0\t22.0\tB\t1
+                                2026-01-01T00:00:00.000000Z\tA\t10.0\t12.0\tA\t3
+                                """);
+                // no output column bears the name; a column that a select expression reads can still sort the groups
+                for (String select : new String[]{"SELECT DISTINCT q.*", "SELECT DISTINCT q.*, -t.price m", "SELECT q.*, count() n"}) {
+                    assertQuery(select + horizon + "price")
+                            .noLeakCheck()
+                            .fails((select + horizon).length(), "ORDER BY expressions must appear in select list. Invalid column: price");
+                }
+                assertQuery("SELECT q.*, -t.price m, count() n" + horizon + "price DESC")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                ts\tsym\tbid\task\tm\tn
+                                \t\tnull\tnull\t-30.0\t2
+                                2026-01-01T00:00:00.000000Z\tB\t20.0\t22.0\t-20.0\t1
+                                2026-01-01T00:00:00.000000Z\tA\t10.0\t12.0\t-10.0\t3
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testProjectionOrderByWildcardGeneratedNameKeepsGroups() throws Exception {
+        // The second sym of the output takes the name sym1. ORDER BY sym1 reads it, so t.sym1, which differs in each
+        // row and which a select expression reads, does not become one more grouping key.
+        assertMemoryLeak(() -> {
+            createTradesAndQuotes();
+            execute("CREATE TABLE numbered (ts TIMESTAMP, sym SYMBOL, price DOUBLE, sym1 INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO numbered SELECT ts, sym, price, row_number() OVER ()::INT FROM TaqTrade");
+            final String horizon = " FROM numbered t HORIZON JOIN TaqQuote q ON (sym) LIST (0s) AS h ";
+            for (boolean isParallel : MODES) {
+                sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
+                for (String select : new String[]{"SELECT ", "SELECT DISTINCT "}) {
+                    for (String order : new String[]{"sym1 DESC", "SYM1 DESC", "\"sym1\" DESC", "5 DESC"}) {
+                        assertQuery(select + "q.*, t.sym, t.sym1 > 0 b, count() n, sum(t.price) s" + horizon + "ORDER BY " + order)
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("""
+                                        ts\tsym\tbid\task\tsym1\tb\tn\ts
+                                        \t\tnull\tnull\tC\ttrue\t2\t60.0
+                                        2026-01-01T00:00:00.000000Z\tB\t20.0\t22.0\tB\ttrue\t1\t20.0
+                                        2026-01-01T00:00:00.000000Z\tA\t10.0\t12.0\tA\ttrue\t3\t30.0
+                                        """);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testProjectionOrderByUnselectedColumn() throws Exception {
         // A projection keeps one row per left-hand row and offset, so it could sort by a column it
         // doesn't output, as a plain SELECT does. The optimiser rejects such a column for every
@@ -2504,6 +2607,90 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                 sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
                 assertQuery(sql).noLeakCheck().fails(position, message);
                 assertQuery(outerPrefix + sql + ")").noLeakCheck().fails(outerPrefix.length() + position, message);
+            }
+        });
+    }
+
+    @Test
+    public void testProjectionOrderByUnselectedColumnNextToWildcard() throws Exception {
+        // next to a wildcard, a projection sorts by any column, also one of a table the wildcard doesn't name
+        assertMemoryLeak(() -> {
+            createTradesAndQuotes();
+            final String horizon = " FROM TaqTrade t HORIZON JOIN TaqQuote q ON (sym) LIST (0s, 1s) AS h ";
+            for (boolean isParallel : MODES) {
+                sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
+                for (String order : new String[]{"q.bid DESC NULLS LAST, t.ts", "-q.bid NULLS LAST, t.ts", "q.bid DESC NULLS LAST, t.ts, h.offset, q.ask"}) {
+                    assertQuery("SELECT t.*" + horizon + "ORDER BY " + order)
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    ts\tsym\tprice
+                                    2026-01-01T00:00:02.000000Z\tB\t20.0
+                                    2026-01-01T00:00:02.000000Z\tB\t20.0
+                                    2026-01-01T00:00:02.000000Z\tA\t10.0
+                                    2026-01-01T00:00:00.000000Z\tA\t10.0
+                                    2026-01-01T00:00:00.000000Z\tA\t10.0
+                                    2026-01-01T00:00:00.000000Z\tA\t10.0
+                                    2026-01-01T00:00:00.000000Z\tA\t10.0
+                                    2026-01-01T00:00:02.000000Z\tA\t10.0
+                                    2026-01-01T00:00:02.000000Z\tC\t30.0
+                                    2026-01-01T00:00:02.000000Z\tC\t30.0
+                                    2026-01-01T00:00:02.000000Z\tC\t30.0
+                                    2026-01-01T00:00:02.000000Z\tC\t30.0
+                                    """);
+                }
+                // without a wildcard, the select list must hold the column
+                final String columns = "SELECT t.ts, t.sym" + horizon + "ORDER BY t.ts, ";
+                assertQuery(columns + "q.bid")
+                        .noLeakCheck()
+                        .fails(columns.length(), "ORDER BY expressions must appear in select list. Invalid column: q.bid");
+                // DISTINCT merges rows that differ in the unselected column
+                final String distinct = "SELECT DISTINCT t.*" + horizon + "ORDER BY -";
+                assertQuery(distinct + "q.bid")
+                        .noLeakCheck()
+                        .fails(distinct.length(), "ORDER BY expressions must appear in select list. Invalid column: q.bid");
+                assertQuery(distinct + "t.price, t.ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                ts\tsym\tprice
+                                2026-01-01T00:00:02.000000Z\tC\t30.0
+                                2026-01-01T00:00:02.000000Z\tB\t20.0
+                                2026-01-01T00:00:00.000000Z\tA\t10.0
+                                2026-01-01T00:00:02.000000Z\tA\t10.0
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testProjectionOrderByUnselectedColumnOfEarlierItem() throws Exception {
+        // an ORDER BY expression groups the rows by the column it reads, so a later item can sort by the column alone
+        assertMemoryLeak(() -> {
+            createTradesAndQuotes();
+            final String horizon = " FROM TaqTrade t HORIZON JOIN TaqQuote q ON (sym) LIST (0s) AS h ORDER BY ";
+            for (boolean isParallel : MODES) {
+                sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
+                for (String select : new String[]{"SELECT q.*, count() n", "SELECT q.ts, q.sym, q.bid, q.ask, count() n"}) {
+                    for (String order : new String[]{"price * count() * 0, price DESC", "t.price * count() * 0, price DESC", "price * count() * 0, t.price DESC"}) {
+                        assertQuery(select + horizon + order)
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("""
+                                        ts\tsym\tbid\task\tn
+                                        \t\tnull\tnull\t2
+                                        2026-01-01T00:00:00.000000Z\tB\t20.0\t22.0\t1
+                                        2026-01-01T00:00:00.000000Z\tA\t10.0\t12.0\t3
+                                        """);
+                    }
+                    assertQuery(select + horizon + "price, price * count()")
+                            .noLeakCheck()
+                            .fails((select + horizon).length(), "ORDER BY expressions must appear in select list. Invalid column: price");
+                }
+                final String distinct = "SELECT DISTINCT q.*, count() n" + horizon;
+                assertQuery(distinct + "price * count(), price")
+                        .noLeakCheck()
+                        .fails(distinct.length(), "ORDER BY expressions must appear in select list. Invalid column: price");
             }
         });
     }

@@ -8602,6 +8602,25 @@ nodejs code:
     }
 
     @Test
+    public void testOrderByKeyExpressionThenUnselectedAggregatePreparedTwice() throws Exception {
+        assertWithPgServer(CONN_AWARE_ALL, (conn, _, _, _) -> {
+            execute("CREATE TABLE t AS (SELECT CASE WHEN x % 2 = 0 THEN 'a' ELSE 'A' END::SYMBOL sym, x::INT x FROM long_sequence(5))");
+            try (PreparedStatement statement = conn.prepareStatement("SELECT sym, count() + 1 r FROM t GROUP BY sym ORDER BY lower(sym), max(x) * ?")) {
+                statement.setInt(1, 1);
+                try (ResultSet rs = statement.executeQuery()) {
+                    sink.clear();
+                    assertResultSet("sym[VARCHAR],r[BIGINT]\na,3\nA,4\n", sink, rs);
+                }
+                statement.setInt(1, -1);
+                try (ResultSet rs = statement.executeQuery()) {
+                    sink.clear();
+                    assertResultSet("sym[VARCHAR],r[BIGINT]\nA,4\na,3\n", sink, rs);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testOrderByNullsPreparedTwice() throws Exception {
         assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (Statement stmt = connection.createStatement()) {

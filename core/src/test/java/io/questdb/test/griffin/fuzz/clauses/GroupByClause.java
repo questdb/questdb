@@ -55,6 +55,11 @@ import io.questdb.test.griffin.fuzz.types.ColumnKind;
  * itself, also under NOT and as the condition of a CASE, and a re-emitted one may spell {@code <>}
  * as {@code !=}. Each carries a reference query that reads the same grouping as a derived table and
  * filters it with {@code WHERE}.
+ * <p>
+ * A third of the ORDER BY clauses of a keyed query without HAVING sort by values that the select list
+ * does not hold: an expression over a key, then {@code count()}. A DISTINCT query that re-emits a GROUP BY
+ * key does not: DISTINCT accepts {@code count()} only when the select list holds every key, and the bind
+ * form gives the re-emitted key other bind variables.
  */
 public final class GroupByClause {
 
@@ -98,7 +103,8 @@ public final class GroupByClause {
         }
         Aggregate agg = pickAggregate(rnd, exprGen);
 
-        final String select = rnd.nextInt(4) == 0 ? "SELECT DISTINCT " : "SELECT ";
+        final boolean isDistinct = rnd.nextInt(4) == 0;
+        final String select = isDistinct ? "SELECT DISTINCT " : "SELECT ";
         StringSink sql = new StringSink();
         sql.put(source.getPrefixSql());
         sql.put(select);
@@ -126,6 +132,7 @@ public final class GroupByClause {
         // be written as the projection alias, the re-emitted expression,
         // or a 1-based positional index, so all three grammar paths get
         // exercised.
+        boolean isKeyReemitted = false;
         if (keys.size() > 0 && rnd.nextBoolean()) {
             sql.put(" GROUP BY ");
             StringSink keySink = new StringSink();
@@ -135,6 +142,8 @@ public final class GroupByClause {
                 }
                 int mode = rnd.nextInt(3);
                 if (mode == 2) {
+                    // Set before the literal check below, whose outcome differs between the two forms.
+                    isKeyReemitted = true;
                     keySink.clear();
                     keys.getQuick(i).appendSql(keySink, ctx);
                     // SqlOptimiser interprets a bare integer literal in GROUP BY
@@ -169,9 +178,14 @@ public final class GroupByClause {
 
         // ORDER BY over the aggregate result set. Every projection slot
         // (keys and aggregate) has a stable alias, so we just pick from
-        // {e0..eN-1, a0} and attach ASC/DESC.
+        // {e0..eN-1, a0} and attach ASC/DESC. The reference query of a HAVING
+        // orders a derived table, which holds no other value.
         if (rnd.nextBoolean()) {
-            appendOrderBy(sql, rnd, keys.size());
+            if (reference == null && keys.size() > 0 && !(isDistinct && isKeyReemitted) && rnd.nextInt(3) == 0) {
+                appendUnselectedOrderBy(sql, rnd, keys, keySqls);
+            } else {
+                appendOrderBy(sql, rnd, keys.size());
+            }
         }
 
         // LIMIT over a parallel GROUP BY can pick a different valid subset on
@@ -341,6 +355,25 @@ public final class GroupByClause {
                 sink.put(rnd.nextBoolean() ? " ASC" : " DESC");
             }
             SimpleClause.appendNullsPlacement(sink, rnd);
+        }
+    }
+
+    /**
+     * Appends an ORDER BY that sorts by an expression over a key and by {@code count()}, which the select list does not
+     * hold, then by the selected aggregate; half of them repeat the expression at the end.
+     */
+    private static void appendUnselectedOrderBy(StringSink sink, Rnd rnd, ObjList<FuzzExpr> keys, ObjList<String> keySqls) {
+        final int key = rnd.nextInt(keys.size());
+        // the text of the select list, whose bind variables a second appendSql() would not repeat
+        final String expression = keys.getQuick(key).getKind() == ColumnKind.BOOLEAN
+                ? "NOT (" + keySqls.getQuick(key) + ")"
+                : "(" + keySqls.getQuick(key) + ") IS NULL";
+        sink.put(" ORDER BY ").put(expression).put(rnd.nextBoolean() ? " DESC" : "");
+        sink.put(", count()").put(rnd.nextBoolean() ? " DESC" : "");
+        SimpleClause.appendNullsPlacement(sink, rnd);
+        sink.put(", a0");
+        if (rnd.nextBoolean()) {
+            sink.put(", ").put(expression);
         }
     }
 

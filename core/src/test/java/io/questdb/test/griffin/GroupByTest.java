@@ -1247,6 +1247,407 @@ public class GroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDistinctOrderBySelectedExpression() throws Exception {
+        // The remainder is 0 for two values of z. An ORDER BY that repeats a selected expression, whole or as an operand
+        // and with or without qualifiers, sorts by the selected value, so DISTINCT still merges the two rows.
+        assertMemoryLeak(() -> {
+            createJoinedTables();
+            final String join = " FROM b JOIN a ON a.id = b.id ";
+            final String windowJoin = "WINDOW JOIN p RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING ";
+            final String[][] blocks = {
+                    {"SELECT DISTINCT a.*, b.z % 10 d" + join, "", ""},
+                    {"SELECT DISTINCT a.id, a.k, b.z % 10 d" + join, "", ""},
+                    {"SELECT DISTINCT a.*, z % 10 d" + join, "", ""},
+                    {"SELECT DISTINCT a.*, b.z % 10 d" + join + "GROUP BY a.id, a.k, b.z % 10 ", "", ""},
+                    {"SELECT DISTINCT a.*, b.z % 10 d" + join + "GROUP BY a.id, a.k, b.z ", "", ""},
+                    {"SELECT DISTINCT a.*, b.z % 10 d, min(k) m" + join, "\tm", "\t7", "\t8"},
+                    {"SELECT DISTINCT a.*, b.z % 10 d, min(a.k) m" + join + "GROUP BY a.id, a.k, b.z ", "\tm", "\t7", "\t8"},
+                    {"SELECT DISTINCT a.*, b.z % 10 d, max(b.z) OVER () m" + join, "\tm", "\t20", "\t20"},
+                    {"SELECT DISTINCT a.id, a.k, z % 10 d, max(b.z) OVER () m" + join, "\tm", "\t20", "\t20"},
+                    {"SELECT DISTINCT a.*, b.z % 10 d, sum(p.bid) s" + join + windowJoin, "\ts", "\t900", "\t900"},
+                    // f reads the value of e
+                    {"SELECT DISTINCT a.*, b.z % 10 d, a.k + 0 e, e + 1 f" + join, "\te\tf", "\t7\t8", "\t8\t9"},
+            };
+            for (String[] block : blocks) {
+                final String first = block[block.length - 2];
+                final String second = block[block.length - 1];
+                for (String order : new String[]{"z % 10", "b.z % 10", "B.Z % 1_0", "z % 10, k, b.z % 10 DESC", "(z % 10) * 2 + 1", "-(-(b.z % 10))"}) {
+                    assertQuery(block[0] + "ORDER BY " + order)
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("id\tk\td" + block[1] + "\n1\t7\t0" + first + "\n2\t8\t1" + second + "\n1\t7\t5" + first + "\n");
+                }
+                for (String order : new String[]{"z % 10 DESC", "-(z % 10)", "-(b.z % 10)", "k * 0, 1 - (z % 10)"}) {
+                    assertQuery(block[0] + "ORDER BY " + order)
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("id\tk\td" + block[1] + "\n1\t7\t5" + first + "\n2\t8\t1" + second + "\n1\t7\t0" + first + "\n");
+                }
+                // another expression over the same column has no one value for a row that DISTINCT returns
+                for (String[] order : new String[][]{{"", "z", " % 9"}, {"-(", "b.z", " % 9)"}, {"z % 10, ", "z", ""}, {"(z % 10) + ", "z", ""}}) {
+                    assertQuery(block[0] + "ORDER BY " + order[0] + order[1] + order[2])
+                            .noLeakCheck()
+                            .fails((block[0] + "ORDER BY " + order[0]).length(), "ORDER BY expressions must appear in select list. Invalid column: " + order[1]);
+                }
+            }
+
+            // a key that the select list spells in another way is selected, so an aggregate has one value for each row
+            for (String key : new String[]{"b.z % 10", "z % 10"}) {
+                assertQuery("SELECT DISTINCT a.*, b.z % 10 d" + join + "GROUP BY a.id, a.k, " + key + " ORDER BY sum(b.z) DESC")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tk\td
+                                1\t7\t0
+                                1\t7\t5
+                                2\t8\t1
+                                """);
+            }
+
+            // a constant argument stays constant when the select list holds an equal value
+            assertQuery("SELECT DISTINCT a.id, 1 + 1 c, max(b.z) OVER () m" + join + "ORDER BY round(-a.id / 3.0, 1 + 1)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc\tm
+                            2\t2\t20
+                            1\t2\t20
+                            """);
+
+            // two calls that differ in their windows are two expressions
+            final String window = "SELECT DISTINCT a.k, max(b.z) OVER (PARTITION BY a.id) m" + join + "ORDER BY -";
+            assertQuery(window + "max(b.z) OVER (PARTITION BY a.id)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tm
+                            7\t20
+                            8\t1
+                            """);
+            assertQuery(window + "max(b.z) OVER (PARTITION BY b.y)")
+                    .noLeakCheck()
+                    .fails(window.length(), "ORDER BY expressions must appear in select list. Invalid column: max");
+            final String aggregate = "SELECT DISTINCT a.k, max(b.z) m" + join + "ORDER BY -";
+            assertQuery(aggregate + "max(b.z) OVER ()")
+                    .noLeakCheck()
+                    .fails(aggregate.length(), "ORDER BY expressions must appear in select list. Invalid column: max");
+
+            for (String select : new String[]{"SELECT ", "SELECT DISTINCT "}) {
+                for (String order : new String[]{"z % 10", "-(-(b.z % 10))"}) {
+                    assertQuery(select + "ts, b.z % 10 d, count() c FROM b SAMPLE BY 1d ORDER BY " + order)
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .returns("""
+                                    ts\td\tc
+                                    1970-01-01T00:00:00.000000Z\t0\t2
+                                    1970-01-01T00:00:00.000000Z\t1\t1
+                                    1970-01-01T00:00:00.000000Z\t5\t1
+                                    """);
+                }
+            }
+
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 10);
+            for (String select : new String[]{"SELECT DISTINCT a.id, b.z % $1 d", "SELECT DISTINCT a.id, b.z % $1 d, max(b.z) OVER () m"}) {
+                final String suffix = select.endsWith("m") ? "\t20" : "";
+                assertQuery(select + join + "ORDER BY -(z % $1)")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("id\td" + (suffix.isEmpty() ? "" : "\tm") + "\n1\t5" + suffix + "\n2\t1" + suffix + "\n1\t0" + suffix + "\n");
+            }
+        });
+    }
+
+    @Test
+    public void testDistinctOrderByUnselectedArrayElement() throws Exception {
+        assertMemoryLeak(() -> {
+            createJoinedTables();
+            execute("INSERT INTO u VALUES (1, ARRAY[5.0, 2.0])");
+            for (String select : new String[]{"SELECT DISTINCT id FROM u ORDER BY ", "SELECT DISTINCT id, max(id) OVER () m FROM u ORDER BY "}) {
+                for (String order : new String[]{"", "id, "}) {
+                    assertQuery(select + order + "arr[1]")
+                            .noLeakCheck()
+                            .fails((select + order).length(), "ORDER BY expressions must appear in select list. Invalid column: arr");
+                }
+            }
+            for (String order : new String[]{"arr[2] DESC", "-arr[2]", "-u.arr[2]"}) {
+                assertQuery("SELECT DISTINCT id, arr[2] x, max(id) OVER () m FROM u ORDER BY " + order)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tx\tm
+                                2\t3.0\t2
+                                1\t2.0\t2
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testDistinctSubsampleOrderByOutputNameInExpression() throws Exception {
+        // the ORDER BY of a SUBSAMPLE reads the sampled output, so z is the selected value there, also within an
+        // expression, although an unselected source column bears the name
+        assertMemoryLeak(() -> {
+            createJoinedTables();
+            final String join = " FROM b JOIN a ON a.id = b.id ";
+            final String[][] blocks = {
+                    {"SELECT DISTINCT a.*, b.ts, b.z % 10 z" + join, "", ""},
+                    {"SELECT DISTINCT a.id, a.k, b.ts, b.z % 10 z" + join, "", ""},
+                    {"SELECT DISTINCT a.*, b.ts, b.z % 10 z, count() n" + join, "\tn", "\t1"},
+                    {"SELECT DISTINCT a.*, b.ts, b.z % 10 z, max(b.y) OVER () m" + join, "\tm", "\t3"},
+            };
+            for (String[] block : blocks) {
+                for (String order : new String[]{"-z, ts", "z * -1, ts", "z DESC, ts::LONG"}) {
+                    assertQuery(block[0] + "SUBSAMPLE uniform(10) ORDER BY " + order)
+                            .noLeakCheck()
+                            .returns("id\tk\tts\tz" + block[1]
+                                    + "\n1\t7\t1970-01-01T00:00:03.000000Z\t5" + block[2]
+                                    + "\n2\t8\t1970-01-01T00:00:04.000000Z\t1" + block[2]
+                                    + "\n1\t7\t1970-01-01T00:00:01.000000Z\t0" + block[2]
+                                    + "\n1\t7\t1970-01-01T00:00:02.000000Z\t0" + block[2] + "\n");
+                }
+                for (String unselected : new String[]{"y", "b.z"}) {
+                    final String query = block[0] + "SUBSAMPLE uniform(10) ORDER BY -";
+                    assertQuery(query + unselected)
+                            .noLeakCheck()
+                            .fails(query.length(), "ORDER BY expressions must appear in select list. Invalid column: " + unselected);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testDistinctWildcardOrderByGeneratedName() throws Exception {
+        // a.* and b.id both output an id, and the second one takes the name id1. A bare ORDER BY name reads the output
+        // column first, also when an unselected column of the source bears that name.
+        assertMemoryLeak(() -> {
+            createJoinedTables();
+            execute("CREATE TABLE c (id INT, id1 INT)");
+            execute("INSERT INTO c VALUES (1, 100), (1, 200), (2, 50)");
+            final String join = " FROM b JOIN a ON a.id = b.id JOIN c ON c.id = a.id ";
+            final String windowJoin = "WINDOW JOIN p RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING ";
+            for (String query : new String[]{
+                    "SELECT DISTINCT a.*, b.id" + join + "ORDER BY id1 DESC",
+                    "SELECT DISTINCT a.*, b.id" + join + "ORDER BY ID1 DESC",
+                    "SELECT DISTINCT a.*, b.id" + join + "ORDER BY \"id1\" DESC",
+                    "SELECT DISTINCT a.*, b.id" + join + "ORDER BY id1 DESC, k",
+                    "SELECT DISTINCT a.*, b.id" + join + "GROUP BY a.id, a.k, b.id, c.id1 ORDER BY id1 DESC",
+                    "SELECT DISTINCT a.*, d.* FROM a JOIN (SELECT id FROM b) d ON a.id = d.id JOIN c ON c.id = a.id ORDER BY id1 DESC",
+                    "SELECT * FROM (SELECT DISTINCT a.*, b.id" + join + "ORDER BY id1 DESC)",
+                    "WITH q AS (SELECT DISTINCT a.*, b.id" + join + "ORDER BY id1 DESC) SELECT * FROM q",
+            }) {
+                assertQuery(query)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tk\tid1
+                                2\t8\t2
+                                1\t7\t1
+                                """);
+            }
+            assertQuery("SELECT DISTINCT b.id, a.*" + join + "ORDER BY id1 DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tid1\tk
+                            2\t2\t8
+                            1\t1\t7
+                            """);
+            assertQuery("SELECT DISTINCT a.*, b.id, count() n" + join + "ORDER BY id1 DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tk\tid1\tn
+                            2\t8\t2\t1
+                            1\t7\t1\t6
+                            """);
+            assertQuery("SELECT DISTINCT a.*, b.id, max(b.z) OVER () m" + join + "ORDER BY id1 DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tk\tid1\tm
+                            2\t8\t2\t20
+                            1\t7\t1\t20
+                            """);
+            assertQuery("SELECT DISTINCT a.*, b.id, sum(p.bid) s" + join + windowJoin + "ORDER BY id1 DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tk\tid1\ts
+                            2\t8\t2\t900
+                            1\t7\t1\t900
+                            """);
+            // under SUBSAMPLE, an expression reads the output column as well
+            for (String order : new String[]{"id1 DESC", "-id1"}) {
+                assertQuery("SELECT DISTINCT a.*, b.id, b.ts" + join + "SUBSAMPLE lttb(k, 2) ORDER BY " + order)
+                        .noLeakCheck()
+                        .returns("""
+                                id\tk\tid1\tts
+                                2\t8\t2\t1970-01-01T00:00:04.000000Z
+                                1\t7\t1\t1970-01-01T00:00:01.000000Z
+                                """);
+            }
+
+            // no output column bears the name, or the item reads the source column: an expression does, as does c.id1
+            final String[][] unselectedColumns = {
+                    {"SELECT DISTINCT a.*" + join + "ORDER BY ", "id1"},
+                    {"SELECT DISTINCT a.*" + join + "ORDER BY k, ", "id1"},
+                    {"SELECT DISTINCT a.*, count() n" + join + "ORDER BY ", "id1"},
+                    {"SELECT DISTINCT a.*, count() n" + join + "GROUP BY a.id, a.k, c.id1 ORDER BY ", "id1"},
+                    {"SELECT DISTINCT a.*, max(b.z) OVER () m" + join + "ORDER BY ", "id1"},
+                    {"SELECT DISTINCT a.*, sum(p.bid) s" + join + windowJoin + "ORDER BY ", "id1"},
+                    {"SELECT DISTINCT a.*, b.ts" + join + "SUBSAMPLE lttb(k, 2) ORDER BY ", "id1"},
+                    {"SELECT DISTINCT a.*, b.ts" + join + "SUBSAMPLE lttb(k, 2) ORDER BY -", "id1"},
+                    {"SELECT DISTINCT a.*, b.id" + join + "ORDER BY -", "id1"},
+                    {"SELECT DISTINCT a.*, b.id" + join + "ORDER BY id1, -", "id1"},
+                    {"SELECT DISTINCT a.*, b.id" + join + "ORDER BY ", "c.id1"},
+            };
+            for (String[] query : unselectedColumns) {
+                assertQuery(query[0] + query[1])
+                        .noLeakCheck()
+                        .fails(query[0].length(), "ORDER BY expressions must appear in select list. Invalid column: " + query[1]);
+            }
+            final String unknown = "SELECT DISTINCT a.*, b.id" + join + "ORDER BY ";
+            assertQuery(unknown + "id2").noLeakCheck().fails(unknown.length(), "Invalid column: id2");
+        });
+    }
+
+    @Test
+    public void testDistinctWildcardOrderByUnselectedValue() throws Exception {
+        // a.* selects no column of b, so an ORDER BY over b has no one value for a row that DISTINCT returns
+        assertMemoryLeak(() -> {
+            createJoinedTables();
+            final String join = " FROM a JOIN b ON a.id = b.id ";
+            final String[][] unselectedColumns = {
+                    {"SELECT DISTINCT a.*" + join + "ORDER BY -", "b.z"},
+                    {"SELECT DISTINCT a.*" + join + "ORDER BY -", "z"},
+                    {"SELECT DISTINCT A.*" + join + "ORDER BY -", "B.z"},
+                    {"SELECT DISTINCT \"a\".*" + join + "ORDER BY -", "b.z"},
+                    {"SELECT DISTINCT a.*" + join + "ORDER BY ", "b.z"},
+                    {"SELECT DISTINCT a.*" + join + "ORDER BY k, a.k + ", "b.z"},
+                    {"SELECT DISTINCT a.*, b.y" + join + "ORDER BY b.y, -", "b.z"},
+                    {"SELECT DISTINCT a.*, max(b.z) OVER () m" + join + "ORDER BY -", "b.z"},
+                    {"SELECT DISTINCT a.*" + join + "GROUP BY a.id, a.k, b.y ORDER BY ", "b.y"},
+                    {"SELECT DISTINCT a.*, count() c" + join + "GROUP BY a.id, a.k, b.y ORDER BY -", "b.y"},
+                    {"SELECT DISTINCT a.* FROM a JOIN a b ON a.id = b.id ORDER BY -", "b.k"},
+                    {"SELECT DISTINCT a.* FROM a LEFT JOIN b ON a.id = b.id ORDER BY -", "b.z"},
+                    {"SELECT DISTINCT a.* FROM a CROSS JOIN b ORDER BY -", "b.z"},
+                    {"SELECT DISTINCT b.* FROM b ASOF JOIN p ORDER BY -", "p.bid"},
+                    {"SELECT DISTINCT q.* FROM (SELECT * FROM a) q JOIN b ON q.id = b.id ORDER BY -", "b.z"},
+                    {"WITH q AS (SELECT * FROM a) SELECT DISTINCT q.* FROM q JOIN b ON q.id = b.id ORDER BY -", "b.z"},
+                    {"SELECT DISTINCT u.* FROM u, UNNEST(u.arr) m(v) ORDER BY -", "m.v"},
+                    {"SELECT p.bid, l.* FROM p, LATERAL (SELECT DISTINCT a.*" + join + "WHERE a.id < p.bid ORDER BY -", "b.z"},
+                    {"SELECT DISTINCT a.*, sum(p.bid) s FROM b JOIN a ON a.id = b.id WINDOW JOIN p RANGE BETWEEN 1 SECOND PRECEDING AND 1 SECOND FOLLOWING ORDER BY -", "b.z"},
+            };
+            for (String[] query : unselectedColumns) {
+                final String tail = query[0].contains("LATERAL (") ? ") l" : " LIMIT 5";
+                assertQuery(query[0] + query[1] + tail)
+                        .noLeakCheck()
+                        .fails(query[0].length(), "ORDER BY expressions must appear in select list. Invalid column: " + query[1]);
+            }
+            assertQuery("SELECT DISTINCT c.*" + join + "ORDER BY -b.z").noLeakCheck().fails(16, "invalid table alias");
+            final String[] unselectedKeys = {
+                    "SELECT DISTINCT a.*" + join + "GROUP BY a.id, a.k, b.y ORDER BY ",
+                    "SELECT DISTINCT a.*, b.y + count() c" + join + "GROUP BY a.id, a.k, b.y ORDER BY ",
+                    // without GROUP BY, b.y is a key too
+                    "SELECT DISTINCT a.*, b.y + count() c" + join + "ORDER BY ",
+            };
+            for (String query : unselectedKeys) {
+                assertQuery(query + "sum(b.z)")
+                        .noLeakCheck()
+                        .fails(query.length(), "ORDER BY expressions must appear in select list. Invalid column: sum");
+            }
+        });
+    }
+
+    @Test
+    public void testDistinctWildcardOrderBySelectedValue() throws Exception {
+        assertMemoryLeak(() -> {
+            createJoinedTables();
+            final String join = " FROM a JOIN b ON a.id = b.id ";
+            for (String query : new String[]{
+                    "SELECT DISTINCT a.*" + join + "ORDER BY -a.k",
+                    "SELECT DISTINCT A.*" + join + "ORDER BY -k",
+                    "SELECT DISTINCT \"a\".*" + join + "ORDER BY -A.k, a.id",
+                    "SELECT DISTINCT a.*" + join + "GROUP BY a.id, a.k, b.y ORDER BY -a.k",
+                    "SELECT DISTINCT q.* FROM (SELECT * FROM a) q JOIN b ON q.id = b.id ORDER BY -q.k",
+                    "SELECT DISTINCT a.* FROM a ORDER BY -k",
+                    "SELECT DISTINCT * FROM a ORDER BY -a.k",
+                    // the groups are the rows that DISTINCT returns, so an aggregate has one value for each
+                    "SELECT DISTINCT a.*" + join + "ORDER BY sum(b.z)",
+                    "SELECT DISTINCT a.*" + join + "GROUP BY a.id, a.k ORDER BY sum(b.z)",
+            }) {
+                assertQuery(query)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tk
+                                2\t8
+                                1\t7
+                                """);
+            }
+            assertQuery("SELECT DISTINCT a.*, count() c" + join + "GROUP BY a.id, a.k ORDER BY -sum(b.z)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tk\tc
+                            1\t7\t3
+                            2\t8\t1
+                            """);
+            for (String select : new String[]{"a.*, b.z", "a.*, z", "a.*, B.z"}) {
+                assertQuery("SELECT DISTINCT " + select + join + "ORDER BY -b.z")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tk\tz
+                                1\t7\t20
+                                1\t7\t10
+                                1\t7\t5
+                                2\t8\t1
+                                """);
+            }
+            // the wildcard gives no column the name z, which reads the column that zz selects
+            assertQuery("SELECT DISTINCT a.*, b.z zz" + join + "ORDER BY z DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tk\tzz
+                            1\t7\t20
+                            1\t7\t10
+                            1\t7\t5
+                            2\t8\t1
+                            """);
+            for (String select : new String[]{"*", "a.*, b.*"}) {
+                assertQuery("SELECT DISTINCT " + select + join + "ORDER BY -b.z")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tk\tid1\ty\tz\tts
+                                1\t7\t1\t1\t20\t1970-01-01T00:00:02.000000Z
+                                1\t7\t1\t1\t10\t1970-01-01T00:00:01.000000Z
+                                1\t7\t1\t2\t5\t1970-01-01T00:00:03.000000Z
+                                2\t8\t2\t3\t1\t1970-01-01T00:00:04.000000Z
+                                """);
+            }
+            // the wildcard of the left side of a WINDOW JOIN
+            assertQuery("""
+                    SELECT DISTINCT q.*, sum(p.bid) s FROM b q
+                    WINDOW JOIN p RANGE BETWEEN 1 SECOND PRECEDING AND 1 SECOND FOLLOWING
+                    ORDER BY -q.y, z
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\ty\tz\tts\ts
+                            2\t3\t1\t1970-01-01T00:00:04.000000Z\t300
+                            1\t2\t5\t1970-01-01T00:00:03.000000Z\t500
+                            1\t1\t10\t1970-01-01T00:00:01.000000Z\t600
+                            1\t1\t20\t1970-01-01T00:00:02.000000Z\t700
+                            """);
+        });
+    }
+
+    @Test
     public void testGroupByKeyOnQuoteProtectedAlias() throws Exception {
         // A GROUP BY key that is a compiler-protected alias (dotted or operator token), referenced
         // through the qualified subquery form, must resolve (the key-index strip-retry) and surface a
@@ -6689,6 +7090,285 @@ public class GroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOrderByKeyExpressionThenUnselectedValue() throws Exception {
+        // The select list computes a value, so the first ORDER BY item becomes a hidden column of its projection,
+        // while the unselected one needs a projection above it. The sort reads both.
+        assertMemoryLeak(() -> {
+            createSortTable();
+            final String[][] orders = {
+                    // the maximums are NULL, a 3, A 7, b 2 and B 5
+                    {"a\t3\nA\t2\nb\t2\nB\t2\n",
+                            "lower(sym), max(x)",
+                            "lower(sym), sum(x) / count()",
+                            "lower(sym) ASC NULLS FIRST, max(x) ASC NULLS LAST",
+                            "lower(sym), 1 + 1, max(x)",
+                            "1 + 1, lower(sym), max(x)",
+                            "lower(sym), length(sym), max(x)",
+                            "length(sym), lower(sym), max(x)",
+                            // a repeated item reads the column of the first one
+                            "lower(sym), max(x), lower(sym)",
+                            "lower(sym), max(x), lower(sym) DESC, max(x) DESC",
+                            "lower(sym), lower(sym) DESC, max(x)",
+                            "length(sym), lower(sym), max(x), lower(sym), length(sym), sum(y) DESC",
+                    },
+                    {"A\t2\na\t3\nB\t2\nb\t2\n",
+                            "lower(sym), max(x) DESC",
+                            "lower(sym), sum(y)",
+                            "lower(sym), -max(x), sym",
+                            "lower(sym), avg(y), max(x)",
+                    },
+                    {"a\t3\nA\t2\nB\t2\nb\t2\n", "lower(sym), count() DESC, sym", "lower(sym), 2 DESC, count(), sym"},
+                    {"A\t2\na\t3\nb\t2\nB\t2\n", "lower(sym), r, max(x)", "lower(sym), 2, max(x)"},
+                    {"A\t2\nb\t2\nB\t2\na\t3\n", "r, lower(sym), max(x)", "2, lower(sym), max(x), r"},
+            };
+            for (String[] order : orders) {
+                for (int i = 1; i < order.length; i++) {
+                    for (String groupBy : new String[]{"", "GROUP BY sym ", "GROUP BY sym HAVING r > 0 "}) {
+                        assertQuery("SELECT sym, count() + 1 r FROM t " + groupBy + "ORDER BY " + order[i])
+                                .noLeakCheck()
+                                .expectSize(groupBy.indexOf("HAVING") < 0)
+                                .returns("sym\tr\n\t2\n" + order[0]);
+                    }
+                }
+            }
+            for (String order : new String[]{"lower(sym) DESC, max(x) DESC", "lower(sym) DESC NULLS LAST, max(x) DESC NULLS LAST"}) {
+                assertQuery("SELECT sym, count() + 1 r FROM t GROUP BY sym ORDER BY " + order)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                sym\tr
+                                B\t2
+                                b\t2
+                                A\t2
+                                a\t3
+                                \t2
+                                """);
+            }
+            assertQuery("SELECT sym, count() + 1 r FROM t GROUP BY sym ORDER BY lower(sym) NULLS LAST, max(x) DESC NULLS FIRST")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            sym\tr
+                            A\t2
+                            a\t3
+                            B\t2
+                            b\t2
+                            \t2
+                            """);
+            // an unselected key, next to a selected and an unselected one
+            assertQuery("SELECT count() + 1 r FROM t GROUP BY sym ORDER BY lower(sym), sym DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            r
+                            2
+                            3
+                            2
+                            2
+                            2
+                            """);
+            assertQuery("SELECT max(x) + 1 m FROM t GROUP BY lower(sym), y ORDER BY lower(sym), y DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            m
+                            null
+                            4
+                            2
+                            8
+                            3
+                            6
+                            """);
+            assertQuery("SELECT sym s, y + 1 z FROM t GROUP BY sym, y, x ORDER BY lower(s), x DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\tz
+                            \t3
+                            A\t2
+                            a\t31
+                            a\t11
+                            B\t6
+                            b\t21
+                            """);
+        });
+    }
+
+    @Test
+    public void testOrderByKeyExpressionThenUnselectedValueInEveryContext() throws Exception {
+        // the reference selects the values of the ORDER BY in a sub-query and sorts that
+        assertMemoryLeak(() -> {
+            createSortTable();
+            final String groups = "SELECT sym, count() + 1 r FROM t GROUP BY sym ORDER BY lower(sym), max(x)";
+            final String reference = "SELECT sym, r FROM (SELECT sym, count() + 1 r, lower(sym) l, max(x) m FROM t GROUP BY sym) ORDER BY l, m";
+            final String[][] queries = {
+                    {groups, reference},
+                    {groups + " LIMIT 2", reference + " LIMIT 2"},
+                    {groups + " LIMIT 1, 4", reference + " LIMIT 1, 4"},
+                    {groups + " LIMIT -2", reference + " LIMIT -2"},
+                    {"SELECT r, sym FROM (" + groups + ") WHERE r > 1", "SELECT r, sym FROM (" + reference + ")"},
+                    {"WITH q AS (" + groups + " LIMIT 3) SELECT * FROM q", reference + " LIMIT 3"},
+                    {
+                            "SELECT q.sym, s.r FROM (" + groups + " LIMIT 3) q JOIN (" + groups + " LIMIT -3) s ON q.r = s.r ORDER BY q.sym, s.r",
+                            "SELECT q.sym, s.r FROM (" + reference + " LIMIT 3) q JOIN (" + reference + " LIMIT -3) s ON q.r = s.r ORDER BY q.sym, s.r"
+                    },
+                    {
+                            "(" + groups + " LIMIT 2) UNION ALL (" + groups + " LIMIT -2)",
+                            "(" + reference + " LIMIT 2) UNION ALL (" + reference + " LIMIT -2)"
+                    },
+                    {"(" + groups + " LIMIT 4) EXCEPT (" + groups + " LIMIT 2)", "(" + reference + " LIMIT 4) EXCEPT (" + reference + " LIMIT 2)"},
+                    {
+                            "SELECT sym, count() + 1 r FROM t WHERE x > 1 GROUP BY sym ORDER BY lower(sym), max(x) DESC",
+                            "SELECT sym, r FROM (SELECT sym, count() + 1 r, max(x) m FROM t WHERE x > 1 GROUP BY sym) ORDER BY lower(sym), m DESC"
+                    },
+                    {
+                            "SELECT sym, count() + 1 r FROM t GROUP BY ROLLUP(sym) ORDER BY lower(sym), max(x)",
+                            "SELECT sym, r FROM (SELECT sym, count() + 1 r, max(x) m FROM t GROUP BY ROLLUP(sym)) ORDER BY lower(sym), m"
+                    },
+                    {
+                            "SELECT ts, sym, count() + 1 r FROM t SAMPLE BY 3s ORDER BY lower(sym), max(x) DESC",
+                            "SELECT ts, sym, r FROM (SELECT ts, sym, count() + 1 r, max(x) m FROM t SAMPLE BY 3s) ORDER BY lower(sym), m DESC"
+                    },
+                    {
+                            "SELECT ts, count() + 1 r FROM t WHERE x <> 3 SAMPLE BY 1s FILL(0) ORDER BY ts::LONG % 2_000_000, max(x)",
+                            "SELECT ts, r FROM (SELECT ts, count() + 1 r, max(x) m FROM t WHERE x <> 3 SAMPLE BY 1s FILL(0)) ORDER BY ts::LONG % 2_000_000, m"
+                    },
+                    {
+                            "SELECT ts, sym, count() + 1 r FROM t SAMPLE BY 3s ALIGN TO FIRST OBSERVATION ORDER BY lower(sym), max(x) DESC",
+                            "SELECT ts, sym, r FROM (SELECT ts, sym, count() + 1 r, max(x) m FROM t SAMPLE BY 3s ALIGN TO FIRST OBSERVATION) ORDER BY lower(sym), m DESC"
+                    },
+                    {
+                            "SELECT t.sym, sum(p.bid) + 1 r FROM t ASOF JOIN p GROUP BY t.sym ORDER BY lower(t.sym), max(p.bid) DESC, max(t.x)",
+                            "SELECT sym, r FROM (SELECT t.sym, sum(p.bid) + 1 r, max(p.bid) b, max(t.x) m FROM t ASOF JOIN p GROUP BY t.sym) ORDER BY lower(sym), b DESC, m"
+                    },
+                    {
+                            "SELECT t.sym, sum(q.bid) + 1 r FROM t HORIZON JOIN p q LIST (0s, 1s) AS h GROUP BY t.sym ORDER BY lower(t.sym), max(t.x)",
+                            "SELECT sym, r FROM (SELECT t.sym, sum(q.bid) + 1 r, max(t.x) m FROM t HORIZON JOIN p q LIST (0s, 1s) AS h GROUP BY t.sym) ORDER BY lower(sym), m"
+                    },
+                    {
+                            "SELECT sym, count() + 1 r FROM (t LATEST ON ts PARTITION BY sym) GROUP BY sym ORDER BY lower(sym), max(x)",
+                            "SELECT sym, r FROM (SELECT sym, count() + 1 r, max(x) m FROM (t LATEST ON ts PARTITION BY sym) GROUP BY sym) ORDER BY lower(sym), m"
+                    },
+                    {
+                            "SELECT p.bid, l.* FROM p, LATERAL (SELECT sym, count() + p.bid r FROM t WHERE x < p.bid / 50 GROUP BY sym ORDER BY lower(sym), max(x) DESC LIMIT 2) l ORDER BY p.bid, l.sym",
+                            """
+                            SELECT p.bid, l.sym, l.r FROM p, LATERAL (
+                                SELECT sym, r FROM (SELECT sym, count() + p.bid r, max(x) m FROM t WHERE x < p.bid / 50 GROUP BY sym) ORDER BY lower(sym), m DESC LIMIT 2
+                            ) l ORDER BY p.bid, l.sym
+                            """
+                    },
+            };
+            for (String[] query : queries) {
+                assertSqlCursors(query[1], query[0]);
+            }
+
+            bindVariableService.clear();
+            bindVariableService.setInt("lo", 1);
+            bindVariableService.setInt("scale", -1);
+            assertSqlCursors(
+                    "SELECT sym, r FROM (SELECT sym, count() + 1 r, max(x) m FROM t WHERE x > 1 GROUP BY sym) ORDER BY lower(sym), -m",
+                    "SELECT sym, count() + 1 r FROM t WHERE x > :lo GROUP BY sym ORDER BY lower(sym), max(x) * :scale"
+            );
+
+            execute("CREATE TABLE s AS (" + groups + " LIMIT 3)");
+            execute("INSERT INTO s " + groups + " LIMIT -1");
+            assertQuery("s")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("sym\tr\n\t2\na\t3\nA\t2\nB\t2\n");
+            execute("CREATE VIEW v AS (" + groups + ")");
+            drainWalQueue();
+            assertSqlCursors(reference, "v");
+        });
+    }
+
+    @Test
+    public void testOrderByKeyExpressionThenUnselectedValueOfEveryType() throws Exception {
+        // the hidden column of the first ORDER BY item passes through the second projection with its type
+        assertMemoryLeak(() -> {
+            createSortTable();
+            for (String type : new String[]{
+                    "BYTE", "SHORT", "LONG", "FLOAT", "DOUBLE", "DATE", "TIMESTAMP", "TIMESTAMP_NS", "STRING", "VARCHAR", "SYMBOL", "LONG256",
+                    "DECIMAL(2, 0)", "DECIMAL(4, 1)", "DECIMAL(9, 1)", "DECIMAL(18, 1)", "DECIMAL(38, 1)", "DECIMAL(76, 1)"
+            }) {
+                assertQuery("SELECT max(y) + 1 m FROM t WHERE x > 0 GROUP BY x ORDER BY x::" + type + " DESC, count(), min(y)")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                m
+                                2
+                                6
+                                31
+                                21
+                                11
+                                """);
+            }
+            for (String key : new String[]{"x > 2", "(CASE WHEN x > 2 THEN 'b' ELSE 'a' END)::CHAR",
+                    "(CASE WHEN x > 2 THEN '10.0.0.2' ELSE '10.0.0.1' END)::IPv4",
+                    "(CASE WHEN x > 2 THEN '00000000-0000-0000-0000-000000000002' ELSE '00000000-0000-0000-0000-000000000001' END)::UUID"}) {
+                assertQuery("SELECT max(y) + 1 m FROM t WHERE x > 0 GROUP BY x ORDER BY " + key + " DESC, max(y)")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                m
+                                2
+                                6
+                                31
+                                11
+                                21
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testOrderByKeyExpressionThenUnselectedValuePlan() throws Exception {
+        assertMemoryLeak(() -> {
+            createSortTable();
+            // one sort over one grouping; the repeated item adds no key and no column
+            for (String order : new String[]{"lower(sym), max(x)", "lower(sym), max(x), lower(sym) DESC, max(x)"}) {
+                assertQuery("SELECT sym, count() + 1 r FROM t GROUP BY sym ORDER BY " + order)
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                SelectedRecord
+                                    Encode sort light
+                                      keys: [lower, max]
+                                        SelectedRecord
+                                            VirtualRecord
+                                              functions: [sym,count+1,max,to_lowercase(sym)]
+                                                GroupBy vectorized: true workers: 1
+                                                  keys: [sym]
+                                                  values: [count(*),max(x)]
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testOrderByKeyExpressionThenUnselectedValueReusesFactory() throws Exception {
+        assertQuery("SELECT sym, count() + 1 r FROM t GROUP BY sym ORDER BY lower(sym), max(x), lower(sym)")
+                .ddl("CREATE TABLE t AS (SELECT CASE WHEN x = 1 THEN 'b' WHEN x = 2 THEN 'A' ELSE 'a' END::SYMBOL sym, x::INT x FROM long_sequence(4))")
+                .mutateWith("INSERT INTO t VALUES ('A', 10), ('B', 0), (NULL, NULL)")
+                .expectSize()
+                .returns("""
+                        sym\tr
+                        A\t2
+                        a\t3
+                        b\t2
+                        """, """
+                        sym\tr
+                        \t2
+                        a\t3
+                        A\t3
+                        B\t2
+                        b\t2
+                        """);
+    }
+
+    @Test
     public void testOrderByOnAliasedColumnAfterGroupBy() throws Exception {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
@@ -7237,5 +7917,45 @@ public class GroupByTest extends AbstractCairoTest {
                 ('20', '2020-01-01T01:00', 20),
                 ('7', '2020-01-01T02:00', 7)
                 """);
+    }
+
+    private void createJoinedTables() throws SqlException {
+        execute("CREATE TABLE a (id INT, k INT)");
+        execute("INSERT INTO a VALUES (1, 7), (2, 8)");
+        execute("CREATE TABLE b (id INT, y INT, z INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO b VALUES
+                (1, 1, 10, '1970-01-01T00:00:01'),
+                (1, 1, 20, '1970-01-01T00:00:02'),
+                (1, 2, 5, '1970-01-01T00:00:03'),
+                (2, 3, 1, '1970-01-01T00:00:04')
+                """);
+        execute("CREATE TABLE p (bid INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO p VALUES
+                (100, '1970-01-01T00:00:00'),
+                (200, '1970-01-01T00:00:01'),
+                (300, '1970-01-01T00:00:02'),
+                (200, '1970-01-01T00:00:03'),
+                (100, '1970-01-01T00:00:05')
+                """);
+        execute("CREATE TABLE u (id INT, arr DOUBLE[])");
+        execute("INSERT INTO u VALUES (1, ARRAY[1.0, 2.0]), (2, ARRAY[2.0, 3.0])");
+    }
+
+    private void createSortTable() throws SqlException {
+        execute("CREATE TABLE t (sym SYMBOL, x INT, y INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("""
+                INSERT INTO t VALUES
+                ('a', 1, 10, '1970-01-01T00:00:00'),
+                ('b', 2, 20, '1970-01-01T00:00:01'),
+                ('a', 3, 30, '1970-01-01T00:00:02'),
+                ('B', 5, 5, '1970-01-01T00:00:03'),
+                ('A', 7, 1, '1970-01-01T00:00:04'),
+                (NULL, NULL, 2, '1970-01-01T00:00:05')
+                """);
+        execute("CREATE TABLE p (bid INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("INSERT INTO p VALUES (100, '1970-01-01T00:00:00'), (300, '1970-01-01T00:00:02'), (200, '1970-01-01T00:00:03')");
+        drainWalQueue();
     }
 }

@@ -804,7 +804,7 @@ public final class SqlBinder implements Mutable {
             aggregateBinder.validateHorizonGroupBy(model, source, sourcePlan.getOutput());
         }
         if (model.isDistinct() && isOrderBound) {
-            aggregateBinder.validateDistinctOrder(model, source, sourcePlan.getOutput());
+            aggregateBinder.validateDistinctOrder(model, source, sourcePlan);
         }
         windowBinder.validateWindowOrder(model, source);
         final boolean hasWindows = windowBinder.hasWindows(model, source);
@@ -850,7 +850,7 @@ public final class SqlBinder implements Mutable {
             return source.getSubsample() == null ? aggregated : bindSubsampleOutput(model, source, sourcePlan, aggregated, executionContext);
         }
 
-        if (isHorizonJoin) {
+        if (isHorizonJoin && isOrderBound) {
             aggregateBinder.validateHorizonProjectionOrder(model, source, sourcePlan.getOutput());
         }
         if (subsample != null && !hasWindows && source.getSampleBy() == null && !sampleByBinder.hasSubsampleTimestampProjection(model, source, sourcePlan)) {

@@ -231,6 +231,70 @@ public class JitFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFilterOnConstantFoldedFromColumn() throws Exception {
+        // The binder folds the operand to NULL, but the JIT compiles the call it was folded from, which reads d or e. A
+        // Parquet frame decodes only the columns of the filter, and the first rows precede e. A comparison with NULL is
+        // false, except <>.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE folded AS (
+                        SELECT x::INT k, x::DOUBLE d, (x % 7)::SYMBOL s, timestamp_sequence('2024-01-01', 1_000_000) ts
+                        FROM long_sequence(1_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("ALTER TABLE folded ADD COLUMN e DOUBLE");
+            execute("""
+                    INSERT INTO folded
+                    SELECT (x + 1_000)::INT, (x + 1_000)::DOUBLE, ((x + 1_000) % 7)::SYMBOL,
+                        timestamp_sequence('2024-01-01T12', 1_000_000), (x + 1_000)::DOUBLE
+                    FROM long_sequence(10)
+                    """);
+            execute("INSERT INTO folded VALUES (2_000, 2000.0, '5', '2024-01-02', 2000.0)");
+            final int oldMode = sqlExecutionContext.getJitMode();
+            try {
+                for (boolean isParquet : new boolean[]{false, true}) {
+                    if (isParquet) {
+                        execute("ALTER TABLE folded CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+                    }
+                    for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_FORCE_SCALAR, SqlJitMode.JIT_MODE_DISABLED}) {
+                        sqlExecutionContext.setJitMode(jitMode);
+                        // the binder folds the AND to false
+                        assertRowsOnly("SELECT k, d, e FROM folded WHERE (e > 0 AND 1 = 2) = (k > 2)", "k\td\te\n1\t1.0\tnull\n2\t2.0\tnull\n");
+                        for (String folded : new String[]{"(d + null)", "(null - d)", "((d + null) * 2)", "(-(d + null))", "(e + null)", "(e * null)"}) {
+                            assertRowsOnly("SELECT k, d, e FROM folded WHERE k < " + folded, "k\td\te\n");
+                            assertRowsOnly("SELECT k, d, e FROM folded WHERE k < " + folded + " OR k < 3", "k\td\te\n1\t1.0\tnull\n2\t2.0\tnull\n");
+                            assertRowsOnly("SELECT k, d, e FROM folded WHERE k <> " + folded + " AND k < 3", "k\td\te\n1\t1.0\tnull\n2\t2.0\tnull\n");
+                            assertRowsOnly("SELECT k FROM folded WHERE k < " + folded + " OR k < 3", "k\n1\n2\n");
+                            assertRowsOnly("SELECT k, d, e FROM folded WHERE s = '2' AND k > 1_000 AND k <> " + folded, "k\td\te\n1003\t1003.0\t1003.0\n1010\t1010.0\t1010.0\n");
+                            assertRowsOnly("SELECT count() c FROM folded WHERE k < " + folded + " OR k > 1_008", "c\n3\n");
+                            assertRowsOnly("SELECT s, count() c, max(d) d, max(e) e FROM folded WHERE k < " + folded + " OR k > 1_008 ORDER BY s", """
+                                    s\tc\td\te
+                                    1\t1\t1009.0\t1009.0
+                                    2\t1\t1010.0\t1010.0
+                                    5\t1\t2000.0\t2000.0
+                                    """);
+                            assertRowsOnly("SELECT s, k, d, e FROM folded WHERE k < " + folded + " OR k > 1_005 LATEST ON ts PARTITION BY s ORDER BY s", """
+                                    s\tk\td\te
+                                    0\t1008\t1008.0\t1008.0
+                                    1\t1009\t1009.0\t1009.0
+                                    2\t1010\t1010.0\t1010.0
+                                    5\t2000\t2000.0\t2000.0
+                                    6\t1007\t1007.0\t1007.0
+                                    """);
+                        }
+                    }
+                }
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                assertQuery("SELECT k, d FROM folded WHERE k < (d + null)")
+                        .noLeakCheck()
+                        .assertsPlanContaining(JitUtil.isJitSupported() ? "Async JIT Filter" : "Async Filter");
+            } finally {
+                sqlExecutionContext.setJitMode(oldMode);
+            }
+        });
+    }
+
+    @Test
     public void testIntervalInJitParityForDateAndTimestamps() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (k INT, dt DATE, tm TIMESTAMP, tn TIMESTAMP_NS, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");

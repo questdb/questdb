@@ -9281,6 +9281,47 @@ public class WindowJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWindowJoinFailsOnWildcardOfUnknownTable() throws Exception {
+        // timestamp types don't matter for this test
+        Assume.assumeTrue(leftTableTimestampType == TestTimestampType.MICRO);
+        Assume.assumeTrue(rightTableTimestampType == TestTimestampType.MICRO);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s (sym SYMBOL, price INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO m VALUES ('A', 1, '2024-01-01'), ('B', 2, '2024-01-02')");
+            execute("INSERT INTO s VALUES ('A', 10, '2024-01-01'), ('B', 20, '2024-01-02'), ('B', 5, '2024-01-02')");
+            final String range = " ON (sym) RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING";
+            final String join = " FROM m a WINDOW JOIN s b" + range;
+            // c names no table; m and s are the names their aliases hide
+            for (String columns : new String[]{
+                    "c.*" + join,
+                    "c.*, sum(b.price) x" + join,
+                    "c.*, a.v, sum(b.price) x" + join + " ORDER BY x",
+                    "m.*, sum(b.price) x" + join,
+                    "s.*, sum(b.price) x" + join,
+                    "c.*, sum(b.price) x, sum(d.price) y" + join + " WINDOW JOIN s d" + range,
+                    "c.*, sum(b.price) x FROM (SELECT * FROM m) a WINDOW JOIN s b" + range
+            }) {
+                assertExceptionNoLeakCheck("SELECT " + columns, 7, "invalid table alias");
+                assertExceptionNoLeakCheck("SELECT a.*, " + columns, 12, "invalid table alias");
+            }
+            assertExceptionNoLeakCheck("SELECT DISTINCT c.*, sum(b.price) x" + join, 16, "invalid table alias");
+            assertExceptionNoLeakCheck("SELECT DISTINCT c.*, sum(b.price) x" + join + " ORDER BY -a.v", 16, "invalid table alias");
+            assertExceptionNoLeakCheck("SELECT b.*, sum(b.price) x" + join, 7, "WINDOW join cannot reference right table non-aggregate column: b.sym");
+
+            for (String wildcard : new String[]{"a.*", "A.*", "\"a\".*"}) {
+                assertQuery("SELECT " + wildcard + ", sum(b.price) x" + join + " ORDER BY a.v")
+                        .noLeakCheck()
+                        .returns("""
+                                sym\tv\tts\tx
+                                A\t1\t2024-01-01T00:00:00.000000Z\t10
+                                B\t2\t2024-01-02T00:00:00.000000Z\t25
+                                """);
+            }
+        });
+    }
+
+    @Test
     public void testWindowJoinFailsWhenSlaveDoesNotSupportTimeFrames() throws Exception {
         // timestamp types don't matter for this test
         Assume.assumeTrue(leftTableTimestampType == TestTimestampType.MICRO);
