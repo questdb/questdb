@@ -272,6 +272,11 @@ public class LiveViewTest extends AbstractLiveViewTest {
             final Set<Thread> threads = ConcurrentHashMap.newKeySet();
             TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
                 @Override
+                public boolean canReadAhead() {
+                    return true;
+                }
+
+                @Override
                 public boolean onGet(Record rec, int count) {
                     if (filtering != null && threads.add(Thread.currentThread())) {
                         filtering.countDown();

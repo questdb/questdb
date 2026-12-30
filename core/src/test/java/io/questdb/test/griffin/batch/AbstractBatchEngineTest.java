@@ -659,11 +659,11 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
     // q of 1M rows, ten a second, whose 5_000 64-byte VARCHAR keys repeat in turn, in hourly partitions of 36,000 rows;
     // m of 100_000 rows, one a second over the same time, whose rows look up q's keys in another order
     protected static final String[] SEGMENT_FRAME_LOOKUP_TABLES = {
+            "CREATE TABLE q (id LONG, vk VARCHAR PARQUET(DELTA_LENGTH_BYTE_ARRAY), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR",
             """
-            CREATE TABLE q AS (
-                SELECT x id, rpad((x % 5_000)::VARCHAR, 64, 'k')::VARCHAR vk, timestamp_sequence('2024-01-01', 100_000) ts
-                FROM long_sequence(1_000_000)
-            ) TIMESTAMP(ts) PARTITION BY HOUR""",
+            INSERT INTO q
+            SELECT x id, rpad((x % 5_000)::VARCHAR, 64, 'k')::VARCHAR vk, timestamp_sequence('2024-01-01', 100_000) ts
+            FROM long_sequence(1_000_000)""",
             """
             CREATE TABLE m AS (
                 SELECT x id, rpad((x * 7 % 5_000)::VARCHAR, 64, 'k')::VARCHAR vk, timestamp_sequence('2024-01-01T00:00:05', 1_000_000) ts

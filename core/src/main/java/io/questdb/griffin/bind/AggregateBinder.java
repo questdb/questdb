@@ -26,6 +26,7 @@ package io.questdb.griffin.bind;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.FunctionResolver;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlKeywords;
@@ -145,6 +146,68 @@ final class AggregateBinder implements Mutable {
             }
         }
         return false;
+    }
+
+    private static boolean hasColumnOutsideQueries(@Nullable ExpressionNode expression) {
+        if (expression == null || expression.type == ExpressionNode.QUERY) {
+            return false;
+        }
+        if (expression.type == ExpressionNode.LITERAL) {
+            return true;
+        }
+        if (SqlKeywords.isCastKeyword(expression.token) || Chars.equals(expression.token, "::")) {
+            return hasColumnOutsideQueries(expression.lhs);
+        }
+        for (int i = 0, n = expression.operandCount(); i < n; i++) {
+            if (hasColumnOutsideQueries(expression.operandAt(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasNonCursorQuery(@Nullable ExpressionNode expression) {
+        if (expression == null) {
+            return false;
+        }
+        if (expression.type == ExpressionNode.QUERY) {
+            return true;
+        }
+        if (SqlKeywords.isCastKeyword(expression.token) || Chars.equals(expression.token, "::")) {
+            return false;
+        }
+        if (expression.type == ExpressionNode.FUNCTION && SqlKeywords.isExistsKeyword(expression.token)) {
+            return false;
+        }
+        final boolean isCursorParent = isCursorTakingOperator(expression);
+        for (int i = 0, n = expression.operandCount(); i < n; i++) {
+            final ExpressionNode operand = expression.operandAt(i);
+            if (operand == null) {
+                continue;
+            }
+            if (operand.type == ExpressionNode.QUERY) {
+                if (!isCursorParent) {
+                    return true;
+                }
+            } else if (hasNonCursorQuery(operand)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isCursorTakingOperator(ExpressionNode node) {
+        if (node.type == ExpressionNode.OPERATION) {
+            return Chars.equals(node.token, "=")
+                    || Chars.equals(node.token, "!=")
+                    || Chars.equals(node.token, "<>")
+                    || Chars.equals(node.token, "<")
+                    || Chars.equals(node.token, "<=")
+                    || Chars.equals(node.token, ">")
+                    || Chars.equals(node.token, ">=");
+        }
+        return (node.type == ExpressionNode.FUNCTION || node.type == ExpressionNode.SET_OPERATION)
+                && SqlKeywords.isInKeyword(node.token);
     }
 
     private static boolean hasQuery(@Nullable ExpressionNode expression) {
@@ -1075,7 +1138,10 @@ final class AggregateBinder implements Mutable {
             }
             return;
         }
-        if (!ctx.hasAggregate(expression) && !hasQuery && (!isNested || expression.type == ExpressionNode.LITERAL)) {
+        final boolean isDeferredScalarSubquery = hasQuery
+                && context.getQueryEngine() == QueryEngine.BATCH
+                && (!hasColumnOutsideQueries(expression) || hasNonCursorQuery(expression));
+        if (!ctx.hasAggregate(expression) && (!isNested || expression.type == ExpressionNode.LITERAL) && !isDeferredScalarSubquery) {
             if (!isConstantGroupingExpression(expression) || !isNested && expression.type != ExpressionNode.BIND_VARIABLE
                     && aggregate.getChild() instanceof HorizonJoinPlan) {
                 addGroupingExpression(expression, null, !isNested && expression.type == ExpressionNode.LITERAL

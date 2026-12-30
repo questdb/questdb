@@ -191,16 +191,16 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
     // subsequent resolves skip re-verification. Reset by clear().
     private boolean checksumVerified;
     private int columnCount;
-    // Lazily built because most readers never resolve stable ids. Reused across
-    // bindings so repeated sidecar scans do not allocate a map per partition.
-    private IntIntHashMap columnIdToIndex;
+    // Lazily built because most readers never resolve stable ids. Published via a
+    // volatile write once complete so concurrent readers sharing this metadata never
+    // race on map construction or mutation.
+    private volatile @Nullable IntIntHashMap columnIdToIndex;
     // The resolved footer's dedup sort version section, 0 when absent.
     private long dedupSortVersionsAddr;
     private long fileSize;
     private long footerAddr;
     // The resolved footer's index row map section, 0 for the identity map.
     private long indexRowMapAddr;
-    private boolean isColumnIdToIndexBuilt;
     // Committed _pm snapshot size the native handle was parsed at.
     // Meaningful only while nativeReaderPtr != 0.
     private long nativeReaderFileSize;
@@ -429,7 +429,7 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         this.indexRowMapAddr = 0;
         this.dedupSortVersionsAddr = 0;
         this.columnCount = 0;
-        this.isColumnIdToIndexBuilt = false;
+        this.columnIdToIndex = null;
         this.rowGroupCount = 0;
         this.checksumVerified = false;
     }
@@ -589,28 +589,14 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
      * correct across column renames because the id never changes.
      */
     public int getColumnIndexById(int columnId) {
-        if (columnId < 0) {
+        if (columnId < 0 || columnCount == 0) {
             return -1;
         }
-        if (!isColumnIdToIndexBuilt) {
-            if (columnIdToIndex == null) {
-                columnIdToIndex = new IntIntHashMap(columnCount);
-            } else {
-                columnIdToIndex.clear();
-            }
-            for (int i = 0; i < columnCount; i++) {
-                final int id = getColumnId(i);
-                final int effectiveId = id < 0 ? i : id;
-                final int keyIndex = columnIdToIndex.keyIndex(effectiveId);
-                if (keyIndex >= 0) {
-                    // Preserve the old linear scan's first-match behavior for a
-                    // malformed footer containing duplicate field ids.
-                    columnIdToIndex.putAt(keyIndex, effectiveId, i);
-                }
-            }
-            isColumnIdToIndexBuilt = true;
+        IntIntHashMap map = columnIdToIndex;
+        if (map == null) {
+            map = buildColumnIdToIndex();
         }
-        return columnIdToIndex.get(columnId);
+        return map.get(columnId);
     }
 
     /**
@@ -1329,6 +1315,7 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         this.indexRowMapAddr = other.indexRowMapAddr;
         this.dedupSortVersionsAddr = other.dedupSortVersionsAddr;
         this.columnCount = other.columnCount;
+        this.columnIdToIndex = other.columnIdToIndex;
         this.rowGroupCount = other.rowGroupCount;
         this.checksumVerified = other.checksumVerified;
         final long sharedPageIndex;
@@ -1831,8 +1818,26 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         this.dedupSortVersionsAddr = dedupSortVersionsAddr;
         this.resolvedFileSize = currentSize;
         this.columnCount = columnCount;
+        this.columnIdToIndex = null;
         this.rowGroupCount = rowGroupCount;
         return true;
+    }
+
+    private IntIntHashMap buildColumnIdToIndex() {
+        final int count = columnCount;
+        final IntIntHashMap map = new IntIntHashMap(count);
+        for (int i = 0; i < count; i++) {
+            final int id = getColumnId(i);
+            final int effectiveId = id < 0 ? i : id;
+            final int keyIndex = map.keyIndex(effectiveId);
+            if (keyIndex >= 0) {
+                // Preserve the old linear scan's first-match behavior for a
+                // malformed footer containing duplicate field ids.
+                map.putAt(keyIndex, effectiveId, i);
+            }
+        }
+        columnIdToIndex = map;
+        return map;
     }
 
     static {

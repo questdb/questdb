@@ -78,6 +78,7 @@ public final class CsvMorselScan implements MorselScan {
     private static final Log LOG = LogFactory.getLog(CsvMorselScan.class);
     private static final long MIN_PARALLEL_CHUNK_BYTES = 256L << 10;
     private static final int PREFETCH_DEPTH = 2;
+    private static final int WAVE_MAX_CHUNKS = 32;
 
     private final @Nullable ObjList<PushdownFilterCondition> conditions;
     private final long dataStartOffset;
@@ -97,6 +98,13 @@ public final class CsvMorselScan implements MorselScan {
     private final RecordMetadata projectedMetadata;
     private final CopyOnWriteArrayList<CsvMorselReader> readers = new CopyOnWriteArrayList<>();
     private final ObjList<ReadyMorsel> readyMorsels = new ObjList<>();
+    private final long[] waveFirstEvenNl = new long[WAVE_MAX_CHUNKS];
+    private final long[] waveFirstOddNl = new long[WAVE_MAX_CHUNKS];
+    private final byte[] waveParities = new byte[WAVE_MAX_CHUNKS];
+    private final long[] waveRawEnds = new long[WAVE_MAX_CHUNKS];
+    private final long[] waveRawStarts = new long[WAVE_MAX_CHUNKS];
+    private final long[] waveReadyEnds = new long[WAVE_MAX_CHUNKS];
+    private final long[] waveReadyStarts = new long[WAVE_MAX_CHUNKS];
 
     private long carryAddr;
     private long carryCap;
@@ -118,6 +126,12 @@ public final class CsvMorselScan implements MorselScan {
     private long nextDiskOffset;
     private @Nullable FileReadQueue queue;
     private @Nullable MemoryTracker tracker;
+    private int waveChunkCount;
+    private int waveGeneration;
+    private int waveNextReady;
+    private int waveNextScan;
+    private int waveReadyCount;
+    private int waveRemainingScans;
 
     public CsvMorselScan(
             @Nullable ReadPathPolicy.ReadPath readPath,
@@ -321,6 +335,7 @@ public final class CsvMorselScan implements MorselScan {
                 submitPrefetch();
             }
         } else {
+            resetMappedWave();
             frontierOffset = computeMappedDataStart();
         }
     }
@@ -348,6 +363,61 @@ public final class CsvMorselScan implements MorselScan {
     @Override
     public long workBound() {
         return -1;
+    }
+
+    synchronized void abortBoundaryWave(int gen) {
+        if (gen == waveGeneration && waveRemainingScans > 0) {
+            resetMappedWave();
+            wakeReaders();
+        }
+    }
+
+    synchronized void completeBoundaryChunk(int gen, int slot, byte parity, long firstEvenNl, long firstOddNl) {
+        if (!isOpen || mappedOwner == null || gen != waveGeneration || waveRemainingScans <= 0) {
+            return;
+        }
+        waveParities[slot] = parity;
+        waveFirstEvenNl[slot] = firstEvenNl;
+        waveFirstOddNl[slot] = firstOddNl;
+        if (--waveRemainingScans > 0) {
+            return;
+        }
+        int ready = 0;
+        long activeStart = waveRawStarts[0];
+        boolean inQuote = waveParities[0] != 0;
+        for (int i = 1; i < waveChunkCount; i++) {
+            final long nl = inQuote ? waveFirstOddNl[i] : waveFirstEvenNl[i];
+            if (nl >= 0) {
+                final long cut = waveRawStarts[i] + nl + 1;
+                waveReadyStarts[ready] = activeStart;
+                waveReadyEnds[ready] = cut;
+                ready++;
+                activeStart = cut;
+            }
+            inQuote ^= (waveParities[i] != 0);
+        }
+        final long waveRawEnd = waveRawEnds[waveChunkCount - 1];
+        final long waveEnd;
+        if (waveRawEnd >= fileSize) {
+            waveEnd = fileSize;
+        } else {
+            final long tailNl = CsvNativeDecoder.findFirstUnquotedNewline(
+                    mappedOwner.addr + waveRawEnd,
+                    fileSize - waveRawEnd,
+                    inQuote,
+                    hasQuotes
+            );
+            waveEnd = tailNl < 0 ? fileSize : waveRawEnd + tailNl + 1;
+        }
+        if (activeStart < waveEnd) {
+            waveReadyStarts[ready] = activeStart;
+            waveReadyEnds[ready] = waveEnd;
+            ready++;
+        }
+        frontierOffset = waveEnd;
+        waveReadyCount = ready;
+        waveNextReady = 0;
+        wakeReaders();
     }
 
     byte getDelimiter() {
@@ -567,34 +637,101 @@ public final class CsvMorselScan implements MorselScan {
         }
     }
 
-    private synchronized boolean nextMappedMorsel(CsvMorselReader reader) {
-        if (circuitBreaker != null) {
-            circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+    private boolean nextMappedMorsel(CsvMorselReader reader) {
+        while (true) {
+            boolean isAwaitingWave = false;
+            synchronized (this) {
+                if (circuitBreaker != null) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                }
+                if (!isOpen || mappedOwner == null) {
+                    return false;
+                }
+                if (waveNextReady < waveReadyCount) {
+                    final int idx = waveNextReady++;
+                    final long start = waveReadyStarts[idx];
+                    final long end = waveReadyEnds[idx];
+                    mappedOwner.retain();
+                    reader.claimBuffer(mappedOwner, mappedOwner.addr + start, 0, end - start, true);
+                    return true;
+                }
+                if (waveNextScan < waveChunkCount) {
+                    final int slot = waveNextScan++;
+                    mappedOwner.retain();
+                    reader.claimBoundaryScan(
+                            mappedOwner,
+                            waveGeneration,
+                            slot,
+                            mappedOwner.addr + waveRawStarts[slot],
+                            waveRawEnds[slot] - waveRawStarts[slot]
+                    );
+                    return true;
+                }
+                if (waveRemainingScans > 0) {
+                    reader.observeReads();
+                    if (waveRemainingScans > 0) {
+                        isAwaitingWave = true;
+                    }
+                } else {
+                    if (frontierOffset >= fileSize) {
+                        return false;
+                    }
+                    final long remainingBytes = fileSize - frontierOffset;
+                    final int activeReaders = Math.max(1, readers.size());
+                    if (!hasQuotes || activeReaders <= 1 || remainingBytes <= chunkBytes) {
+                        final long mapAddr = mappedOwner.addr;
+                        final long chunkStart = frontierOffset;
+                        final long rawEnd = Math.min(fileSize, chunkStart + chunkBytes);
+                        final long chunkEnd;
+                        if (rawEnd >= fileSize) {
+                            chunkEnd = fileSize;
+                        } else {
+                            final boolean isInQuote = hasQuotes
+                                    && CsvNativeDecoder.scanQuoteParity(mapAddr + chunkStart, rawEnd - chunkStart) != 0;
+                            final long nl = CsvNativeDecoder.findFirstUnquotedNewline(
+                                    mapAddr + rawEnd,
+                                    fileSize - rawEnd,
+                                    isInQuote,
+                                    hasQuotes
+                            );
+                            chunkEnd = nl < 0 ? fileSize : rawEnd + nl + 1;
+                        }
+                        frontierOffset = chunkEnd;
+                        mappedOwner.retain();
+                        reader.claimBuffer(mappedOwner, mapAddr + chunkStart, 0, chunkEnd - chunkStart, true);
+                        return true;
+                    }
+                    final int maxChunks = Math.min(activeReaders, WAVE_MAX_CHUNKS);
+                    long pos = frontierOffset;
+                    int count = 0;
+                    while (count < maxChunks && pos < fileSize) {
+                        final long rawEnd = Math.min(fileSize, pos + chunkBytes);
+                        waveRawStarts[count] = pos;
+                        waveRawEnds[count] = rawEnd;
+                        pos = rawEnd;
+                        count++;
+                    }
+                    waveChunkCount = count;
+                    waveRemainingScans = count;
+                    waveNextScan = 1;
+                    waveReadyCount = 0;
+                    waveNextReady = 0;
+                    waveGeneration++;
+                    mappedOwner.retain();
+                    reader.claimBoundaryScan(
+                            mappedOwner,
+                            waveGeneration,
+                            0,
+                            mappedOwner.addr + waveRawStarts[0],
+                            waveRawEnds[0] - waveRawStarts[0]
+                    );
+                    return true;
+                }
+            }
+            if (isAwaitingWave) {
+                reader.awaitReads();
+            }
         }
-        if (!isOpen || mappedOwner == null || frontierOffset >= fileSize) {
-            return false;
-        }
-        final long mapAddr = mappedOwner.addr;
-        final long chunkStart = frontierOffset;
-        final long rawEnd = Math.min(fileSize, chunkStart + chunkBytes);
-        final long chunkEnd;
-        if (rawEnd >= fileSize) {
-            chunkEnd = fileSize;
-        } else {
-            final boolean isInQuote = hasQuotes
-                    && CsvNativeDecoder.scanQuoteParity(mapAddr + chunkStart, rawEnd - chunkStart) != 0;
-            final long nl = CsvNativeDecoder.findFirstUnquotedNewline(
-                    mapAddr + rawEnd,
-                    fileSize - rawEnd,
-                    isInQuote,
-                    hasQuotes
-            );
-            chunkEnd = nl < 0 ? fileSize : rawEnd + nl + 1;
-        }
-        frontierOffset = chunkEnd;
-        mappedOwner.retain();
-        reader.claimBuffer(mappedOwner, mapAddr + chunkStart, 0, chunkEnd - chunkStart, true);
-        return true;
     }
 
     private void openExplicit(SqlExecutionContext executionContext) {
@@ -672,6 +809,7 @@ public final class CsvMorselScan implements MorselScan {
         mappedOwner = owner;
         fileSize = size;
         chunkBytes = computeChunkBytes(size, false);
+        resetMappedWave();
         frontierOffset = computeMappedDataStart();
         isOpen = true;
     }
@@ -789,9 +927,11 @@ public final class CsvMorselScan implements MorselScan {
         return true;
     }
 
-    private @Nullable Throwable release(@Nullable Throwable failure) {
+    private synchronized @Nullable Throwable release(@Nullable Throwable failure) {
         isOpen = false;
         isOpening = false;
+        resetMappedWave();
+        wakeReaders();
         try {
             openWait.closePending();
         } catch (Throwable th) {
@@ -821,6 +961,15 @@ public final class CsvMorselScan implements MorselScan {
         fileSize = 0;
         frontierOffset = 0;
         return failure;
+    }
+
+    private void resetMappedWave() {
+        waveChunkCount = 0;
+        waveNextScan = 0;
+        waveRemainingScans = 0;
+        waveReadyCount = 0;
+        waveNextReady = 0;
+        waveGeneration++;
     }
 
     private @Nullable Throwable resetExplicitStreams(@Nullable Throwable failure) {

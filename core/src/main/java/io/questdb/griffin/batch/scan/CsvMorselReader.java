@@ -66,6 +66,8 @@ final class CsvMorselReader implements MorselReader, LateFilterSource {
     private @Nullable CsvBatchStorage activeStorage;
     private int batchRows;
     private @Nullable SqlExecutionCircuitBreaker circuitBreaker;
+    private int claimedBoundaryGen;
+    private int claimedBoundarySlot = -1;
     private long claimedEnd;
     private long claimedInputAddr;
     private boolean isClaimedEof;
@@ -85,8 +87,9 @@ final class CsvMorselReader implements MorselReader, LateFilterSource {
         for (int i = 0; i < colCount; i++) {
             this.columnLayouts[i] = ColumnView.layoutOf(meta.getColumnType(i), true);
         }
-        this.outDesc = new DirectLongList(2L + 4L * colCount, MemoryTag.NATIVE_TEXT_PARSER_RSS);
-        this.outDesc.setPos(2L + 4L * colCount);
+        final long descLen = Math.max(3L, 2L + 4L * colCount);
+        this.outDesc = new DirectLongList(descLen, MemoryTag.NATIVE_TEXT_PARSER_RSS);
+        this.outDesc.setPos(descLen);
         this.storages = new MorselStoragePool<>(this::newStorage);
     }
 
@@ -185,6 +188,18 @@ final class CsvMorselReader implements MorselReader, LateFilterSource {
             circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
         }
         releaseActiveStorage(null);
+        if (claimedBoundarySlot >= 0) {
+            final int gen = claimedBoundaryGen;
+            final int slot = claimedBoundarySlot;
+            final long descAddr = outDesc.getAddress();
+            CsvNativeDecoder.scanMappedChunkBoundary(claimedInputAddr, claimedEnd, scan.getDelimiter(), descAddr);
+            final byte parity = (byte) Unsafe.getLong(descAddr);
+            final long firstEvenNl = Unsafe.getLong(descAddr + 8L);
+            final long firstOddNl = Unsafe.getLong(descAddr + 16L);
+            scan.completeBoundaryChunk(gen, slot, parity, firstEvenNl, firstOddNl);
+            claimedBoundarySlot = -1;
+            return null;
+        }
         if (claimedOwner == null || cursorOffset >= claimedEnd) {
             return null;
         }
@@ -283,8 +298,19 @@ final class CsvMorselReader implements MorselReader, LateFilterSource {
         readWait.await(context);
     }
 
+    void claimBoundaryScan(BufferOwner owner, int gen, int slot, long inputAddr, long byteLen) {
+        assert claimedOwner == null && claimedBoundarySlot < 0;
+        claimedOwner = owner;
+        claimedInputAddr = inputAddr;
+        cursorOffset = 0;
+        claimedEnd = byteLen;
+        isClaimedEof = false;
+        claimedBoundaryGen = gen;
+        claimedBoundarySlot = slot;
+    }
+
     void claimBuffer(BufferOwner owner, long inputAddr, long startOffset, long endOffset, boolean isEof) {
-        assert claimedOwner == null;
+        assert claimedOwner == null && claimedBoundarySlot < 0;
         claimedOwner = owner;
         claimedInputAddr = inputAddr;
         cursorOffset = startOffset;
@@ -323,6 +349,11 @@ final class CsvMorselReader implements MorselReader, LateFilterSource {
     }
 
     private @Nullable Throwable releaseClaimed(@Nullable Throwable failure) {
+        if (claimedBoundarySlot >= 0) {
+            final int gen = claimedBoundaryGen;
+            claimedBoundarySlot = -1;
+            scan.abortBoundaryWave(gen);
+        }
         final BufferOwner owner = claimedOwner;
         if (owner != null) {
             claimedOwner = null;

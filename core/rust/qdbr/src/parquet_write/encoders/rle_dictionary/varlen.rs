@@ -83,7 +83,8 @@ fn encode_string_inner(
         return Ok(Some(vec![]));
     }
 
-    if let Some(limits) = adaptive {
+    let mut adaptive = adaptive;
+    if let Some(ref mut limits) = adaptive {
         let should_try = stage1_strided_probe(
             columns,
             first_partition_start,
@@ -484,7 +485,8 @@ where
         return Ok(Some(vec![]));
     }
 
-    if let Some(limits) = adaptive {
+    let mut adaptive = adaptive;
+    if let Some(ref mut limits) = adaptive {
         let should_try = stage1_strided_probe(
             columns,
             first_partition_start,

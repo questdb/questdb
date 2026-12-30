@@ -355,6 +355,14 @@ impl PartDistinctSource {
         })
     }
 
+    pub fn rows(&self) -> usize {
+        self.spread.rows()
+    }
+
+    pub fn partition_count(&self) -> usize {
+        self.partitioning.count()
+    }
+
     pub fn take_partition(
         &mut self,
         partition: usize,
@@ -1259,6 +1267,58 @@ pub(super) unsafe fn drain_spilled_sets(
     Ok(())
 }
 
+/// Counts total distinct elements currently held across all `Set<S>` states in `run`.
+///
+/// # Safety
+/// Every group in `run` holds a valid `Set<S>` of `pd.value_kind` at `pd.state_offset`.
+pub(super) unsafe fn count_run_sets(pd: PartDistinctSpec, run: GroupRun, tier: Tier) -> usize {
+    let mut total = 0usize;
+    for group in 0..run.rows {
+        let state_ptr = (run.state(group) + pd.state_offset) as *const u8;
+        // SAFETY: forwarded to the caller.
+        let count = unsafe {
+            match pd.value_kind {
+                DistinctValueKind::I32 | DistinctValueKind::Short => state_ptr
+                    .cast::<Set<i32>>()
+                    .read_unaligned()
+                    .elements_with(tier),
+                DistinctValueKind::Ipv4 => state_ptr
+                    .cast::<Set<Ipv4>>()
+                    .read_unaligned()
+                    .elements_with(tier),
+                DistinctValueKind::I64 => state_ptr
+                    .cast::<Set<i64>>()
+                    .read_unaligned()
+                    .elements_with(tier),
+            }
+        };
+        total = total.saturating_add(count);
+    }
+    total
+}
+
+/// Counts total distinct elements across all `Set<S>` states in a spilled [`Spread`].
+///
+/// # Safety
+/// Every row in `spilled_rows` holds a packed `(key, state)` row of `spec.row_size()` bytes.
+pub(super) unsafe fn count_spilled_sets(
+    spec: &GroupSpec,
+    pd: PartDistinctSpec,
+    spilled_rows: &mut Spread,
+    tier: Tier,
+    allocator: &QdbAllocator,
+) -> KernelResult<usize> {
+    let mut runs = AcVec::new_in(allocator.clone());
+    spilled_rows.runs(spec.row_size(), &mut runs)?;
+    let mut total = 0usize;
+    for run in runs.iter() {
+        let group_run = GroupRun::of_rows(spec, run.start as u64, run.rows);
+        // SAFETY: forwarded to the caller.
+        total = total.saturating_add(unsafe { count_run_sets(pd, group_run, tier) });
+    }
+    Ok(total)
+}
+
 /// Clears `source`'s distinct heap after draining all its `Set<S>` states.
 pub(super) fn clear_distinct_heap(heaps: &mut [Heap], pd: PartDistinctSpec) {
     if let Some(heap) = heaps.get_mut(pd.agg_index) {
@@ -1766,6 +1826,52 @@ impl DedupSet {
             Self::Packed64(s) => s.len,
             Self::Pair64(s) => s.len,
         }
+    }
+
+    /// Probes and inserts `count` (`<= AHEAD`) pre-hashed pairs without resizing, collecting both
+    /// keys and values of newly inserted pairs and returning how many were new.
+    ///
+    /// Caller must ensure `!self.is_full(count)` before calling.
+    #[inline(always)]
+    fn insert_pairs_unchecked(
+        &mut self,
+        keys: &[u64; AHEAD],
+        vals: &[u64; AHEAD],
+        hashes: &[u64; AHEAD],
+        count: usize,
+        out_keys: &mut [u64],
+        out_vals: &mut [u64],
+    ) -> usize {
+        debug_assert!(!self.is_full(count));
+        debug_assert!(out_keys.len() >= count && out_vals.len() >= count);
+        let mut added = 0usize;
+        match self {
+            Self::Packed64(set) => {
+                for &h in &hashes[..count] {
+                    prefetch_read(set.bucket_ptr(h));
+                }
+                for i in 0..count {
+                    if set.insert(keys[i], vals[i], hashes[i]) {
+                        out_keys[added] = keys[i];
+                        out_vals[added] = vals[i];
+                        added += 1;
+                    }
+                }
+            }
+            Self::Pair64(set) => {
+                for &h in &hashes[..count] {
+                    prefetch_read(set.bucket_ptr(h));
+                }
+                for i in 0..count {
+                    if set.insert(keys[i], vals[i], hashes[i]) {
+                        out_keys[added] = keys[i];
+                        out_vals[added] = vals[i];
+                        added += 1;
+                    }
+                }
+            }
+        }
+        added
     }
 
     /// Probes and inserts `count` (`<= AHEAD`) pre-hashed pairs without resizing, collecting keys
@@ -2370,6 +2476,170 @@ fn dedup_run_simd(
             }
         }
     }
+}
+
+/// Compacts one partition of `source` in place by deduplicating its `(group_key, distinct_val)`
+/// pairs through `dedup` and replacing the partition with a freshly packed [`RowBuffer`] of unique
+/// pairs. Returns `(input_rows, unique_rows)`.
+pub(super) fn compact_partition(
+    pd: PartDistinctSpec,
+    source: &mut PartDistinctSource,
+    partition: usize,
+    tier: Tier,
+    scratch: &mut PartDistinctScratch,
+    allocator: &QdbAllocator,
+) -> KernelResult<(usize, usize)> {
+    let dedup = &mut scratch.dedup;
+    const EMIT_CAP: usize = 512;
+
+    enum CompactRunProgress {
+        Done {
+            emitted: usize,
+        },
+        Flush {
+            next_offset: usize,
+            emitted: usize,
+        },
+        GrowDedup {
+            next_offset: usize,
+            needed: usize,
+            emitted: usize,
+        },
+    }
+
+    struct CompactRunTask<'a> {
+        pair_kind: PairKind,
+        run: RowRun,
+        offset: usize,
+        dedup: &'a mut DedupSet,
+        out_keys: &'a mut [u64; EMIT_CAP],
+        out_vals: &'a mut [u64; EMIT_CAP],
+    }
+
+    impl SimdTask for CompactRunTask<'_> {
+        type Output = CompactRunProgress;
+
+        #[inline(always)]
+        fn run<S: IsaSimd>(self, _simd: S) -> CompactRunProgress {
+            let Self {
+                pair_kind,
+                run,
+                mut offset,
+                dedup,
+                out_keys,
+                out_vals,
+            } = self;
+            let stride = pair_kind.stride();
+            let mut keys = [0u64; AHEAD];
+            let mut vals = [0u64; AHEAD];
+            let mut hashes = [0u64; AHEAD];
+            let mut emitted = 0usize;
+            while offset < run.rows {
+                let count = AHEAD.min(run.rows - offset);
+                if emitted + count > EMIT_CAP {
+                    return CompactRunProgress::Flush { next_offset: offset, emitted };
+                }
+                if dedup.is_full(count) {
+                    return CompactRunProgress::GrowDedup {
+                        next_offset: offset,
+                        needed: count,
+                        emitted,
+                    };
+                }
+                let base = run.start as u64 + (offset * stride) as u64;
+                for i in 0..count {
+                    // SAFETY: `base + i * stride` lies inside `run`.
+                    let (k, v) = unsafe { pair_kind.read(base + (i * stride) as u64) };
+                    keys[i] = k;
+                    vals[i] = v;
+                }
+                hash_pairs_ahead(&keys, &vals, &mut hashes, count);
+                let added = dedup.insert_pairs_unchecked(
+                    &keys,
+                    &vals,
+                    &hashes,
+                    count,
+                    &mut out_keys[emitted..],
+                    &mut out_vals[emitted..],
+                );
+                emitted += added;
+                offset += count;
+            }
+            CompactRunProgress::Done { emitted }
+        }
+    }
+
+    let pair_kind = PairKind::of(pd);
+    let stride = pair_kind.stride();
+    let mut buffers = AcVec::new_in(allocator.clone());
+    let input_rows = source.take_partition(partition, stride, &mut buffers)?;
+    if input_rows == 0 {
+        return Ok((0, 0));
+    }
+    let mut runs = AcVec::new_in(allocator.clone());
+    for buf in buffers.iter_mut() {
+        buf.runs(stride, &mut runs)?;
+    }
+    dedup.reset(input_rows.min(16_384))?;
+    let mut out = RowBuffer::new(allocator);
+    let mut out_keys = [0u64; EMIT_CAP];
+    let mut out_vals = [0u64; EMIT_CAP];
+
+    let emit_pairs =
+        |out: &mut RowBuffer, keys: &[u64], vals: &[u64], count: usize| -> KernelResult<()> {
+            for i in 0..count {
+                let dst = out.add_nonzero(stride)? as u64;
+                // SAFETY: `dst` points to `stride` writable bytes allocated by `out.add_nonzero`.
+                unsafe { pair_kind.write(dst, keys[i], vals[i]) };
+            }
+            Ok(())
+        };
+
+    for run in runs.iter().copied() {
+        let mut offset = 0usize;
+        loop {
+            match dispatch(
+                tier,
+                CompactRunTask {
+                    pair_kind,
+                    run,
+                    offset,
+                    dedup,
+                    out_keys: &mut out_keys,
+                    out_vals: &mut out_vals,
+                },
+            ) {
+                CompactRunProgress::Done { emitted } => {
+                    if emitted > 0 {
+                        emit_pairs(&mut out, &out_keys, &out_vals, emitted)?;
+                    }
+                    break;
+                }
+                CompactRunProgress::Flush { next_offset, emitted } => {
+                    if emitted > 0 {
+                        emit_pairs(&mut out, &out_keys, &out_vals, emitted)?;
+                    }
+                    offset = next_offset;
+                }
+                CompactRunProgress::GrowDedup { next_offset, needed, emitted } => {
+                    if emitted > 0 {
+                        emit_pairs(&mut out, &out_keys, &out_vals, emitted)?;
+                    }
+                    dedup.grow(tier, needed)?;
+                    offset = next_offset;
+                }
+            }
+        }
+    }
+
+    let unique_rows = dedup.len();
+    // Free old bloated partition buffers before storing the compacted buffer.
+    drop(runs);
+    drop(buffers);
+    source
+        .spread
+        .put_part(source.partitioning, partition, out, unique_rows)?;
+    Ok((input_rows, unique_rows))
 }
 
 /// Probes up to `RESPLIT_PROBE_ROWS` across `buffers` to estimate cardinality inside a large

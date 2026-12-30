@@ -75,7 +75,7 @@ public final class IoTableReader implements QuietCloseable {
     // learns that an open or a search completed, on the thread that ran it
     private final Runnable listener;
     private final ObjList<IoPartition> partitions = new ObjList<>();
-    // the path + stat buffer slots the opens that run at once build, one each, freed when the reader closes
+    // the path + stat buffer slots the opens that run at once build, one each, freed when the reader clears or closes
     private final ObjList<PathSlot> sparePaths = new ObjList<>();
     // the variable-size VARCHAR columns whose consumers read only aux (.i) headers, never .d data; null when none
     private @Nullable IntHashSet auxOnlyColumns;
@@ -85,6 +85,7 @@ public final class IoTableReader implements QuietCloseable {
     // active FD cache for the bound execution (from explicitFdCache or queue.getFdCache())
     private @Nullable IoFdCache fdCache;
     private boolean isDirect;
+    private boolean isPathsActive;
     private boolean isPathsClosed;
     private @Nullable FileReadQueue queue;
     // the columns of the read whose files the partitions it binds open, every column when null
@@ -153,6 +154,10 @@ public final class IoTableReader implements QuietCloseable {
                 readColumns = null;
                 auxOnlyColumns = null;
             }
+            synchronized (sparePaths) {
+                isPathsActive = false;
+                Misc.freeObjListAndClear(sparePaths);
+            }
         }
     }
 
@@ -164,6 +169,7 @@ public final class IoTableReader implements QuietCloseable {
             partitions.clear();
             search = Misc.free(search);
             synchronized (sparePaths) {
+                isPathsActive = false;
                 isPathsClosed = true;
                 Misc.freeObjListAndClear(sparePaths);
             }
@@ -298,6 +304,9 @@ public final class IoTableReader implements QuietCloseable {
         this.columnIndexes.addAll(columnIndexes);
         timestampIndex = isSearching ? reader.getMetadata().getTimestampIndex() : -1;
         assert !isSearching || timestampIndex > -1;
+        synchronized (sparePaths) {
+            isPathsActive = !isPathsClosed;
+        }
     }
 
     /**
@@ -673,7 +682,7 @@ public final class IoTableReader implements QuietCloseable {
 
     private void returnPath(PathSlot slot) {
         synchronized (sparePaths) {
-            if (isPathsClosed) {
+            if (isPathsClosed || !isPathsActive) {
                 slot.close();
             } else {
                 sparePaths.add(slot);
@@ -698,13 +707,13 @@ public final class IoTableReader implements QuietCloseable {
         public void close() {
             Misc.free(path);
             if (statBuf != 0) {
-                statBuf = Unsafe.free(statBuf, ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_DEFAULT);
+                statBuf = Unsafe.free(statBuf, ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TABLE_READER);
             }
         }
 
         long ensureStatBuf() {
             if (statBuf == 0) {
-                statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_DEFAULT);
+                statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TABLE_READER);
             }
             return statBuf;
         }
@@ -764,7 +773,7 @@ public final class IoTableReader implements QuietCloseable {
                 block = 0;
             }
             if (statBuf != 0) {
-                statBuf = Unsafe.free(statBuf, ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_DEFAULT);
+                statBuf = Unsafe.free(statBuf, ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TABLE_READER);
             }
             closeFile();
         }
@@ -828,7 +837,7 @@ public final class IoTableReader implements QuietCloseable {
                 final IoFdCache cache = fdCache;
                 if (cache != null && cache.isEnabled(ff)) {
                     if (statBuf == 0) {
-                        statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_DEFAULT);
+                        statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TABLE_READER);
                     }
                     cachedFd = cache.openOrAcquire(ff, path.$(), isDirect, dirName, statBuf);
                     fd = cachedFd.getFd();

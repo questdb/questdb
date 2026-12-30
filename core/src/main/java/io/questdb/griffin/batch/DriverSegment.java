@@ -106,6 +106,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     private static final int LEAD_WAITS = 2;
     // initial parallel driver count for progressive slow-start on ordered small-LIMIT queries
     private static final int SMALL_LIMIT_INITIAL_DRIVERS = 2;
+    private static final int GROW_AFTER = 2;
     // cap morsel size when a consumer needs at most one batch so parallel workers do not claim large ahead morsels
     private static final int SMALL_LIMIT_MORSEL_ROWS = SegmentInput.MIN_MORSEL_ROWS;
     // Minimum concurrent driver launches before switching from linear wake-ups to a 2-way binary wake tree.
@@ -180,7 +181,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     // the unsliced morsel row limit of this execution before any small-LIMIT cap, see SegmentRows#sizeMorsels
     private int baseMorselRowLimit;
     // the most rows of a morsel of this execution, see SegmentRows#sizeMorsels
-    private int morselRowLimit;
+    private volatile int morselRowLimit;
     // the delivery of this execution
     private SegmentDelivery delivery;
     // the gathers of executions of several drivers, kept for the next execution: ordered for a consumer that reads the
@@ -421,9 +422,12 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             }
         }
         if (hasLeftAlone) {
-            // the lone driver waited, maybe for long
+            // the lone driver waited, maybe for long; check boolean first so stateful check counts stay read-timing independent
             hasLeftAlone = false;
-            context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottle();
+            final SqlExecutionCircuitBreaker breaker = context.getCircuitBreaker();
+            if (breaker.checkIfTrippedNoThrottle()) {
+                breaker.statefulThrowExceptionIfTrippedNoThrottle();
+            }
         }
         resume();
         if (isStopped) {
@@ -894,7 +898,10 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
                 }
                 waits.enter(null);
                 inPlaceSink.await(context);
-                context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottle();
+                final SqlExecutionCircuitBreaker breaker = context.getCircuitBreaker();
+                if (breaker.checkIfTrippedNoThrottle()) {
+                    breaker.statefulThrowExceptionIfTrippedNoThrottle();
+                }
                 waits.enter(inPlaceSink);
             }
         } finally {
@@ -951,6 +958,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             consumerSymbolTables.clear();
         }
         unbind();
+        // a branch that runs the pipelines of this segment without opening it must not find the stop of the last execution
+        isStopped = false;
         return rows.release(failure);
     }
 
@@ -2218,18 +2227,14 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         } else {
             final long rowCount = Math.min(enoughRows, rowLimit);
             final boolean hasFewRows = local == null && BatchRuntime.isSmall(rowCount);
-            if (hasFewRows) {
-                morselRowLimit = Math.min(baseMorselRowLimit, SMALL_LIMIT_MORSEL_ROWS);
-                if (gather != null && delivery == gather) {
-                    // Honor BatchTestHooks#setSmallDataShared(true), which asks tests to run every driver immediately.
-                    final boolean isSmallDataShared = context.getCairoEngine().getBatchTestHooks().isSmallDataShared();
-                    isSmallLimitRamp = !isSmallDataShared && handedInput == null && activeDriverCount > SMALL_LIMIT_INITIAL_DRIVERS;
-                    final int initialWindow = isSmallLimitRamp ? SMALL_LIMIT_INITIAL_DRIVERS : activeDriverCount;
-                    gather.setClaimWindow(initialWindow);
-                    scheduler.refreshClaimWindow();
-                } else {
-                    isSmallLimitRamp = false;
-                }
+            if (hasFewRows && gather != null && delivery == gather) {
+                // Honor BatchTestHooks#setSmallDataShared(true), which asks tests to run every driver immediately.
+                final boolean isSmallDataShared = context.getCairoEngine().getBatchTestHooks().isSmallDataShared();
+                isSmallLimitRamp = !isSmallDataShared && handedInput == null && activeDriverCount > 1;
+                morselRowLimit = isSmallLimitRamp ? Math.min(baseMorselRowLimit, SMALL_LIMIT_MORSEL_ROWS) : baseMorselRowLimit;
+                final int initialWindow = isSmallLimitRamp ? Math.min(SMALL_LIMIT_INITIAL_DRIVERS, activeDriverCount) : activeDriverCount;
+                gather.setClaimWindow(initialWindow);
+                scheduler.refreshClaimWindow();
             } else {
                 morselRowLimit = baseMorselRowLimit;
                 isSmallLimitRamp = false;
@@ -2393,13 +2398,23 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             if (prev <= 0) {
                 return;
             }
+            final long growStep = (long) GROW_AFTER * activeDriverCount;
+            final int nextGrow = consumed <= Integer.MAX_VALUE - growStep ? (int) (consumed + growStep) : Integer.MAX_VALUE;
             int target = prev;
             int threshold = rampAtOrdinal;
             while (target < activeDriverCount && consumed >= threshold) {
                 target = Math.min(activeDriverCount, target << 1);
-                threshold = target < activeDriverCount && threshold <= Integer.MAX_VALUE - target
-                        ? threshold + target
-                        : Integer.MAX_VALUE;
+                threshold = target < activeDriverCount
+                        ? (threshold <= Integer.MAX_VALUE - target ? threshold + target : Integer.MAX_VALUE)
+                        : nextGrow;
+            }
+            if (prev == activeDriverCount) {
+                // every driver runs and the limit is not filled: the morsels grow with the rows the drivers have read
+                gather.setClaimWindow(Integer.MAX_VALUE);
+                scheduler.refreshClaimWindow();
+                morselRowLimit = (int) Math.min(baseMorselRowLimit, (long) morselRowLimit << 1);
+                rampAtOrdinal = morselRowLimit < baseMorselRowLimit ? nextGrow : Integer.MAX_VALUE;
+                return;
             }
             if (target <= prev) {
                 return;

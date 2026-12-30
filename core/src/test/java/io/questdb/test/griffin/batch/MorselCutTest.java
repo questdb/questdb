@@ -285,9 +285,19 @@ public class MorselCutTest extends AbstractCairoTest {
         assertOnWorkers((compiler, context) -> {
             context.getCairoEngine().execute("CREATE TABLE t AS (SELECT x, x::TIMESTAMP ts FROM long_sequence(" + rows + ")) TIMESTAMP(ts)", context);
             context.getCairoEngine().getBatchTestHooks().setPlannedDrivers(DRIVERS);
-            // the row is in the last morsel, which its driver may not complete once the query has it
-            assertMorsels("SELECT x FROM t WHERE x > 11_999_998 LIMIT 1", "11999999", morsels - 1, morsels, compiler, context);
-            assertMorsels("SELECT x FROM t WHERE x > 11_999_998 ORDER BY ts LIMIT 1", "11999999", morsels - 1, morsels, compiler, context);
+            // LIMIT above BatchRuntime.isSmall (2_048) preserves the full morsel cut; the row is in the last morsel.
+            assertMorsels("SELECT x FROM t WHERE x > 11_999_998 LIMIT 2_049", "11999999", morsels - 1, morsels, compiler, context);
+            assertMorsels("SELECT x FROM t WHERE x > 11_999_998 ORDER BY ts LIMIT 2_049", "11999999", morsels - 1, morsels, compiler, context);
+            // Ordered small LIMIT (<= 2_048, OrderedGather) starts with small morsels and ramps back up when rows are scarce.
+            assertMorsels("SELECT x FROM t WHERE x > 11_999_998 LIMIT 1", "11999999", morsels, morsels + 128, compiler, context);
+            assertMorsels("SELECT x FROM t WHERE x > 11_999_998 ORDER BY ts LIMIT 1", "11999999", morsels, morsels + 128, compiler, context);
+            // When smallDataShared forces all drivers on at once (no small-LIMIT ramp), morselRowLimit stays at full size.
+            context.getCairoEngine().getBatchTestHooks().setSmallDataShared(true);
+            try {
+                assertMorsels("SELECT x FROM t WHERE x > 11_999_998 LIMIT 1", "11999999", morsels - 1, morsels, compiler, context);
+            } finally {
+                context.getCairoEngine().getBatchTestHooks().setSmallDataShared(false);
+            }
         });
     }
 
@@ -425,6 +435,7 @@ public class MorselCutTest extends AbstractCairoTest {
 
     @Test
     public void testCanClaimAtOnceRespectsOpenNativeColumnsAndDynamicRuntimeFilterReuse() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         setProperty(PropertyKey.CAIRO_INACTIVE_READER_MAX_OPEN_PARTITIONS, 100);
         assertOnWorkers((compiler, context) -> {
             // 4 daily partitions of 100_000 rows each (< MORSEL_ROWS so each partition is one frame).

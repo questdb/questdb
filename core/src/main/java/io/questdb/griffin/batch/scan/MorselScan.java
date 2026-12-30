@@ -148,6 +148,13 @@ public interface MorselScan extends QuietCloseable {
     long getMaxTimestamp();
 
     /**
+     * Whether the open scan restricts rows by designated-timestamp intervals.
+     */
+    default boolean hasIntervals() {
+        return false;
+    }
+
+    /**
      * Whether each native page of a table that the scan delivers stays mapped, at its address, until the scan is
      * released, so that a consumer can keep a reference to it rather than a copy, see
      * {@link BatchSource#retainsNativePages()}: false for a scan that reuses the storage it reads into.

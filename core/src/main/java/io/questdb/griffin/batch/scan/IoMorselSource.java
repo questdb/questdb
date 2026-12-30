@@ -564,7 +564,7 @@ final class IoMorselSource extends MorselReaderBase implements FileWindow.Listen
             failure = batch.release(false, failure);
         } else {
             prefilterRows.clear();
-            failure = batch.release(true, failure);
+            failure = batch.release(false, failure);
         }
         activePrefilter = null;
         prefilterCol = -1;

@@ -906,11 +906,16 @@ pub fn parse_f64_copy(s: &[u8]) -> CsvResult<f64> {
         }
         _ => false,
     };
-    if i < len && s[i].is_ascii_digit() {
+    if i < len && (s[i].is_ascii_digit() || s[i] == b'.') {
         let mut mantissa: u64 = 0;
         let mut sig_digits: usize = 0;
-        let mut frac_digits: usize = 0;
+        let mut frac_digits: i32 = 0;
+        let mut extra_int_digits: i32 = 0;
         let mut has_dot = false;
+        let mut has_digit = false;
+        let mut is_truncated = false;
+        let mut explicit_exp: i32 = 0;
+        let mut has_exp = false;
         let mut fast_ok = true;
 
         while i < len {
@@ -918,34 +923,104 @@ pub fn parse_f64_copy(s: &[u8]) -> CsvResult<f64> {
             let b = unsafe { *ptr.add(i) };
             let d = b.wrapping_sub(b'0');
             if d <= 9 {
+                has_digit = true;
                 if mantissa != 0 || d != 0 {
-                    sig_digits += 1;
-                    if sig_digits > 15 {
-                        fast_ok = false;
-                        break;
+                    if sig_digits < 19 {
+                        sig_digits += 1;
+                        mantissa = mantissa * 10 + d as u64;
+                        if has_dot {
+                            frac_digits += 1;
+                        }
+                    } else {
+                        if d != 0 {
+                            is_truncated = true;
+                        }
+                        if !has_dot {
+                            extra_int_digits = extra_int_digits.saturating_add(1);
+                        }
                     }
-                }
-                mantissa = mantissa * 10 + d as u64;
-                if has_dot {
-                    frac_digits += 1;
+                } else if has_dot {
+                    // Leading zeros after '.' before any non-zero digit still shift the decimal point.
+                    // Tracked once a non-zero digit arrives via `frac_digits`, or ignored if value is 0.
+                    frac_digits = frac_digits.saturating_add(1);
                 }
                 i += 1;
             } else if b == b'.' && !has_dot {
                 has_dot = true;
                 i += 1;
+            } else if (b == b'e' || b == b'E') && has_digit {
+                has_exp = true;
+                i += 1;
+                let exp_neg = if i < len {
+                    // SAFETY: `i < len`.
+                    let eb = unsafe { *ptr.add(i) };
+                    if eb == b'-' {
+                        i += 1;
+                        true
+                    } else if eb == b'+' {
+                        i += 1;
+                        false
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let mut exp_digits = 0usize;
+                let mut exp_val: i32 = 0;
+                while i < len {
+                    // SAFETY: `i < len`.
+                    let eb = unsafe { *ptr.add(i) };
+                    let ed = eb.wrapping_sub(b'0');
+                    if ed <= 9 {
+                        exp_digits += 1;
+                        if exp_val < 10_000 {
+                            exp_val = exp_val * 10 + ed as i32;
+                        } else {
+                            fast_ok = false;
+                            break;
+                        }
+                        i += 1;
+                    } else {
+                        fast_ok = false;
+                        break;
+                    }
+                }
+                if exp_digits == 0 || exp_val >= 10_000 {
+                    fast_ok = false;
+                } else {
+                    explicit_exp = if exp_neg { -exp_val } else { exp_val };
+                }
+                break;
             } else {
                 fast_ok = false;
                 break;
             }
         }
 
-        if fast_ok && frac_digits <= 22 {
-            let v = if frac_digits == 0 {
-                mantissa as f64
-            } else {
-                (mantissa as f64) / POW10_F64[frac_digits]
-            };
-            return Ok(if neg { -v } else { v });
+        if fast_ok && has_digit && frac_digits < 10_000 && extra_int_digits < 10_000 {
+            if mantissa == 0 {
+                return Ok(if neg { -0.0 } else { 0.0 });
+            }
+            if !has_exp && !is_truncated && sig_digits <= 15 && frac_digits <= 22 {
+                let v = if frac_digits == 0 {
+                    mantissa as f64
+                } else {
+                    (mantissa as f64) / POW10_F64[frac_digits as usize]
+                };
+                return Ok(if neg { -v } else { v });
+            }
+            let exp10 = explicit_exp
+                .saturating_add(extra_int_digits)
+                .saturating_sub(frac_digits);
+            if let Some(v) =
+                crate::kernel::expr::ops::digits::nearest::<f64>(mantissa, exp10, is_truncated)
+            {
+                if v.is_infinite() || v == 0.0 {
+                    return Err(bad_value("DOUBLE", s));
+                }
+                return Ok(if neg { -v } else { v });
+            }
         }
     }
     parse_f64_copy_slow(s)

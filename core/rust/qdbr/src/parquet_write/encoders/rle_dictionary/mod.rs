@@ -502,8 +502,9 @@ where
         return Ok(Some(vec![]));
     }
 
-    // Stage 0 & Stage 1 (stack-only L1D strided pre-probe) when adaptive.
-    if let Some(limits) = adaptive {
+    // Stage 0 & Stage 1 (stack-only L1D windowed pre-probe) when adaptive.
+    let mut adaptive = adaptive;
+    if let Some(ref mut limits) = adaptive {
         let should_try = stage1_strided_probe(
             columns,
             first_partition_start,

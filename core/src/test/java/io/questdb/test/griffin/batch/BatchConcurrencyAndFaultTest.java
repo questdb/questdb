@@ -648,6 +648,7 @@ public class BatchConcurrencyAndFaultTest extends AbstractCairoTest {
      */
     @Test(timeout = 30_000)
     public void testMultiPhaseLateRowsOverEmptyAndSinglePartInputs() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         assertMemoryLeak(() -> {
             final TestWorkerPool pool = new TestWorkerPool("batch-late-rows-h6", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
             TestUtils.execute(pool, (engine, compiler, context) -> {
@@ -1018,6 +1019,7 @@ public class BatchConcurrencyAndFaultTest extends AbstractCairoTest {
      */
     @Test(timeout = 30_000)
     public void testSnapshotPagesCrossThreadReuseRace() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE sp AS (SELECT x, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY");
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();

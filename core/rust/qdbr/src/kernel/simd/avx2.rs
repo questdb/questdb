@@ -1144,11 +1144,11 @@ static COMPRESS4_U64: [[i32; 8]; 16] = {
     let mut mask = 0;
     while mask < 16 {
         let mut out_lane = 0;
-        let mut bit = 0;
+        let mut bit: i32 = 0;
         while bit < 4 {
             if (mask >> bit) & 1 != 0 {
-                table[mask][out_lane * 2] = (bit * 2) as i32;
-                table[mask][out_lane * 2 + 1] = (bit * 2 + 1) as i32;
+                table[mask][out_lane * 2] = bit * 2;
+                table[mask][out_lane * 2 + 1] = bit * 2 + 1;
                 out_lane += 1;
             }
             bit += 1;

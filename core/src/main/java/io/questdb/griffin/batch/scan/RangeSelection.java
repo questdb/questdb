@@ -1204,6 +1204,14 @@ final class RangeSelection extends RowSelection {
             if (secondary != null) {
                 secondary.forget();
             }
+            final @Nullable IntHashSet primaryConsumed = decidedConsumedColumns(primary);
+            final boolean isZeroDecidedCount = primary.isAllBindingsDecided()
+                    && primaryConsumed != null
+                    && primaryConsumed.size() == 0
+                    && source.scan.rowIds() == TableScan.RowIds.NONE;
+            if (!isZeroDecidedCount) {
+                primary.countListedMorsel();
+            }
             isListed = true;
             listedRows.clear();
             row = 0;
@@ -1227,6 +1235,15 @@ final class RangeSelection extends RowSelection {
             secondary.commitMetrics();
             if (isPrimaryApplied) {
                 primary.setKeptBatch();
+            }
+            final @Nullable IntHashSet secConsumed = decidedConsumedColumns(secondary);
+            final boolean isZeroDecidedCount = (primary == null || primary.isAllBindingsDecided())
+                    && secondary.isAllBindingsDecided()
+                    && secConsumed != null
+                    && secConsumed.size() == 0
+                    && source.scan.rowIds() == TableScan.RowIds.NONE;
+            if (!isZeroDecidedCount) {
+                secondary.countListedMorsel();
             }
             isListed = true;
             listedRows.clear();

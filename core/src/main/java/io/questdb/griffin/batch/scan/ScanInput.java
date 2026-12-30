@@ -209,7 +209,8 @@ public final class ScanInput implements SegmentInput {
                     ? SegmentInput.morselRows(scan.estimateRows(), morselRows, driverCount, false, workFactor)
                     : morselRows;
         }
-        return SegmentInput.morselRows(scan.estimateRows(), morselRows, driverCount, hasFixedMorsels, workFactor);
+        final long rows = hasFixedMorsels && scan.hasIntervals() ? -1 : scan.estimateRows();
+        return SegmentInput.morselRows(rows, morselRows, driverCount, hasFixedMorsels, workFactor);
     }
 
     /**

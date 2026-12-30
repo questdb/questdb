@@ -346,7 +346,7 @@ public final class IoParquetFile implements ChunkSource {
         }
 
         long totalReadBytes = 0;
-        long raw = Unsafe.malloc(readLen + slack, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+        long raw = Unsafe.malloc(readLen + slack, MemoryTag.NATIVE_TABLE_READER);
         long rawSize = readLen + slack;
         try {
             final long bufAddr = alignment > 1 ? ((raw + alignment - 1) & -alignment) : raw;
@@ -383,7 +383,7 @@ public final class IoParquetFile implements ChunkSource {
                         bufAddr + (footerOffset - alignedLo),
                         footerLen,
                         fileSize,
-                        MemoryTag.NATIVE_PARQUET_PARTITION_DECODER
+                        MemoryTag.NATIVE_TABLE_READER
                 );
                 // Retain the already-read aligned tail buffer when the file carries a Page Index or
                 // Bloom Filters and bytes preceding the footer are already present, avoiding extra preads.
@@ -399,7 +399,7 @@ public final class IoParquetFile implements ChunkSource {
                 }
             } else {
                 // Footer exceeds initial 64 KiB tail read: free first buffer and perform one aligned pread.
-                raw = Unsafe.free(raw, rawSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                raw = Unsafe.free(raw, rawSize, MemoryTag.NATIVE_TABLE_READER);
                 rawSize = 0;
 
                 final long footerEnd = footerOffset + footerLen;
@@ -412,7 +412,7 @@ public final class IoParquetFile implements ChunkSource {
                             .put(", len=").put(readLen2).put(']');
                 }
                 rawSize = readLen2 + slack;
-                raw = Unsafe.malloc(rawSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                raw = Unsafe.malloc(rawSize, MemoryTag.NATIVE_TABLE_READER);
                 final long bufAddr2 = alignment > 1 ? ((raw + alignment - 1) & -alignment) : raw;
                 final long bytesRead2 = ff.read(fd, bufAddr2, readLen2, alignedLo2);
                 final long expectedHi2 = Math.min(alignedHi2, fileSize);
@@ -429,7 +429,7 @@ public final class IoParquetFile implements ChunkSource {
                         bufAddr2 + (footerOffset - alignedLo2),
                         footerLen,
                         fileSize,
-                        MemoryTag.NATIVE_PARQUET_PARTITION_DECODER
+                        MemoryTag.NATIVE_TABLE_READER
                 );
             }
             if (outStats != null) {
@@ -438,7 +438,7 @@ public final class IoParquetFile implements ChunkSource {
             }
         } finally {
             if (raw != 0) {
-                Unsafe.free(raw, rawSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                Unsafe.free(raw, rawSize, MemoryTag.NATIVE_TABLE_READER);
             }
         }
     }
@@ -466,7 +466,7 @@ public final class IoParquetFile implements ChunkSource {
 
     private void freeCachedTail() {
         if (cachedTailRaw != 0) {
-            cachedTailRaw = Unsafe.free(cachedTailRaw, cachedTailRawSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            cachedTailRaw = Unsafe.free(cachedTailRaw, cachedTailRawSize, MemoryTag.NATIVE_TABLE_READER);
             cachedTailRawSize = 0;
             cachedTailAddr = 0;
             cachedTailOffset = 0;

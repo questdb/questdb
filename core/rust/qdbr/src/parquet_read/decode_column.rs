@@ -1089,7 +1089,7 @@ pub(crate) fn decode_column_chunk_with_options(
                                         // a page that holds all rows makes room for them itself
                                         if !has_room && page_end < row_hi {
                                             has_room = true;
-                                            if allow_aux_only {
+                                            let reserve_res = if allow_aux_only {
                                                 let chunk_rows =
                                                     usize::try_from(chunk.num_values).unwrap_or(0);
                                                 let rows = rows_inside(
@@ -1099,7 +1099,7 @@ pub(crate) fn decode_column_chunk_with_options(
                                                 );
                                                 pre_reserve_output_buffers(
                                                     bufs, col_info, rows, false,
-                                                )?;
+                                                )
                                             } else {
                                                 make_room_for_pages(
                                                     bufs,
@@ -1112,8 +1112,14 @@ pub(crate) fn decode_column_chunk_with_options(
                                                     row_lo,
                                                     row_hi,
                                                     use_dict_codes,
-                                                )?;
-                                            }
+                                                )
+                                            };
+                                            reserve_res.with_context(|_| {
+                                                format!(
+                                                    "could not decode page for column {:?} in row group {}",
+                                                    column_name, row_group_index,
+                                                )
+                                            })?;
                                         }
                                         if allow_aux_only {
                                             let (data_page, full_uncompressed_size) =
@@ -1418,10 +1424,22 @@ fn try_direct_seek_range<'a>(
     if let [(_, first), .., (_, last)] = parsed_pages.as_slice() {
         let rows = rows_inside(first.first_row_index..last.row_end(), row_lo, row_hi);
         if allow_aux_only {
-            pre_reserve_output_buffers(bufs, col_info, rows, false)?;
+            pre_reserve_output_buffers(bufs, col_info, rows, false).with_context(|_| {
+                format!(
+                    "could not decode page for column {:?} in row group {}",
+                    column_name, row_group_index,
+                )
+            })?;
         } else {
             let pages = parsed_pages.iter().map(|(page, _)| page);
-            make_room_for_sliced(bufs, col_info, rows, pages, use_dict_codes)?;
+            make_room_for_sliced(bufs, col_info, rows, pages, use_dict_codes).with_context(
+                |_| {
+                    format!(
+                        "could not decode page for column {:?} in row group {}",
+                        column_name, row_group_index,
+                    )
+                },
+            )?;
         }
     }
     for (page, loc) in parsed_pages {
@@ -1731,10 +1749,22 @@ fn try_direct_seek_filtered<'a, const FILL_NULLS: bool>(
             last_filter.end
         };
         if allow_aux_only {
-            pre_reserve_output_buffers(bufs, col_info, rows, false)?;
+            pre_reserve_output_buffers(bufs, col_info, rows, false).with_context(|_| {
+                format!(
+                    "could not decode page for column {:?} in row group {}",
+                    column_name, row_group_index,
+                )
+            })?;
         } else {
             let pages = parsed_pages.iter().map(|(page, ..)| page);
-            make_room_for_sliced(bufs, col_info, rows, pages, use_dict_codes)?;
+            make_room_for_sliced(bufs, col_info, rows, pages, use_dict_codes).with_context(
+                |_| {
+                    format!(
+                        "could not decode page for column {:?} in row group {}",
+                        column_name, row_group_index,
+                    )
+                },
+            )?;
         }
     }
 
@@ -2066,7 +2096,14 @@ fn decode_window(
             chunk_pages.share(&dict_aux_page);
             bufs.install_dict_aux(dict_id, dict_aux_page, false);
             if let Some((window_rows, _)) = room {
-                pre_reserve_output_buffers(bufs, col_info, window_rows, true)?;
+                pre_reserve_output_buffers(bufs, col_info, window_rows, true).with_context(
+                    |_| {
+                        format!(
+                            "could not decode page for column {:?} in row group {}",
+                            column_name, row_group_index,
+                        )
+                    },
+                )?;
             }
 
             let mut filter_idx = 0;
@@ -2131,7 +2168,12 @@ fn decode_window(
         }
     }
     if let Some((window_rows, value_bytes)) = room {
-        pre_reserve_output_buffers(bufs, col_info, window_rows, false)?;
+        pre_reserve_output_buffers(bufs, col_info, window_rows, false).with_context(|_| {
+            format!(
+                "could not decode page for column {:?} in row group {}",
+                column_name, row_group_index,
+            )
+        })?;
         if !allow_aux_only {
             reserve_page_values(bufs, tag, window_rows, value_bytes);
         }
@@ -2884,7 +2926,13 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
                             if allow_aux_only {
                                 let chunk_rows = usize::try_from(chunk.num_values).unwrap_or(0);
                                 let rows = rows_inside(page_row_start..chunk_rows, row_lo, row_hi);
-                                pre_reserve_output_buffers(bufs, col_info, rows, false)?;
+                                pre_reserve_output_buffers(bufs, col_info, rows, false)
+                                    .with_context(|_| {
+                                        format!(
+                                            "could not decode page for column {:?} in row group {}",
+                                            column_name, row_group_index,
+                                        )
+                                    })?;
                             } else {
                                 make_room_for_pages(
                                     bufs,
@@ -2897,7 +2945,13 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
                                     row_lo,
                                     row_hi,
                                     use_dict_codes,
-                                )?;
+                                )
+                                .with_context(|_| {
+                                    format!(
+                                        "could not decode page for column {:?} in row group {}",
+                                        column_name, row_group_index,
+                                    )
+                                })?;
                             }
                         } else {
                             pre_reserve_output_buffers(
@@ -2905,7 +2959,13 @@ pub(crate) fn decode_column_chunk_filtered_with_options<const FILL_NULLS: bool>(
                                 col_info,
                                 filter_count,
                                 use_dict_codes,
-                            )?;
+                            )
+                            .with_context(|_| {
+                                format!(
+                                    "could not decode page for column {:?} in row group {}",
+                                    column_name, row_group_index,
+                                )
+                            })?;
                         }
                     }
 

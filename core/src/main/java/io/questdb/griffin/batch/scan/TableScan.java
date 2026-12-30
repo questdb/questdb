@@ -823,6 +823,12 @@ public final class TableScan extends AbstractTableScan {
     }
 
     @Override
+    public boolean hasIntervals() {
+        return (openCursor instanceof TablePageFrameCursor tc && tc.hasIntervalFilter())
+                || partitionFrames instanceof IntervalPartitionFrameCursorFactory;
+    }
+
+    @Override
     public long estimateRows() {
         // with the rows that a filter may prune, as a scan of explicit reads has it
         final long size = openCursor.intervalSize();
@@ -1403,7 +1409,7 @@ public final class TableScan extends AbstractTableScan {
     }
 
     private static long readPartitionTimestampEndpoint(TableReader reader, int partitionIndex, int tableTsIdx, int tsType, boolean isLast) {
-        final byte format = reader.getPartitionFormat(partitionIndex);
+        final byte format = reader.getPartitionFormatFromMetadata(partitionIndex);
         if (format == PartitionFormat.NATIVE) {
             if (reader.getTxFile().isPartitionComposite(partitionIndex)) {
                 return Numbers.LONG_NULL;

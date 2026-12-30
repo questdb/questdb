@@ -313,7 +313,7 @@ public final class IoFdCache implements QuietCloseable {
         if (isNowEmpty) {
             synchronized (statLock) {
                 if (statBuf != 0) {
-                    statBuf = Unsafe.free(statBuf, ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_DEFAULT);
+                    statBuf = Unsafe.free(statBuf, ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TABLE_READER);
                 }
             }
         }
@@ -668,7 +668,7 @@ public final class IoFdCache implements QuietCloseable {
                 isStatClosed = true;
             }
             if (statBuf != 0) {
-                statBuf = Unsafe.free(statBuf, ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_DEFAULT);
+                statBuf = Unsafe.free(statBuf, ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TABLE_READER);
             }
         }
         if (removedFds == null && removedMeta == null) {
@@ -768,7 +768,7 @@ public final class IoFdCache implements QuietCloseable {
                     return;
                 }
                 if (statBuf == 0) {
-                    statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_DEFAULT);
+                    statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TABLE_READER);
                 }
                 if (ParquetFooterCache.fstatFileIdentity(osFd, statBuf) != 0) {
                     return;
@@ -836,7 +836,7 @@ public final class IoFdCache implements QuietCloseable {
                 return false;
             }
             if (statBuf == 0) {
-                statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_DEFAULT);
+                statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TABLE_READER);
             }
             if (ParquetFooterCache.statFileIdentity(path.ptr(), statBuf) != 0) {
                 return false;
@@ -874,7 +874,7 @@ public final class IoFdCache implements QuietCloseable {
                 return false;
             }
             if (statBuf == 0) {
-                statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_DEFAULT);
+                statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TABLE_READER);
             }
             if (ParquetFooterCache.statFileIdentity(path.ptr(), statBuf) != 0) {
                 return false;
@@ -1111,7 +1111,7 @@ public final class IoFdCache implements QuietCloseable {
             if (remaining == 0) {
                 prototype.clear();
                 if (cachedTailRaw != 0) {
-                    Unsafe.free(cachedTailRaw, cachedTailRawSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                    Unsafe.free(cachedTailRaw, cachedTailRawSize, MemoryTag.NATIVE_TABLE_READER);
                     cachedTailRaw = 0;
                     cachedTailRawSize = 0;
                     cachedTailAddr = 0;
@@ -1119,7 +1119,7 @@ public final class IoFdCache implements QuietCloseable {
                     cachedTailLen = 0;
                 }
                 if (metadataAddress != 0) {
-                    Unsafe.free(metadataAddress, metadataSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                    Unsafe.free(metadataAddress, metadataSize, MemoryTag.NATIVE_TABLE_READER);
                 }
             }
         }

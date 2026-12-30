@@ -444,6 +444,35 @@ public class BatchRound2GroupHashTest extends AbstractCairoTest {
         }, configuration, LOG));
     }
 
+    @Test
+    public void testKeyedCountDistinctRepeatingPairsBoundedMemory() throws Exception {
+        assertMemoryLeak(() -> TestUtils.execute(
+                new TestWorkerPool("p1-32-distinct", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
+                (engine, compiler, ctx) -> {
+                    final String sqlWithSum = "SELECT (x % 10)::INT k, count_distinct((x * 7919 % 10007)::INT) u, sum(x) s "
+                            + "FROM long_sequence(2_000_000) GROUP BY k ORDER BY k";
+                    final String sqlNoSum = "SELECT (x % 10)::INT k, count_distinct((x * 7919 % 10007)::INT) u "
+                            + "FROM long_sequence(2_000_000) GROUP BY k ORDER BY k";
+                    final String expectedWithSum = rows(compiler, ctx, QueryEngine.LEGACY, sqlWithSum);
+                    final String expectedNoSum = rows(compiler, ctx, QueryEngine.LEGACY, sqlNoSum);
+
+                    final QueryEngine prev = ctx.getQueryEngine();
+                    final MemoryTracker prevTracker = ctx.getMemoryTracker();
+                    try (MemoryTracker limited = newLimitedTracker(16L << 20)) {
+                        ctx.setQueryEngine(QueryEngine.BATCH);
+                        ctx.setMemoryTracker(limited);
+                        assertToTopAndReuse(compiler, ctx, sqlWithSum, expectedWithSum);
+                        assertToTopAndReuse(compiler, ctx, sqlNoSum, expectedNoSum);
+                    } finally {
+                        ctx.setMemoryTracker(prevTracker);
+                        ctx.setQueryEngine(prev);
+                    }
+                },
+                configuration,
+                LOG
+        ));
+    }
+
     private static void assertToTopAndReuse(
             SqlCompiler compiler,
             SqlExecutionContext ctx,

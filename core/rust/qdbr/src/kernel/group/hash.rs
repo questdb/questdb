@@ -408,6 +408,37 @@ impl Source {
             .and_then(|spilled| spilled.part_distinct.as_deref_mut())
     }
 
+    /// Counts total distinct elements held in `Set<S>` states across local, spilled, and merged
+    /// groups before activating radix-partitioned distinct mode.
+    fn count_distinct_pairs(
+        &mut self,
+        spec: &GroupSpec,
+        pd: PartDistinctSpec,
+        tier: Tier,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<usize> {
+        let mut total = 0usize;
+        if let Some(groups) = self.groups.as_ref() {
+            // SAFETY: this driver exclusively owns `groups` and all `Set<S>` states are valid.
+            total = total
+                .saturating_add(unsafe { part_distinct::count_run_sets(pd, groups.run(), tier) });
+        }
+        if let Some(spilled) = self.collected.spilled.as_deref_mut() {
+            if let Some(rows) = spilled.rows.as_mut() {
+                // SAFETY: `rows` holds valid packed `(key, state)` rows of `spec`.
+                total = total.saturating_add(unsafe {
+                    part_distinct::count_spilled_sets(spec, pd, rows, tier, allocator)
+                }?);
+            }
+        }
+        for table in self.collected.merged.iter().flatten() {
+            // SAFETY: this driver exclusively owns `table` and all `Set<S>` states are valid.
+            total = total
+                .saturating_add(unsafe { part_distinct::count_run_sets(pd, table.run(), tier) });
+        }
+        Ok(total)
+    }
+
     /// Transitions this source into partitioned distinct mode, draining all existing `Set<S>`
     /// states across `groups`, `collected.spilled`, and `collected.merged` into `part_distinct`
     /// and releasing the per-driver distinct heap.
@@ -488,6 +519,10 @@ struct CompactState {
     partition: usize,
     /// `Some((known_groups, partition_rows))` while mid-partition inside `MergeInput::merge_into_step`.
     in_partition: Option<(usize, usize)>,
+    /// Whether this compaction pass is deduplicating `part_distinct` partitions instead of `collected` rows.
+    is_part_distinct: bool,
+    /// Whether the first non-empty `part_distinct` partition has been checked for deduplication yield.
+    checked_probe: bool,
 }
 
 /// The state of one driver of a hash GROUP BY.
@@ -503,6 +538,11 @@ pub struct GroupDriver {
     /// The rows in `collected` from which the driver merges those of one key, and not before
     /// [`Limits::compacted_rows`].
     compact_at: usize,
+    /// Next `part_distinct` row watermark at which partition-by-partition deduplication triggers.
+    part_distinct_compact_at: usize,
+    /// Next `COUNT(DISTINCT)` heap byte watermark at which pair repetition is re-evaluated before
+    /// switching from per-group `Set<S>` states to `part_distinct`.
+    distinct_check_bytes: usize,
     /// Total rows pushed to this driver in the current execution.
     seen_rows: usize,
     /// Rows routed directly to partition buffers while in `Pass::Skip` (local table bypassed).
@@ -926,6 +966,8 @@ impl GroupDriver {
             source: None,
             apart: Apart::new(tier, allocator),
             compact_at: 0,
+            part_distinct_compact_at: 0,
+            distinct_check_bytes: part_distinct::SWITCH_HEAP_BYTES,
             seen_rows: 0,
             bypassed_rows: 0,
             scanned_rows: 0,
@@ -961,6 +1003,8 @@ impl GroupDriver {
         self.pass = Pass::Group { limit: 0 };
         self.apart.renew(excess);
         self.compact_at = 0;
+        self.part_distinct_compact_at = 0;
+        self.distinct_check_bytes = part_distinct::SWITCH_HEAP_BYTES;
         self.seen_rows = 0;
         self.bypassed_rows = 0;
         self.scanned_rows = 0;
@@ -1375,19 +1419,41 @@ impl GroupDriver {
             return Ok(progress);
         }
         if self.needs_compact(grouping) {
-            self.compact_state = Some(CompactState { partition: 0, in_partition: None });
+            let is_part_distinct = !self.needs_collected_compact(grouping);
+            self.compact_state = Some(CompactState {
+                partition: 0,
+                in_partition: None,
+                is_part_distinct,
+                checked_probe: false,
+            });
             return self.resume_compact(grouping);
         }
         Ok(Progress::NeedsInput)
     }
 
-    fn needs_compact(&self, grouping: &Grouping) -> bool {
+    fn needs_collected_compact(&self, grouping: &Grouping) -> bool {
         let Some(source) = self.source.as_deref() else {
             return false;
         };
         source.groups.is_some()
             && source.collected.has_rows()
             && source.collected.rows() >= self.compact_at.max(grouping.limits.compacted_rows)
+    }
+
+    fn needs_part_distinct_compact(&self, grouping: &Grouping) -> bool {
+        let Some(source) = self.source.as_deref() else {
+            return false;
+        };
+        source.part_distinct().is_some_and(|pd| {
+            pd.rows()
+                >= self
+                    .part_distinct_compact_at
+                    .max(grouping.limits.compacted_rows)
+        })
+    }
+
+    fn needs_compact(&self, grouping: &Grouping) -> bool {
+        self.needs_collected_compact(grouping) || self.needs_part_distinct_compact(grouping)
     }
 
     fn resume_compact(&mut self, grouping: &Grouping) -> KernelResult<Progress> {
@@ -1444,7 +1510,9 @@ impl GroupDriver {
     }
 
     /// Transitions this driver from per-group `Set<S>` states to radix-partitioned distinct
-    /// scatter once its `COUNT(DISTINCT)` heap crosses [`part_distinct::SWITCH_HEAP_BYTES`].
+    /// scatter once its `COUNT(DISTINCT)` heap crosses [`part_distinct::SWITCH_HEAP_BYTES`] and
+    /// either pairs are mostly new (`>= 20%` of seen rows) or the heap reaches the per-driver
+    /// distinct memory budget.
     fn maybe_activate_part_distinct(
         &mut self,
         spec: &GroupSpec,
@@ -1473,14 +1541,33 @@ impl GroupDriver {
             .heaps
             .get(pd.agg_index)
             .map_or(0, Heap::allocated);
-        if distinct_bytes < part_distinct::SWITCH_HEAP_BYTES {
+        if distinct_bytes < self.distinct_check_bytes {
             return Ok(());
+        }
+        let total_budget = match allocator.query_limit() {
+            Some(limit) => limit / 4,
+            None => DEFAULT_DRIVERS_TABLE_BUDGET,
+        };
+        let driver_distinct_budget =
+            (total_budget / grouping.drivers.max(1)).min(MAX_DRIVER_TABLE_BUDGET);
+        if distinct_bytes < driver_distinct_budget {
+            let total_pairs = source.count_distinct_pairs(spec, pd, self.tier, &allocator)?;
+            if total_pairs.saturating_mul(5) < self.seen_rows {
+                // Over 80% of rows hit existing `(group_key, value)` pairs: keep per-group sets
+                // inside the driver's budget instead of scattering repeating pairs into partitions.
+                self.distinct_check_bytes = distinct_bytes
+                    .saturating_mul(2)
+                    .max(distinct_bytes.saturating_add(part_distinct::SWITCH_HEAP_BYTES))
+                    .min(driver_distinct_budget);
+                return Ok(());
+            }
         }
         let dist_part = part_distinct::distinct_partitioning(allocator.query_limit());
         if !allocator.has_room(part_distinct::min_switch_room(dist_part)) {
             return Ok(());
         }
         source.activate_part_distinct(spec, pd, dist_part, &allocator)?;
+        self.part_distinct_compact_at = 0;
         let free_val = pd.value_kind.free_val();
         match &mut self.distinct_filter {
             Some(filter) => filter.reset(free_val),
@@ -1981,10 +2068,83 @@ impl GroupDriver {
     ) -> KernelResult<Progress> {
         const COMPACT_STEP_ROWS: usize = 65_536;
         let has_query_limit = self.allocator().query_limit().is_some();
-        let mut state = self
-            .compact_state
-            .unwrap_or(CompactState { partition: 0, in_partition: None });
+        let mut state = self.compact_state.unwrap_or(CompactState {
+            partition: 0,
+            in_partition: None,
+            is_part_distinct: false,
+            checked_probe: false,
+        });
         let allocator = &self.allocator().clone();
+        if state.is_part_distinct {
+            let Some(pd) = spec.part_distinct else {
+                self.compact_state = None;
+                return Ok(Progress::NeedsInput);
+            };
+            let source = &mut **self.source.as_mut().ok_or_else(ended)?;
+            let Some(pd_source) = source.part_distinct_mut() else {
+                self.compact_state = None;
+                return Ok(Progress::NeedsInput);
+            };
+            let scratch = match &mut self.distinct_scratch {
+                Some(scratch) => scratch.as_mut(),
+                none => none
+                    .insert(Box::try_new_in(
+                        PartDistinctScratch::new(pd, allocator),
+                        allocator.clone(),
+                    )?)
+                    .as_mut(),
+            };
+            let total_partitions = pd_source.partition_count();
+            let mut processed_rows = 0usize;
+            while state.partition < total_partitions {
+                let (input_rows, unique_rows) = part_distinct::compact_partition(
+                    pd,
+                    pd_source,
+                    state.partition,
+                    self.tier,
+                    scratch,
+                    allocator,
+                )?;
+                processed_rows = processed_rows.saturating_add(input_rows);
+                if !state.checked_probe && input_rows > 0 {
+                    state.checked_probe = true;
+                    let skip_rest = if has_query_limit {
+                        unique_rows.saturating_mul(2) > input_rows
+                    } else {
+                        unique_rows.saturating_mul(4) > input_rows.saturating_mul(3)
+                    };
+                    if skip_rest {
+                        self.part_distinct_compact_at = if has_query_limit {
+                            pd_source
+                                .rows()
+                                .saturating_add((compacted_rows / 2).max(256))
+                        } else {
+                            pd_source.rows().saturating_mul(2)
+                        };
+                        self.compact_state = None;
+                        if has_query_limit {
+                            self.distinct_scratch = None;
+                        }
+                        return Ok(Progress::NeedsInput);
+                    }
+                }
+                state.partition += 1;
+                if state.partition < total_partitions && processed_rows >= COMPACT_STEP_ROWS {
+                    self.compact_state = Some(state);
+                    return Ok(Progress::NotDone);
+                }
+            }
+            self.part_distinct_compact_at = if has_query_limit {
+                pd_source.rows().saturating_add(compacted_rows.max(4_096))
+            } else {
+                pd_source.rows().saturating_mul(2).max(compacted_rows)
+            };
+            self.compact_state = None;
+            if has_query_limit {
+                self.distinct_scratch = None;
+            }
+            return Ok(Progress::NeedsInput);
+        }
         let input = &mut Merger::of(&mut self.merger, spec, self.tier, allocator)?.input;
         if state.partition == 0 && state.in_partition.is_none() {
             input.last = None;
@@ -2111,8 +2271,9 @@ impl GroupDriver {
         }
         if self.allocator().query_limit().is_some() {
             // Drop compaction scratch before cross-driver merge so finished drivers do not retain
-            // idle `Merger` buffers alongside other drivers under a query memory limit.
+            // idle `Merger` / `PartDistinctScratch` buffers alongside other drivers under a limit.
             self.merger = None;
+            self.distinct_scratch = None;
         }
         if is_mid_partition {
             return Err(KernelError::invalid(

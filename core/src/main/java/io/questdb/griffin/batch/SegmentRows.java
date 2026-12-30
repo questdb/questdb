@@ -106,7 +106,14 @@ public final class SegmentRows implements QuietCloseable {
     public void close() {
         Throwable failure = null;
         for (int i = 0, n = stages.size(); i < n; i++) {
-            failure = Misc.freeObjListBestEffort(failure, stages.getQuick(i));
+            final ObjList<BatchOperator> driverStages = stages.getQuick(i);
+            if (driverStages != null) {
+                for (int j = 0, m = Math.min(ownedCount, driverStages.size()); j < m; j++) {
+                    final BatchOperator stage = driverStages.getQuick(j);
+                    driverStages.setQuick(j, null);
+                    failure = Misc.freeBestEffort(failure, stage);
+                }
+            }
         }
         failure = Misc.freeBestEffort(failure, spec);
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, input));

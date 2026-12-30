@@ -893,7 +893,7 @@ impl Exchange {
         let right_addr = right.states_mut();
         let left_addrs = [left_addr];
         let right_addrs = [right_addr];
-        if left_owned.is_none() && right_owned.is_none() {
+        if !spec.has_growing_aggs && left_owned.is_none() && right_owned.is_none() {
             // SAFETY: both hold valid inline keyless states for `spec`; no growing heap is needed.
             unsafe { merge_states(spec, &left_addrs, &right_addrs, &mut self.heaps) }?;
             return Ok(());

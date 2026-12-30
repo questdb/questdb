@@ -316,6 +316,7 @@ final class BatchSegmentPlanner {
             }
             segmentOutput = consumerTop < state.chain.size() - 1 ? state.chain.getQuick(consumerTop + 1).getOutput() : output;
             final boolean countFromScan = preservesScanSize && consumerTop >= base
+                    && (scan != null || ownedScan.isParquetRead())
                     && state.chain.getQuick(consumerTop) instanceof AggregatePlan aggregate && LogicalPlans.isCount(aggregate);
             final Parallelism parallelism = state.parallelism();
             final String serialReason = countFromScan ? "counts the rows the scan reports"
@@ -1171,7 +1172,8 @@ final class BatchSegmentPlanner {
                 continue;
             }
             if (stage instanceof ProjectPlan project) {
-                if (idx <= consumerTop || PlanRules.isByRow(project) || BatchOperatorLowering.isReferencing(project)) {
+                if (idx <= consumerTop || PlanRules.isByRow(project) || BatchOperatorLowering.isReferencing(project)
+                        || generator.lowering.isSortPayload(project)) {
                     markAllLiveCols(liveScanCols, needsData);
                     break;
                 }

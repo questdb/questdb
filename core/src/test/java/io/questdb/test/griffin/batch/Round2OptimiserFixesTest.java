@@ -1390,6 +1390,63 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
         }
     }
 
+    @Test
+    public void testPhase1ImplicitGroupingAndRegressions() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, a INT)");
+            execute("INSERT INTO t VALUES (0, 1), (0, 2), (1, 3), (1, 4)");
+            execute("CREATE TABLE u (uk INT, a INT, v INT)");
+            execute("INSERT INTO u VALUES (0, 2, 4), (1, 4, 8)");
+            execute("CREATE TABLE ts_tbl (ts TIMESTAMP, k INT, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO ts_tbl SELECT timestamp_sequence('2024-01-01', 3_600_000_000L), (x % 3)::INT, x FROM long_sequence(100)");
+
+            // P0-8: computed implicit grouping key with uncorrelated cursor comparison groups by the expression, both engines.
+            final String p08Sql = "SELECT x % 2 = (SELECT 1) p, count() n FROM long_sequence(1_000) ORDER BY p";
+            final String p08Expected = """
+                    p\tn
+                    false\t500
+                    true\t500
+                    """;
+            TestUtils.assertEquals(p08Expected, runSql(QueryEngine.LEGACY, p08Sql));
+            TestUtils.assertEquals(p08Expected, runSql(QueryEngine.BATCH, p08Sql));
+
+            // C1: BATCH implicit aggregation with lifted uncorrelated and correlated SELECT scalar subqueries.
+            TestUtils.assertEquals("""
+                    s\tn
+                    5\t4
+                    """, runSql(QueryEngine.BATCH, "SELECT 1 + (SELECT max(a) FROM u) s, count() n FROM t"));
+            TestUtils.assertEquals("""
+                    k\tc\tn
+                    0\t8\t2
+                    1\t8\t2
+                    """, runSql(QueryEngine.BATCH, "SELECT k, coalesce((SELECT max(v) FROM u), 0) c, count() n FROM t ORDER BY k"));
+            TestUtils.assertEquals("""
+                    k\ts\tn
+                    0\t8\t2
+                    1\t4\t2
+                    """, runSql(QueryEngine.BATCH, "SELECT k, CASE WHEN k = 0 THEN (SELECT max(v) FROM u) ELSE (SELECT min(v) FROM u) END s, count() n FROM t ORDER BY k"));
+            TestUtils.assertEquals("""
+                    s\tn
+                    4\t2
+                    5\t2
+                    """, runSql(QueryEngine.BATCH, "SELECT k + (SELECT max(a) FROM u) s, count() n FROM t ORDER BY s"));
+            TestUtils.assertEquals("""
+                    k\ts\tn
+                    0\t5\t2
+                    1\t6\t2
+                    """, runSql(QueryEngine.BATCH, "SELECT k, k + 1 + (SELECT max(a) FROM u) s, count() n FROM t ORDER BY k"));
+
+            // P1-51: empty static interval combined with timestamp filter must not fail after dead timestamp pruning.
+            final String p151Sql = "SELECT k, count() n FROM ts_tbl WHERE v != v AND ts >= '2024-01-02' GROUP BY k";
+            TestUtils.assertEquals("k\tn\n", runSql(QueryEngine.LEGACY, p151Sql));
+            TestUtils.assertEquals("k\tn\n", runSql(QueryEngine.BATCH, p151Sql));
+
+            // P0-7: keyless count_distinct with FILTER inside SAMPLE BY must match LEGACY without UAF.
+            final String p07Sql = "SELECT ts, count_distinct(v) FILTER (WHERE v % 3 = 0) c FROM ts_tbl SAMPLE BY 1d";
+            TestUtils.assertEquals(runSql(QueryEngine.LEGACY, p07Sql), runSql(QueryEngine.BATCH, p07Sql));
+        });
+    }
+
     private static String complementIdRows(String allRows, String matchedRows) {
         final String[] allLines = allRows.split("\n");
         final String[] matchedLines = matchedRows.split("\n");

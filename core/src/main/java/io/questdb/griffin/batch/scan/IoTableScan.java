@@ -418,6 +418,11 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
     }
 
     @Override
+    public boolean hasIntervals() {
+        return intervals != null;
+    }
+
+    @Override
     public boolean isUsingIndex() {
         return false;
     }
@@ -814,8 +819,8 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
             out[3] = isBackward ? 1L : 0L;
             return true;
         }
-        final byte firstFmt = reader.getPartitionFormat(pFirst);
-        final byte lastFmt = reader.getPartitionFormat(pLast);
+        final byte firstFmt = reader.getPartitionFormatFromMetadata(pFirst);
+        final byte lastFmt = reader.getPartitionFormatFromMetadata(pLast);
         if ((firstFmt != PartitionFormat.NATIVE && firstFmt != PartitionFormat.PARQUET)
                 || (lastFmt != PartitionFormat.NATIVE && lastFmt != PartitionFormat.PARQUET)) {
             return false;
@@ -1064,7 +1069,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
                         deferredMaxPartRows = partRows;
                         continue;
                     }
-                    final byte fmt = reader.getPartitionFormat(p);
+                    final byte fmt = reader.getPartitionFormatFromMetadata(p);
                     if (fmt == PartitionFormat.NATIVE) {
                         if (!canReadNativeTimestampFile(p, partRows, tableTsIdx)) {
                             return false;
@@ -1235,7 +1240,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
             }
             // Resolve at most 2 deferred completely-inside endpoint partitions (never opens interior partitions).
             if (deferredMinPart >= 0) {
-                final byte fmt = reader.getPartitionFormat(deferredMinPart);
+                final byte fmt = reader.getPartitionFormatFromMetadata(deferredMinPart);
                 if (fmt == PartitionFormat.NATIVE) {
                     if (!canReadNativeTimestampFile(deferredMinPart, deferredMinPartRows, tableTsIdx)) {
                         return false;
@@ -1307,7 +1312,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
                 }
             }
             if (deferredMaxPart >= 0) {
-                final byte fmt = reader.getPartitionFormat(deferredMaxPart);
+                final byte fmt = reader.getPartitionFormatFromMetadata(deferredMaxPart);
                 if (fmt == PartitionFormat.NATIVE) {
                     if (!canReadNativeTimestampFile(deferredMaxPart, deferredMaxPartRows, tableTsIdx)) {
                         return false;
@@ -1486,10 +1491,6 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
 
     int getFrameSplitDrivers() {
         return frameSplitDrivers;
-    }
-
-    boolean hasIntervals() {
-        return intervals != null;
     }
 
     @Nullable LongList getIntervals() {

@@ -244,13 +244,14 @@ public class ParquetAdaptiveWriterAndCountTest extends AbstractBatchEngineTest {
             // 7:search_phrase, 8:tag, 9:watch_id, 10:url, 11:skewed_id, 12:wide_byte,
             // 13:forced_plain_int, 14:forced_dlba_vc, 15:forced_dict_int, 16:sym, 17:flag
             //
-            // Adaptive RLE_DICTIONARY activates on low-card DEFAULT columns + explicit RLE_DICTIONARY + SYMBOL:
-            ParquetTestUtils.assertColumnsUseDictionaryEncoding(pqPath, ff, 1, 2, 3, 4, 5, 6, 7, 8, 15, 16);
+            // Adaptive RLE_DICTIONARY activates on low-card DEFAULT columns (including wide_byte,
+            // since Parquet stores BYTE as 4-byte INT32) + explicit RLE_DICTIONARY + SYMBOL:
+            ParquetTestUtils.assertColumnsUseDictionaryEncoding(pqPath, ff, 1, 2, 3, 4, 5, 6, 7, 8, 12, 15, 16);
 
-            // High-card / skewed / >16-val BYTE / explicit PLAIN / explicit DLBA / designated ts / BOOLEAN stay non-dict:
-            ParquetTestUtils.assertColumnsDoNotUseDictionaryEncoding(pqPath, ff, 0, 9, 10, 11, 12, 13, 14, 17);
-            // Designated ts, constant-stride watch_id, mostly-monotonic skewed_id, and sawtooth wide_byte adaptively select DELTA_BINARY_PACKED:
-            ParquetTestUtils.assertColumnsUseEncoding(pqPath, ff, ParquetEncoding.ENCODING_DELTA_BINARY_PACKED, 0, 9, 11, 12);
+            // High-card / skewed / explicit PLAIN / explicit DLBA / designated ts / BOOLEAN stay non-dict:
+            ParquetTestUtils.assertColumnsDoNotUseDictionaryEncoding(pqPath, ff, 0, 9, 10, 11, 13, 14, 17);
+            // Designated ts, constant-stride watch_id, and mostly-monotonic skewed_id adaptively select DELTA_BINARY_PACKED:
+            ParquetTestUtils.assertColumnsUseEncoding(pqPath, ff, ParquetEncoding.ENCODING_DELTA_BINARY_PACKED, 0, 9, 11);
             // Explicit PLAIN stays PLAIN:
             ParquetTestUtils.assertColumnsUseEncoding(pqPath, ff, ParquetEncoding.ENCODING_PLAIN, 13);
             ParquetTestUtils.assertColumnsUseEncoding(pqPath, ff, ParquetEncoding.ENCODING_DELTA_LENGTH_BYTE_ARRAY, 10, 14);
@@ -550,6 +551,45 @@ public class ParquetAdaptiveWriterAndCountTest extends AbstractBatchEngineTest {
                 });
             }
         }
+    }
+
+    @Test
+    public void testAdaptiveTextDictUrlsRunsAndSmallInts() throws Exception {
+        assertMemoryLeak(() -> {
+            final String pad80 = "https://example.com/analytics/clickbench/path/segment/alpha/beta/gamma/url_";
+            final String pad560 = pad80.repeat(7);
+            execute("CREATE TABLE p150_m2_src AS ("
+                    + "SELECT "
+                    + "  timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000_000L) ts, "
+                    + "  ('" + pad80 + "' || (x % 700))::VARCHAR url700, "
+                    + "  ('" + pad560 + "' || (x % 1200))::VARCHAR text600, "
+                    + "  ('" + pad80 + "' || ((x - 1) / 60))::VARCHAR run60, "
+                    + "  rnd_int(-100, 100, 0)::BYTE b_col, "
+                    + "  rnd_short(0, 1000) s_col, "
+                    + "  ('" + pad80 + "' || x)::VARCHAR uniq_url "
+                    + "FROM long_sequence(50_000)"
+                    + ") TIMESTAMP(ts) PARTITION BY YEAR");
+            execute("INSERT INTO p150_m2_src VALUES ('2025-01-01T00:00:00.000000Z', 'tail', 'tail', 'tail', 0, 0, 'tail')");
+            execute("ALTER TABLE p150_m2_src CONVERT PARTITION TO PARQUET LIST '2024'");
+
+            final Path parquetFile = findParquetFile(engine, "p150_m2_src");
+            // col 1 = url700, col 2 = text600, col 3 = run60, col 4 = b_col, col 5 = s_col, col 6 = uniq_url
+            assertRowGroupDictEncoding(parquetFile.toString(), configuration.getFilesFacade(), 1, true);
+            assertRowGroupDictEncoding(parquetFile.toString(), configuration.getFilesFacade(), 2, true);
+            assertRowGroupDictEncoding(parquetFile.toString(), configuration.getFilesFacade(), 3, true);
+            assertRowGroupDictEncoding(parquetFile.toString(), configuration.getFilesFacade(), 4, true);
+            assertRowGroupDictEncoding(parquetFile.toString(), configuration.getFilesFacade(), 5, true);
+            assertRowGroupDictEncoding(parquetFile.toString(), configuration.getFilesFacade(), 6, false);
+
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                assertMatchesLegacyWithMetrics(compiler, sqlExecutionContext,
+                        "SELECT count(), max(length(url700)), sum(b_col), sum(s_col) FROM p150_m2_src WHERE url700 LIKE '%99%'");
+                assertMatchesLegacyWithMetrics(compiler, sqlExecutionContext,
+                        "SELECT count() FROM p150_m2_src WHERE run60 LIKE '%42%'");
+                assertMatchesLegacyWithMetrics(compiler, sqlExecutionContext,
+                        "SELECT count() FROM p150_m2_src WHERE text600 LIKE '%1199%'");
+            }
+        });
     }
 
     private static void assertRowGroupDictEncoding(String parquetFilePath, FilesFacade ff, int colIdx, boolean... expectedDict) {

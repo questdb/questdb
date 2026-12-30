@@ -240,6 +240,8 @@ public final class CsvNativeDecoder {
 
     public static native int scanCopyPreflight(long bufAddr, long bufLen, byte delimiter) throws CairoException;
 
+    public static native void scanMappedChunkBoundary(long bufAddr, long bufLen, byte delimiter, long outDescAddr) throws CairoException;
+
     public static native int scanQuoteParity(long bufAddr, long bufLen);
 
     public static SniffResult sniff(

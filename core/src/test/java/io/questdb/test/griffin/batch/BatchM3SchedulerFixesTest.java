@@ -33,6 +33,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.read.ScanReadMode;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
@@ -1661,6 +1662,16 @@ public class BatchM3SchedulerFixesTest extends AbstractCairoTest {
             @Override
             public @NotNull NanosecondClock getNanosecondClock() {
                 return () -> 1_000L;
+            }
+
+            @Override
+            public ScanReadMode getBatchReadMode() {
+                return ScanReadMode.MMAP;
+            }
+
+            @Override
+            public ScanReadMode resolveBatchReadMode() {
+                return ScanReadMode.MMAP;
             }
         };
         assertMemoryLeak(() -> {

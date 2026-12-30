@@ -198,7 +198,7 @@ public class FilterConjunctOrderTest extends AbstractCairoTest {
                         if (test[0] != null) {
                             TestUtils.assertContains(plan, "filter: " + test[0] + '\n');
                         }
-                        Assert.assertEquals(plan, test[0] != null, plan.lines().filter(line -> line.contains("filter: ")).count() == 2);
+                        Assert.assertEquals(plan, test[0] != null, plan.lines().filter(line -> line.contains(" - filter: ")).count() == 2);
                         // legacy draws in the order of the rows where one thread filters them
                         context.setParallelFilterEnabled(false);
                         final String expected = print(engine, context, test[2], QueryEngine.LEGACY);

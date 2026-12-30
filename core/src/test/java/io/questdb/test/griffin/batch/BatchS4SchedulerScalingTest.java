@@ -606,6 +606,7 @@ public class BatchS4SchedulerScalingTest extends AbstractCairoTest {
 
     @Test(timeout = 120_000)
     public void testSparseBatchDensificationAllTypesSelectivitiesAndOomFallback() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         final TestWorkerPool pool = new TestWorkerPool("s4-sparse", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (db, compiler, ctx) -> {
             ctx.setQueryEngine(QueryEngine.LEGACY);

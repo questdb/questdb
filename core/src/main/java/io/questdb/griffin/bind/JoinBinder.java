@@ -1843,9 +1843,8 @@ final class JoinBinder implements Mutable {
 
     /**
      * Resolves a nested {@code value IN (query)} below OR, NOT, or CASE over the block's bound source {@code scope}.
-     * Keeps uncorrelated SYMBOL column and explicit {@code ::SYMBOL} casts on the native {@code InSymbolCursorFunctionFactory}
-     * path (preserving SubqueryMerge and zero-copy TextSet). For all other cases, binds the inner query once and builds
-     * the logical mark-join aggregate directly over its bound plan.
+     * Keeps small or non-candidate uncorrelated SYMBOL predicates on the native {@code InSymbolCursorFunctionFactory}
+     * path and converts all other cases into a logical mark-join aggregate over the bound inner plan.
      */
     private void resolveNestedIn(
             int index,
@@ -1883,7 +1882,6 @@ final class JoinBinder implements Mutable {
                     joinedSubqueries.resolveKept(index);
                     return;
                 }
-                ctx.functionBinder.detachValueSubquery(boundSubquery);
             }
             innerRoot = boundSubquery.getRoot();
             isInnerCorrelated = boundSubquery.isCorrelated();
@@ -1916,10 +1914,17 @@ final class JoinBinder implements Mutable {
         final boolean isMarkCorrelated;
         final int markDepth;
         if (innerRoot != null) {
-            reusableUncorrelated = null;
             resolvedInnerRoot = innerRoot;
             isMarkCorrelated = isInnerCorrelated || hasOuterLhs || hasOuterGuard
                     || LogicalPlans.hasSubquery(outerLhs) || outerGuard != null && LogicalPlans.hasSubquery(outerGuard);
+            if (isMarkCorrelated) {
+                if (!isInnerCorrelated) {
+                    ctx.functionBinder.detachValueSubquery(boundSubquery);
+                }
+                reusableUncorrelated = null;
+            } else {
+                reusableUncorrelated = boundSubquery;
+            }
             markDepth = boundSubquery.getDepth();
         } else if (hasOuterLhs || hasOuterGuard || LogicalPlans.hasSubquery(outerLhs)
                 || outerGuard != null && LogicalPlans.hasSubquery(outerGuard)) {

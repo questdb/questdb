@@ -4612,12 +4612,11 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 // an interval of two hours, of rows of one row group in eight, whose timestamps the claim searches
                 new Shape("SELECT ts, v FROM p WHERE ts IN '1970-01-01T12:05;40m'", "", "ts v", 0.13),
                 new Shape("SELECT v, s FROM p LIMIT 3", "", "v s", 0.05),
-                // the values of v and s take few bytes of the file each, so the sort copies them
-                new Shape("SELECT x, v, s FROM p ORDER BY i, x LIMIT 5", "x i v s", "", 0)
+                // the values of v are read back by locator for the five winning rows (rows 5_847, 6_887 and 7_927 in Parquet)
+                new Shape("SELECT x, v, s FROM p ORDER BY i, x LIMIT 5", "x i s", "v", 0.55, true)
         };
         final Shape[] uncompressedShapes = shapes.clone();
-        // the values of v are wide, so the sort reads those of its five rows back. The Parquet rows among them are rows 5_847,
-        // 6_887 and 7_927 of the table, and the pages before a row in its row group tell where its page is: 0.33 of v
+        // uncompressed v pages are wider, so reading back the three winning Parquet rows takes at most 0.35 of v
         uncompressedShapes[shapes.length - 1] = new Shape("SELECT x, v, s FROM p ORDER BY i, x LIMIT 5", "x i s", "v", 0.35, true);
         for (int round = 0; round < 4; round++) {
             final boolean isCompressed = round < 2;
@@ -4652,8 +4651,10 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                         whole += Arrays.asList(shape.whole().split(" ")).contains(column) ? bytes.get(column) : 0;
                         partial += Arrays.asList(shape.partial().split(" ")).contains(column) ? bytes.get(column) : 0;
                     }
+                    // ExtentPlan spans gaps up to 10% (SPAN_PERCENT = 90) when coalescing non-adjacent columns or read-back
+                    final long spanAllowance = whole / 9;
                     final String message = shape.sql() + ": " + read + " bytes read, whole " + whole + ", partial " + partial;
-                    Assert.assertTrue(message, read >= whole - columns.length * slack && read <= whole + partial * shape.share() + metadataBytes + columns.length * slack);
+                    Assert.assertTrue(message, read >= whole - columns.length * slack && read <= whole + spanAllowance + partial * shape.share() + metadataBytes + columns.length * slack);
                     // the evidence counts the reads of the native partition too
                     Assert.assertTrue(message, evidence.getMetric(PlanAnalysis.Metric.READ_BYTES) + evidence.getMetric(PlanAnalysis.Metric.REFETCH_BYTES) >= read);
                 }
@@ -4678,9 +4679,9 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 new Shape("SELECT count() n, max(w) w FROM pages WHERE v = 3", "v", "w", 0.1, 0.3),
                 new Shape("SELECT x, w FROM pages WHERE v = 3 ORDER BY ts DESC", "x v", "w", 0.1, 0.3),
                 new Shape("SELECT count() n, max(w) w FROM pages WHERE v = 3 AND x % 7 = 2", "x v", "w", 0.1, 0.3),
-                new Shape("SELECT x, w FROM pages WHERE u = 'the key 77'", "x u", "w", 0.04, 0.1),
-                // no value of a dictionary passes: the scan reads the dictionaries, which take less than half of u, and no page of rows
-                new Shape("SELECT count() n, max(w) w FROM pages WHERE u = 'the key 5x'", "", "u", 0, 0.6)
+                new Shape("SELECT x, w FROM pages WHERE u = 'the key 77'", "x u", "w", 0.02, 0.05),
+                // no value of a dictionary passes: the scan reads u's dictionaries, page headers and page index, and no page of w
+                new Shape("SELECT count() n, max(w) w FROM pages WHERE u = 'the key 5x'", "", "u", 0, 0.85)
         };
         final ParquetReads ff = new ParquetReads("pages~");
         assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
@@ -4701,7 +4702,8 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 ff.reset();
                 final PlanAnalysis evidence = readEvidence(compiler, context, shape.sql());
                 final long read = ff.assertReadOnce(shape.sql(), isDirect, false);
-                double max = bytes.get(shape.partial()) * shape.maxShare();
+                // direct IO aligns page-index and footer reads to 4 KiB blocks on top of the data/dictionary share
+                double max = bytes.get(shape.partial()) * shape.maxShare() + (isDirect ? 8L * Files.DIRECT_IO_ALIGNMENT : 0);
                 for (String column : shape.whole().split(" ")) {
                     max += bytes.getOrDefault(column, 0L);
                 }

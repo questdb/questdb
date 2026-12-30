@@ -417,6 +417,50 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
     }
 }
 
+/// Scans a raw mapped chunk in a single SIMD pass and writes three `i64` values to `out_desc_addr`:
+/// `[quote_parity (0 or 1), first_even_nl (-1 if none), first_odd_nl (-1 if none)]`.
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_scanMappedChunkBoundary(
+    mut env: JNIEnv,
+    _class: JClass,
+    buf_addr: *const u8,
+    buf_len: jlong,
+    delimiter: jbyte,
+    out_desc_addr: *mut i64,
+) {
+    let env = &mut env;
+    match catch_unwind(AssertUnwindSafe(|| -> Result<(), CsvError> {
+        if buf_len < 0 || (buf_len > 0 && buf_addr.is_null()) || out_desc_addr.is_null() {
+            return Err(CsvError::invalid_config(
+                "invalid buffer passed to CsvNativeDecoder.scanMappedChunkBoundary",
+            ));
+        }
+        let st = if buf_len == 0 {
+            Default::default()
+        } else {
+            // SAFETY: caller guarantees `buf_addr` is readable for `buf_len` bytes.
+            let bytes = unsafe { slice::from_raw_parts(buf_addr, buf_len as usize) };
+            scan_chunk_boundary(bytes, delimiter as u8, None, None, None, Tier::detect())
+        };
+        // SAFETY: caller guarantees `out_desc_addr` points to at least 3 writable `i64` values.
+        unsafe {
+            *out_desc_addr = st.quote_parity as i64;
+            *out_desc_addr.add(1) = st.first_even_nl.map_or(-1, |v| v as i64);
+            *out_desc_addr.add(2) = st.first_odd_nl.map_or(-1, |v| v as i64);
+        }
+        Ok(())
+    })) {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            throw_csv_err::<()>(env, err);
+        }
+        Err(_) => {
+            CairoException::new("panic in CsvNativeDecoder.scanMappedChunkBoundary")
+                .throw::<()>(env);
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_destroyBatchBuffers(
     _env: JNIEnv,

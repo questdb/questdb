@@ -945,48 +945,40 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, a INT) TIMESTAMP(ts) PARTITION BY DAY");
             assertExplain("SELECT a FROM t WHERE ts IN '2024-01-01;1d;2d;2'", """
-                            ------------------------------------------
-                            | Id | Operation       | Table | Workers |
-                            ------------------------------------------
-                            |  0 | Projection      |       |       1 |
-                            |* 1 | └─Interval Scan | t     |       1 |
-                            ------------------------------------------
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | t     |       1 |
+                            ----------------------------------------
 
-                              0 - columns: [a]
-                              1 - intervals: ts in [2024-01-01, 2024-01-02), [2024-01-03, 2024-01-04)
+                              0 - intervals: ts in [2024-01-01, 2024-01-02), [2024-01-03, 2024-01-04)
                             """);
             assertExplain("SELECT a FROM t WHERE ts > '2024-01-02T03'", """
-                            ------------------------------------------
-                            | Id | Operation       | Table | Workers |
-                            ------------------------------------------
-                            |  0 | Projection      |       |       1 |
-                            |* 1 | └─Interval Scan | t     |       1 |
-                            ------------------------------------------
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | t     |       1 |
+                            ----------------------------------------
 
-                              0 - columns: [a]
-                              1 - intervals: ts in [2024-01-02T03:00:00.000001Z, +inf)
+                              0 - intervals: ts in [2024-01-02T03:00:00.000001Z, +inf)
                             """);
             assertExplain("SELECT a FROM t WHERE ts IN ('2024-01-01', '2024-01-03')", """
-                            ------------------------------------------
-                            | Id | Operation       | Table | Workers |
-                            ------------------------------------------
-                            |  0 | Projection      |       |       1 |
-                            |* 1 | └─Interval Scan | t     |       1 |
-                            ------------------------------------------
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | t     |       1 |
+                            ----------------------------------------
 
-                              0 - columns: [a]
-                              1 - intervals: ts in 2024-01-01T00:00:00Z, 2024-01-03T00:00:00Z
+                              0 - intervals: ts in 2024-01-01T00:00:00Z, 2024-01-03T00:00:00Z
                             """);
             assertExplain("SELECT a FROM t WHERE ts < '2024-01-02'", """
-                            ------------------------------------------
-                            | Id | Operation       | Table | Workers |
-                            ------------------------------------------
-                            |  0 | Projection      |       |       1 |
-                            |* 1 | └─Interval Scan | t     |       1 |
-                            ------------------------------------------
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | t     |       1 |
+                            ----------------------------------------
 
-                              0 - columns: [a]
-                              1 - intervals: ts in [-inf, 2024-01-02)
+                              0 - intervals: ts in [-inf, 2024-01-02)
                             """);
             execute("INSERT INTO t SELECT timestamp_sequence('2023-12-31T12', 3_600_000_000), x::int FROM long_sequence(48)");
             execute("CREATE TABLE d AS (SELECT x::int n FROM long_sequence(30))");

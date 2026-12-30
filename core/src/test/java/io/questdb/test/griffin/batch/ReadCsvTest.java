@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.batch;
 
+import io.questdb.Metrics;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
@@ -38,6 +39,7 @@ import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.str.LPSZ;
@@ -45,6 +47,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
+import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import io.questdb.test.tools.TripAtCheckCircuitBreaker;
@@ -1161,6 +1164,116 @@ public class ReadCsvTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
                 sqlExecutionContext.setQueryEngine(prev);
             }
+        });
+    }
+
+    @Test
+    public void testParallelCountAndQuotedWaveAndFullPrecisionDoubles() throws Exception {
+        assertMemoryLeak(() -> {
+            final StringBuilder sb = new StringBuilder(1_600_000);
+            sb.append("id,note,val\n");
+            final String[] specialDoubles = {
+                    "1.2345678901234567",
+                    "-9.876543210987654",
+                    "0.0000000000000000000000012345678901234567",
+                    "3.141592653589793",
+                    "1.7976931348623157e+308",
+                    "2.2250738585072014e-308",
+                    "5e-324",
+                    "-0.0",
+                    "0.0e-400",
+                    "100000000000000000000.0"
+            };
+            final int totalRows = 16_000;
+            for (int i = 0; i < totalRows; i++) {
+                final String d = specialDoubles[i % specialDoubles.length];
+                if (i % 97 == 0) {
+                    // Multiline quoted field spanning across 256 KiB chunk boundaries.
+                    sb.append(i).append(",\"lineA_").append(i).append("\nlineB_\"\"quoted\"\"_").append(i)
+                            .append(" padding_0123456789abcdef0123456789abcdef\",").append(d).append('\n');
+                } else {
+                    sb.append(i).append(",\"plain_row_").append(i)
+                            .append("_padding_0123456789abcdef0123456789abcdef\",").append(d).append('\n');
+                }
+            }
+            writeCsv("p1_46_47_48.csv", sb.toString());
+            writeCsv("p1_48_overflow.csv", "val\n1e500\n");
+            writeCsv("p1_48_underflow.csv", "val\n1e-400\n");
+
+            final String countSql = "SELECT count(*) FROM read_csv('p1_46_47_48.csv')";
+            final String aggSql = "SELECT count(*), sum(id), min(val), max(val), count(val) FROM read_csv('p1_46_47_48.csv')";
+            final String edgeSql = "SELECT id, val FROM read_csv('p1_46_47_48.csv') WHERE id < 10 ORDER BY id";
+
+            // P1-46: EXPLAIN count(*) over read_csv must run in parallel, not serial "counts the rows the scan reports".
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            try {
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                final StringSink plan = new StringSink();
+                printSql("EXPLAIN " + countSql, plan);
+                Assert.assertFalse("read_csv count(*) must not force serial scan-size count: " + plan,
+                        plan.toString().contains("counts the rows the scan reports"));
+            } finally {
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+
+            // P1-47 & P1-48: parity across LEGACY and BATCH (mmap / io / direct_io), including multi-driver wave scan.
+            assertAllModesParity(countSql);
+            assertAllModesParity(aggSql);
+            assertAllModesParity(edgeSql);
+
+            // Multi-driver 4-worker pool exercises parallel mapped boundary wave scanning (readers.size() == 4),
+            // including full scan, cursor.toTop(), and early-stop LIMIT on quoted multiline chunks.
+            final StringSink expectedAgg = new StringSink();
+            final StringSink expectedCount = new StringSink();
+            final QueryEngine prevEngine = sqlExecutionContext.getQueryEngine();
+            try {
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                printSql(aggSql, expectedAgg);
+                printSql(countSql, expectedCount);
+            } finally {
+                sqlExecutionContext.setQueryEngine(prevEngine);
+            }
+            TestUtils.execute(
+                    new TestWorkerPool("p1-47-csv-wave", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
+                    (poolEngine, poolCompiler, poolCtx) -> {
+                        final QueryEngine pPrev = poolCtx.getQueryEngine();
+                        poolCtx.setQueryEngine(QueryEngine.BATCH);
+                        try {
+                            try (RecordCursorFactory f = poolCompiler.compile(aggSql, poolCtx).getRecordCursorFactory();
+                                 RecordCursor c = f.getCursor(poolCtx)) {
+                                final StringSink out1 = new StringSink();
+                                CursorPrinter.println(c, f.getMetadata(), out1);
+                                TestUtils.assertEquals("parallel wave agg pass 1", expectedAgg, out1);
+                                c.toTop();
+                                final StringSink out2 = new StringSink();
+                                CursorPrinter.println(c, f.getMetadata(), out2);
+                                TestUtils.assertEquals("parallel wave agg toTop", expectedAgg, out2);
+                            }
+                            try (RecordCursorFactory f = poolCompiler.compile(countSql, poolCtx).getRecordCursorFactory();
+                                 RecordCursor c = f.getCursor(poolCtx)) {
+                                final StringSink out = new StringSink();
+                                CursorPrinter.println(c, f.getMetadata(), out);
+                                TestUtils.assertEquals("parallel wave count(*)", expectedCount, out);
+                            }
+                            try (RecordCursorFactory f = poolCompiler.compile("SELECT id FROM read_csv('p1_46_47_48.csv') LIMIT 5", poolCtx).getRecordCursorFactory();
+                                 RecordCursor c = f.getCursor(poolCtx)) {
+                                int seen = 0;
+                                while (c.hasNext()) {
+                                    seen++;
+                                }
+                                Assert.assertEquals(5, seen);
+                            }
+                        } finally {
+                            poolCtx.setQueryEngine(pPrev);
+                        }
+                    },
+                    configuration,
+                    LOG
+            );
+
+            // Overflow / underflow rejection parity for P1-48.
+            assertExecutionFailsAllModes("SELECT * FROM read_csv('p1_48_overflow.csv', ',', true, 'val DOUBLE')", "failed to parse CSV field as DOUBLE");
+            assertExecutionFailsAllModes("SELECT * FROM read_csv('p1_48_underflow.csv', ',', true, 'val DOUBLE')", "failed to parse CSV field as DOUBLE");
         });
     }
 

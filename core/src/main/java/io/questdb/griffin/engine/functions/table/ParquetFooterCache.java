@@ -104,7 +104,7 @@ public final class ParquetFooterCache implements QuietCloseable {
                 dev = ino = size = mtimeSec = mtimeNsec = ctimeSec = ctimeNsec = 0;
             } else {
                 if (statBuf == 0) {
-                    statBuf = Unsafe.malloc(STAT_BUF_BYTES, MemoryTag.NATIVE_DEFAULT);
+                    statBuf = Unsafe.malloc(STAT_BUF_BYTES, MemoryTag.NATIVE_TABLE_READER);
                 }
                 isStatOk = statFileIdentity0(path.ptr(), statBuf) == 0;
                 if (isStatOk) {
@@ -271,7 +271,7 @@ public final class ParquetFooterCache implements QuietCloseable {
                 return false;
             }
             if (statBuf == 0) {
-                statBuf = Unsafe.malloc(STAT_BUF_BYTES, MemoryTag.NATIVE_DEFAULT);
+                statBuf = Unsafe.malloc(STAT_BUF_BYTES, MemoryTag.NATIVE_TABLE_READER);
             }
             if (fstatFileIdentity0(osFd, statBuf) != 0) {
                 return false;
@@ -315,7 +315,7 @@ public final class ParquetFooterCache implements QuietCloseable {
                 fd = -1;
             }
             decoder = new ParquetFileDecoder();
-            decoder.of(addr, fileSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            decoder.of(addr, fileSize, MemoryTag.NATIVE_TABLE_READER);
             final CachedParquetFile file = new CachedParquetFile(ff, fd, addr, fileSize, decoder);
             fd = -1;
             addr = 0;
@@ -362,7 +362,7 @@ public final class ParquetFooterCache implements QuietCloseable {
                 isStatClosed = true;
             }
             if (statBuf != 0) {
-                statBuf = Unsafe.free(statBuf, STAT_BUF_BYTES, MemoryTag.NATIVE_DEFAULT);
+                statBuf = Unsafe.free(statBuf, STAT_BUF_BYTES, MemoryTag.NATIVE_TABLE_READER);
             }
         }
         if (removed == null) {

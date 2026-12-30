@@ -780,6 +780,7 @@ public class BatchM1OptimiserFixesTest extends AbstractCairoTest {
 
     @Test
     public void testPlanMatcherPreservesReadModeHintsAndRejectsObservedMerge() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (id INT, k INT, v LONG)");
             execute("INSERT INTO t SELECT x::INT, (x % 5)::INT, x * 10 FROM long_sequence(50)");

@@ -45,6 +45,7 @@ import io.questdb.griffin.batch.kernel.NativeExpressions;
 import io.questdb.griffin.batch.kernel.NativeRowBatch;
 import io.questdb.griffin.batch.kernel.NativeWindow;
 import io.questdb.std.BoolList;
+import io.questdb.std.FiberLocal;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
@@ -63,8 +64,8 @@ import java.util.function.LongConsumer;
  * one driver. {@link Reader}s then read the rows and the results in the order of the input, any number at a time.
  */
 final class StoredWindow implements PipelineSink, QuietCloseable {
-    // Transient per-thread context for synchronous `Rows.free()`; deferred frees on other threads see null and run serially.
-    private static final ThreadLocal<@Nullable SqlExecutionContext> FREE_CONTEXT = new ThreadLocal<>();
+    // Transient per-fiber context for synchronous `Rows.free()`; deferred frees on other fibers/threads see null and run serially.
+    private static final FiberLocal<ContextSlot> FREE_CONTEXT = new FiberLocal<>(ContextSlot::new);
     // per-driver native batches and reusable scratch buffer for symbol dictionary pointers
     private final DriverBatches batches;
     private final ObjList<Driver> drivers;
@@ -214,16 +215,13 @@ final class StoredWindow implements PipelineSink, QuietCloseable {
         if (context == null) {
             return freed.release(failure);
         }
-        final SqlExecutionContext prevContext = FREE_CONTEXT.get();
-        FREE_CONTEXT.set(context);
+        final ContextSlot slot = FREE_CONTEXT.get();
+        final SqlExecutionContext prevContext = slot.context;
+        slot.context = context;
         try {
             return freed.release(failure);
         } finally {
-            if (prevContext == null) {
-                FREE_CONTEXT.remove();
-            } else {
-                FREE_CONTEXT.set(prevContext);
-            }
+            slot.context = prevContext;
         }
     }
 
@@ -620,7 +618,7 @@ final class StoredWindow implements PipelineSink, QuietCloseable {
             }
             try {
                 if (exec != 0) {
-                    final SqlExecutionContext context = FREE_CONTEXT.get();
+                    final SqlExecutionContext context = FREE_CONTEXT.get().context;
                     if (context != null) {
                         try {
                             final int parts = Math.toIntExact(NativeWindow.freePartCount(exec));
@@ -696,5 +694,9 @@ final class StoredWindow implements PipelineSink, QuietCloseable {
         private synchronized void setExecution(long execution) {
             this.execution = execution;
         }
+    }
+
+    private static final class ContextSlot {
+        private @Nullable SqlExecutionContext context;
     }
 }

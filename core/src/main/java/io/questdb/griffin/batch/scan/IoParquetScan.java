@@ -1033,7 +1033,8 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
                 if (pageWaitObserver != null) {
                     pageWaitObserver.run();
                 }
-                throw target.suspend();
+                target.suspend();
+                throw QueryPendingException.INSTANCE;
             }
         }
         cancelRowGroupMemoryWait(target);

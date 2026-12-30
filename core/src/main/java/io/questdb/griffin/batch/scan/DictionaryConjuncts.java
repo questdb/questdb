@@ -369,14 +369,21 @@ public final class DictionaryConjuncts {
     }
 
     /**
+     * Records a morsel whose kept rows were listed (including an empty list when dictionaries eliminated every row).
+     */
+    void countListedMorsel() {
+        if (metrics != null) {
+            metrics.addMetric(PlanAnalysis.Metric.DICTIONARY_LISTED_MORSELS, 1);
+        }
+    }
+
+    /**
      * Lists the frame rows that the test left, see {@link ParquetDictionaryFilter#listKeptRows}.
      */
     void listKeptRows(DirectIntList target, int rowLo, boolean isDescending) {
         assert filter != null;
         filter.listKeptRows(target, rowLo, isDescending);
-        if (metrics != null) {
-            metrics.addMetric(PlanAnalysis.Metric.DICTIONARY_LISTED_MORSELS, 1);
-        }
+        countListedMorsel();
     }
 
     public void open(@Nullable MemoryTracker memoryTracker, @Nullable PlanAnalysis metrics) {

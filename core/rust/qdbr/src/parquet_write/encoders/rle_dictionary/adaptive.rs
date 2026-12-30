@@ -52,9 +52,16 @@ pub const ADAPTIVE_MIN_ROWS: usize = 64;
 
 /// Number of evenly strided samples inspected in Stage 1 across the row group.
 /// 1024 samples cleanly separate medium-cardinality dictionary columns (both periodic
-/// `x % 1000` and uniform random `K <= 25_000..50_000`) from truly unique columns
-/// (`WatchID`, `URL`, `UUID`, where 1024/1024 samples are distinct).
-const PROBE_SAMPLES: usize = 1_024;
+/// Number of contiguous neighbor windows sampled in Stage 1.
+const PROBE_WINDOWS: usize = 8;
+
+/// Number of contiguous rows per Stage 1 window (`8 * 128 = 1,024` total samples).
+/// Sampling contiguous windows of neighbors detects local runs (e.g. 60 equal rows in a row)
+/// while streaming sequential cache lines instead of taking 1,024 strided cache misses.
+const PROBE_WINDOW_LEN: usize = 128;
+
+/// Total samples taken in Stage 1 (`PROBE_WINDOWS * PROBE_WINDOW_LEN`).
+const PROBE_SAMPLES: usize = PROBE_WINDOWS * PROBE_WINDOW_LEN;
 
 /// Stack-allocated open-addressing hash table size (power of two, >= 2 * PROBE_SAMPLES).
 /// 2048 * 8 bytes = 16 KiB -- fits comfortably inside L1D cache with zero heap allocations.
@@ -70,9 +77,15 @@ const MIN_PROPORTIONAL_NON_NULL_SAMPLES: usize = 32;
 /// column activates zero-materialization `LAYOUT_DICT` and `DictionaryFilter`.
 pub const MAX_ADAPTIVE_DICT_ENTRIES: usize = 65_536;
 
-/// Maximum uncompressed dictionary payload size in bytes (1 MiB, matching
+/// Default minimum uncompressed dictionary payload cap in bytes (1 MiB, matching
 /// ClickHouse / Velox / Arrow `dictionary_page_size_limit`).
 pub const MAX_ADAPTIVE_DICT_BYTES: usize = 1024 * 1024;
+
+/// Maximum dynamic uncompressed dictionary payload cap for large variable-length
+/// column chunks (16 MiB). Stage 1 scales `max_dict_bytes` as `clamp(est_raw / 4, 1 MiB, 16 MiB)`
+/// so large text chunks (e.g. 100 MB of 100-600 byte URLs with <= 65,536 distinct values)
+/// keep dictionary encoding instead of spilling to `DELTA_LENGTH_BYTE_ARRAY`.
+pub const MAX_ADAPTIVE_VARLEN_DICT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Minimum identical-key run length that Parquet hybrid-RLE encodes as an RLE run.
 pub(super) const MIN_RLE_RUN_LEN: usize = 8;
@@ -81,10 +94,8 @@ pub(super) const MIN_RLE_RUN_LEN: usize = 8;
 /// row-group row count.
 #[derive(Clone, Copy, Debug)]
 pub struct AdaptiveDictLimits {
-    /// Stage 1 strided probe bailout cap on distinct non-null values (out of `PROBE_SAMPLES`).
+    /// Stage 1 windowed probe bailout cap on distinct non-null values (out of `PROBE_SAMPLES`).
     pub probe_max_distinct: usize,
-    /// Stage 1 projected dictionary byte cap (varlen columns).
-    pub probe_max_projected_bytes: usize,
     /// Stage 2 Circuit Breaker 1: hard cap on distinct dictionary entries.
     pub max_entries: usize,
     /// Stage 2 Circuit Breaker 2: hard cap on uncompressed dictionary bytes.
@@ -99,21 +110,19 @@ impl AdaptiveDictLimits {
     pub fn for_column(tag: ColumnTypeTag, total_rows: usize) -> Self {
         use ColumnTypeTag::*;
         match tag {
-            // 1-byte native types: cap at 16 distinct values (4-bit keys); beyond 16
-            // unique values, PLAIN + LZ4/Zstd already beats dictionary indirection.
+            // 1-byte native types are stored as 4-byte INT32 in Parquet: allow all <= 256
+            // distinct values (<= 8-bit keys = 1/4 of raw INT32 storage), bounded by ratio check.
             Byte | GeoByte | Decimal8 => Self {
-                probe_max_distinct: 16,
-                probe_max_projected_bytes: usize::MAX,
-                max_entries: 16,
+                probe_max_distinct: 256,
+                max_entries: 256.min((total_rows / 4).max(16)),
                 max_dict_bytes: MAX_ADAPTIVE_DICT_BYTES,
                 max_ratio_pct: 85,
             },
-            // 2-byte native types: hard cap <= 256 entries (8-bit keys). Exceeding 256 distinct
-            // values in 1024 samples mathematically proves the column exceeds max_entries.
+            // 2-byte native types are stored as 4-byte INT32 in Parquet: allow up to 4,096
+            // distinct values (<= 12-bit keys < 32-bit INT32), staying below the M1 unpack cliff.
             Short | Char | GeoShort | Decimal16 => Self {
-                probe_max_distinct: 256,
-                probe_max_projected_bytes: usize::MAX,
-                max_entries: 256.min((total_rows / 4).max(16)),
+                probe_max_distinct: 1_008,
+                max_entries: 4_096.min((total_rows / 4).max(64)),
                 max_dict_bytes: MAX_ADAPTIVE_DICT_BYTES,
                 max_ratio_pct: 85,
             },
@@ -122,7 +131,6 @@ impl AdaptiveDictLimits {
             // while unique / very high-cardinality columns bail out in ~4 us.
             Int | Float | IPv4 | GeoInt | Decimal32 => Self {
                 probe_max_distinct: 1_008,
-                probe_max_projected_bytes: usize::MAX,
                 max_entries: MAX_ADAPTIVE_DICT_ENTRIES.min((total_rows / 4).max(64)),
                 max_dict_bytes: MAX_ADAPTIVE_DICT_BYTES,
                 max_ratio_pct: 85,
@@ -132,24 +140,21 @@ impl AdaptiveDictLimits {
             Long | Double | Date | Timestamp | GeoLong | Uuid | Long128 | Long256 | Decimal64
             | Decimal128 | Decimal256 => Self {
                 probe_max_distinct: 1_012,
-                probe_max_projected_bytes: usize::MAX,
                 max_entries: MAX_ADAPTIVE_DICT_ENTRIES.min((total_rows / 3).max(64)),
                 max_dict_bytes: MAX_ADAPTIVE_DICT_BYTES,
                 max_ratio_pct: 85,
             },
-            // Variable-length ByteArray types: allow up to 1016/1024 distinct in strided probe
-            // (plus projected dictionary byte cap), <= min(65_536, max(128, N/2)), <= 1 MiB
-            // dict payload, >= 8% win (and unlocks LAYOUT_DICT + DictionaryFilter).
+            // Variable-length ByteArray types: allow up to 1016/1024 distinct in windowed probe,
+            // <= min(65_536, max(128, N/2)), dynamic dict byte cap up to 16 MiB (scaled in Stage 1
+            // to clamp(est_raw_bytes / 4, 1 MiB, 16 MiB)), >= 8% win (unlocks LAYOUT_DICT + DictionaryFilter).
             Varchar | String | Binary => Self {
                 probe_max_distinct: 1_016,
-                probe_max_projected_bytes: 4 * MAX_ADAPTIVE_DICT_BYTES,
                 max_entries: MAX_ADAPTIVE_DICT_ENTRIES.min((total_rows / 2).max(128)),
                 max_dict_bytes: MAX_ADAPTIVE_DICT_BYTES,
                 max_ratio_pct: 92,
             },
             _ => Self {
                 probe_max_distinct: 0,
-                probe_max_projected_bytes: 0,
                 max_entries: 0,
                 max_dict_bytes: 0,
                 max_ratio_pct: 0,
@@ -377,14 +382,17 @@ fn mix_bytes(h: &mut u64, bytes: &[u8]) {
 /// `dict_entry_bytes` is `4 + len` for varlen or `0` for fixed-width) or `Ok(None)`
 /// for a NULL row.
 ///
-/// Returns `Ok(true)` if the column should proceed to Stage 2 dictionary build, or
+/// Stage 1 windowed neighbor pre-probe (`8 x 128 = 1,024` samples) using a stack-only L1D hash set.
+///
+/// Returns `Ok(true)` if the column should proceed to Stage 2 dictionary build (updating
+/// `limits.max_dict_bytes` for variable-length columns to a share of estimated raw bytes), or
 /// `Ok(false)` to bail out immediately to baseline encoding with zero heap allocations.
 pub(super) fn stage1_strided_probe<F>(
     columns: &[Column],
     first_partition_start: usize,
     last_partition_end: usize,
     total_rows: usize,
-    limits: AdaptiveDictLimits,
+    limits: &mut AdaptiveDictLimits,
     is_varlen: bool,
     mut sample: F,
 ) -> ParquetResult<bool>
@@ -395,19 +403,33 @@ where
         return Ok(false);
     }
 
-    let step = (total_rows / PROBE_SAMPLES).max(1);
+    let (num_windows, window_len) = if total_rows <= PROBE_SAMPLES {
+        (1usize, total_rows)
+    } else {
+        (PROBE_WINDOWS, PROBE_WINDOW_LEN)
+    };
+    let window_start = |w: usize| -> usize {
+        if num_windows <= 1 {
+            0
+        } else {
+            (w * (total_rows - window_len)) / (num_windows - 1)
+        }
+    };
+
     let num_partitions = columns.len();
     let mut probe = ProbeSet::new();
     let mut sampled_rows = 0usize;
     let mut sampled_non_null = 0usize;
     let mut sample_dict_bytes = 0usize;
+    let mut sample_raw_bytes = 0usize;
 
-    // Next logical row offset (0..total_rows) to inspect.
-    let mut next_target = 0usize;
+    let mut win_idx = 0usize;
+    let mut next_target = window_start(0);
+    let mut win_end = next_target + window_len;
     let mut part_logical_start = 0usize;
 
-    for (part_idx, column) in columns.iter().enumerate() {
-        if sampled_rows >= PROBE_SAMPLES || next_target >= total_rows {
+    'outer: for (part_idx, column) in columns.iter().enumerate() {
+        if win_idx >= num_windows || next_target >= total_rows {
             break;
         }
         let chunk = partition_chunk_slice(
@@ -421,35 +443,61 @@ where
         let part_rows = chunk.adjusted_column_top + data_len;
         let part_logical_end = part_logical_start + part_rows;
 
-        while next_target < part_logical_end && sampled_rows < PROBE_SAMPLES {
+        while next_target < part_logical_end {
             let local = next_target - part_logical_start;
             sampled_rows += 1;
             if local >= chunk.adjusted_column_top {
                 let data_idx = chunk.lower_bound + (local - chunk.adjusted_column_top);
                 if let Some((hash, entry_bytes)) = sample(column, data_idx)? {
                     sampled_non_null += 1;
+                    if is_varlen {
+                        sample_raw_bytes = sample_raw_bytes.saturating_add(entry_bytes);
+                    }
                     if probe.insert_u64(hash) {
                         if probe.distinct() > limits.probe_max_distinct {
                             return Ok(false);
                         }
                         if is_varlen {
                             sample_dict_bytes = sample_dict_bytes.saturating_add(entry_bytes);
-                            if sample_dict_bytes > limits.max_dict_bytes {
+                            if sample_dict_bytes > MAX_ADAPTIVE_VARLEN_DICT_BYTES {
                                 return Ok(false);
                             }
                         }
                     }
                 }
             }
-            next_target += step;
+            next_target += 1;
+            if next_target >= win_end {
+                win_idx += 1;
+                if win_idx >= num_windows {
+                    break 'outer;
+                }
+                next_target = window_start(win_idx);
+                win_end = next_target + window_len;
+            }
         }
 
         part_logical_start = part_logical_end;
     }
 
+    // Scale varlen dictionary byte cap to a share of estimated raw chunk bytes (25%),
+    // bounded between 1 MiB and 16 MiB, while keeping the 65,536 entry cap fixed for LAYOUT_DICT.
+    if is_varlen && sampled_rows > 0 {
+        let est_raw_bytes =
+            ((sample_raw_bytes as u128) * (total_rows as u128)) / (sampled_rows as u128);
+        let dynamic_cap = (est_raw_bytes / 4).clamp(
+            MAX_ADAPTIVE_DICT_BYTES as u128,
+            MAX_ADAPTIVE_VARLEN_DICT_BYTES as u128,
+        ) as usize;
+        limits.max_dict_bytes = dynamic_cap;
+        if sample_dict_bytes > dynamic_cap {
+            return Ok(false);
+        }
+    }
+
     // Proportional distinctness check for small row groups (< PROBE_SAMPLES non-null samples)
-    // on ratio-capped types (4B/8B/varlen), so a 100-row all-unique column still bails out in
-    // Stage 1 without falsely rejecting low-cardinality 1B/2B columns whose caps (16 / 256) are absolute.
+    // on ratio-capped types (2B/4B/8B/varlen), so a 100-row all-unique column still bails out in
+    // Stage 1 without falsely rejecting low-cardinality 1B columns whose cap (256) is absolute.
     if limits.probe_max_distinct * 2 > PROBE_SAMPLES
         && sampled_non_null >= MIN_PROPORTIONAL_NON_NULL_SAMPLES
         && probe.distinct() * PROBE_SAMPLES > limits.probe_max_distinct * sampled_non_null
@@ -457,13 +505,14 @@ where
         return Ok(false);
     }
 
-    // For varlen columns whose sample shows high uniqueness (> 50%), bail out early if the
-    // projected dictionary byte size exceeds 4 * MAX_ADAPTIVE_DICT_BYTES.
+    // Only project dictionary byte growth linearly when the sample showed zero repeats at all;
+    // whenever repeats exist, dictionary size grows sublinearly and Stage 2's online entry/byte
+    // circuit breakers decide without falsely rejecting medium-cardinality long strings.
     if is_varlen
         && sampled_non_null >= MIN_PROPORTIONAL_NON_NULL_SAMPLES
-        && probe.distinct() * 2 > sampled_non_null
+        && probe.distinct() == sampled_non_null
         && (sample_dict_bytes as u128) * (total_rows as u128)
-            > (limits.probe_max_projected_bytes as u128) * (sampled_rows.max(1) as u128)
+            > (limits.max_dict_bytes as u128) * (sampled_rows.max(1) as u128)
     {
         return Ok(false);
     }

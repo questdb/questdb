@@ -347,7 +347,7 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
             if (indexTask == null) {
                 indexTask = new ParquetFile.PageIndexTask(scan::wakeReaders);
             }
-            final long allocator = Unsafe.getNativeAllocator(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            final long allocator = Unsafe.getNativeAllocator(MemoryTag.NATIVE_TABLE_READER);
             try {
                 indexTask.submit(scan.getQueue(), partition, scan.getTableReader().getTableToken().getTableName(),
                         rowGroup, taskFilterStubs, filterState.getProjectedColumns(), scan.getIoReader().getGapBytes(),

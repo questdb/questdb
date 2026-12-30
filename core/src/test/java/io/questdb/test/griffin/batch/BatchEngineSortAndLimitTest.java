@@ -3350,7 +3350,7 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
             final String[] ahead = {
                     rowsOfT + groupsOfD,
                     groupsOfT + groupsOfD,
-                    groupsOfT + " UNION ALL SELECT a.k, d.id s FROM a JOIN (SELECT * FROM d WHERE see_d(id) > 0) d ON a.k = d.k",
+                    groupsOfT + " UNION ALL SELECT a.k, d.id s FROM (SELECT * FROM a WHERE see_d(v) > 0) a JOIN d ON a.k = d.k",
                     "SELECT s, count() n FROM (" + groupsOfT + groupsOfD + ") GROUP BY s",
             };
             final String[] inTurn = {

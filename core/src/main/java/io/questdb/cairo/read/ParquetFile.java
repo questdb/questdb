@@ -89,7 +89,7 @@ public final class ParquetFile {
             releasedMeta.release();
             metadataSize = 0;
         } else if (metadataAddress != 0) {
-            metadataAddress = Unsafe.free(metadataAddress, metadataSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            metadataAddress = Unsafe.free(metadataAddress, metadataSize, MemoryTag.NATIVE_TABLE_READER);
             metadataSize = 0;
         }
         final IoFdCache.CachedFd releasedCachedFd = cachedFd;
@@ -135,6 +135,7 @@ public final class ParquetFile {
             long allocator,
             String tableName,
             int partitionIndex,
+            long gapBytes,
             long[] outReadBytes,
             @Nullable PageIndexTask task
     ) {
@@ -174,11 +175,12 @@ public final class ParquetFile {
                 }
             }
         }
-        final boolean includeIndexTail = maxChunkEnd > 0
+        final boolean includeIndexTail = gapBytes > 0
+                && maxChunkEnd > 0
                 && maxChunkEnd <= footerOffset
                 && (footerEnd - maxChunkEnd) <= MAX_SINGLE_TAIL_READ_BYTES;
         final long readStart = includeIndexTail ? maxChunkEnd : footerOffset;
-        final long alignment = isDirect ? Files.DIRECT_IO_ALIGNMENT : Long.BYTES;
+        final long alignment = isDirect ? Files.DIRECT_IO_ALIGNMENT : 1L;
         final long alignedLo = alignment > 1 ? (readStart & -alignment) : readStart;
         if (alignment > 1 && footerEnd > Long.MAX_VALUE - (alignment - 1)) {
             metadata.markPageIndexAttempted();
@@ -202,7 +204,7 @@ public final class ParquetFile {
                     return 0;
                 }
             } else {
-                raw = Unsafe.malloc(rawSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                raw = Unsafe.malloc(rawSize, MemoryTag.NATIVE_TABLE_READER);
             }
             final long bufAddr = alignment > 1 ? ((raw + alignment - 1) & -alignment) : raw;
             final long bytesRead = ff.read(fd, bufAddr, readLen, alignedLo);
@@ -266,7 +268,7 @@ public final class ParquetFile {
                 if (task != null) {
                     task.freeTailBuffer(raw, rawSize);
                 } else {
-                    Unsafe.free(raw, rawSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                    Unsafe.free(raw, rawSize, MemoryTag.NATIVE_TABLE_READER);
                 }
             }
         }
@@ -305,7 +307,7 @@ public final class ParquetFile {
             }
             outBufMeta.clear();
         }
-        final long pageIndexPtr = ensurePageIndex(allocator, tableName, partitionIndex, outReadBytes, task);
+        final long pageIndexPtr = ensurePageIndex(allocator, tableName, partitionIndex, gapBytes, outReadBytes, task);
         if (pageIndexPtr == 0) {
             return 0;
         }
@@ -393,7 +395,7 @@ public final class ParquetFile {
             }
         }
 
-        final long alignment = isDirect ? Files.DIRECT_IO_ALIGNMENT : Long.BYTES;
+        final long alignment = isDirect ? Files.DIRECT_IO_ALIGNMENT : 1L;
         tmpPlannedRangesView.of(tmpPlannedRanges, plannedCount);
         tmpPlan.of(tmpPlannedRangesView, alignment, gapBytes);
         final int extentCount = tmpPlan.getExtentCount();
@@ -546,7 +548,7 @@ public final class ParquetFile {
             cachedTailAddr = 0;
             cachedTailOffset = 0;
             cachedTailLen = 0;
-            cachedTailRaw = Unsafe.free(cachedTailRaw, cachedTailRawSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            cachedTailRaw = Unsafe.free(cachedTailRaw, cachedTailRawSize, MemoryTag.NATIVE_TABLE_READER);
             cachedTailRawSize = 0;
         }
     }
@@ -565,7 +567,7 @@ public final class ParquetFile {
     public void readMetadata(LPSZ file, long committedSize) {
         assert metadataAddress == 0 : "metadata already read";
         if (metadataAddress != 0) {
-            metadataAddress = Unsafe.free(metadataAddress, metadataSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            metadataAddress = Unsafe.free(metadataAddress, metadataSize, MemoryTag.NATIVE_TABLE_READER);
             metadataSize = 0;
         }
         final long metadataFd = IoTableReader.open(ff, file, false);
@@ -580,7 +582,7 @@ public final class ParquetFile {
             }
             if (fileLen <= SMALL_METADATA_BYTES) {
                 metadataSize = fileLen;
-                metadataAddress = Unsafe.malloc(fileLen, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                metadataAddress = Unsafe.malloc(fileLen, MemoryTag.NATIVE_TABLE_READER);
                 final long bytes = ff.read(metadataFd, metadataAddress, fileLen, 0);
                 if (bytes != fileLen) {
                     throw CairoException.critical(bytes < 0 ? ff.errno() : 0).put("could not read _pm file [path=").put(file)
@@ -602,10 +604,10 @@ public final class ParquetFile {
                     if (size > actualLen) {
                         throw CairoException.critical(0).put("invalid _pm file: size [path=").put(file).put(", size=").put(size).put(']');
                     }
-                    metadataAddress = Unsafe.free(metadataAddress, metadataSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                    metadataAddress = Unsafe.free(metadataAddress, metadataSize, MemoryTag.NATIVE_TABLE_READER);
                     metadataSize = 0;
                     metadataSize = size;
-                    metadataAddress = Unsafe.malloc(size, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                    metadataAddress = Unsafe.malloc(size, MemoryTag.NATIVE_TABLE_READER);
                     final long fullBytes = ff.read(metadataFd, metadataAddress, size, 0);
                     if (fullBytes != size) {
                         throw CairoException.critical(fullBytes < 0 ? ff.errno() : 0).put("could not read _pm file [path=").put(file)
@@ -630,7 +632,7 @@ public final class ParquetFile {
                     }
                 }
                 metadataSize = size;
-                metadataAddress = Unsafe.malloc(size, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                metadataAddress = Unsafe.malloc(size, MemoryTag.NATIVE_TABLE_READER);
                 final long bytes = ff.read(metadataFd, metadataAddress, size, 0);
                 if (bytes != size) {
                     throw CairoException.critical(bytes < 0 ? ff.errno() : 0).put("could not read _pm file [path=").put(file)
@@ -940,7 +942,7 @@ public final class ParquetFile {
             long observedFileLen = fileLen;
             if (fileLen <= SMALL_METADATA_BYTES) {
                 bufSize = fileLen;
-                bufAddr = Unsafe.malloc(fileLen, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                bufAddr = Unsafe.malloc(fileLen, MemoryTag.NATIVE_TABLE_READER);
                 final long bytes = ff.read(metadataFd, bufAddr, fileLen, 0);
                 if (bytes != fileLen) {
                     throw CairoException.critical(bytes < 0 ? ff.errno() : 0).put("could not read _pm file [path=").put(file)
@@ -961,10 +963,10 @@ public final class ParquetFile {
                         throw CairoException.critical(0).put("invalid _pm file: size [path=").put(file).put(", size=").put(size).put(']');
                     }
                     observedFileLen = actualLen;
-                    bufAddr = Unsafe.free(bufAddr, bufSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                    bufAddr = Unsafe.free(bufAddr, bufSize, MemoryTag.NATIVE_TABLE_READER);
                     bufSize = 0;
                     bufSize = size;
-                    bufAddr = Unsafe.malloc(size, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                    bufAddr = Unsafe.malloc(size, MemoryTag.NATIVE_TABLE_READER);
                     final long fullBytes = ff.read(metadataFd, bufAddr, size, 0);
                     if (fullBytes != size) {
                         throw CairoException.critical(fullBytes < 0 ? ff.errno() : 0).put("could not read _pm file [path=").put(file)
@@ -989,7 +991,7 @@ public final class ParquetFile {
                     observedFileLen = actualLen;
                 }
                 bufSize = size;
-                bufAddr = Unsafe.malloc(size, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                bufAddr = Unsafe.malloc(size, MemoryTag.NATIVE_TABLE_READER);
                 final long bytes = ff.read(metadataFd, bufAddr, size, 0);
                 if (bytes != size) {
                     throw CairoException.critical(bytes < 0 ? ff.errno() : 0).put("could not read _pm file [path=").put(file)
@@ -1006,7 +1008,7 @@ public final class ParquetFile {
             }
         } catch (Throwable th) {
             if (bufAddr != 0) {
-                Unsafe.free(bufAddr, bufSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                Unsafe.free(bufAddr, bufSize, MemoryTag.NATIVE_TABLE_READER);
             }
             throw th;
         } finally {
@@ -1022,7 +1024,7 @@ public final class ParquetFile {
             return new IoFdCache.CachedParquetMeta(proto, bufAddr, bufSize);
         } catch (Throwable th) {
             proto.clear();
-            Unsafe.free(bufAddr, bufSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            Unsafe.free(bufAddr, bufSize, MemoryTag.NATIVE_TABLE_READER);
             throw th;
         }
     }
@@ -1282,7 +1284,7 @@ public final class ParquetFile {
                 if (isUntracked) {
                     return 0;
                 }
-                final long raw = Unsafe.malloc(rawSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, tracker);
+                final long raw = Unsafe.malloc(rawSize, MemoryTag.NATIVE_TABLE_READER, tracker);
                 inFlightTailBytes = rawSize;
                 return raw;
             }
@@ -1301,7 +1303,7 @@ public final class ParquetFile {
             synchronized (memLock) {
                 final MemoryTracker freeTracker = inFlightTailBytes > 0 ? tracker : null;
                 inFlightTailBytes = 0;
-                Unsafe.free(raw, rawSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, freeTracker);
+                Unsafe.free(raw, rawSize, MemoryTag.NATIVE_TABLE_READER, freeTracker);
             }
         }
 

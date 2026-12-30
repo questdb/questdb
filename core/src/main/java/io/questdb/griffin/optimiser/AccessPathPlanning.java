@@ -1209,7 +1209,8 @@ final class AccessPathPlanning implements Mutable {
                 || scan.isSequencedUpdate()
                 || scan.isSharedProducer()
                 || scan.getTableToken().isLiveView()
-                || scan.getIntervalScan() == ScanPlan.IntervalScan.NONE) {
+                || scan.getIntervalScan() == ScanPlan.IntervalScan.NONE
+                || scan.getIntervalScan() == ScanPlan.IntervalScan.STATIC && scan.getStaticIntervals().size() == 0) {
             return;
         }
         final ScanPlan.AccessPath accessPath = scan.getAccessPath();

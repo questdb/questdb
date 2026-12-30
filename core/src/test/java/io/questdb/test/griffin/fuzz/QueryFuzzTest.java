@@ -1418,25 +1418,31 @@ public class QueryFuzzTest extends AbstractCairoTest {
             execute("INSERT INTO slave_s" + slaveRows);
 
             final boolean savedParallelHorizonJoin = sqlExecutionContext.isParallelHorizonJoinEnabled();
+            final QueryEngine savedQueryEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setParallelHorizonJoinEnabled(false);
             try {
-                // Sanity: the indexed (shadow) master rejects the HORIZON JOIN LHS
-                // at compile time...
-                try (RecordCursorFactory ignore = engine.select(String.format(horizonJoin, "s", "s"), sqlExecutionContext)) {
-                    Assert.fail("indexed master must reject the HORIZON JOIN LHS");
-                } catch (SqlException e) {
-                    TestUtils.assertContains(e.getFlyweightMessage(),
-                            "left-hand side of HORIZON JOIN can only be a table with an optional filter");
-                }
-                // ...while the non-indexed (primary) master compiles and returns rows.
-                try (RecordCursorFactory factory = engine.select(String.format(horizonJoin, "p", "p"), sqlExecutionContext)) {
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        int rows = 0;
-                        while (cursor.hasNext()) {
-                            rows++;
-                        }
-                        Assert.assertEquals(4, rows);
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                try {
+                    // Sanity: the indexed (shadow) master rejects the HORIZON JOIN LHS
+                    // at compile time...
+                    try (RecordCursorFactory ignore = engine.select(String.format(horizonJoin, "s", "s"), sqlExecutionContext)) {
+                        Assert.fail("indexed master must reject the HORIZON JOIN LHS");
+                    } catch (SqlException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(),
+                                "left-hand side of HORIZON JOIN can only be a table with an optional filter");
                     }
+                    // ...while the non-indexed (primary) master compiles and returns rows.
+                    try (RecordCursorFactory factory = engine.select(String.format(horizonJoin, "p", "p"), sqlExecutionContext)) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            int rows = 0;
+                            while (cursor.hasNext()) {
+                                rows++;
+                            }
+                            Assert.assertEquals(4, rows);
+                        }
+                    }
+                } finally {
+                    sqlExecutionContext.setQueryEngine(savedQueryEngine);
                 }
 
                 // Wire the storage diff to rewrite master_p -> master_s, slave_p -> slave_s.

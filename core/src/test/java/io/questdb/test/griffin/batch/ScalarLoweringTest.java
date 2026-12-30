@@ -240,6 +240,7 @@ public class ScalarLoweringTest extends AbstractCairoTest {
                 PartitionEncoder.populateFromTableReader(reader, partition, 0);
                 PartitionEncoder.encode(partition, path.of(root).concat("registry.parquet"));
             }
+            java.nio.file.Files.writeString(java.nio.file.Path.of(root, "registry.csv"), "x,ts\n1,1970-01-01T00:00:00.000000Z\n");
 
             final Set<String> listed = new TreeSet<>(ROUTE_TABLE_FUNCTIONS.lines().map(String::trim).toList());
             final Set<String> signatures = new TreeSet<>();
@@ -881,6 +882,11 @@ public class ScalarLoweringTest extends AbstractCairoTest {
             case "files(s)" -> "'.'";
             case "glob(s)" -> "'*.parquet'";
             case "parquet_scan(s)", "read_parquet(s)" -> "'registry.parquet'";
+            case "parquet_scan(st)", "read_parquet(st)" -> "'registry.parquet', true";
+            case "read_csv(s)" -> "'registry.csv'";
+            case "read_csv(ss)" -> "'registry.csv', ','";
+            case "read_csv(sst)" -> "'registry.csv', ',', true";
+            case "read_csv(ssts)" -> "'registry.csv', ',', true, 'x LONG, ts TIMESTAMP'";
             case "wal_transactions(s)", "table_columns(s)", "table_partitions(s)" -> "'registry_wal'";
             case "generate_series(DD)" -> "1::DOUBLE, 2::DOUBLE";
             case "generate_series(DDD)" -> "1::DOUBLE, 2::DOUBLE, 0.5::DOUBLE";

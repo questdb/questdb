@@ -522,6 +522,23 @@ impl Spread {
         self.rows -= rows;
         Ok(rows)
     }
+
+    /// Replaces an empty partition slot (previously drained by [`Spread::take`]) with `buffer`
+    /// holding `rows` packed rows.
+    pub fn put_part(
+        &mut self,
+        partitioning: Partitioning,
+        partition: usize,
+        buffer: RowBuffer,
+        rows: usize,
+    ) -> KernelResult<()> {
+        let parts = self.parts_of(partitioning)?;
+        let part = parts.get_mut(partition).ok_or_else(no_partition)?;
+        debug_assert!(part.0.allocated_bytes() == 0);
+        part.0 = buffer;
+        self.rows += rows;
+        Ok(())
+    }
 }
 
 /// Adds the partition of each row of `run` to `own`, and one to its `rows` for each.

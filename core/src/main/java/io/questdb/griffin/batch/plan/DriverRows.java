@@ -468,19 +468,21 @@ final class DriverRows implements PlanRows {
      * The rows are those of {@code window} now, which went through its {@code steps}.
      */
     void endWindow(WindowPlan window, WindowSteps steps) {
-        ExplainNode node = generator.explainer.explainWindow(window, steps.getStepCount() == 0 || steps.getStep(0).isStreamed()).workers(drivers);
-        if (holdsPartitions(window)) {
-            node = node.note("finds each partition in one part of its input");
-        }
         steps.addLateRead(stages);
-        if (stages.size() > 0) {
-            final PhysicalOperator<?> last = stages.getLast();
-            last.show(node);
-            if (input instanceof PhysicalAdaptiveWindowInput adaptive) {
-                adaptive.shownBy(last);
+        if (steps.getStepCount() > 0) {
+            ExplainNode node = generator.explainer.explainWindow(window, steps.getStep(0).isStreamed()).workers(drivers);
+            if (holdsPartitions(window)) {
+                node = node.note("finds each partition in one part of its input");
             }
-        } else {
-            input.show(node);
+            if (stages.size() > 0) {
+                final PhysicalOperator<?> last = stages.getLast();
+                last.show(node);
+                if (input instanceof PhysicalAdaptiveWindowInput adaptive) {
+                    adaptive.shownBy(last);
+                }
+            } else {
+                input.show(node);
+            }
         }
         setRows(steps.getMetadata(), window.getOutput());
         plan = window;
