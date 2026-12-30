@@ -61,6 +61,7 @@ import io.questdb.griffin.engine.table.RuntimeConstGateRecordCursorFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -526,16 +527,30 @@ final class FilterFactoryGenerator implements Mutable {
     }
 
     static void collectColumnIndexes(BoundExpression expression, OutputSchema input, IntHashSet columns) {
+        collectColumnIndexes(expression, input, columns, false);
+    }
+
+    private static void collectColumnIndexes(
+            BoundExpression expression,
+            OutputSchema input,
+            IntHashSet columns,
+            boolean isFoldedSource
+    ) {
         if (expression instanceof ColumnExpression column) {
             final int index = input.getColumnIndexById(column.getColumnId());
             if (index < 0) {
+                if (isFoldedSource) {
+                    return;
+                }
                 throw new IllegalStateException("bound filter input has changed");
             }
             columns.add(index);
         } else if (expression instanceof FunctionExpression call) {
             for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                collectColumnIndexes(call.argumentAt(i), input, columns);
+                collectColumnIndexes(call.argumentAt(i), input, columns, isFoldedSource);
             }
+        } else if (expression instanceof ConstantExpression constant && constant.getSource() != null) {
+            collectColumnIndexes(constant.getSource(), input, columns, true);
         }
     }
 
