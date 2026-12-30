@@ -214,7 +214,7 @@ public class SettingsStore implements Closeable {
             writer.of(preferencesFilePath());
             final AppendableBlock block = writer.append();
             map.writeToBlock(block, newVersion);
-            writer.commit();
+            writer.commitOrRevert();
         }
     }
 
