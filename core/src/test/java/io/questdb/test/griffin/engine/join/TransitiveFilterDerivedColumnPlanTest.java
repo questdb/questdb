@@ -25,8 +25,11 @@
 package io.questdb.test.griffin.engine.join;
 
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.TextPlanSink;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.test.AbstractCairoTest;
+import org.junit.Assert;
 import org.junit.Test;
 
 /**
@@ -82,6 +85,33 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("Interval forward scan on: quotes")
                     .returns("m\n1\n1\n");
+        });
+    }
+
+    @Test
+    public void testFilterOverJoinSubqueryDerivesFromEachConjunct() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k INT, x INT)");
+            execute("CREATE TABLE b (k INT, y INT)");
+            execute("CREATE TABLE c (k INT, z INT)");
+            execute("INSERT INTO a VALUES (7, 1), (8, 1), (7, 0)");
+            execute("INSERT INTO b VALUES (7, 2), (8, 2)");
+            execute("INSERT INTO c VALUES (7, 3), (8, 3)");
+            final String[] facts = {"x > 0", "z < 9", "ck = 7"};
+            for (int[] order : new int[][]{{0, 1, 2}, {0, 2, 1}, {2, 0, 1}}) {
+                final String predicate = facts[order[0]] + " AND " + facts[order[1]] + " AND " + facts[order[2]];
+                final String sql = "SELECT * FROM (SELECT x, y, z, c.k ck FROM a JOIN b ON a.k = b.k JOIN c ON b.k = c.k) WHERE " + predicate;
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("x\ty\tz\tck\n1\t2\t3\t7\n");
+                try (RecordCursorFactory factory = select(sql)) {
+                    final TextPlanSink plan = new TextPlanSink();
+                    plan.of(factory, sqlExecutionContext);
+                    // each of the three scans filters its key
+                    Assert.assertEquals(plan.getSink().toString(), 4, plan.getSink().toString().split("k=7", -1).length);
+                }
+            }
         });
     }
 

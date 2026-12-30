@@ -409,7 +409,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
 
     private int resolveKey(PartitionFrameCursor frameCursor, SqlExecutionContext executionContext) throws SqlException {
         symbolFunction.init(frameCursor, executionContext);
-        symbolKeyCache = frameCursor.getTableReader().getSymbolMapReader(indexColumnIndex).keyOf(symbolFunction.getStrA(null), symbolKeyCache);
+        symbolKeyCache = ListedSymbolKeyFunction.keyOf(frameCursor.getTableReader().getSymbolMapReader(indexColumnIndex), symbolFunction, symbolKeyCache);
         return symbolKeyCache;
     }
 

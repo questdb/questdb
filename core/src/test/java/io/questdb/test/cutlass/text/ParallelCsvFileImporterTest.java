@@ -29,12 +29,14 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.TableNameRegistry;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.idx.IndexReader;
+import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RowCursor;
@@ -51,6 +53,7 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.mp.WorkerPool;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
@@ -88,7 +91,11 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class ParallelCsvFileImporterTest extends AbstractCairoTest {
     private static final Rnd rnd = new Rnd();
@@ -2079,6 +2086,234 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                                     """);
                 }
         );
+    }
+
+    @Test
+    public void testImportAbortsWithoutOrphanDirWhenExistingTableDroppedBeforeProcess() throws Exception {
+        for (boolean isRename : new boolean[]{true, false}) {
+            executeWithPool(
+                    2,
+                    4,
+                    (CairoEngine engine, SqlCompiler compiler, SqlExecutionContext ctx) -> {
+                        execute(compiler, "CREATE TABLE a (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+                        execute(compiler, "INSERT INTO a VALUES (1, '2025-08-01T00:00:00.000000Z')", ctx);
+                        engine.releaseInactive();
+
+                        final TableToken oldToken = engine.verifyTableName("a");
+                        try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(engine, 2); Path dirPath = new Path()) {
+                            // Table "a" exists when of() runs, so of() does not lock the table name.
+                            importer.of("a", "test-timestamps.csv", 1, PartitionBy.DAY, (byte) ',', "ts", null, true);
+
+                            // Drop or rename "a" before process() inspects table status.
+                            execute(compiler, isRename ? "RENAME TABLE a TO b" : "DROP TABLE a", ctx);
+
+                            try {
+                                importer.process(AllowAllSecurityContext.INSTANCE);
+                                Assert.fail("expected import to fail when existing table disappeared (isRename=" + isRename + ")");
+                            } catch (TextImportException e) {
+                                TestUtils.assertContains(e.getFlyweightMessage(), "table does not exist");
+                            }
+
+                            Assert.assertNull("a must not be registered", engine.getTableTokenIfExists("a"));
+                            dirPath.of(engine.getConfiguration().getDbRoot()).concat(oldToken).$();
+                            Assert.assertFalse("must not leave an orphan directory for a", Files.exists(dirPath.$()));
+                        }
+
+                        if (isRename) {
+                            assertQuery("SELECT id FROM b")
+                                    .noLeakCheck()
+                                    .withEngine(engine)
+                                    .withContext(ctx)
+                                    .expectSize()
+                                    .returns("id\n1\n");
+                            engine.releaseInactive();
+                            execute(compiler, "DROP TABLE b", ctx);
+                        }
+                    }
+            );
+        }
+    }
+
+    @Test
+    public void testImportReleasesCreateLockOnFailureBeforeCleanUp() throws Exception {
+        final AtomicBoolean failWriterLock = new AtomicBoolean(true);
+        final FilesFacade testFf = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (Utf8s.containsAscii(name, "fail_tbl")
+                        && Utf8s.endsWithAscii(name, ".lock")
+                        && failWriterLock.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+
+        executeWithPool(
+                2,
+                4,
+                testFf,
+                (CairoEngine engine, SqlCompiler compiler, SqlExecutionContext ctx) -> {
+                    try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(engine, 2)) {
+                        importer.of("fail_tbl", "test-timestamps.csv", 1, PartitionBy.DAY, (byte) ',', "ts", null, true);
+                        try {
+                            importer.process(AllowAllSecurityContext.INSTANCE);
+                            Assert.fail("expected import to fail when writer lock openRW fails");
+                        } catch (TextImportException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "cannot lock");
+                        }
+
+                        // cleanUp() must have dropped the table cleanly without deadlocking on createTableLock.
+                        Assert.assertNull("failed import must remove fail_tbl", engine.getTableTokenIfExists("fail_tbl"));
+
+                        // Subsequent import into the same name must succeed (createTableLock & name lock released).
+                        importer.of("fail_tbl", "test-timestamps.csv", 2, PartitionBy.DAY, (byte) ',', "ts", null, true);
+                        importer.process(AllowAllSecurityContext.INSTANCE);
+                    }
+
+                    assertQuery("SELECT count() FROM fail_tbl")
+                            .noLeakCheck()
+                            .withEngine(engine)
+                            .withContext(ctx)
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n9\n");
+                    engine.releaseInactive();
+                    execute(compiler, "DROP TABLE fail_tbl", ctx);
+                }
+        );
+    }
+
+    @Test
+    public void testImportWaitsForConcurrentDropAndRenameUnlock() throws Exception {
+        for (boolean isRename : new boolean[]{true, false}) {
+            executeWithPool(
+                    2,
+                    4,
+                    (CairoEngine engine, SqlCompiler compiler, SqlExecutionContext ctx) -> {
+                        execute(compiler, "CREATE TABLE a (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+                        execute(compiler, "INSERT INTO a VALUES (1, '2025-08-01T00:00:00.000000Z')", ctx);
+                        engine.releaseInactive();
+
+                        final TableToken tokenA = engine.verifyTableName("a");
+                        final CountDownLatch pausedMidUnlock = new CountDownLatch(1);
+                        final CountDownLatch allowUnlockFinish = new CountDownLatch(1);
+                        final CountDownLatch importFinished = new CountDownLatch(1);
+                        final AtomicBoolean armed = new AtomicBoolean(true);
+
+                        engine.setPoolListener((factoryType, thread, name, event, segment, position) -> {
+                            if (factoryType == PoolListener.SRC_READER
+                                    && event == PoolListener.EV_UNLOCKED
+                                    && tokenA.equals(name)
+                                    && armed.compareAndSet(true, false)) {
+                                pausedMidUnlock.countDown();
+                                try {
+                                    Assert.assertTrue("timed out waiting to finish unlock", allowUnlockFinish.await(10, TimeUnit.SECONDS));
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                    throw new AssertionError(e);
+                                }
+                            }
+                        });
+
+                        final AtomicReference<Throwable> ddlError = new AtomicReference<>();
+                        final Thread ddlThread = new Thread(() -> {
+                            try (SqlExecutionContextImpl ddlCtx = new SqlExecutionContextImpl(engine, 1)) {
+                                ddlCtx.with(AllowAllSecurityContext.INSTANCE);
+                                engine.execute(isRename ? "RENAME TABLE a TO b" : "DROP TABLE a", ddlCtx);
+                            } catch (Throwable th) {
+                                ddlError.set(th);
+                            } finally {
+                                Path.clearThreadLocals();
+                            }
+                        }, "ddl-mid-unlock-copy");
+
+                        final AtomicReference<Throwable> importError = new AtomicReference<>();
+                        final Thread importThread = new Thread(() -> {
+                            try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(engine, 2)) {
+                                importer.of("a", "test-timestamps.csv", 1, PartitionBy.DAY, (byte) ',', "ts", null, true);
+                                importer.process(AllowAllSecurityContext.INSTANCE);
+                            } catch (Throwable th) {
+                                importError.set(th);
+                            } finally {
+                                importFinished.countDown();
+                                Path.clearThreadLocals();
+                            }
+                        }, "concurrent-parallel-import-a");
+
+                        boolean isDdlStarted = false;
+                        boolean isImportStarted = false;
+                        try {
+                            ddlThread.start();
+                            isDdlStarted = true;
+                            Assert.assertTrue("DDL did not pause inside unlockTableUnsafe", pausedMidUnlock.await(10, TimeUnit.SECONDS));
+
+                            importThread.start();
+                            isImportStarted = true;
+                            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                            while (System.nanoTime() < deadline) {
+                                final TableToken tok = engine.getTableNameRegistry().getTableToken("a");
+                                if (tok != null && TableNameRegistry.isLocked(tok)) {
+                                    break;
+                                }
+                                Os.pause();
+                            }
+                            final TableToken lockedTok = engine.getTableNameRegistry().getTableToken("a");
+                            Assert.assertTrue(
+                                    "ParallelCsvFileImporter did not lock table name 'a'",
+                                    lockedTok != null && TableNameRegistry.isLocked(lockedTok)
+                            );
+                            Assert.assertFalse(
+                                    "ParallelCsvFileImporter must wait on createTableLock until old pools unlock",
+                                    importFinished.await(50, TimeUnit.MILLISECONDS)
+                            );
+
+                            allowUnlockFinish.countDown();
+                            ddlThread.join();
+                            importThread.join();
+                        } finally {
+                            allowUnlockFinish.countDown();
+                            if (isDdlStarted) {
+                                ddlThread.join();
+                            }
+                            if (isImportStarted) {
+                                importThread.join();
+                            }
+                            engine.setPoolListener(null);
+                        }
+
+                        if (ddlError.get() != null) {
+                            throw new AssertionError("DDL failed (isRename=" + isRename + ")", ddlError.get());
+                        }
+                        if (importError.get() != null) {
+                            throw new AssertionError("ParallelCsvFileImporter failed (isRename=" + isRename + ")", importError.get());
+                        }
+
+                        final TableToken newTokenA = engine.verifyTableName("a");
+                        Assert.assertTrue("createTableLock must not be leaked", engine.lockTableCreate(newTokenA));
+                        engine.unlockTableCreate(newTokenA);
+                        assertQuery("SELECT count() FROM a")
+                                .noLeakCheck()
+                                .withEngine(engine)
+                                .withContext(ctx)
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\n9\n");
+                        engine.releaseInactive();
+                        execute(compiler, "DROP TABLE a", ctx);
+                        if (isRename) {
+                            assertQuery("SELECT id FROM b")
+                                    .noLeakCheck()
+                                    .withEngine(engine)
+                                    .withContext(ctx)
+                                    .expectSize()
+                                    .returns("id\n1\n");
+                            engine.releaseInactive();
+                            execute(compiler, "DROP TABLE b", ctx);
+                        }
+                    }
+            );
+        }
     }
 
     @Test

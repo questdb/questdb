@@ -87,6 +87,8 @@ import org.jetbrains.annotations.TestOnly;
  */
 final class BindContext implements Mutable {
     static final int MIN_RETAINED_SELECT_OVERRIDES = 8;
+    // the most predicates combinePredicates() nests one inside the other
+    private static final int MAX_PREDICATE_CHAIN = 128;
     final ObjectPool<ExpressionNode> bindingExpressions;
     final CharacterStore characterStore;
     /**
@@ -512,6 +514,15 @@ final class BindContext implements Mutable {
         return binaryNode(ExpressionNode.OPERATION, "and", 0, left, right, right.position);
     }
 
+    /**
+     * The conjunction of the predicates of the list, in its order, at the position of the last one; null for an empty
+     * list. It nests logarithmically deep in the number of predicates, so that the recursive walkers of the syntax tree
+     * stay within the thread stack: up to {@link #MAX_PREDICATE_CHAIN} predicates chain, and more split in halves.
+     */
+    @Nullable ExpressionNode combinePredicates(ObjList<ExpressionNode> predicates, int precedence) {
+        return predicates.size() == 0 ? null : combinePredicates(predicates, 0, predicates.size(), precedence);
+    }
+
     void copyTimestampScope(OutputSchema output) {
         final BindScope scope = scopes.current();
         final IntHashSet intrinsicTimestampColumnIds = scope.intrinsicTimestampColumnIds;
@@ -572,10 +583,10 @@ final class BindContext implements Mutable {
     }
 
     /**
-     * Whether the block aggregates: it groups, or a selected or ORDER BY expression holds an aggregate.
+     * Whether the block aggregates: it groups, or a selected, HAVING or ORDER BY expression holds an aggregate.
      */
     boolean hasAggregation(QueryModel model, QueryModel source) {
-        if (hasBlockGrouping(model, source)) {
+        if (hasBlockGrouping(model, source) || hasAggregate(groupingBlock(model, source).getHavingClause())) {
             return true;
         }
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
@@ -1129,6 +1140,21 @@ final class BindContext implements Mutable {
             }
         }
         return -1;
+    }
+
+    private ExpressionNode combinePredicates(ObjList<ExpressionNode> predicates, int lo, int hi, int precedence) {
+        if (hi - lo > MAX_PREDICATE_CHAIN) {
+            final int mid = (lo + hi) >>> 1;
+            final ExpressionNode left = combinePredicates(predicates, lo, mid, precedence);
+            final ExpressionNode right = combinePredicates(predicates, mid, hi, precedence);
+            return binaryNode(ExpressionNode.OPERATION, "and", precedence, left, right, right.position);
+        }
+        ExpressionNode chain = predicates.getQuick(lo);
+        for (int i = lo + 1; i < hi; i++) {
+            final ExpressionNode predicate = predicates.getQuick(i);
+            chain = binaryNode(ExpressionNode.OPERATION, "and", precedence, chain, predicate, predicate.position);
+        }
+        return chain;
     }
 
     static final class SelectOverrides implements Mutable {

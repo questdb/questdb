@@ -48,12 +48,15 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.griffin.engine.ops.AlterOperationBuilder;
+import io.questdb.log.LogFactory;
 import io.questdb.std.Misc;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cutlass.text.SqlExecutionContextStub;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
+import org.junit.After;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.time.LocalDateTime;
@@ -82,6 +85,24 @@ public class MatViewColumnMappingTest extends AbstractCairoTest {
             RecordToRowCopierUtils.COPIER_TYPE_CHUNKED,
             RecordToRowCopierUtils.COPIER_TYPE_LOOPING
     };
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests assert INFO lines of the refresh job, which the async log drops while its ring is full.
+        LogFactory.enableGuaranteedLogging(MatViewRefreshJob.class);
+        super.setUp();
+    }
+
+    @Override
+    @After
+    public void tearDown() throws Exception {
+        try {
+            super.tearDown();
+        } finally {
+            LogFactory.disableGuaranteedLogging(MatViewRefreshJob.class);
+        }
+    }
 
     @Test
     public void testCaseInsensitiveNames() throws Exception {

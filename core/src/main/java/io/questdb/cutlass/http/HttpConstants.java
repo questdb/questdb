@@ -97,11 +97,13 @@ public final class HttpConstants {
     public static final Utf8String URL_PARAM_PARTITION_BY = new Utf8String("partitionBy");
     public static final Utf8String URL_PARAM_QUERY = new Utf8String("query");
     public static final Utf8String URL_PARAM_QUOTE_LARGE_NUM = new Utf8String("quoteLargeNum");
+    public static final Utf8String URL_PARAM_RESOURCE_GROUP = new Utf8String("resource_group");
     public static final Utf8String URL_PARAM_SESSION = new Utf8String("session");
     public static final Utf8String URL_PARAM_SKIP_LEV = new Utf8String("skipLev");
     public static final Utf8String URL_PARAM_SRC = new Utf8String("src");
     public static final Utf8String URL_PARAM_STATUS_FORMAT = new Utf8String("f");
     public static final Utf8String URL_PARAM_STATUS_TABLE_NAME = new Utf8String("j");
+    public static final Utf8String URL_PARAM_TELEMETRY = new Utf8String("telemetry");
     public static final Utf8String URL_PARAM_TIMEOUT = new Utf8String("timeout");
     public static final Utf8String URL_PARAM_TIMESTAMP = new Utf8String("timestamp");
     public static final Utf8String URL_PARAM_TIMINGS = new Utf8String("timings");

@@ -126,9 +126,9 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
             }
             record.init(frameMemory);
 
-            if (frameMemory.hasColumnTops() || frameMemory.hasColumnTypeCasts()) {
-                // Use Java-based filter in case of a page frame with column tops
-                // or type-cast columns (fixed→var conversion not supported in JIT).
+            if (frameMemory.hasColumnTops(atom.getFilterUsedColumnIndexes()) || frameMemory.hasColumnTypeCasts()) {
+                // Fall back to the Java filter when a filter column has a column top
+                // or the frame has type-cast columns, which the JIT does not handle.
                 final Function filter = atom.getFilter(filterId);
 
                 if (task.isCountOnly()) {

@@ -25,6 +25,7 @@
 package io.questdb.test.cairo.view;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableReader;
@@ -42,6 +43,7 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.ops.OperationDispatcher;
+import io.questdb.log.LogFactory;
 import io.questdb.mp.SCSequence;
 import io.questdb.std.Chars;
 import io.questdb.std.FilesFacade;
@@ -100,6 +102,8 @@ public class ViewOverNonWalTableTest extends AbstractViewTest {
     @Before
     @Override
     public void setUp() {
+        // The tests assert lines that CairoEngine logs, which the async log drops while its ring is full.
+        LogFactory.enableGuaranteedLogging(CairoEngine.class);
         super.setUp();
         capture.start();
     }
@@ -107,8 +111,12 @@ public class ViewOverNonWalTableTest extends AbstractViewTest {
     @After
     @Override
     public void tearDown() throws Exception {
-        capture.stop();
-        super.tearDown();
+        try {
+            capture.stop();
+            super.tearDown();
+        } finally {
+            LogFactory.disableGuaranteedLogging(CairoEngine.class);
+        }
     }
 
     @Test

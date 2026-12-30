@@ -32,6 +32,8 @@ import io.questdb.std.Rnd;
  */
 public final class DoubleArrayType implements FuzzColumnType {
 
+    public static final int MAX_ELEMENTS = 16;
+    private static final int MAX_DIM_LENGTH_2D = 4;
     private final int dims;
 
     public DoubleArrayType(int dims) {
@@ -54,9 +56,15 @@ public final class DoubleArrayType implements FuzzColumnType {
         return ColumnKind.ARRAY;
     }
 
+    /**
+     * A value holds at most {@link #MAX_ELEMENTS} elements. QueryRunner renders every cell of a result as text, and
+     * the row budgets of FuzzConfig hold in the time a concurrent run gives a query only while no cell renders much
+     * wider than the others. Without the bound, a two-dimensional value held up to 16 by 16 elements and rendered
+     * about 1_200 characters on average, against at most about 40 for a value of any other fuzz column type.
+     */
     @Override
     public String getRndCall() {
-        return "rnd_double_array(" + dims + ")";
+        return "rnd_double_array(" + dims + ", 0, " + (dims == 1 ? MAX_ELEMENTS : MAX_DIM_LENGTH_2D) + ")";
     }
 
     @Override

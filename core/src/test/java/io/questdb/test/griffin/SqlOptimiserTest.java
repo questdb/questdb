@@ -3341,7 +3341,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                               Join
                                 Master el
                                   Filter
-                                    predicate: and(and(and(and(el.UserId = 19, el.TenantId = 24024), el.EventTypeId = 1), el.CreateDate >= 1451606400000000::TIMESTAMP), el.CreateDate <= 1451642400000000::TIMESTAMP)
+                                    predicate: and(el.UserId = 19, el.TenantId = 24024, el.EventTypeId = 1, el.CreateDate >= 1451606400000000::TIMESTAMP, el.CreateDate <= 1451642400000000::TIMESTAMP)
                                     Scan
                                       table: WorkflowEvent
                                       columns: [CreateDate, Id, TenantId, UserId, EventTypeId]
@@ -6910,7 +6910,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                   keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '10:00', null) AS ts]
                                   values: [avg(x) AS avg]
                                   Filter
-                                    predicate: and(and(and(ts >= '2017-12-20'::TIMESTAMP, ts < '2018-01-31'::TIMESTAMP), ts >= '2017-12-20'::TIMESTAMP), ts < '2018-01-31'::TIMESTAMP)
+                                    predicate: and(ts >= '2017-12-20'::TIMESTAMP, ts < '2018-01-31'::TIMESTAMP, ts >= '2017-12-20'::TIMESTAMP, ts < '2018-01-31'::TIMESTAMP)
                                     Scan
                                       table: fromto
                                       columns: [ts, x]
@@ -7086,7 +7086,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                   keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '10:00', null) AS ts]
                                   values: [avg(x) AS avg]
                                   Filter
-                                    predicate: and(and(s != '5', ts >= '2017-12-20'::TIMESTAMP), ts < '2018-01-31'::TIMESTAMP)
+                                    predicate: and(s != '5', ts >= '2017-12-20'::TIMESTAMP, ts < '2018-01-31'::TIMESTAMP)
                                     Scan
                                       table: fromto
                                       columns: [ts, x, s]
@@ -9842,6 +9842,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                      select x.a, sum(x1.b), x.ts from x window join x x1 range between 2 second preceding and 2 second following group by x.a
                     """)
                     .fails(118, "GROUP BY cannot be used with WINDOW JOIN");
+
+            assertQuery("""
+                     select x.a, sum(x1.b), x.ts from x window join x x1 range between 2 second preceding and 2 second following having sum(x1.b) > 1
+                    """)
+                    .fails(109, "HAVING cannot be used with WINDOW JOIN");
         });
     }
 

@@ -37,15 +37,34 @@ public abstract class AbstractResponse implements Response, Fragment {
     public AbstractResponse(long bufLo, long bufHi, int defaultTimeout) {
         this.bufLo = bufLo;
         this.bufHi = bufHi;
+        this.dataLo = bufLo;
+        this.dataHi = bufLo;
         this.defaultTimeout = defaultTimeout;
     }
 
     public void begin(long lo, long hi, long contentLength) {
+        begin(lo, hi, contentLength, Long.MAX_VALUE);
+    }
+
+    public void begin(long lo, long hi, long contentLength, long maxResponseBodySize) {
+        if (contentLength > maxResponseBodySize) {
+            this.dataLo = bufLo;
+            this.dataHi = bufLo;
+            this.contentLength = 0;
+            this.bytesReceived = 0;
+            this.receive = true;
+            throw HttpClientException.instance("response body exceeds the limit [contentLength=").put(contentLength)
+                    .put(", maxResponseBodySize=").put(maxResponseBodySize)
+                    .put(']');
+        }
         this.dataLo = lo;
         this.dataHi = hi;
         this.contentLength = contentLength;
         this.bytesReceived = 0;
         this.receive = (lo == hi);
+        if (contentLength <= 0) {
+            onResponseComplete(hi > lo);
+        }
     }
 
     @Override
@@ -64,22 +83,43 @@ public abstract class AbstractResponse implements Response, Fragment {
             return null;
         }
         if (receive) {
+            final boolean isBounded = timeout >= 0;
+            final long deadlineNanos = isBounded ? System.nanoTime() + timeout * 1_000_000L : 0L;
             dataLo = bufLo;
             dataHi = bufLo;
             int len = 0;
             while (len == 0) {
-                len = recvOrDie(dataHi, bufHi, timeout);
+                len = recvOrDie(dataHi, bufHi, isBounded ? remainingMillisOrDie(deadlineNanos) : timeout);
             }
             dataHi += len;
         }
+        final long bodyBytesLeft = contentLength - bytesReceived;
+        final boolean hasTrailingBytes = dataHi - dataLo > bodyBytesLeft;
+        if (hasTrailingBytes) {
+            dataHi = dataLo + bodyBytesLeft;
+        }
         bytesReceived += dataHi - dataLo;
         receive = true;
+        if (bytesReceived >= contentLength) {
+            onResponseComplete(hasTrailingBytes);
+        }
         return this;
     }
 
     @Override
     public Fragment recv() {
         return recv(defaultTimeout);
+    }
+
+    static int remainingMillisOrDie(long deadlineNanos) {
+        final long remainingNanos = deadlineNanos - System.nanoTime();
+        if (remainingNanos <= 0L) {
+            throw HttpClientException.instance("timed out").flagAsTimeout();
+        }
+        return (int) Math.min((remainingNanos + 999_999L) / 1_000_000L, Integer.MAX_VALUE);
+    }
+
+    protected void onResponseComplete(boolean hasTrailingBytes) {
     }
 
     protected abstract int recvOrDie(long bufLo, long bufHi, int timeout);

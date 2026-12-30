@@ -146,6 +146,15 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
             final String setLimit = "SELECT id FROM (SELECT ts,id FROM lp_sp_events UNION ALL SELECT ts,id FROM lp_sp_plain LIMIT 1)"
                     + " WHERE hour(ts)>0 ORDER BY id";
             assertRowsAndIntervalScans(setLimit, "id\n", 0);
+
+            // one filter above the barrier holds every conjunct pushed into the branch
+            for (String branch : new String[]{"LIMIT 2", "LATEST ON ts PARTITION BY id"}) {
+                assertQuery("SELECT id FROM (SELECT * FROM (SELECT ts,id FROM lp_sp_events " + branch + ")"
+                        + " UNION ALL SELECT ts,id FROM lp_sp_plain) WHERE ts!=0 AND ts!='2024-01-01T01:00:00' AND ts!='2024-01-01T02:00:00' ORDER BY id")
+                        .noLeakCheck()
+                        .withPlanContaining("filter: (0!=ts and 2024-01-01T01:00:00.000000Z!=ts and 2024-01-01T02:00:00.000000Z!=ts)\n")
+                        .returns("id\n1\n");
+            }
         });
     }
 
@@ -374,6 +383,57 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
             final String outer = "SELECT u.id, k.k FROM " + set + " u LEFT JOIN lp_sp_keys k ON u.id = k.k AND u.ts > " + nanos(999) + " ORDER BY u.id";
             assertRowsAndIntervalScans(outer, "id\tk\n1\tnull\n2\t2\n3\t3\n11\tnull\n12\tnull\n13\t13\n", 0);
             assertSqlCursors(outer.replace(set, SetOperationClause.fence(set)), outer);
+        });
+    }
+
+    @Test
+    public void testMixedPrecisionGuardedFiltersBindPerBranch() throws Exception {
+        assertMemoryLeak(() -> {
+            createBoundaryRows();
+            execute("CREATE TABLE lp_sp_all AS (SELECT * FROM lp_sp_micro UNION ALL SELECT * FROM lp_sp_nano)");
+            execute("CREATE TABLE lp_sp_keys (k INT)");
+            execute("INSERT INTO lp_sp_keys VALUES (1),(2),(3),(11),(12),(13),(20)");
+            final long first = 1_704_067_200_000_000_000L;
+            // the reference reads a table that holds the rows of both branches, so no filter reaches a branch
+            for (String join : new String[]{"RIGHT", "FULL"}) {
+                for (String predicate : new String[]{
+                        "u.ts=$1",
+                        "u.ts=now()",
+                        "u.ts>=$1 AND u.ts<$2",
+                        "u.ts>=$1 AND u.ts<=$2",
+                        "u.ts>=$1 AND u.ts<=$2 AND u.ts!=$3",
+                        "u.ts>=$1 AND u.ts<=$2 AND u.ts!=$3 AND u.ts!=dateadd('s',1,$1) AND u.ts<=dateadd('s',2,$2)",
+                        "(u.ts=$1 OR u.ts=$2) AND u.ts>='2024' AND u.ts!=$3",
+                }) {
+                    final String sql = "SELECT u.id,k FROM # u " + join + " JOIN lp_sp_keys ON u.id=k WHERE " + predicate + " ORDER BY k,u.id";
+                    final String actual = sql.replace("#", "(lp_sp_micro UNION ALL lp_sp_nano)");
+                    for (long[] binds : new long[][]{
+                            {first + 1_000, first + 2_000, first + 1_001},
+                            {first + 999, first + 1_001, first + 1_000},
+                            {first + 1_001, first + 1_002, first},
+                            {Numbers.LONG_NULL, first + 1_001, first + 1_000},
+                            {first, Numbers.LONG_NULL, first + 1_000},
+                            {first, first + 2_000, Numbers.LONG_NULL},
+                            {Numbers.LONG_NULL, Numbers.LONG_NULL, Numbers.LONG_NULL},
+                    }) {
+                        bindVariableService.clear();
+                        for (int i = 0; i < binds.length; i++) {
+                            bindVariableService.setTimestampNano(i, binds[i]);
+                        }
+                        assertSqlCursors(sql.replace("#", "lp_sp_all"), actual);
+                    }
+                }
+            }
+            bindVariableService.clear();
+            bindVariableService.setTimestampNano(0, first + 999);
+            bindVariableService.setTimestampNano(1, first + 1_001);
+            bindVariableService.setTimestampNano(2, first + 1_000);
+            // each branch reads its rows through the guarded filter at its own precision
+            final String guard = "(null>=$0::timestamp_ns and $1::timestamp_ns>=null and null!=$2::timestamp_ns)";
+            assertQuery("SELECT u.id,k FROM (lp_sp_micro UNION ALL lp_sp_nano) u RIGHT JOIN lp_sp_keys ON u.id=k WHERE u.ts>=$1 AND u.ts<=$2 AND u.ts!=$3 ORDER BY k")
+                    .noLeakCheck()
+                    .withPlanContaining(guard)
+                    .returns("id\tk\n11\t11\n13\t13\n");
         });
     }
 

@@ -60,7 +60,6 @@ import io.questdb.griffin.engine.groupby.GroupByRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.groupby.NullingRecord;
 import io.questdb.griffin.engine.groupby.VirtualFunctionSkewedSymbolRecordCursor;
-import io.questdb.jit.CompiledFilter;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
@@ -353,27 +352,8 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
             frameRowCount = frameMemory.getRowCount();
             record.init(frameMemory);
 
+            filterContext.filterFrame(slotId, frameMemory, record, frameSequence.getPageFrameAddressCache(), frameRowCount);
             DirectLongList rows = filterContext.getFilteredRows(slotId);
-            rows.clear();
-            CompiledFilter compiledFilter = filterContext.getCompiledFilter();
-            if (compiledFilter == null || frameMemory.hasColumnTops() || frameMemory.hasColumnTypeCasts()) {
-                AsyncFilterUtils.applyFilter(filterContext.getFilter(slotId), rows, record, frameRowCount);
-            } else {
-                AsyncFilterUtils.applyCompiledFilter(
-                        compiledFilter,
-                        filterContext.getBindVarMemory(),
-                        filterContext.getBindVarFunctions(),
-                        frameMemory,
-                        frameSequence.getPageFrameAddressCache(),
-                        filterContext.getDataAddresses(slotId),
-                        filterContext.getAuxAddresses(slotId),
-                        rows,
-                        frameRowCount
-                );
-                if (compiledFilter.isPartial()) {
-                    AsyncFilterUtils.applyResidualFilter(filterContext.getResidualFilter(slotId), rows, record);
-                }
-            }
 
             long baseRowId = Rows.toRowID(frameIndex, 0);
             RecordSink recordSink = atom.getRecordSink(slotId);

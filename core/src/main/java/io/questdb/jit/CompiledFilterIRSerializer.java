@@ -74,6 +74,7 @@ import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
+import io.questdb.std.ObjStack;
 import io.questdb.std.Trimmable;
 import io.questdb.std.Uuid;
 import io.questdb.std.datetime.millitime.DateFormatUtils;
@@ -196,6 +197,7 @@ public class CompiledFilterIRSerializer implements Mutable {
     private static final int WIDE_LANE_SOURCE_FLOAT_WIDENING_CONST = 1;
     private static final int WIDE_LANE_SOURCE_I8_OPERAND = 3;
     private static final int WIDE_LANE_SOURCE_NARROW_INT_LEAF = 2;
+    private static final int WIDTH_SEMANTICS_STACK_SHRINK_THRESHOLD = 64;
     // Memoizes arithExprType() for the current predicate, keyed by node identity. The classification
     // walks the whole subtree (and folds pure-constant arithmetic), and the marker passes ask for it
     // repeatedly at every level, so without the cache a deep chain costs O(depth^2) subtree walks and
@@ -322,6 +324,7 @@ public class CompiledFilterIRSerializer implements Mutable {
     // is UNDEFINED_CODE itself, so it hands a pushed UNDEFINED back without removing it and the
     // walk's depth drifts from the backend's on every comparison mask. See popType().
     private final IntList typeStack;
+    private final ObjStack<BoundExpression> widthSemanticsStack = new ObjStack<>();
     private ObjList<Function> bindVarFunctions;
     private final Visitor irEmitter = new Visitor() {
         @Override
@@ -466,9 +469,18 @@ public class CompiledFilterIRSerializer implements Mutable {
         return this;
     }
 
+    /**
+     * The arguments of a call of three or more, see {@link #argCount}, in the order {@link #traverse} visits them: the
+     * conjuncts of an AND from the last to the first, as it visits nested ANDs of two, and the elements of an IN list
+     * before its key.
+     */
     private static BoundExpression argAt(BoundExpression node, int index) {
         final FunctionExpression call = (FunctionExpression) node;
-        return resolve(call.argumentAt(index < call.getArgumentCount() - 1 ? index + 1 : 0));
+        final int last = call.getArgumentCount() - 1;
+        if (call.isAnd()) {
+            return resolve(call.argumentAt(last - index));
+        }
+        return resolve(call.argumentAt(index < last ? index + 1 : 0));
     }
 
     private static int argCount(BoundExpression node) {
@@ -588,6 +600,10 @@ public class CompiledFilterIRSerializer implements Mutable {
         }
     }
 
+    private static boolean isWidthSemanticsNode(BoundExpression node) {
+        return node != null && (kind(node) == OPERATION || kind(node) == FUNCTION && SqlKeywords.isInKeyword(operator(node)));
+    }
+
     private static int kind(BoundExpression node) {
         if (node instanceof FunctionExpression call) {
             if (!SqlKeywords.isInKeyword(call.getName())) {
@@ -603,6 +619,10 @@ public class CompiledFilterIRSerializer implements Mutable {
 
     private static BoundExpression lhs(BoundExpression node) {
         return node instanceof FunctionExpression call && call.getArgumentCount() == 2 ? resolve(call.argumentAt(0)) : null;
+    }
+
+    private static BoundExpression operandAt(BoundExpression node, int index) {
+        return resolve(((FunctionExpression) node).argumentAt(index));
     }
 
     /**
@@ -1000,7 +1020,7 @@ public class CompiledFilterIRSerializer implements Mutable {
                         return false;
                     }
                     final boolean isUnary = count == 1 && ("-".equals(name) || SqlKeywords.isNotKeyword(name));
-                    if (!isUnary && (count != 2 || !isJitOperator(name)) && (count < 2 || !SqlKeywords.isInKeyword(name))) {
+                    if (!isUnary && (count != 2 || !isJitOperator(name)) && (count < 2 || !call.isAnd() && !SqlKeywords.isInKeyword(name))) {
                         return false;
                     }
                     traverseNodes.add(call);
@@ -1051,7 +1071,12 @@ public class CompiledFilterIRSerializer implements Mutable {
         }
         if (kind(node) == OPERATION
                 && (SqlKeywords.isAndKeyword(operator(node)) || SqlKeywords.isOrKeyword(operator(node)))) {
-            return isWideLaneEligible(lhs(node)) && isWideLaneEligible(rhs(node));
+            for (int i = 0, n = paramCount(node); i < n; i++) {
+                if (!isWideLaneEligible(operandAt(node, i))) {
+                    return false;
+                }
+            }
+            return true;
         }
         if (kind(node) == OPERATION && SqlKeywords.isNotKeyword(operator(node))) {
             return isWideLaneEligible(rhs(node));
@@ -1323,7 +1348,12 @@ public class CompiledFilterIRSerializer implements Mutable {
             return false;
         }
         if (SqlKeywords.isAndKeyword(operator(node)) || SqlKeywords.isOrKeyword(operator(node))) {
-            return requiresWideLane(lhs(node)) || requiresWideLane(rhs(node));
+            for (int i = 0, n = paramCount(node); i < n; i++) {
+                if (requiresWideLane(operandAt(node, i))) {
+                    return true;
+                }
+            }
+            return false;
         }
         if (SqlKeywords.isNotKeyword(operator(node))) {
             return requiresWideLane(rhs(node));
@@ -2453,8 +2483,9 @@ public class CompiledFilterIRSerializer implements Mutable {
             return;
         }
         if (kind(node) == OPERATION && SqlKeywords.isAndKeyword(operator(node))) {
-            collectAndPredicates(lhs(node), predicates);
-            collectAndPredicates(rhs(node), predicates);
+            for (int i = 0, n = paramCount(node); i < n; i++) {
+                collectAndPredicates(operandAt(node, i), predicates);
+            }
         } else {
             predicates.add(node);
         }
@@ -2992,7 +3023,12 @@ public class CompiledFilterIRSerializer implements Mutable {
         }
         if (kind(node) == OPERATION
                 && (SqlKeywords.isAndKeyword(operator(node)) || SqlKeywords.isOrKeyword(operator(node)))) {
-            return hasWideLaneConversionSource(lhs(node)) || hasWideLaneConversionSource(rhs(node));
+            for (int i = 0, n = paramCount(node); i < n; i++) {
+                if (hasWideLaneConversionSource(operandAt(node, i))) {
+                    return true;
+                }
+            }
+            return false;
         }
         // Within one predicate these are the conversion sources. markFloatCmpConst fires for
         // an F4 leaf against a constant that no 32-bit float reproduces; maybeEmitI64Widening
@@ -3522,7 +3558,12 @@ public class CompiledFilterIRSerializer implements Mutable {
         }
         if (kind(node) == OPERATION) {
             if (SqlKeywords.isAndKeyword(operator(node))) {
-                return isPureAndChain(lhs(node)) && isPureAndChain(rhs(node));
+                for (int i = 0, n = paramCount(node); i < n; i++) {
+                    if (!isPureAndChain(operandAt(node, i))) {
+                        return false;
+                    }
+                }
+                return true;
             }
             return !SqlKeywords.isOrKeyword(operator(node));
         }
@@ -3991,26 +4032,37 @@ public class CompiledFilterIRSerializer implements Mutable {
         }
     }
 
-    private void markWidthSemantics(BoundExpression node, WidthCtx w) {
-        if (node == null) {
+    /**
+     * Installs the width marks of every comparison, {@code IN} and arithmetic node of one predicate,
+     * top-down. It walks with an explicit stack rather than recursion: a predicate nests as deep as
+     * the configured expression depth allows, which overflows the compiling thread's stack.
+     */
+    private void markWidthSemantics(BoundExpression root) {
+        if (!isWidthSemanticsNode(root)) {
             return;
         }
-        final boolean isFloatActive = w.isFloatActive;
-        final boolean isFloatUnderLong = w.isFloatUnderLong;
+        try {
+            widthSemanticsStack.push(root);
+            while (widthSemanticsStack.notEmpty()) {
+                markWidthSemanticsNode(widthSemanticsStack.pop());
+            }
+        } finally {
+            widthSemanticsStack.clear();
+            if (widthSemanticsStack.getCapacity() > WIDTH_SEMANTICS_STACK_SHRINK_THRESHOLD) {
+                widthSemanticsStack.resetCapacity();
+            }
+        }
+    }
+
+    private void markWidthSemanticsNode(BoundExpression node) {
         markNarrowConstCmpWidenNode(node);
         final boolean isIn = kind(node) == FUNCTION && SqlKeywords.isInKeyword(operator(node));
-        if (kind(node) != OPERATION && !isIn) {
-            return;
-        }
-
         final boolean isUnaryMinus = paramCount(node) == 1 && Chars.equals(operator(node), '-');
         if (isArithmeticOperation(node) || isUnaryMinus) {
-            final boolean isFloatLong = isFloatActive
-                    && (isFloatUnderLong || arithExprType(node) == I8_TYPE);
-            final WidthCtx childCtx = WidthCtx.of(isFloatActive, isFloatLong);
             final int exprType = arithExprType(node);
             if (isUnaryMinus) {
-                markWidthSemanticsOperand(rhs(node), exprType, childCtx);
+                markWidthSemanticsOperand(rhs(node), exprType);
+                pushWidthSemanticsNode(rhs(node));
             } else {
                 // A DOUBLE-width arithmetic node has to COMPUTE at f64, not merely compare there.
                 // Its DOUBLE literal operands are the only 8-byte source the observer cannot see,
@@ -4022,8 +4074,10 @@ public class CompiledFilterIRSerializer implements Mutable {
                     markDoubleWidthArithConstOperand(node, lhs(node));
                     markDoubleWidthArithConstOperand(node, rhs(node));
                 }
-                markWidthSemanticsOperand(lhs(node), exprType, childCtx);
-                markWidthSemanticsOperand(rhs(node), exprType, childCtx);
+                markWidthSemanticsOperand(lhs(node), exprType);
+                markWidthSemanticsOperand(rhs(node), exprType);
+                pushWidthSemanticsNode(rhs(node));
+                pushWidthSemanticsNode(lhs(node));
             }
             return;
         }
@@ -4063,15 +4117,16 @@ public class CompiledFilterIRSerializer implements Mutable {
                         intWidthNullElements.add(element);
                     }
                 }
-                final boolean isPairLong = foldCmpType(keyType, element) == I8_TYPE;
                 if (hasLongPairing) {
                     markCmpOperandWidenedToI64(element);
                 }
                 markIntCmpFloatOperand(key, element);
                 markIntCmpFloatOperand(element, key);
-                markWidthSemantics(element, WidthCtx.of(isFloatActive, isPairLong));
             }
-            markWidthSemantics(key, WidthCtx.of(isFloatActive, false));
+            pushWidthSemanticsNode(key);
+            for (int i = argCount(node) - 2; i > -1; i--) {
+                pushWidthSemanticsNode(argAt(node, i));
+            }
             return;
         }
 
@@ -4100,8 +4155,8 @@ public class CompiledFilterIRSerializer implements Mutable {
             markCmpOperandWidenedToI64(lhs(node));
             markCmpOperandWidenedToI64(rhs(node));
         }
-        // Not gated on isFloatActive: an out-of-INT-range constant compared against a narrow
-        // arithmetic subtree has to widen whatever else the predicate contains. markNarrowConstCmp-
+        // Asked for every comparison, whatever else the predicate contains: an out-of-INT-range
+        // constant compared against a narrow arithmetic subtree has to widen regardless. markNarrowConstCmp-
         // WidenPair covers only a bare LITERAL / BIND_VARIABLE leaf, so a unary-minus-wrapped column
         // (-i < 2147483649) fell through both and the constant was emitted as a lossy F4 immediate.
         // The scalar and vectorized backends then disagreed with each other, which made the answer
@@ -4134,11 +4189,16 @@ public class CompiledFilterIRSerializer implements Mutable {
                 }
             }
         }
-        final WidthCtx cmpCtx = WidthCtx.of(isFloatActive, isCmpLong);
-        markWidthSemantics(lhs(node), cmpCtx);
-        markWidthSemantics(rhs(node), cmpCtx);
-        for (int i = 0, n = argCount(node); i < n; i++) {
-            markWidthSemantics(argAt(node, i), cmpCtx);
+        for (int i = argCount(node) - 1; i > -1; i--) {
+            pushWidthSemanticsNode(argAt(node, i));
+        }
+        pushWidthSemanticsNode(rhs(node));
+        pushWidthSemanticsNode(lhs(node));
+    }
+
+    private void pushWidthSemanticsNode(BoundExpression node) {
+        if (isWidthSemanticsNode(node)) {
+            widthSemanticsStack.push(node);
         }
     }
 
@@ -4164,7 +4224,7 @@ public class CompiledFilterIRSerializer implements Mutable {
             // narrow-int leaf takes an SX_I64, which visit()'s i64WidenLeaves gate turns into
             // forceScalarMode outside wide-lane mode, and an 8-byte peer means the observer already
             // reports 8 bytes, where hasWidthChangingI64WidenConstant() answers false whatever this
-            // flag holds. The two NULL-element sites in markWidthSemantics - the IN args loop and
+            // flag holds. The two NULL-element sites in markWidthSemanticsNode - the IN args loop and
             // the two-operand IN form - widen a constant on the same footing and omit the flag for
             // the same reason. Measured over a 2,128-shape sweep through serialize(): 600 of the
             // 1,084 shapes that serialize reach these three sites, and setting the flag at all
@@ -4290,9 +4350,7 @@ public class CompiledFilterIRSerializer implements Mutable {
         }
     }
 
-    private void markWidthSemanticsOperand(BoundExpression child, int parentType, WidthCtx w) {
-        final boolean isFloatActive = w.isFloatActive;
-        final boolean isFloatUnderLong = w.isFloatUnderLong;
+    private void markWidthSemanticsOperand(BoundExpression child, int parentType) {
         if (parentType == I1_TYPE || parentType == I2_TYPE || parentType == I4_TYPE) {
             // A narrow arithmetic node computes at its own width and wraps, so its integer constant
             // operands must be emitted at that width whatever else the predicate contains.
@@ -4345,7 +4403,6 @@ public class CompiledFilterIRSerializer implements Mutable {
                 forceScalarOnUnharmonisedNarrowArith(child);
             }
         }
-        boolean isFloatChildActive = isFloatActive;
         // An out-of-INT-range integer constant operand. The predicate-wide type observer sees
         // columns only, so an all-INT-column predicate types it at I4 and serializeNumber's
         // parseInt rejects it outright; a co-present FLOAT column types it at F4 and
@@ -4360,9 +4417,7 @@ public class CompiledFilterIRSerializer implements Mutable {
         if (isIntegerConst(child) && arithExprType(child) == I8_TYPE) {
             i64WidenConstants.add(child);
             hasI64WidenArithConstant = true;
-            isFloatChildActive = false;
         }
-        markWidthSemantics(child, WidthCtx.of(isFloatChildActive, isFloatUnderLong));
     }
 
     /**
@@ -5758,7 +5813,9 @@ public class CompiledFilterIRSerializer implements Mutable {
             return;
         }
         if (SqlKeywords.isAndKeyword(token)) {
-            putOperator(AND);
+            for (int i = 1; i < argCount; i++) {
+                putOperator(AND);
+            }
             return;
         }
         if (SqlKeywords.isOrKeyword(token)) {
@@ -6700,7 +6757,7 @@ public class CompiledFilterIRSerializer implements Mutable {
                         hasFloatInPredicate = false;
                     }
                     // One top-down pass installs every per-comparison leaf-promotion mark.
-                    markWidthSemantics(node, WidthCtx.of(hasFloatInPredicate, false));
+                    markWidthSemantics(node);
                 }
                 if (topLevelBooleanColumn) {
                     columnType = ColumnType.BOOLEAN;
@@ -6969,34 +7026,6 @@ public class CompiledFilterIRSerializer implements Mutable {
 
         boolean hasMixedSizes() {
             return detectorTypesObserver.hasMixedSizes();
-        }
-    }
-
-    /**
-     * Immutable bundle of the width-semantics flags {@link #markWidthSemantics} threads down the
-     * predicate tree. Each of the three rewrite passes carries an {@code active} flag plus an
-     * {@code underLong} flag (whether the subtree already sits under a LONG-width parent), and the
-     * wrap pass additionally tracks whether a narrower width has already been resolved. Grouping them
-     * in one value keeps the recursive signatures to two parameters instead of eight adjacent booleans.
-     */
-    private static final class WidthCtx {
-        private static final WidthCtx FLOAT_ACTIVE = new WidthCtx(true, false);
-        private static final WidthCtx FLOAT_ACTIVE_UNDER_LONG = new WidthCtx(true, true);
-        private static final WidthCtx FLOAT_INACTIVE = new WidthCtx(false, false);
-        private static final WidthCtx FLOAT_INACTIVE_UNDER_LONG = new WidthCtx(false, true);
-        final boolean isFloatActive;
-        final boolean isFloatUnderLong;
-
-        private WidthCtx(boolean isFloatActive, boolean isFloatUnderLong) {
-            this.isFloatActive = isFloatActive;
-            this.isFloatUnderLong = isFloatUnderLong;
-        }
-
-        static WidthCtx of(boolean isFloatActive, boolean isFloatUnderLong) {
-            if (isFloatActive) {
-                return isFloatUnderLong ? FLOAT_ACTIVE_UNDER_LONG : FLOAT_ACTIVE;
-            }
-            return isFloatUnderLong ? FLOAT_INACTIVE_UNDER_LONG : FLOAT_INACTIVE;
         }
     }
 }

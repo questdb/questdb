@@ -59,7 +59,7 @@ public interface FuzzColumnType {
     /**
      * Expression used in the data-loading {@code INSERT ... SELECT ...} to
      * produce a random value of this type, e.g. {@code "rnd_int()"},
-     * {@code "rnd_double_array(2)"}, {@code "rnd_decimal(18, 4, 2)"}.
+     * {@code "rnd_double_array(2, 0, 4)"}, {@code "rnd_decimal(18, 4, 2)"}.
      */
     String getRndCall();
 
