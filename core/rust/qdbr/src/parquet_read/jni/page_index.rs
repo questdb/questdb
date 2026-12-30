@@ -579,7 +579,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
     if decoder.is_null() || !decoder.is_aligned() {
         return false;
     }
-    unsafe { &*decoder }.has_bloom_filters()
+    unsafe { &*decoder }.metadata.has_bloom_filters()
 }
 
 #[no_mangle]

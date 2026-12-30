@@ -77,24 +77,33 @@ unsafe fn emit_varchar_slice_aux_only_entries(
     }
 }
 
+/// Fills `count` 16-byte `VarcharSlice` aux entries `[header, 0]` using SIMD vector stores.
+///
+/// # Safety
+/// `entries` must be writable for `count` `[u64; 2]` items.
+#[inline]
+unsafe fn fill_const_entries(tier: Tier, entries: *mut [u64; 2], header: u64, count: usize) {
+    match tier.isa() {
+        #[cfg(target_arch = "x86_64")]
+        Isa::Avx512 => unsafe { simd_la_avx512::fill_const_entries(entries, header, count) },
+        #[cfg(target_arch = "x86_64")]
+        Isa::Avx2 => unsafe { simd_la_avx2::fill_const_entries(entries, header, count) },
+        #[cfg(target_arch = "aarch64")]
+        Isa::Neon => unsafe { simd_la_neon::fill_const_entries(entries, header, count) },
+        #[cfg(target_arch = "x86_64")]
+        Isa::Sse2 => unsafe { simd_la_scalar::fill_const_entries(entries, header, count) },
+        #[cfg(test)]
+        Isa::Scalar => unsafe { simd_la_scalar::fill_const_entries(entries, header, count) },
+    }
+}
+
 /// Fills `count` 16-byte `VarcharSlice` NULL entries `[SLICE_NULL_HEADER, 0]` using SIMD vector stores.
 ///
 /// # Safety
 /// `entries` must be writable for `count` `[u64; 2]` items.
 #[inline]
 unsafe fn fill_null_entries(tier: Tier, entries: *mut [u64; 2], count: usize) {
-    match tier.isa() {
-        #[cfg(target_arch = "x86_64")]
-        Isa::Avx512 => unsafe { simd_la_avx512::fill_null_entries(entries, count) },
-        #[cfg(target_arch = "x86_64")]
-        Isa::Avx2 => unsafe { simd_la_avx2::fill_null_entries(entries, count) },
-        #[cfg(target_arch = "aarch64")]
-        Isa::Neon => unsafe { simd_la_neon::fill_null_entries(entries, count) },
-        #[cfg(target_arch = "x86_64")]
-        Isa::Sse2 => unsafe { simd_la_scalar::fill_null_entries(entries, count) },
-        #[cfg(test)]
-        Isa::Scalar => unsafe { simd_la_scalar::fill_null_entries(entries, count) },
-    }
+    unsafe { fill_const_entries(tier, entries, SLICE_NULL_HEADER as u64, count) }
 }
 
 /// Computes `(sum_of_lengths_u64, bitwise_or_of_lengths)` for `lengths` (multiple of `PACK`).
@@ -155,10 +164,10 @@ mod simd_la_scalar {
     }
 
     #[inline]
-    pub(super) unsafe fn fill_null_entries(entries: *mut [u64; 2], count: usize) {
-        let null_entry = [super::SLICE_NULL_HEADER as u64, 0u64];
+    pub(super) unsafe fn fill_const_entries(entries: *mut [u64; 2], header: u64, count: usize) {
+        let entry = [header, 0u64];
         for i in 0..count {
-            unsafe { entries.add(i).write_unaligned(null_entry) };
+            unsafe { entries.add(i).write_unaligned(entry) };
         }
     }
 
@@ -280,10 +289,10 @@ mod simd_la_neon {
     }
 
     #[inline]
-    pub(super) unsafe fn fill_null_entries(entries: *mut [u64; 2], count: usize) {
+    pub(super) unsafe fn fill_const_entries(entries: *mut [u64; 2], header: u64, count: usize) {
         unsafe {
-            let null_pair = [super::SLICE_NULL_HEADER as u64, 0u64];
-            let v = vld1q_u64(null_pair.as_ptr());
+            let pair = [header, 0u64];
+            let v = vld1q_u64(pair.as_ptr());
             let mut dst = entries.cast::<u64>();
             let mut i = 0;
             while i + 4 <= count {
@@ -486,9 +495,9 @@ mod simd_la_avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn fill_null_entries(entries: *mut [u64; 2], count: usize) {
+    pub(super) unsafe fn fill_const_entries(entries: *mut [u64; 2], header: u64, count: usize) {
         unsafe {
-            let hdr = super::SLICE_NULL_HEADER as i64;
+            let hdr = header as i64;
             let v = _mm256_set_epi64x(0, hdr, 0, hdr);
             let mut dst = entries.cast::<__m256i>();
             let mut i = 0;
@@ -506,7 +515,7 @@ mod simd_la_avx2 {
                 i += 2;
             }
             if i < count {
-                entries.add(i).write_unaligned([hdr as u64, 0]);
+                entries.add(i).write_unaligned([header, 0]);
             }
         }
     }
@@ -683,9 +692,9 @@ mod simd_la_avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq")]
-    pub(super) unsafe fn fill_null_entries(entries: *mut [u64; 2], count: usize) {
+    pub(super) unsafe fn fill_const_entries(entries: *mut [u64; 2], header: u64, count: usize) {
         unsafe {
-            let hdr = super::SLICE_NULL_HEADER as i64;
+            let hdr = header as i64;
             let v = _mm512_set_epi64(0, hdr, 0, hdr, 0, hdr, 0, hdr);
             let mut dst = entries.cast::<__m512i>();
             let mut i = 0;
@@ -703,7 +712,7 @@ mod simd_la_avx512 {
                 i += 4;
             }
             while i < count {
-                entries.add(i).write_unaligned([hdr as u64, 0]);
+                entries.add(i).write_unaligned([header, 0]);
                 i += 1;
             }
         }
@@ -1307,14 +1316,9 @@ impl Pushable for DeltaLAVarcharSliceDecoder<'_> {
     #[inline(always)]
     fn push_nulls(&mut self, count: usize) -> ParquetResult<()> {
         let entries = self.entries();
-        for i in 0..count {
-            // SAFETY: the decode paths reserve the entries upfront.
-            unsafe {
-                entries
-                    .add(i)
-                    .write_unaligned([SLICE_NULL_HEADER as u64, 0])
-            };
-        }
+        let tier = self.values.tier;
+        // SAFETY: the decode paths reserve the entries upfront.
+        unsafe { fill_null_entries(tier, entries, count) };
         self.add_entries(count);
         Ok(())
     }
@@ -1386,18 +1390,50 @@ impl<'a> DeltaLAAuxOnlyDecoder<'a> {
     }
 
     #[inline(always)]
-    fn push_packs(&mut self, n_packs: usize) -> ParquetResult<()> {
+    fn push_packs(&mut self, mut n_packs: usize) -> ParquetResult<()> {
+        let total_values = n_packs * PACK;
+        self.values.leave(n_packs)?;
         let mut entries = self.entries();
         let (tier, ascii) = (self.values.tier, self.ascii);
-        self.values.read_packs(n_packs, |lengths, _| {
-            // SAFETY: the decode paths reserve the entries upfront.
-            unsafe {
-                let res = emit_varchar_slice_aux_only_entries(tier, lengths, ascii, entries);
-                entries = entries.add(lengths.len());
-                res
+        let mut batch = [const { MaybeUninit::uninit() }; BATCH_PACKS * PACK];
+        while n_packs > 0 {
+            let chunk = self.values.packs.next_miniblock_chunk(n_packs)?;
+            let (_, num_bits, min_delta, packs) = chunk;
+            if num_bits == 0 && min_delta == 0 {
+                // Constant-length miniblock: validate once in O(1) and blast `[header, 0]` via
+                // SIMD without unpacking lengths into the scratch batch.
+                let len = self.values.lengths[PACK - 1];
+                if len > MAX_VARCHAR_LENGTH {
+                    return Err(outside_page());
+                }
+                let values = packs * PACK;
+                let end = (len as usize)
+                    .checked_mul(values)
+                    .and_then(|sum| self.values.end.checked_add(sum))
+                    .filter(|&end| end <= self.values.logical_len)
+                    .ok_or_else(outside_page)?;
+                let header = ((len << 4) | if ascii || len == 0 { 3 } else { 1 }) as u64;
+                // SAFETY: the decode paths reserve the entries upfront.
+                unsafe {
+                    fill_const_entries(tier, entries, header, values);
+                    entries = entries.add(values);
+                }
+                self.values.end = end;
+            } else {
+                self.values
+                    .read_chunk(chunk, &mut batch, &mut |lengths, _| {
+                        // SAFETY: the decode paths reserve the entries upfront.
+                        unsafe {
+                            let res =
+                                emit_varchar_slice_aux_only_entries(tier, lengths, ascii, entries);
+                            entries = entries.add(lengths.len());
+                            res
+                        }
+                    })?;
             }
-        })?;
-        self.add_entries(n_packs * PACK);
+            n_packs -= packs;
+        }
+        self.add_entries(total_values);
         Ok(())
     }
 
@@ -3216,6 +3252,308 @@ mod tests {
         assert!(
             bad_dec.push_slice(owned.len()).is_err(),
             "lengths sum exceeding full_values_len must fail"
+        );
+    }
+
+    #[test]
+    fn test_delta_la_aux_only_constant_length_miniblocks_huge_truncated_and_oom() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        // 1) Constant-length miniblocks (num_bits == 0, min_delta == 0) across empty "", short
+        //    ASCII, and multi-byte UTF-8 payloads, plus mixed constant + variable miniblocks.
+        let cases: Vec<(&str, Vec<String>)> = vec![
+            ("all_empty", vec![String::new(); 400]),
+            (
+                "const_uuid_36b",
+                vec!["550e8400-e29b-41d4-a716-446655440000".to_string(); 400],
+            ),
+            (
+                "const_utf8_multibyte",
+                vec!["é🚀_αβγ_12345".to_string(); 400],
+            ),
+            (
+                "mixed_const_and_var",
+                (0..520)
+                    .map(|i| {
+                        if i < 160 {
+                            "fixed_16_bytes!!".to_string()
+                        } else if i < 320 {
+                            format!("var_len_{i}_").repeat((i % 7) + 1)
+                        } else {
+                            String::new()
+                        }
+                    })
+                    .collect(),
+            ),
+        ];
+
+        for (label, owned) in &cases {
+            let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+            let full_page = encode_delta_length_byte_array(&refs);
+            let (iter, _) = MiniblockIterator::<u32>::try_new(&full_page).unwrap();
+            let prefix_len = DeltaPacks::new(iter).end_offset().unwrap();
+            let prefix_only = &full_page[..prefix_len];
+
+            for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+                for is_ascii in [false, true] {
+                    // Parity between full decode and aux-only decode (prefix-only slice).
+                    let mut full_bufs = create_test_buffers(&allocator);
+                    let mut full_dec = DeltaLAVarcharSliceDecoder::try_new_with_tier(
+                        &full_page,
+                        &mut full_bufs,
+                        is_ascii,
+                        tier,
+                    )
+                    .unwrap();
+                    full_dec.reserve(owned.len() + 37).unwrap();
+                    full_dec.push_nulls(19).unwrap();
+                    full_dec.push_slice(owned.len()).unwrap();
+                    full_dec.push_nulls(18).unwrap();
+
+                    let mut aux_bufs = create_test_buffers(&allocator);
+                    let mut aux_dec = DeltaLAAuxOnlyDecoder::try_new_with_tier(
+                        prefix_only,
+                        full_page.len(),
+                        &mut aux_bufs,
+                        is_ascii,
+                        tier,
+                    )
+                    .unwrap();
+                    aux_dec.reserve(owned.len() + 37).unwrap();
+                    aux_dec.push_nulls(19).unwrap();
+                    aux_dec.push_slice(owned.len()).unwrap();
+                    aux_dec.push_nulls(18).unwrap();
+
+                    let full_entries = read_aux_entries(&full_bufs);
+                    let aux_entries = read_aux_entries(&aux_bufs);
+                    assert_eq!(full_entries.len(), aux_entries.len(), "{label} {tier:?}");
+                    for (idx, (&(fh, _), &(ah, ap))) in
+                        full_entries.iter().zip(aux_entries.iter()).enumerate()
+                    {
+                        assert_eq!(ap, 0, "{label} row={idx}");
+                        if fh == SLICE_NULL_HEADER as u64 {
+                            assert_eq!(ah, SLICE_NULL_HEADER as u64, "{label} row={idx}");
+                        } else {
+                            // Byte length in upper 28 bits always matches exactly.
+                            assert_eq!(ah >> 4, fh >> 4, "{label} row={idx}");
+                            let expected_len = (ah >> 4) as usize;
+                            let expected_flags = if is_ascii || expected_len == 0 {
+                                3u64
+                            } else {
+                                1u64
+                            };
+                            assert_eq!(ah & 0xF, expected_flags, "{label} row={idx}");
+                        }
+                    }
+
+                    // Resume/skip across constant-length miniblock boundaries.
+                    for split in [1usize, 32, 33, 128, 129, 256, 399] {
+                        if split >= owned.len() {
+                            continue;
+                        }
+                        let mut b1 = create_test_buffers(&allocator);
+                        let mut d1 = DeltaLAAuxOnlyDecoder::try_new_with_tier(
+                            prefix_only,
+                            full_page.len(),
+                            &mut b1,
+                            is_ascii,
+                            tier,
+                        )
+                        .unwrap();
+                        d1.reserve(split).unwrap();
+                        d1.push_slice(split).unwrap();
+                        let pos = d1.position(split);
+
+                        let mut b2 = create_test_buffers(&allocator);
+                        let mut d2 = DeltaLAAuxOnlyDecoder::try_new_with_tier(
+                            prefix_only,
+                            full_page.len(),
+                            &mut b2,
+                            is_ascii,
+                            tier,
+                        )
+                        .unwrap();
+                        d2.resume(pos).unwrap();
+                        let rest = owned.len() - split;
+                        d2.reserve(rest).unwrap();
+                        d2.skip(split - pos.values).unwrap();
+                        d2.push_slice(rest).unwrap();
+                        let got = read_aux_entries(&b2);
+                        assert_eq!(got.len(), rest);
+                        for (j, &(h, p)) in got.iter().enumerate() {
+                            assert_eq!(h >> 4, owned[split + j].len() as u64);
+                            assert_eq!(p, 0);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) Huge valid lengths (64 KiB each x 160 values = 10 MiB logical payload) decoded from
+        //    only the ~10-byte lengths prefix without allocating or touching 10 MiB of string bytes.
+        let huge_lengths = vec![65_536i32; 160];
+        let huge_prefix = encode_delta_length_byte_array_raw(&huge_lengths, &[]);
+        let huge_logical_len = huge_prefix.len() + 160 * 65_536;
+        let mut huge_bufs = create_test_buffers(&allocator);
+        let mut huge_dec =
+            DeltaLAAuxOnlyDecoder::try_new(&huge_prefix, huge_logical_len, &mut huge_bufs, true)
+                .unwrap();
+        huge_dec.reserve(160).unwrap();
+        huge_dec.push_slice(160).unwrap();
+        let huge_entries = read_aux_entries(&huge_bufs);
+        assert_eq!(huge_entries.len(), 160);
+        for &(h, p) in &huge_entries {
+            assert_eq!(h, ((65_536u64) << 4) | 3);
+            assert_eq!(p, 0);
+        }
+
+        // 3) Hostile constant-length miniblocks: sum exceeding `full_values_len`, and length > MAX.
+        let mut over_bufs = create_test_buffers(&allocator);
+        let mut over_dec = DeltaLAAuxOnlyDecoder::try_new(
+            &huge_prefix,
+            huge_logical_len - 1,
+            &mut over_bufs,
+            true,
+        )
+        .unwrap();
+        over_dec.reserve(160).unwrap();
+        assert!(over_dec.push_slice(160).is_err());
+
+        let too_big_lengths = vec![(MAX_VARCHAR_LENGTH + 1) as i32; 64];
+        let too_big_prefix = encode_delta_length_byte_array_raw(&too_big_lengths, &[]);
+        let mut tb_bufs = create_test_buffers(&allocator);
+        let mut tb_dec =
+            DeltaLAAuxOnlyDecoder::try_new(&too_big_prefix, usize::MAX / 2, &mut tb_bufs, true)
+                .unwrap();
+        tb_dec.reserve(64).unwrap();
+        assert!(tb_dec.push_slice(64).is_err());
+
+        // 4) Truncated lengths prefix fails cleanly.
+        for trunc in 1..huge_prefix.len() {
+            let mut tr_bufs = create_test_buffers(&allocator);
+            if let Ok(mut tr_dec) = DeltaLAAuxOnlyDecoder::try_new(
+                &huge_prefix[..trunc],
+                huge_logical_len,
+                &mut tr_bufs,
+                true,
+            ) {
+                tr_dec.reserve(160).unwrap();
+                assert!(tr_dec.push_slice(160).is_err(), "trunc={trunc}");
+            }
+        }
+
+        // 5) OOM under `TestAllocatorState::with_memory_tracker()`: zero leaks.
+        drop(huge_bufs);
+        drop(over_bufs);
+        drop(tb_bufs);
+        drop(allocator);
+        assert_eq!(tas.rss_mem_used(), 0);
+
+        let oom_tas = TestAllocatorState::new().with_memory_tracker();
+        oom_tas.set_mem_rss_limit(128);
+        let oom_alloc = oom_tas.allocator();
+        let mut oom_bufs = create_test_buffers(&oom_alloc);
+        let mut oom_dec =
+            DeltaLAAuxOnlyDecoder::try_new(&huge_prefix, huge_logical_len, &mut oom_bufs, true)
+                .unwrap();
+        assert!(oom_dec.reserve(160).is_err());
+        drop(oom_dec);
+        drop(oom_bufs);
+        drop(oom_alloc);
+        assert_eq!(oom_tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+    fn bench_delta_la_full_vs_aux_only() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let rows = 100_000usize;
+        let iters = 50usize;
+
+        let var_strings: Vec<String> = (0..rows)
+            .map(|i| {
+                format!(
+                    "https://example.com/path/segment/{i:06}/{}",
+                    "x".repeat(64 + (i % 96))
+                )
+            })
+            .collect();
+        let var_refs: Vec<&str> = var_strings.iter().map(|s| s.as_str()).collect();
+        let var_page = encode_delta_length_byte_array(&var_refs);
+        let (iter, _) = MiniblockIterator::<u32>::try_new(&var_page).unwrap();
+        let var_prefix_len = DeltaPacks::new(iter).end_offset().unwrap();
+
+        let const_strings: Vec<String> =
+            vec!["550e8400-e29b-41d4-a716-446655440000".to_string(); rows];
+        let const_refs: Vec<&str> = const_strings.iter().map(|s| s.as_str()).collect();
+        let const_page = encode_delta_length_byte_array(&const_refs);
+        let (iter_c, _) = MiniblockIterator::<u32>::try_new(&const_page).unwrap();
+        let const_prefix_len = DeltaPacks::new(iter_c).end_offset().unwrap();
+
+        let mut bufs = create_test_buffers(&allocator);
+
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            bufs.reset();
+            let mut dec =
+                DeltaLAVarcharSliceDecoder::try_new(black_box(&var_page), &mut bufs, false)
+                    .unwrap();
+            dec.reserve(rows).unwrap();
+            dec.push_slice(rows).unwrap();
+            black_box(bufs.aux_vec.len());
+        }
+        let full_var_us = t0.elapsed().as_secs_f64() * 1_000_000.0 / iters as f64;
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            bufs.reset();
+            let mut dec = DeltaLAAuxOnlyDecoder::try_new(
+                black_box(&var_page[..var_prefix_len]),
+                var_page.len(),
+                &mut bufs,
+                false,
+            )
+            .unwrap();
+            dec.reserve(rows).unwrap();
+            dec.push_slice(rows).unwrap();
+            black_box(bufs.aux_vec.len());
+        }
+        let aux_var_us = t1.elapsed().as_secs_f64() * 1_000_000.0 / iters as f64;
+
+        let t2 = Instant::now();
+        for _ in 0..iters {
+            bufs.reset();
+            let mut dec = DeltaLAAuxOnlyDecoder::try_new(
+                black_box(&const_page[..const_prefix_len]),
+                const_page.len(),
+                &mut bufs,
+                true,
+            )
+            .unwrap();
+            dec.reserve(rows).unwrap();
+            dec.push_slice(rows).unwrap();
+            black_box(bufs.aux_vec.len());
+        }
+        let aux_const_us = t2.elapsed().as_secs_f64() * 1_000_000.0 / iters as f64;
+
+        eprintln!(
+            "DELTA_LENGTH_BYTE_ARRAY ({rows} rows, var page = {:.2} MiB, lengths prefix = {:.1} KiB):",
+            var_page.len() as f64 / (1024.0 * 1024.0),
+            var_prefix_len as f64 / 1024.0
+        );
+        eprintln!("  Full decode (non-ASCII UTF-8 scan):  {full_var_us:.1} us");
+        eprintln!(
+            "  Aux-only variable-len (prefix only): {aux_var_us:.1} us ({:.2}x)",
+            full_var_us / aux_var_us
+        );
+        eprintln!(
+            "  Aux-only constant-len (SIMD fill):   {aux_const_us:.1} us ({:.2}x)",
+            full_var_us / aux_const_us
         );
     }
 }

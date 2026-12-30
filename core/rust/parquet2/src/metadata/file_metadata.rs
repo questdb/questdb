@@ -1,6 +1,14 @@
-use crate::{error::Error, metadata::get_sort_order};
+use std::sync::Arc;
 
-use super::{column_order::ColumnOrder, schema_descriptor::SchemaDescriptor, RowGroupMetaData};
+use crate::{
+    error::{Error, Result},
+    metadata::get_sort_order,
+};
+
+use super::{
+    column_descriptor::ColumnDescriptor, column_order::ColumnOrder,
+    schema_descriptor::SchemaDescriptor, RowGroupMetaData,
+};
 use parquet_format_safe::ColumnOrder as TColumnOrder;
 
 pub use crate::thrift_format::KeyValue;
@@ -59,15 +67,79 @@ impl FileMetaData {
             .unwrap_or(ColumnOrder::Undefined)
     }
 
+    /// Ensures the specified column indices are parsed and cached across every row group.
+    pub fn ensure_columns_parsed(&self, col_indices: &[usize]) -> Result<()> {
+        let col_count = self.schema_descr.columns().len();
+        for &col_idx in col_indices {
+            if col_idx >= col_count {
+                return Err(Error::oos(format!(
+                    "column index {} out of range (column count: {})",
+                    col_idx, col_count
+                )));
+            }
+        }
+        for rg in &self.row_groups {
+            for &col_idx in col_indices {
+                rg.ensure_column_parsed(col_idx)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ensures every column chunk across every row group is parsed and cached.
+    pub fn ensure_all_columns_parsed(&self) -> Result<()> {
+        for rg in &self.row_groups {
+            for col in rg.columns() {
+                col.try_ensure_parsed()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns whether `(rg_idx, col_idx)` currently has its Thrift `ColumnChunk` parsed.
+    pub fn is_column_parsed(&self, rg_idx: usize, col_idx: usize) -> bool {
+        self.row_groups
+            .get(rg_idx)
+            .is_some_and(|rg| rg.is_column_parsed(col_idx))
+    }
+
+    /// Returns the total number of `(row_group, column)` chunks currently materialized in memory.
+    pub fn parsed_column_chunk_count(&self) -> usize {
+        self.row_groups
+            .iter()
+            .map(RowGroupMetaData::parsed_column_count)
+            .sum()
+    }
+
+    /// Returns whether any row group advertises a Bloom filter, in O(row_groups) without
+    /// parsing lazy `ColumnChunk`s.
+    pub fn has_bloom_filters(&self) -> bool {
+        self.row_groups
+            .iter()
+            .any(RowGroupMetaData::has_bloom_filter)
+    }
+
+    /// Returns whether any row group advertises a Page Index (`OffsetIndex` or `ColumnIndex`),
+    /// in O(row_groups) without parsing lazy `ColumnChunk`s.
+    pub fn has_page_index(&self) -> bool {
+        self.row_groups.iter().any(RowGroupMetaData::has_page_index)
+    }
+
     /// Deserializes [`crate::thrift_format::FileMetaData`] into this struct
-    pub fn try_from_thrift(metadata: parquet_format_safe::FileMetaData) -> Result<Self, Error> {
+    pub fn try_from_thrift(metadata: parquet_format_safe::FileMetaData) -> Result<Self> {
         let schema_descr = SchemaDescriptor::try_from_thrift(&metadata.schema)?;
+        let descriptors: Vec<Arc<ColumnDescriptor>> = schema_descr
+            .columns()
+            .iter()
+            .cloned()
+            .map(Arc::new)
+            .collect();
 
         let row_groups = metadata
             .row_groups
             .into_iter()
-            .map(|rg| RowGroupMetaData::try_from_thrift(&schema_descr, rg))
-            .collect::<Result<_, Error>>()?;
+            .map(|rg| RowGroupMetaData::try_from_thrift_shared(&schema_descr, &descriptors, rg))
+            .collect::<Result<_>>()?;
 
         let column_orders = metadata
             .column_orders
@@ -106,7 +178,7 @@ impl FileMetaData {
 }
 
 /// Parses [`ColumnOrder`] from Thrift definition.
-fn parse_column_orders(
+pub(crate) fn parse_column_orders(
     orders: &[TColumnOrder],
     schema_descr: &SchemaDescriptor,
 ) -> Vec<ColumnOrder> {

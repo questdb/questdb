@@ -3,20 +3,98 @@ use crate::parquet::error::{ParquetError, ParquetErrorReason, ParquetResult};
 use crate::parquet::qdb_metadata::{
     column_top_evidence, extract_qdb_meta, ColumnTopEvidence, QdbMeta,
 };
+use crate::parquet_read::page_index::FilePageIndex;
 use crate::parquet_read::{ColumnMeta, ParquetDecoder};
 use nonmax::NonMaxU32;
+use parquet2::error::Error as Parquet2Error;
 use parquet2::metadata::{ColumnDescriptor, FileMetaData};
-use parquet2::read::{deserialize_metadata, read_metadata_with_size};
+use parquet2::read::{deserialize_metadata_projected, SharedFooterBytes};
 use parquet2::schema::Repetition;
 use qdb_core::col_type::{ColumnType, ColumnTypeTag};
 use qdb_parquet_meta::convert::resolve_column_id;
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::{Arc, OnceLock};
 
 pub use qdb_parquet_meta::infer_column_type;
 
 /// Upper bound on Thrift footer length accepted by [`ParquetDecoder::read_from_footer`], matching
 /// Java's `ParquetFile.MAX_THRIFT_FOOTER_BYTES`.
 pub const MAX_FOOTER_BYTES: usize = 128 * 1024 * 1024;
+const PARQUET_HEADER_SIZE: u64 = 4;
+const PARQUET_FOOTER_SIZE: u64 = 8;
+const PARQUET_MAGIC: [u8; 4] = *b"PAR1";
+
+/// Raw Parquet Thrift footer bytes backed by [`AcVec`] so retained lazy-footer memory is tracked
+/// by [`QdbAllocator`] and released deterministically when the decoder drops.
+struct TrackedFooterBytes(AcVec<u8>);
+
+impl AsRef<[u8]> for TrackedFooterBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<TrackedFooterBytes>();
+};
+
+fn read_footer_bytes_into_acvec<R: Read + Seek>(
+    allocator: &QdbAllocator,
+    reader: &mut R,
+    file_size: u64,
+) -> ParquetResult<AcVec<u8>> {
+    let actual_file_size = reader.seek(SeekFrom::End(0))?;
+    if file_size > actual_file_size {
+        return Err(
+            Parquet2Error::oos("Provided file_size is greater than the actual file size").into(),
+        );
+    }
+    if file_size < PARQUET_HEADER_SIZE + PARQUET_FOOTER_SIZE {
+        return Err(Parquet2Error::oos(
+            "A parquet file must contain a header and footer with at least 12 bytes",
+        )
+        .into());
+    }
+
+    reader.seek(SeekFrom::Start(file_size - PARQUET_FOOTER_SIZE))?;
+    let mut trailer = [0u8; 8];
+    reader.read_exact(&mut trailer)?;
+    if trailer[4..8] != PARQUET_MAGIC {
+        return Err(Parquet2Error::oos("The file must end with PAR1").into());
+    }
+
+    let metadata_len_i32 = i32::from_le_bytes(trailer[0..4].try_into().unwrap());
+    let metadata_len: u64 = metadata_len_i32.try_into().map_err(Parquet2Error::from)?;
+    let footer_len = PARQUET_FOOTER_SIZE
+        .checked_add(metadata_len)
+        .ok_or_else(|| Parquet2Error::oos("The footer size overflows u64"))?;
+    if footer_len > file_size {
+        return Err(Parquet2Error::oos(
+            "The footer size must be smaller or equal to the file's size",
+        )
+        .into());
+    }
+    if metadata_len == 0 {
+        let mut err = ParquetError::new(ParquetErrorReason::InvalidLayout);
+        err.add_context("parquet footer is empty");
+        return Err(err);
+    }
+    if metadata_len > MAX_FOOTER_BYTES as u64 {
+        let mut err = ParquetError::new(ParquetErrorReason::InvalidLayout);
+        err.add_context(format!(
+            "parquet footer size {metadata_len} exceeds limit {MAX_FOOTER_BYTES}"
+        ));
+        return Err(err);
+    }
+
+    let mut raw = AcVec::new_in(allocator.clone());
+    raw.resize(metadata_len as usize, 0)?;
+    reader.seek(SeekFrom::Start(file_size - footer_len))?;
+    reader.read_exact(&mut raw)?;
+    Ok(raw)
+}
 
 impl ParquetDecoder {
     pub fn read<R: Read + Seek>(
@@ -24,13 +102,24 @@ impl ParquetDecoder {
         reader: &mut R,
         file_size: u64,
     ) -> ParquetResult<Self> {
-        let metadata = read_metadata_with_size(reader, file_size)?;
-        Self::from_metadata(allocator, metadata)
+        let raw_footer = read_footer_bytes_into_acvec(&allocator, reader, file_size)?;
+        Self::from_tracked_footer(allocator, raw_footer, None)
     }
 
-    /// Parses Parquet metadata directly from raw Thrift-encoded footer bytes without mapping the
-    /// whole file.
+    /// Parses Parquet metadata lazily from raw Thrift-encoded footer bytes without mapping the
+    /// whole file, deferring per-column `ColumnChunk` deserialization until each column is read.
     pub fn read_from_footer(allocator: QdbAllocator, footer_bytes: &[u8]) -> ParquetResult<Self> {
+        Self::read_from_footer_projected(allocator, footer_bytes, None)
+    }
+
+    /// Parses Parquet metadata lazily from raw Thrift-encoded footer bytes and optionally
+    /// pre-parses only the columns marked `true` in `needed_cols`. Unmarked columns remain
+    /// lazily parsable on demand if a later query reusing a cached decoder requests them.
+    pub fn read_from_footer_projected(
+        allocator: QdbAllocator,
+        footer_bytes: &[u8],
+        needed_cols: Option<&[bool]>,
+    ) -> ParquetResult<Self> {
         if footer_bytes.is_empty() {
             let mut err = ParquetError::new(ParquetErrorReason::InvalidLayout);
             err.add_context("parquet footer is empty");
@@ -45,13 +134,49 @@ impl ParquetDecoder {
             ));
             return Err(err);
         }
-        // Mirror parquet2::read::read_metadata_with_size's Thrift allocation guard.
-        let max_size = footer_bytes.len().saturating_mul(2).saturating_add(1024);
-        let metadata = deserialize_metadata(footer_bytes, max_size)?;
-        Self::from_metadata(allocator, metadata)
+        let mut raw_footer = AcVec::with_capacity_in(footer_bytes.len(), allocator.clone())?;
+        raw_footer.extend_from_slice(footer_bytes)?;
+        Self::from_tracked_footer(allocator, raw_footer, needed_cols)
     }
 
-    fn from_metadata(allocator: QdbAllocator, metadata: FileMetaData) -> ParquetResult<Self> {
+    /// Parses and caches `ColumnChunk` metadata for the specified column indices across all row
+    /// groups on demand. Safe to invoke repeatedly or concurrently across queries sharing a
+    /// cached decoder.
+    pub fn ensure_columns_parsed(&self, col_indices: &[usize]) -> ParquetResult<()> {
+        self.metadata.ensure_columns_parsed(col_indices)?;
+        Ok(())
+    }
+
+    fn from_tracked_footer(
+        allocator: QdbAllocator,
+        raw_footer: AcVec<u8>,
+        needed_cols: Option<&[bool]>,
+    ) -> ParquetResult<Self> {
+        // Mirror parquet2::read::read_metadata_with_size's Thrift allocation guard.
+        let max_size = raw_footer.len().saturating_mul(2).saturating_add(1024);
+        let shared = SharedFooterBytes::new(TrackedFooterBytes(raw_footer));
+        let metadata = deserialize_metadata_projected(shared.clone(), max_size, needed_cols)?;
+        // Pre-initialize `page_index` directly from the pre-scanned flag / raw footer stream so
+        // `get_or_init_page_index()` never triggers `FooterIndexDirectory::from_file_metadata`
+        // across all lazy `ColumnChunk`s.
+        let prebuilt_page_index = if metadata.has_page_index() {
+            FilePageIndex::from_thrift_footer(
+                shared.as_slice(),
+                metadata.row_groups.len(),
+                metadata.schema_descr.columns().len(),
+                allocator.clone(),
+            )
+        } else {
+            None
+        };
+        Self::from_metadata(allocator, metadata, Some(prebuilt_page_index))
+    }
+
+    fn from_metadata(
+        allocator: QdbAllocator,
+        metadata: FileMetaData,
+        prebuilt_page_index: Option<Option<Arc<FilePageIndex>>>,
+    ) -> ParquetResult<Self> {
         let col_len = metadata.schema_descr.columns().len();
         let qdb_meta = extract_qdb_meta(&metadata)?;
 
@@ -189,6 +314,11 @@ impl ParquetDecoder {
 
         let unused_bytes = qdb_meta.as_ref().map(|m| m.unused_bytes).unwrap_or(0);
 
+        let page_index = match prebuilt_page_index {
+            Some(pi) => OnceLock::from(pi),
+            None => OnceLock::new(),
+        };
+
         // TODO(eugenels): add some validation
         Ok(Self {
             allocator,
@@ -205,7 +335,7 @@ impl ParquetDecoder {
             row_group_sizes_acc,
             unused_bytes,
             unverified_column_tops,
-            page_index: std::sync::OnceLock::new(),
+            page_index,
         })
     }
 
@@ -1220,5 +1350,1724 @@ mod tests {
         drop(mmap_decoder);
         drop(allocator);
         assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    /// Serializes a `parquet_format_safe::FileMetaData` to raw Thrift Compact Protocol bytes.
+    fn serialize_thrift_footer(meta: &parquet_format_safe::FileMetaData) -> Vec<u8> {
+        use parquet_format_safe::thrift::protocol::TCompactOutputProtocol;
+        let mut buf = Vec::new();
+        let mut prot = TCompactOutputProtocol::new(&mut buf);
+        meta.write_to_out_protocol(&mut prot).unwrap();
+        buf
+    }
+
+    /// Wraps raw Thrift footer bytes in a minimal valid Parquet container (`PAR1` + footer + len + `PAR1`).
+    fn wrap_footer_as_parquet(footer_bytes: &[u8]) -> Vec<u8> {
+        let mut file = Vec::with_capacity(4 + footer_bytes.len() + 8);
+        file.extend_from_slice(b"PAR1");
+        file.extend_from_slice(footer_bytes);
+        file.extend_from_slice(&(footer_bytes.len() as u32).to_le_bytes());
+        file.extend_from_slice(b"PAR1");
+        file
+    }
+
+    /// Builds a rich, realistic synthetic Thrift `FileMetaData` with `col_count` columns and
+    /// `rg_count` row groups, optionally populating statistics, page encoding stats, page index
+    /// offsets, Bloom filter offsets, sorting columns, and key-value metadata.
+    fn build_synthetic_thrift_footer(
+        col_count: usize,
+        rg_count: usize,
+        rows_per_rg: i64,
+        with_page_index: bool,
+        with_bloom_filters: bool,
+    ) -> parquet_format_safe::FileMetaData {
+        use parquet_format_safe::{
+            ColumnChunk, ColumnMetaData, ColumnOrder, CompressionCodec, Encoding,
+            FieldRepetitionType, FileMetaData as TFileMetaData, KeyValue, PageEncodingStats,
+            PageType, RowGroup, SchemaElement, SortingColumn, Statistics, Type, TypeDefinedOrder,
+        };
+
+        let mut schema = Vec::with_capacity(col_count + 1);
+        schema.push(SchemaElement::new(
+            None::<Type>,
+            None::<i32>,
+            None::<FieldRepetitionType>,
+            "schema".to_string(),
+            col_count as i32,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        for c in 0..col_count {
+            let phys = match c % 4 {
+                0 => Type::INT64,
+                1 => Type::INT32,
+                2 => Type::BYTE_ARRAY,
+                _ => Type::DOUBLE,
+            };
+            let rep = if c == 0 {
+                FieldRepetitionType::REQUIRED
+            } else {
+                FieldRepetitionType::OPTIONAL
+            };
+            schema.push(SchemaElement::new(
+                phys,
+                None::<i32>,
+                rep,
+                format!("col_{c:03}"),
+                None::<i32>,
+                None,
+                None,
+                None,
+                Some(c as i32),
+                None,
+            ));
+        }
+
+        let mut row_groups = Vec::with_capacity(rg_count);
+        let mut file_cursor = 4i64;
+        for rg in 0..rg_count {
+            let mut columns = Vec::with_capacity(col_count);
+            for c in 0..col_count {
+                let phys = match c % 4 {
+                    0 => Type::INT64,
+                    1 => Type::INT32,
+                    2 => Type::BYTE_ARRAY,
+                    _ => Type::DOUBLE,
+                };
+                let (min_bytes, max_bytes) = match c % 4 {
+                    0 => (
+                        ((rg as i64) * 1000 + c as i64).to_le_bytes().to_vec(),
+                        ((rg as i64) * 1000 + c as i64 + 999).to_le_bytes().to_vec(),
+                    ),
+                    1 => (
+                        ((rg as i32) * 100 + c as i32).to_le_bytes().to_vec(),
+                        ((rg as i32) * 100 + c as i32 + 99).to_le_bytes().to_vec(),
+                    ),
+                    2 => (
+                        format!("https://example.com/rg/{rg:03}/col/{c:03}/alpha").into_bytes(),
+                        format!("https://example.com/rg/{rg:03}/col/{c:03}/omega_long_url_tail")
+                            .into_bytes(),
+                    ),
+                    _ => (
+                        (rg as f64 + 0.5).to_le_bytes().to_vec(),
+                        (rg as f64 + 99.5).to_le_bytes().to_vec(),
+                    ),
+                };
+                let stats = Statistics::new(
+                    None::<Vec<u8>>,
+                    None::<Vec<u8>>,
+                    Some(if c == 0 { 0 } else { (rg % 7) as i64 }),
+                    Some((rows_per_rg / 2).max(1)),
+                    Some(max_bytes),
+                    Some(min_bytes),
+                    Some(true),
+                    Some(true),
+                );
+                let enc_stats = vec![
+                    PageEncodingStats::new(PageType::DICTIONARY_PAGE, Encoding::PLAIN, 1),
+                    PageEncodingStats::new(PageType::DATA_PAGE, Encoding::RLE_DICTIONARY, 4),
+                ];
+                let dict_off = if c % 2 == 0 { Some(file_cursor) } else { None };
+                let data_off = file_cursor + if dict_off.is_some() { 512 } else { 0 };
+                let comp_size = 4_096 + ((c as i64) * 17);
+                let uncomp_size = comp_size * 2;
+                let bloom_off = if with_bloom_filters && c == col_count.saturating_sub(1) {
+                    Some(file_cursor + comp_size)
+                } else {
+                    None
+                };
+                let bloom_len = bloom_off.map(|_| 2_048i32);
+                let col_kv = if c == 0 && rg == 0 {
+                    Some(vec![KeyValue::new(
+                        "col_meta_k".to_string(),
+                        Some("col_meta_v".to_string()),
+                    )])
+                } else {
+                    None
+                };
+                let meta = ColumnMetaData::new(
+                    phys,
+                    vec![Encoding::PLAIN, Encoding::RLE, Encoding::RLE_DICTIONARY],
+                    vec![format!("col_{c:03}")],
+                    CompressionCodec::ZSTD,
+                    rows_per_rg,
+                    uncomp_size,
+                    comp_size,
+                    col_kv,
+                    data_off,
+                    if c == 1 { Some(data_off + 64) } else { None },
+                    dict_off,
+                    Some(stats),
+                    Some(enc_stats),
+                    bloom_off,
+                    bloom_len,
+                );
+                let (off_idx_off, off_idx_len, col_idx_off, col_idx_len) = if with_page_index {
+                    (
+                        Some(file_cursor + comp_size + 4_096),
+                        Some(128i32),
+                        Some(file_cursor + comp_size + 4_224),
+                        Some(256i32),
+                    )
+                } else {
+                    (None, None, None, None)
+                };
+                columns.push(ColumnChunk::new(
+                    if c == 0 && rg == 0 {
+                        Some("part_0.parquet".to_string())
+                    } else {
+                        None
+                    },
+                    file_cursor,
+                    Some(meta),
+                    off_idx_off,
+                    off_idx_len,
+                    col_idx_off,
+                    col_idx_len,
+                    None,
+                    None,
+                ));
+                file_cursor += comp_size + 8_192;
+            }
+            let sorting = if col_count > 0 {
+                Some(vec![SortingColumn::new(0, false, false)])
+            } else {
+                None
+            };
+            row_groups.push(RowGroup::new(
+                columns,
+                rows_per_rg * (col_count as i64) * 8,
+                rows_per_rg,
+                sorting,
+                Some(4),
+                Some(rows_per_rg * (col_count as i64) * 4),
+                Some(rg as i16),
+            ));
+        }
+
+        let column_orders = (0..col_count)
+            .map(|_| ColumnOrder::TYPEORDER(TypeDefinedOrder::new()))
+            .collect();
+
+        TFileMetaData::new(
+            2,
+            schema,
+            rows_per_rg * rg_count as i64,
+            row_groups,
+            Some(vec![
+                KeyValue::new("writer".to_string(), Some("synthetic".to_string())),
+                KeyValue::new("empty_val_key".to_string(), None::<String>),
+            ]),
+            Some("synthetic-parquet-bench 1.0".to_string()),
+            Some(column_orders),
+            None,
+            None,
+        )
+    }
+
+    /// Asserts field-for-field bit-for-bit parity between two `parquet2::metadata::FileMetaData`
+    /// instances (one eagerly parsed by `TCompactInputProtocol`, one lazily parsed).
+    fn assert_metadata_exact_parity(
+        expected: &parquet2::metadata::FileMetaData,
+        actual: &parquet2::metadata::FileMetaData,
+    ) {
+        assert_eq!(actual.version, expected.version);
+        assert_eq!(actual.num_rows, expected.num_rows);
+        assert_eq!(actual.created_by, expected.created_by);
+        assert_eq!(actual.key_value_metadata, expected.key_value_metadata);
+        assert_eq!(actual.column_orders, expected.column_orders);
+        assert_eq!(actual.schema_descr.name(), expected.schema_descr.name());
+        assert_eq!(actual.schema_descr.fields(), expected.schema_descr.fields());
+        assert_eq!(
+            actual.schema_descr.columns(),
+            expected.schema_descr.columns()
+        );
+        assert_eq!(actual.row_groups.len(), expected.row_groups.len());
+        assert_eq!(actual.has_bloom_filters(), expected.has_bloom_filters());
+        assert_eq!(actual.has_page_index(), expected.has_page_index());
+
+        for (rg_idx, (exp_rg, act_rg)) in expected
+            .row_groups
+            .iter()
+            .zip(actual.row_groups.iter())
+            .enumerate()
+        {
+            assert_eq!(act_rg.num_rows(), exp_rg.num_rows(), "rg={rg_idx}");
+            assert_eq!(
+                act_rg.total_byte_size(),
+                exp_rg.total_byte_size(),
+                "rg={rg_idx}"
+            );
+            assert_eq!(
+                act_rg.sorting_columns(),
+                exp_rg.sorting_columns(),
+                "rg={rg_idx}"
+            );
+            assert_eq!(
+                act_rg.has_bloom_filter(),
+                exp_rg.has_bloom_filter(),
+                "rg={rg_idx}"
+            );
+            assert_eq!(
+                act_rg.has_page_index(),
+                exp_rg.has_page_index(),
+                "rg={rg_idx}"
+            );
+            assert_eq!(
+                act_rg.columns().len(),
+                exp_rg.columns().len(),
+                "rg={rg_idx}"
+            );
+            for (col_idx, (exp_col, act_col)) in exp_rg
+                .columns()
+                .iter()
+                .zip(act_rg.columns().iter())
+                .enumerate()
+            {
+                assert_eq!(
+                    act_col.descriptor(),
+                    exp_col.descriptor(),
+                    "rg={rg_idx} col={col_idx}"
+                );
+                assert_eq!(
+                    act_col.column_chunk(),
+                    exp_col.column_chunk(),
+                    "rg={rg_idx} col={col_idx}"
+                );
+                assert_eq!(
+                    act_col.byte_range(),
+                    exp_col.byte_range(),
+                    "rg={rg_idx} col={col_idx}"
+                );
+            }
+            assert_eq!(
+                act_rg.compressed_size(),
+                exp_rg.compressed_size(),
+                "rg={rg_idx}"
+            );
+        }
+
+        // Verify `into_thrift()` round-trip parity.
+        assert_eq!(actual.clone().into_thrift(), expected.clone().into_thrift());
+    }
+
+    #[test]
+    fn lazy_thrift_footer_parity_empty_single_wide_and_nested_schemas() {
+        use parquet2::read::{deserialize_metadata, deserialize_metadata_lazy, SharedFooterBytes};
+        use parquet_format_safe::{
+            AesGcmV1, ColumnChunk, ColumnCryptoMetaData, ColumnMetaData, CompressionCodec,
+            ConvertedType, Encoding, EncryptionAlgorithm, EncryptionWithColumnKey,
+            EncryptionWithFooterKey, FieldRepetitionType, FileMetaData as TFileMetaData, RowGroup,
+            SchemaElement, Type,
+        };
+
+        // 1a. A 0-child root schema is rejected identically by both reference and lazy parsers.
+        {
+            let thrift = build_synthetic_thrift_footer(0, 0, 0, false, false);
+            let raw = serialize_thrift_footer(&thrift);
+            let max_size = raw.len().saturating_mul(2).saturating_add(1024);
+            assert!(deserialize_metadata(raw.as_slice(), max_size).is_err());
+            assert!(deserialize_metadata_lazy(SharedFooterBytes::from_vec(raw), max_size).is_err());
+        }
+
+        // 1b. Empty 1-column & 3-column 0-RG files, 1-column 1-RG, and wide multi-RG with
+        //     page indexes & Bloom filters.
+        for (cols, rgs, pi, bf) in [
+            (1usize, 0usize, false, false),
+            (3, 0, false, false),
+            (1, 1, false, false),
+            (1, 1, true, true),
+            (32, 8, true, true),
+            (105, 4, false, false),
+        ] {
+            let thrift = build_synthetic_thrift_footer(cols, rgs, 1_000, pi, bf);
+            let raw = serialize_thrift_footer(&thrift);
+            let max_size = raw.len().saturating_mul(2).saturating_add(1024);
+            let expected = deserialize_metadata(raw.as_slice(), max_size).unwrap();
+            let actual =
+                deserialize_metadata_lazy(SharedFooterBytes::from_vec(raw.clone()), max_size)
+                    .unwrap();
+            assert_eq!(actual.parsed_column_chunk_count(), 0);
+            assert_eq!(actual.has_bloom_filters(), bf && cols > 0 && rgs > 0);
+            assert_eq!(actual.has_page_index(), pi && cols > 0 && rgs > 0);
+            // Checking bloom/page-index flags must parse zero ColumnChunks.
+            assert_eq!(actual.parsed_column_chunk_count(), 0);
+            // Cloning an unparsed lazy metadata must not trigger parsing.
+            let cloned_unparsed = actual.clone();
+            assert_eq!(cloned_unparsed.parsed_column_chunk_count(), 0);
+            assert_eq!(
+                cloned_unparsed.into_thrift(),
+                expected.clone().into_thrift()
+            );
+            assert_metadata_exact_parity(&expected, &actual);
+            assert_eq!(actual.parsed_column_chunk_count(), cols * rgs);
+        }
+
+        // 2. Nested schema: LIST (array), MAP, nested STRUCT, Optional/Required/Repeated, plus
+        //    encrypted column crypto metadata variants and FileMetaData encryption fields.
+        let nested_schema = vec![
+            SchemaElement::new(
+                None,
+                None,
+                None,
+                "root".to_string(),
+                3,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            // Field 0: LIST<INT64> (1 leaf: arr.list.element)
+            SchemaElement::new(
+                None,
+                None,
+                Some(FieldRepetitionType::OPTIONAL),
+                "arr".to_string(),
+                1,
+                Some(ConvertedType::LIST),
+                None,
+                None,
+                Some(10),
+                None,
+            ),
+            SchemaElement::new(
+                None,
+                None,
+                Some(FieldRepetitionType::REPEATED),
+                "list".to_string(),
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            SchemaElement::new(
+                Some(Type::INT64),
+                None,
+                Some(FieldRepetitionType::OPTIONAL),
+                "element".to_string(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            // Field 1: MAP<UTF8, DOUBLE> (2 leaves: mp.key_value.key, mp.key_value.value)
+            SchemaElement::new(
+                None,
+                None,
+                Some(FieldRepetitionType::OPTIONAL),
+                "mp".to_string(),
+                1,
+                Some(ConvertedType::MAP),
+                None,
+                None,
+                Some(20),
+                None,
+            ),
+            SchemaElement::new(
+                None,
+                None,
+                Some(FieldRepetitionType::REPEATED),
+                "key_value".to_string(),
+                2,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            SchemaElement::new(
+                Some(Type::BYTE_ARRAY),
+                None,
+                Some(FieldRepetitionType::REQUIRED),
+                "key".to_string(),
+                None,
+                Some(ConvertedType::UTF8),
+                None,
+                None,
+                None,
+                None,
+            ),
+            SchemaElement::new(
+                Some(Type::DOUBLE),
+                None,
+                Some(FieldRepetitionType::OPTIONAL),
+                "value".to_string(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            // Field 2: Required primitive INT32
+            SchemaElement::new(
+                Some(Type::INT32),
+                None,
+                Some(FieldRepetitionType::REQUIRED),
+                "req_i32".to_string(),
+                None,
+                None,
+                None,
+                None,
+                Some(30),
+                None,
+            ),
+        ];
+        let make_leaf_chunk = |t: Type,
+                               path: Vec<&str>,
+                               crypto: Option<ColumnCryptoMetaData>,
+                               enc_meta: Option<Vec<u8>>| {
+            let meta = ColumnMetaData::new(
+                t,
+                vec![Encoding::PLAIN, Encoding::RLE],
+                path.into_iter().map(String::from).collect(),
+                CompressionCodec::SNAPPY,
+                100,
+                800,
+                400,
+                None::<Vec<parquet_format_safe::KeyValue>>,
+                128,
+                None::<i64>,
+                None::<i64>,
+                None,
+                None,
+                None::<i64>,
+                None::<i32>,
+            );
+            ColumnChunk::new(
+                None::<String>,
+                128,
+                Some(meta),
+                None,
+                None,
+                None,
+                None,
+                crypto,
+                enc_meta,
+            )
+        };
+        let nested_rg = RowGroup::new(
+            vec![
+                make_leaf_chunk(
+                    Type::INT64,
+                    vec!["arr", "list", "element"],
+                    Some(ColumnCryptoMetaData::ENCRYPTIONWITHFOOTERKEY(
+                        EncryptionWithFooterKey::new(),
+                    )),
+                    Some(vec![1, 2, 3, 4]),
+                ),
+                make_leaf_chunk(
+                    Type::BYTE_ARRAY,
+                    vec!["mp", "key_value", "key"],
+                    Some(ColumnCryptoMetaData::ENCRYPTIONWITHCOLUMNKEY(
+                        EncryptionWithColumnKey::new(
+                            vec!["mp".to_string(), "key_value".to_string(), "key".to_string()],
+                            Some(vec![0xAA, 0xBB]),
+                        ),
+                    )),
+                    None,
+                ),
+                make_leaf_chunk(Type::DOUBLE, vec!["mp", "key_value", "value"], None, None),
+                make_leaf_chunk(Type::INT32, vec!["req_i32"], None, None),
+            ],
+            3_200,
+            100,
+            None,
+            None,
+            None,
+            None,
+        );
+        let nested_meta = TFileMetaData::new(
+            2,
+            nested_schema,
+            100,
+            vec![nested_rg],
+            None,
+            Some("nested-test".to_string()),
+            None,
+            Some(EncryptionAlgorithm::AESGCMV1(AesGcmV1::new(
+                Some(vec![0x01, 0x02]),
+                None::<Vec<u8>>,
+                Some(true),
+            ))),
+            Some(vec![0xDE, 0xAD]),
+        );
+        let raw = serialize_thrift_footer(&nested_meta);
+        let max_size = raw.len().saturating_mul(2).saturating_add(1024);
+        let expected = deserialize_metadata(raw.as_slice(), max_size).unwrap();
+        let actual = deserialize_metadata_lazy(SharedFooterBytes::from_vec(raw), max_size).unwrap();
+        assert_eq!(actual.parsed_column_chunk_count(), 0);
+        assert_metadata_exact_parity(&expected, &actual);
+    }
+
+    #[test]
+    fn lazy_thrift_footer_non_canonical_field_order_duplicate_and_unknown_fields() {
+        use parquet2::read::{deserialize_metadata, deserialize_metadata_lazy, SharedFooterBytes};
+        use parquet_format_safe::thrift::protocol::{
+            TCompactOutputProtocol, TFieldIdentifier, TListIdentifier, TMapIdentifier,
+            TOutputProtocol, TSetIdentifier, TStructIdentifier, TType,
+        };
+        use parquet_format_safe::{
+            ColumnChunk, ColumnMetaData, CompressionCodec, Encoding, FieldRepetitionType,
+            SchemaElement, Type,
+        };
+
+        // Write FileMetaData manually with:
+        // - row_groups (field 4) BEFORE schema (field 2)
+        // - duplicate RowGroup.columns (field 1) where the first has a different count and the
+        //   second is valid (matching schema)
+        // - unknown fields of every Thrift Compact wire type (bool true/false, i8, i16, i32, i64,
+        //   double, non-UTF-8 binary, list<bool>, empty list, set<i32>, map<bool, struct>, empty
+        //   map, nested struct) inside FileMetaData, RowGroup, and ColumnChunk!
+        let mut buf = Vec::new();
+        {
+            let mut p = TCompactOutputProtocol::new(&mut buf);
+            p.write_struct_begin(&TStructIdentifier::new("FileMetaData"))
+                .unwrap();
+
+            // Unknown fields before standard ones (field ids 90..102)
+            p.write_field_begin(&TFieldIdentifier::new("u_bool_t", TType::Bool, 90))
+                .unwrap();
+            p.write_bool(true).unwrap();
+            p.write_field_end().unwrap();
+
+            p.write_field_begin(&TFieldIdentifier::new("u_bool_f", TType::Bool, 91))
+                .unwrap();
+            p.write_bool(false).unwrap();
+            p.write_field_end().unwrap();
+
+            p.write_field_begin(&TFieldIdentifier::new("u_i8", TType::I08, 92))
+                .unwrap();
+            p.write_i8(-42).unwrap();
+            p.write_field_end().unwrap();
+
+            p.write_field_begin(&TFieldIdentifier::new("u_i16", TType::I16, 93))
+                .unwrap();
+            p.write_i16(-1234).unwrap();
+            p.write_field_end().unwrap();
+
+            p.write_field_begin(&TFieldIdentifier::new("u_dbl", TType::Double, 94))
+                .unwrap();
+            p.write_double(3.5).unwrap();
+            p.write_field_end().unwrap();
+
+            p.write_field_begin(&TFieldIdentifier::new("u_list_bool", TType::List, 95))
+                .unwrap();
+            p.write_list_begin(&TListIdentifier::new(TType::Bool, 3))
+                .unwrap();
+            p.write_bool(true).unwrap();
+            p.write_bool(false).unwrap();
+            p.write_bool(true).unwrap();
+            p.write_list_end().unwrap();
+            p.write_field_end().unwrap();
+
+            p.write_field_begin(&TFieldIdentifier::new("u_set_i32", TType::Set, 96))
+                .unwrap();
+            p.write_set_begin(&TSetIdentifier::new(TType::I32, 2))
+                .unwrap();
+            p.write_i32(7).unwrap();
+            p.write_i32(-9).unwrap();
+            p.write_set_end().unwrap();
+            p.write_field_end().unwrap();
+
+            p.write_field_begin(&TFieldIdentifier::new("u_map", TType::Map, 97))
+                .unwrap();
+            p.write_map_begin(&TMapIdentifier::new(TType::Bool, TType::Struct, 1))
+                .unwrap();
+            p.write_bool(true).unwrap();
+            p.write_struct_begin(&TStructIdentifier::new("S")).unwrap();
+            p.write_field_begin(&TFieldIdentifier::new("x", TType::I64, 1))
+                .unwrap();
+            p.write_i64(999_999).unwrap();
+            p.write_field_end().unwrap();
+            p.write_field_stop().unwrap();
+            p.write_struct_end().unwrap();
+            p.write_map_end().unwrap();
+            p.write_field_end().unwrap();
+
+            p.write_field_begin(&TFieldIdentifier::new("u_empty_map", TType::Map, 98))
+                .unwrap();
+            p.write_map_begin(&TMapIdentifier::new(None, None, 0))
+                .unwrap();
+            p.write_map_end().unwrap();
+            p.write_field_end().unwrap();
+
+            // Field 4 (row_groups) BEFORE field 2 (schema)!
+            let valid_chunk = ColumnChunk::new(
+                None::<String>,
+                4,
+                Some(ColumnMetaData::new(
+                    Type::INT64,
+                    vec![Encoding::PLAIN],
+                    vec!["a".to_string()],
+                    CompressionCodec::UNCOMPRESSED,
+                    10,
+                    80,
+                    80,
+                    None::<Vec<parquet_format_safe::KeyValue>>,
+                    4,
+                    None::<i64>,
+                    None::<i64>,
+                    None,
+                    None,
+                    None::<i64>,
+                    None::<i32>,
+                )),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            p.write_field_begin(&TFieldIdentifier::new("row_groups", TType::List, 4))
+                .unwrap();
+            p.write_list_begin(&TListIdentifier::new(TType::Struct, 1))
+                .unwrap();
+            {
+                p.write_struct_begin(&TStructIdentifier::new("RowGroup"))
+                    .unwrap();
+                // Duplicate field 1: first list has 2 chunks, second overwrites with 1 chunk.
+                p.write_field_begin(&TFieldIdentifier::new("columns", TType::List, 1))
+                    .unwrap();
+                p.write_list_begin(&TListIdentifier::new(TType::Struct, 2))
+                    .unwrap();
+                valid_chunk.write_to_out_protocol(&mut p).unwrap();
+                valid_chunk.write_to_out_protocol(&mut p).unwrap();
+                p.write_list_end().unwrap();
+                p.write_field_end().unwrap();
+
+                p.write_field_begin(&TFieldIdentifier::new("num_rows", TType::I64, 3))
+                    .unwrap();
+                p.write_i64(10).unwrap();
+                p.write_field_end().unwrap();
+
+                p.write_field_begin(&TFieldIdentifier::new("total_byte_size", TType::I64, 2))
+                    .unwrap();
+                p.write_i64(80).unwrap();
+                p.write_field_end().unwrap();
+
+                p.write_field_begin(&TFieldIdentifier::new("columns", TType::List, 1))
+                    .unwrap();
+                p.write_list_begin(&TListIdentifier::new(TType::Struct, 1))
+                    .unwrap();
+                valid_chunk.write_to_out_protocol(&mut p).unwrap();
+                p.write_list_end().unwrap();
+                p.write_field_end().unwrap();
+
+                p.write_field_stop().unwrap();
+                p.write_struct_end().unwrap();
+            }
+            p.write_list_end().unwrap();
+            p.write_field_end().unwrap();
+
+            // Field 3: num_rows
+            p.write_field_begin(&TFieldIdentifier::new("num_rows", TType::I64, 3))
+                .unwrap();
+            p.write_i64(10).unwrap();
+            p.write_field_end().unwrap();
+
+            // Field 2: schema
+            let root = SchemaElement::new(
+                None,
+                None,
+                None,
+                "r".to_string(),
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            let leaf = SchemaElement::new(
+                Some(Type::INT64),
+                None,
+                Some(FieldRepetitionType::REQUIRED),
+                "a".to_string(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            p.write_field_begin(&TFieldIdentifier::new("schema", TType::List, 2))
+                .unwrap();
+            p.write_list_begin(&TListIdentifier::new(TType::Struct, 2))
+                .unwrap();
+            root.write_to_out_protocol(&mut p).unwrap();
+            leaf.write_to_out_protocol(&mut p).unwrap();
+            p.write_list_end().unwrap();
+            p.write_field_end().unwrap();
+
+            // Field 1: version
+            p.write_field_begin(&TFieldIdentifier::new("version", TType::I32, 1))
+                .unwrap();
+            p.write_i32(1).unwrap();
+            p.write_field_end().unwrap();
+
+            p.write_field_stop().unwrap();
+            p.write_struct_end().unwrap();
+        }
+
+        let max_size = buf.len().saturating_mul(2).saturating_add(1024);
+        let expected = deserialize_metadata(buf.as_slice(), max_size).unwrap();
+        let actual = deserialize_metadata_lazy(SharedFooterBytes::from_vec(buf), max_size).unwrap();
+        assert_eq!(actual.parsed_column_chunk_count(), 0);
+        assert_metadata_exact_parity(&expected, &actual);
+    }
+
+    #[test]
+    fn lazy_footer_multi_projection_and_concurrent_reuse() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        let col_count = 105usize;
+        let rg_count = 12usize;
+        let thrift = build_synthetic_thrift_footer(col_count, rg_count, 500, true, true);
+        let raw_footer = serialize_thrift_footer(&thrift);
+        let parquet_file = wrap_footer_as_parquet(&raw_footer);
+
+        // 1. Sequential multi-projection evolution: {} -> {0, 5} -> {5, 104} -> all.
+        let decoder = ParquetDecoder::read(
+            allocator.clone(),
+            &mut Cursor::new(&parquet_file),
+            parquet_file.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(decoder.col_count as usize, col_count);
+        assert_eq!(decoder.row_group_count as usize, rg_count);
+        assert_eq!(decoder.row_count, rg_count * 500);
+        assert_eq!(decoder.metadata.parsed_column_chunk_count(), 0);
+        assert!(decoder.has_page_index());
+        assert!(decoder.metadata.has_bloom_filters());
+        assert_eq!(
+            decoder.metadata.parsed_column_chunk_count(),
+            0,
+            "has_page_index and has_bloom_filters must not parse lazy ColumnChunks"
+        );
+
+        // Project {0, 5}: parses only 2 * rg_count chunks.
+        decoder.ensure_columns_parsed(&[0, 5]).unwrap();
+        assert_eq!(decoder.metadata.parsed_column_chunk_count(), 2 * rg_count);
+        for rg in 0..rg_count {
+            assert!(decoder.metadata.is_column_parsed(rg, 0));
+            assert!(decoder.metadata.is_column_parsed(rg, 5));
+            assert!(!decoder.metadata.is_column_parsed(rg, 1));
+            assert!(!decoder.metadata.is_column_parsed(rg, 104));
+        }
+
+        // Follow-up projection {5, 104}: reuses col 5, parses only col 104 -> 3 * rg_count total.
+        decoder.ensure_columns_parsed(&[5, 104]).unwrap();
+        assert_eq!(decoder.metadata.parsed_column_chunk_count(), 3 * rg_count);
+        for rg in 0..rg_count {
+            assert!(decoder.metadata.is_column_parsed(rg, 0));
+            assert!(decoder.metadata.is_column_parsed(rg, 5));
+            assert!(decoder.metadata.is_column_parsed(rg, 104));
+            assert!(!decoder.metadata.is_column_parsed(rg, 50));
+        }
+
+        // Out-of-range column index fails cleanly without panicking.
+        assert!(decoder.ensure_columns_parsed(&[col_count]).is_err());
+
+        // Single-RG on-demand access parses ONLY that (rg, col).
+        let _ = decoder.chunk_byte_range(3, 50).unwrap();
+        assert!(decoder.metadata.is_column_parsed(3, 50));
+        assert!(!decoder.metadata.is_column_parsed(0, 50));
+        assert_eq!(
+            decoder.metadata.parsed_column_chunk_count(),
+            3 * rg_count + 1
+        );
+
+        // Full materialization parses remaining columns.
+        decoder.metadata.ensure_all_columns_parsed().unwrap();
+        assert_eq!(
+            decoder.metadata.parsed_column_chunk_count(),
+            col_count * rg_count
+        );
+        drop(decoder);
+
+        // 2. Projected constructor: pre-parses only masked columns, later demand parses new ones.
+        let mut mask = vec![false; col_count];
+        mask[2] = true;
+        mask[7] = true;
+        let proj_decoder =
+            ParquetDecoder::read_from_footer_projected(allocator.clone(), &raw_footer, Some(&mask))
+                .unwrap();
+        assert_eq!(
+            proj_decoder.metadata.parsed_column_chunk_count(),
+            2 * rg_count
+        );
+        let _ = proj_decoder.chunk_byte_range(0, 99).unwrap();
+        assert_eq!(
+            proj_decoder.metadata.parsed_column_chunk_count(),
+            2 * rg_count + 1
+        );
+        drop(proj_decoder);
+
+        // 3. Concurrent multi-threaded sharing (simulating ParquetFooterCache reuse across
+        //    8 threads projecting overlapping and disjoint column subsets).
+        struct SyncDecoder(ParquetDecoder);
+        // SAFETY: Java shares immutable `*const ParquetDecoder` across worker threads; all
+        // interior lazy state (`OnceLock` in `FileMetaData` / `FilePageIndex`) is `Send + Sync`.
+        unsafe impl Sync for SyncDecoder {}
+        unsafe impl Send for SyncDecoder {}
+
+        let shared = Arc::new(SyncDecoder(
+            ParquetDecoder::read_from_footer(allocator.clone(), &raw_footer).unwrap(),
+        ));
+        // Compile-time guarantee that `parquet2::metadata::FileMetaData` itself is `Send + Sync`.
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<parquet2::metadata::FileMetaData>();
+
+        assert_eq!(shared.0.metadata.parsed_column_chunk_count(), 0);
+        let thread_count = 8usize;
+        let barrier = Arc::new(Barrier::new(thread_count));
+        let mut handles = Vec::with_capacity(thread_count);
+        for tid in 0..thread_count {
+            let dec = Arc::clone(&shared);
+            let bar = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                bar.wait();
+                let cols = [tid, tid + 8, 50, col_count - 1 - tid];
+                dec.0.ensure_columns_parsed(&cols).unwrap();
+                assert!(dec.0.has_page_index());
+                assert!(dec.0.metadata.has_bloom_filters());
+                for rg in 0..rg_count {
+                    for &c in &cols {
+                        let (off, len) = dec.0.chunk_byte_range(rg as u32, c as u32).unwrap();
+                        assert!(off >= 4);
+                        assert!(len >= 4_096);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Only the 25 distinct columns touched across the 8 threads should be parsed!
+        let mut touched = std::collections::HashSet::new();
+        for tid in 0..thread_count {
+            touched.insert(tid);
+            touched.insert(tid + 8);
+            touched.insert(50);
+            touched.insert(col_count - 1 - tid);
+        }
+        assert_eq!(
+            shared.0.metadata.parsed_column_chunk_count(),
+            touched.len() * rg_count
+        );
+        drop(shared);
+        drop(allocator);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn lazy_footer_corrupt_truncated_deep_nesting_and_oom_zero_leaks() {
+        use parquet2::read::{deserialize_metadata_lazy, SharedFooterBytes};
+        use parquet_format_safe::thrift::protocol::{
+            TCompactOutputProtocol, TFieldIdentifier, TListIdentifier, TOutputProtocol,
+            TStructIdentifier, TType,
+        };
+        use parquet_format_safe::CompressionCodec;
+
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        // 1. Exhaustive byte-by-byte truncation on a rich multi-RG footer: every truncation must
+        //    return Err, never panic, and leak zero tracked memory.
+        let thrift = build_synthetic_thrift_footer(4, 2, 100, true, true);
+        let raw = serialize_thrift_footer(&thrift);
+        for trunc in 0..raw.len() {
+            assert!(
+                ParquetDecoder::read_from_footer(allocator.clone(), &raw[..trunc]).is_err(),
+                "truncated footer of len {trunc}/{} must fail",
+                raw.len()
+            );
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+
+        // 2. Deeply nested unknown Thrift structs (depth > 64) must fail cleanly without stack overflow.
+        let mut deep = Vec::new();
+        // Field id 99, type STRUCT (0x0C), repeated 80 times.
+        for _ in 0..80 {
+            deep.push(0x0C); // delta=0, type=STRUCT
+            deep.push(0xC6); // zigzag(99) = 198 -> varint [0xC6, 0x01]
+            deep.push(0x01);
+        }
+        deep.extend(std::iter::repeat_n(0x00u8, 80));
+        assert!(
+            deserialize_metadata_lazy(SharedFooterBytes::from_vec(deep), 4096).is_err(),
+            "nesting depth > 64 must be rejected"
+        );
+
+        // 3. Forged huge list/binary sizes & unterminated varints.
+        let forged_list = vec![0x49, 0xFC, 0xFF, 0xFF, 0xFF, 0xFF, 0x07, 0x00];
+        assert!(deserialize_metadata_lazy(SharedFooterBytes::from_vec(forged_list), 2048).is_err());
+        let unterminated_varint = vec![0x15, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert!(
+            deserialize_metadata_lazy(SharedFooterBytes::from_vec(unterminated_varint), 2048)
+                .is_err()
+        );
+
+        // 4. Semantic upfront validation parity: negative sizes/offsets, bad codec, missing
+        //    meta_data, column count mismatch, invalid UTF-8 in path_in_schema / file_path.
+        let mut bad_comp_size = build_synthetic_thrift_footer(2, 1, 10, false, false);
+        bad_comp_size.row_groups[0].columns[1]
+            .meta_data
+            .as_mut()
+            .unwrap()
+            .total_compressed_size = -1;
+        assert!(ParquetDecoder::read_from_footer(
+            allocator.clone(),
+            &serialize_thrift_footer(&bad_comp_size)
+        )
+        .is_err());
+
+        let mut bad_data_off = build_synthetic_thrift_footer(2, 1, 10, false, false);
+        bad_data_off.row_groups[0].columns[0]
+            .meta_data
+            .as_mut()
+            .unwrap()
+            .data_page_offset = -5;
+        assert!(ParquetDecoder::read_from_footer(
+            allocator.clone(),
+            &serialize_thrift_footer(&bad_data_off)
+        )
+        .is_err());
+
+        let mut bad_dict_off = build_synthetic_thrift_footer(2, 1, 10, false, false);
+        bad_dict_off.row_groups[0].columns[0]
+            .meta_data
+            .as_mut()
+            .unwrap()
+            .dictionary_page_offset = Some(-1);
+        assert!(ParquetDecoder::read_from_footer(
+            allocator.clone(),
+            &serialize_thrift_footer(&bad_dict_off)
+        )
+        .is_err());
+
+        let mut bad_codec = build_synthetic_thrift_footer(2, 1, 10, false, false);
+        bad_codec.row_groups[0].columns[0]
+            .meta_data
+            .as_mut()
+            .unwrap()
+            .codec = CompressionCodec(999);
+        assert!(ParquetDecoder::read_from_footer(
+            allocator.clone(),
+            &serialize_thrift_footer(&bad_codec)
+        )
+        .is_err());
+
+        let mut missing_meta = build_synthetic_thrift_footer(2, 1, 10, false, false);
+        missing_meta.row_groups[0].columns[0].meta_data = None;
+        assert!(ParquetDecoder::read_from_footer(
+            allocator.clone(),
+            &serialize_thrift_footer(&missing_meta)
+        )
+        .is_err());
+
+        let mut mismatch_cols = build_synthetic_thrift_footer(2, 1, 10, false, false);
+        mismatch_cols.row_groups[0].columns.pop();
+        assert!(ParquetDecoder::read_from_footer(
+            allocator.clone(),
+            &serialize_thrift_footer(&mismatch_cols)
+        )
+        .is_err());
+
+        // Patch a valid ASCII path_in_schema byte to invalid UTF-8 (0xFF) inside a valid footer.
+        let mut bad_utf8 =
+            serialize_thrift_footer(&build_synthetic_thrift_footer(1, 1, 10, false, false));
+        let needle = b"col_000";
+        // Find the last occurrence (inside ColumnMetaData.path_in_schema, not SchemaElement).
+        let pos = bad_utf8
+            .windows(needle.len())
+            .rposition(|w| w == needle)
+            .expect("path_in_schema col_000");
+        bad_utf8[pos] = 0xFF;
+        assert!(
+            ParquetDecoder::read_from_footer(allocator.clone(), &bad_utf8).is_err(),
+            "invalid UTF-8 in ColumnMetaData.path_in_schema must be rejected upfront"
+        );
+
+        // 5. Invalid container checks in ParquetDecoder::read.
+        assert!(ParquetDecoder::read(allocator.clone(), &mut Cursor::new(&[0u8; 8]), 8).is_err());
+        assert!(ParquetDecoder::read(allocator.clone(), &mut Cursor::new(&[0u8; 16]), 32).is_err());
+        assert!(ParquetDecoder::read(allocator.clone(), &mut Cursor::new(&[0u8; 16]), 16).is_err());
+        let mut zero_len_pq = Vec::new();
+        zero_len_pq.extend_from_slice(b"PAR1");
+        zero_len_pq.extend_from_slice(&0u32.to_le_bytes());
+        zero_len_pq.extend_from_slice(b"PAR1");
+        assert!(ParquetDecoder::read(
+            allocator.clone(),
+            &mut Cursor::new(&zero_len_pq),
+            zero_len_pq.len() as u64
+        )
+        .is_err());
+
+        // 5b. Missing required fields & invalid union / wrong wire types rejected upfront.
+        // Empty FileMetaData struct (missing version, schema, num_rows, row_groups).
+        assert!(ParquetDecoder::read_from_footer(allocator.clone(), &[0x00]).is_err());
+
+        // Wrong wire type on FileMetaData.version (field 1 encoded as STRING instead of I32).
+        let mut wrong_wire = Vec::new();
+        {
+            let mut p = TCompactOutputProtocol::new(&mut wrong_wire);
+            p.write_struct_begin(&TStructIdentifier::new("FileMetaData"))
+                .unwrap();
+            p.write_field_begin(&TFieldIdentifier::new("version", TType::String, 1))
+                .unwrap();
+            p.write_string("not_an_i32").unwrap();
+            p.write_field_end().unwrap();
+            p.write_field_stop().unwrap();
+            p.write_struct_end().unwrap();
+        }
+        assert!(ParquetDecoder::read_from_footer(allocator.clone(), &wrong_wire).is_err());
+
+        // ColumnChunk missing required field 2 (file_offset), and empty ColumnCryptoMetaData union.
+        let mut bad_union = Vec::new();
+        {
+            let mut p = TCompactOutputProtocol::new(&mut bad_union);
+            p.write_struct_begin(&TStructIdentifier::new("FileMetaData"))
+                .unwrap();
+            p.write_field_begin(&TFieldIdentifier::new("version", TType::I32, 1))
+                .unwrap();
+            p.write_i32(1).unwrap();
+            p.write_field_end().unwrap();
+            p.write_field_begin(&TFieldIdentifier::new("schema", TType::List, 2))
+                .unwrap();
+            p.write_list_begin(&TListIdentifier::new(TType::Struct, 0))
+                .unwrap();
+            p.write_list_end().unwrap();
+            p.write_field_end().unwrap();
+            p.write_field_begin(&TFieldIdentifier::new("num_rows", TType::I64, 3))
+                .unwrap();
+            p.write_i64(0).unwrap();
+            p.write_field_end().unwrap();
+            p.write_field_begin(&TFieldIdentifier::new("row_groups", TType::List, 4))
+                .unwrap();
+            p.write_list_begin(&TListIdentifier::new(TType::Struct, 1))
+                .unwrap();
+            p.write_struct_begin(&TStructIdentifier::new("RowGroup"))
+                .unwrap();
+            p.write_field_begin(&TFieldIdentifier::new("columns", TType::List, 1))
+                .unwrap();
+            p.write_list_begin(&TListIdentifier::new(TType::Struct, 1))
+                .unwrap();
+            p.write_struct_begin(&TStructIdentifier::new("ColumnChunk"))
+                .unwrap();
+            p.write_field_begin(&TFieldIdentifier::new("crypto_metadata", TType::Struct, 8))
+                .unwrap();
+            // Empty union (0 fields) -> invalid!
+            p.write_struct_begin(&TStructIdentifier::new("ColumnCryptoMetaData"))
+                .unwrap();
+            p.write_field_stop().unwrap();
+            p.write_struct_end().unwrap();
+            p.write_field_end().unwrap();
+            p.write_field_stop().unwrap();
+            p.write_struct_end().unwrap();
+            p.write_list_end().unwrap();
+            p.write_field_end().unwrap();
+            p.write_field_begin(&TFieldIdentifier::new("total_byte_size", TType::I64, 2))
+                .unwrap();
+            p.write_i64(0).unwrap();
+            p.write_field_end().unwrap();
+            p.write_field_begin(&TFieldIdentifier::new("num_rows", TType::I64, 3))
+                .unwrap();
+            p.write_i64(0).unwrap();
+            p.write_field_end().unwrap();
+            p.write_field_stop().unwrap();
+            p.write_struct_end().unwrap();
+            p.write_list_end().unwrap();
+            p.write_field_end().unwrap();
+            p.write_field_stop().unwrap();
+            p.write_struct_end().unwrap();
+        }
+        assert!(ParquetDecoder::read_from_footer(allocator.clone(), &bad_union).is_err());
+
+        drop(allocator);
+        assert_eq!(tas.rss_mem_used(), 0);
+
+        // 6. OOM sweep under `TestAllocatorState::with_memory_tracker()`: zero leaks on every limit.
+        let parquet_file = wrap_footer_as_parquet(&raw);
+        for limit in [0usize, 16, 128, raw.len() / 2, raw.len(), raw.len() + 64] {
+            let oom_tas = TestAllocatorState::new().with_memory_tracker();
+            oom_tas.set_mem_rss_limit(limit);
+            let alloc = oom_tas.allocator();
+            let r1 = ParquetDecoder::read_from_footer(alloc.clone(), &raw);
+            if let Ok(dec) = r1 {
+                drop(dec);
+            }
+            let r2 = ParquetDecoder::read(
+                alloc.clone(),
+                &mut Cursor::new(&parquet_file),
+                parquet_file.len() as u64,
+            );
+            if let Ok(dec) = r2 {
+                drop(dec);
+            }
+            drop(alloc);
+            assert_eq!(
+                oom_tas.rss_mem_used(),
+                0,
+                "memory leak under OOM limit={limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn lazy_footer_qdb_column_top_parses_only_column_with_top() {
+        use crate::parquet::qdb_metadata::{QdbMeta, QdbMetaCol};
+        use parquet_format_safe::KeyValue;
+
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        let col_count = 16usize;
+        let rg_count = 4usize;
+        let mut thrift = build_synthetic_thrift_footer(col_count, rg_count, 100, false, false);
+        let mut qdb_meta = QdbMeta::new(col_count);
+        for c in 0..col_count {
+            qdb_meta.schema.push(QdbMetaCol {
+                column_type: if c == 3 {
+                    ColumnType::new(ColumnTypeTag::Short, 0)
+                } else {
+                    ColumnType::new(ColumnTypeTag::Long, 0)
+                },
+                column_top: if c == 3 { 150 } else { 0 },
+                format: None,
+                ascii: None,
+                id: Some(c as i32),
+            });
+        }
+        thrift.key_value_metadata = Some(vec![KeyValue::new(
+            crate::parquet::qdb_metadata::QDB_META_KEY.to_string(),
+            Some(qdb_meta.serialize().unwrap()),
+        )]);
+        // Case A: RG 0 col 3 has null_count=0 < 100 -> `column_top_evidence` contradicts on RG 0
+        // immediately, parsing ONLY (rg=0, col=3) and leaving all other 63 chunks lazy!
+        let raw_contradicted = serialize_thrift_footer(&thrift);
+        let dec_contradicted =
+            ParquetDecoder::read_from_footer(allocator.clone(), &raw_contradicted).unwrap();
+        assert_eq!(dec_contradicted.metadata.parsed_column_chunk_count(), 1);
+        assert!(dec_contradicted.metadata.is_column_parsed(0, 3));
+        assert!(!dec_contradicted.metadata.is_column_parsed(1, 3));
+        assert!(!dec_contradicted.metadata.is_column_parsed(0, 0));
+        drop(dec_contradicted);
+
+        // Case B: RG 0 col 3 has null_count=100 and RG 1 col 3 has null_count=50 -> verifies both
+        // RGs below column_top=150, parsing ONLY (rg=0, col=3) and (rg=1, col=3) while leaving
+        // all other 62 chunks lazy!
+        thrift.row_groups[0].columns[3]
+            .meta_data
+            .as_mut()
+            .unwrap()
+            .statistics
+            .as_mut()
+            .unwrap()
+            .null_count = Some(100);
+        thrift.row_groups[1].columns[3]
+            .meta_data
+            .as_mut()
+            .unwrap()
+            .statistics
+            .as_mut()
+            .unwrap()
+            .null_count = Some(50);
+        let raw = serialize_thrift_footer(&thrift);
+        let decoder = ParquetDecoder::read_from_footer(allocator.clone(), &raw).unwrap();
+        assert_eq!(decoder.metadata.parsed_column_chunk_count(), 2);
+        assert!(decoder.metadata.is_column_parsed(0, 3));
+        assert!(decoder.metadata.is_column_parsed(1, 3));
+        assert!(!decoder.metadata.is_column_parsed(2, 3));
+        assert!(!decoder.metadata.is_column_parsed(0, 0));
+        drop(decoder);
+        drop(allocator);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    fn encode_u32_varint(mut v: u32, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn assert_both_fast_parsers_reject(buf: &[u8], max_size: usize, label: &str) {
+        use parquet2::read::{
+            deserialize_metadata_lazy, deserialize_metadata_slice, SharedFooterBytes,
+        };
+        assert!(
+            deserialize_metadata_slice(buf, max_size).is_err(),
+            "deserialize_metadata_slice must reject: {label}"
+        );
+        assert!(
+            deserialize_metadata_lazy(SharedFooterBytes::from_vec(buf.to_vec()), max_size).is_err(),
+            "deserialize_metadata_lazy must reject: {label}"
+        );
+    }
+
+    #[test]
+    fn lazy_thrift_footer_rejects_forged_list_and_map_lengths_without_oom() {
+        use parquet2::read::{
+            deserialize_metadata_lazy, deserialize_metadata_slice, SharedFooterBytes,
+        };
+
+        // Shared 34 MiB padding backing (> 33_554_432) so tests with forged count = 33_554_432
+        // bypass the `count <= remaining_input()` fast check and directly prove that initial
+        // pre-reservation is capped (`MAX_INITIAL_LIST_CAP`) without allocating gigabytes.
+        const FORGED_COUNT: u32 = 33_554_432;
+        const PAD_LEN: usize = 34 * 1024 * 1024;
+
+        struct PrefixedPad {
+            prefix: Vec<u8>,
+            pad_byte: u8,
+            total_len: usize,
+        }
+        impl PrefixedPad {
+            fn materialize(&self) -> Vec<u8> {
+                let mut v = vec![self.pad_byte; self.total_len];
+                v[..self.prefix.len()].copy_from_slice(&self.prefix);
+                v
+            }
+        }
+
+        // Helper: minimal valid FileMetaData prefix containing version=1, schema=[root(col0)], num_rows=1.
+        let base_thrift = build_synthetic_thrift_footer(1, 0, 0, false, false);
+        let base_bytes = serialize_thrift_footer(&base_thrift);
+        // Strip the trailing FileMetaData STOP byte (0x00) and replace field 4 (row_groups) cleanly
+        // by building minimal valid Thrift prefixes by hand.
+        // FileMetaData:
+        //   field 1 (delta +1, I32=0x05): version = 1 (zigzag 2 = 0x02) -> [0x15, 0x02]
+        //   field 2 (delta +1, LIST=0x09): schema = [root(name="r", num_children=1), leaf(name="c", type=INT64)]
+        //   field 3 (delta +1, I64=0x06): num_rows = 1 (zigzag 2 = 0x02) -> [0x16, 0x02]
+        let valid_schema_prefix: Vec<u8> = {
+            let mut b = vec![0x15, 0x02]; // field 1: version = 1
+            b.push(0x19); // field 2: LIST
+            b.push(0x2C); // count=2, elem=STRUCT(0x0C)
+                          // SchemaElement 0 (root): field 4 name="r", field 5 num_children=1, STOP
+            b.extend_from_slice(&[0x48, 0x01, b'r', 0x15, 0x02, 0x00]);
+            // SchemaElement 1 (leaf): field 1 type=INT64(2->zz4), field 3 rep=OPT(1->zz2), field 4 name="c", STOP
+            b.extend_from_slice(&[0x15, 0x04, 0x25, 0x02, 0x18, 0x01, b'c', 0x00]);
+            // field 3: num_rows = 1
+            b.extend_from_slice(&[0x16, 0x02]);
+            b
+        };
+        let _ = base_bytes;
+
+        // Build each forged prefix with a parameterized count varint.
+        let make_cases = |count: u32| -> Vec<(&'static str, Vec<u8>, u8)> {
+            let mut cases = Vec::new();
+            let mut cnt = Vec::new();
+            encode_u32_varint(count, &mut cnt);
+
+            // 1. FileMetaData.schema (field 2, LIST<STRUCT>)
+            let mut p = vec![0x15, 0x02, 0x19, 0xFC]; // field 1=1, field 2 LIST(count>=15, STRUCT)
+            p.extend_from_slice(&cnt);
+            cases.push(("schema", p, 0x00));
+
+            // 2. FileMetaData.row_groups (field 4, LIST<STRUCT>)
+            let mut p = valid_schema_prefix.clone();
+            p.extend_from_slice(&[0x19, 0xFC]); // field 4 LIST(count>=15, STRUCT)
+            p.extend_from_slice(&cnt);
+            cases.push(("row_groups", p, 0x00));
+
+            // 3. RowGroup.columns (field 1 inside RG 0, LIST<STRUCT>)
+            let mut p = valid_schema_prefix.clone();
+            p.extend_from_slice(&[0x19, 0x1C]); // field 4: 1 RowGroup
+            p.extend_from_slice(&[0x19, 0xFC]); // RG field 1: columns LIST(count>=15, STRUCT)
+            p.extend_from_slice(&cnt);
+            cases.push(("columns", p, 0x00));
+
+            // 4. ColumnMetaData.encodings (field 2 inside ColumnMetaData, LIST<I32>)
+            // Pad with 0xFF so element 0 triggers an immediate varint overflow error.
+            let mut p = valid_schema_prefix.clone();
+            p.extend_from_slice(&[0x19, 0x1C, 0x19, 0x1C]); // 1 RG, 1 ColumnChunk
+            p.extend_from_slice(&[0x26, 0x00, 0x1C]); // CC field 2 file_offset=0, field 3 meta_data STRUCT
+            p.extend_from_slice(&[0x15, 0x04, 0x19, 0xF5]); // CMD field 1 type=INT64, field 2 encodings LIST<I32>
+            p.extend_from_slice(&cnt);
+            cases.push(("encodings", p, 0xFF));
+
+            // 5. ColumnMetaData.path_in_schema (field 3 inside ColumnMetaData, LIST<BINARY>)
+            let mut p = valid_schema_prefix.clone();
+            p.extend_from_slice(&[0x19, 0x1C, 0x19, 0x1C, 0x26, 0x00, 0x1C]);
+            p.extend_from_slice(&[0x15, 0x04, 0x19, 0x15, 0x00]); // field 1 type, field 2 encodings=[PLAIN]
+            p.extend_from_slice(&[0x19, 0xF8]); // field 3 path_in_schema LIST<BINARY>
+            p.extend_from_slice(&cnt);
+            cases.push(("path_in_schema", p, 0xFF));
+
+            // 6. ColumnMetaData.key_value_metadata (field 8 inside ColumnMetaData, LIST<STRUCT>)
+            let mut p = valid_schema_prefix.clone();
+            p.extend_from_slice(&[0x19, 0x1C, 0x19, 0x1C, 0x26, 0x00, 0x1C]);
+            p.extend_from_slice(&[0x89, 0xFC]); // CMD field 8 (delta +8 from 0) LIST<STRUCT>
+            p.extend_from_slice(&cnt);
+            cases.push(("column_key_value_metadata", p, 0x00));
+
+            // 7. ColumnMetaData.encoding_stats (field 13 inside ColumnMetaData, LIST<STRUCT>)
+            let mut p = valid_schema_prefix.clone();
+            p.extend_from_slice(&[0x19, 0x1C, 0x19, 0x1C, 0x26, 0x00, 0x1C]);
+            p.extend_from_slice(&[0xD9, 0xFC]); // CMD field 13 (delta +13 from 0) LIST<STRUCT>
+            p.extend_from_slice(&cnt);
+            cases.push(("encoding_stats", p, 0x00));
+
+            // 8. FileMetaData.key_value_metadata (field 5, LIST<STRUCT>)
+            let mut p = valid_schema_prefix.clone();
+            p.extend_from_slice(&[0x29, 0xFC]); // field 5 (delta +2 from 3) LIST<STRUCT>
+            p.extend_from_slice(&cnt);
+            cases.push(("file_key_value_metadata", p, 0x00));
+
+            // 9. Unknown MAP field on FileMetaData (field 15, COMPACT_MAP)
+            let mut p = valid_schema_prefix.clone();
+            p.push(0xCB); // delta +12 from 3 -> field 15, type MAP(0x0B)
+            p.extend_from_slice(&cnt);
+            p.push(0x55); // key=I32, val=I32
+            cases.push(("unknown_map", p, 0xFF));
+
+            cases
+        };
+
+        // Pass A: forged u32::MAX with max_size = usize::MAX on tiny buffers (must fail immediately
+        // via negative-i32 length / remaining_input check with zero large allocation).
+        for (label, prefix, _) in make_cases(u32::MAX) {
+            assert_both_fast_parsers_reject(&prefix, usize::MAX, &format!("u32::MAX {label}"));
+        }
+        // Also forged i32::MAX with max_size = usize::MAX on tiny buffers (passes nonneg_i32_len
+        // and hits `remaining_input()` before `charge` or allocation).
+        for (label, prefix, _) in make_cases(i32::MAX as u32) {
+            assert_both_fast_parsers_reject(&prefix, usize::MAX, &format!("i32::MAX {label}"));
+        }
+
+        // Pass B: forged 33_554_432 on 34 MiB padded buffer with max_size = usize::MAX!
+        // Allocates one 34 MiB buffer per case, proving initial Vec reservation stays capped at
+        // MAX_INITIAL_LIST_CAP (1024) instead of reserving 33M * size_of::<T>().
+        for (label, prefix, pad_byte) in make_cases(FORGED_COUNT) {
+            let padded = PrefixedPad { prefix, pad_byte, total_len: PAD_LEN }.materialize();
+            assert!(
+                deserialize_metadata_slice(&padded, usize::MAX).is_err(),
+                "padded slice must reject {label}"
+            );
+            let shared = SharedFooterBytes::from_vec(padded);
+            assert!(
+                deserialize_metadata_lazy(shared, usize::MAX).is_err(),
+                "padded lazy must reject {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn lazy_thrift_footer_rejects_varint_overflow_and_negative_i32_lengths() {
+        // Minimal valid FileMetaData prefix with version=1, 1-column schema, num_rows=1.
+        let valid_prefix: Vec<u8> = vec![
+            0x15, 0x02, // field 1: version = 1
+            0x19, 0x2C, // field 2: schema LIST len=2 STRUCT
+            0x48, 0x01, b'r', 0x15, 0x02, 0x00, // root(name="r", num_children=1)
+            0x15, 0x04, 0x25, 0x02, 0x18, 0x01, b'c', 0x00, // leaf(INT64, OPT, "c")
+            0x16, 0x02, // field 3: num_rows = 1
+        ];
+        // Minimal valid FileMetaData with 1 RG, 1 ColumnChunk prefix up to ColumnMetaData start.
+        let cmd_prefix: Vec<u8> = {
+            let mut p = valid_prefix.clone();
+            p.extend_from_slice(&[0x19, 0x1C]); // field 4: 1 RG
+            p.extend_from_slice(&[0x19, 0x1C]); // RG field 1: 1 ColumnChunk
+            p.extend_from_slice(&[0x26, 0x00, 0x1C]); // CC field 2 file_offset=0, field 3 meta_data
+            p
+        };
+
+        // 1. i16 3rd-byte overflow (0x04 > 0x03):
+        // 1a. Explicit field_id (delta=0 -> read_i16_raw): [0x05, 0x80, 0x80, 0x04, 0x00, 0x00]
+        assert_both_fast_parsers_reject(
+            &[0x05, 0x80, 0x80, 0x04, 0x00, 0x00],
+            1024,
+            "i16 explicit field_id 3rd byte 0x04",
+        );
+        // 1b. Unknown I16 field inside FileMetaData (skip_varint(3, 0x03)):
+        let mut p = valid_prefix.clone();
+        p.extend_from_slice(&[0xC4, 0x80, 0x80, 0x04, 0x00]); // field 15, I16, 3rd byte 0x04
+        assert_both_fast_parsers_reject(&p, 4096, "unknown i16 skip_varint 3rd byte 0x04");
+        // 1c. RowGroup.ordinal (field 7, I16):
+        let mut p = valid_prefix.clone();
+        p.extend_from_slice(&[0x19, 0x1C, 0x74, 0x80, 0x80, 0x04, 0x00]);
+        assert_both_fast_parsers_reject(&p, 4096, "RowGroup.ordinal i16 3rd byte 0x04");
+
+        // 2. i32 5th-byte overflow (0x10 > 0x0F):
+        // 2a. FileMetaData.version (field 1, I32):
+        assert_both_fast_parsers_reject(
+            &[0x15, 0x80, 0x80, 0x80, 0x80, 0x10, 0x00],
+            1024,
+            "version i32 5th byte 0x10",
+        );
+        // 2b. ColumnMetaData.type_ (field 1, I32 -> skip_varint(5, 0x0F) in scan path):
+        let mut p = cmd_prefix.clone();
+        p.extend_from_slice(&[0x15, 0x80, 0x80, 0x80, 0x80, 0x10, 0x00]);
+        assert_both_fast_parsers_reject(&p, 4096, "ColumnMetaData.type_ i32 5th byte 0x10");
+
+        // 3. i64 10th-byte overflow (0x02 > 0x01):
+        // 3a. FileMetaData.num_rows (field 3, I64):
+        let mut p = valid_prefix[..valid_prefix.len() - 2].to_vec();
+        p.push(0x16);
+        p.extend_from_slice(&[0x80; 9]);
+        p.push(0x02);
+        p.push(0x00);
+        assert_both_fast_parsers_reject(&p, 4096, "num_rows i64 10th byte 0x02");
+        // 3b. ColumnChunk.file_offset (field 2, I64 -> skip_varint(10, 0x01) in scan path):
+        let mut p = valid_prefix.clone();
+        p.extend_from_slice(&[0x19, 0x1C, 0x19, 0x1C, 0x26]);
+        p.extend_from_slice(&[0x80; 9]);
+        p.push(0x02);
+        p.push(0x00);
+        assert_both_fast_parsers_reject(&p, 4096, "ColumnChunk.file_offset i64 10th byte 0x02");
+
+        // 4. Negative i32 wire lengths (0x8000_0000 -> 5th byte 0x08; 0xFFFF_FFFF -> 5th byte 0x0F):
+        for (tag, bad_len) in [
+            ("0x8000_0000", [0x80u8, 0x80, 0x80, 0x80, 0x08]),
+            ("0xFFFF_FFFF", [0xFFu8, 0xFF, 0xFF, 0xFF, 0x0F]),
+        ] {
+            // 4a. String length (created_by field 6)
+            let mut p = valid_prefix.clone();
+            p.push(0x38); // delta +3 from 3 -> field 6, BINARY
+            p.extend_from_slice(&bad_len);
+            assert_both_fast_parsers_reject(&p, usize::MAX, &format!("string neg len {tag}"));
+
+            // 4b. Binary length (footer_signing_key_metadata field 9)
+            let mut p = valid_prefix.clone();
+            p.push(0x68); // delta +6 from 3 -> field 9, BINARY
+            p.extend_from_slice(&bad_len);
+            assert_both_fast_parsers_reject(&p, usize::MAX, &format!("binary neg len {tag}"));
+
+            // 4c. List length (row_groups field 4)
+            let mut p = valid_prefix.clone();
+            p.extend_from_slice(&[0x19, 0xFC]);
+            p.extend_from_slice(&bad_len);
+            assert_both_fast_parsers_reject(&p, usize::MAX, &format!("list neg len {tag}"));
+
+            // 4d. Map length (unknown field 15, MAP)
+            let mut p = valid_prefix.clone();
+            p.push(0xCB);
+            p.extend_from_slice(&bad_len);
+            p.push(0x55);
+            assert_both_fast_parsers_reject(&p, usize::MAX, &format!("map neg len {tag}"));
+        }
+
+        // 5. Valid boundary max-width varints (i16::MIN, i32::MIN, i64::MIN in Statistics / version)
+        //    must still succeed!
+        let mut valid_boundary = build_synthetic_thrift_footer(1, 1, 10, false, false);
+        valid_boundary.version = i32::MIN;
+        valid_boundary.row_groups[0].ordinal = Some(i16::MIN);
+        valid_boundary.row_groups[0].columns[0]
+            .meta_data
+            .as_mut()
+            .unwrap()
+            .statistics
+            .as_mut()
+            .unwrap()
+            .null_count = Some(i64::MIN);
+        let raw = serialize_thrift_footer(&valid_boundary);
+        let max_size = raw.len().saturating_mul(2).saturating_add(1024);
+        let parsed_eager = parquet2::read::deserialize_metadata_slice(&raw, max_size).unwrap();
+        let parsed_lazy = parquet2::read::deserialize_metadata_lazy(
+            parquet2::read::SharedFooterBytes::from_vec(raw),
+            max_size,
+        )
+        .unwrap();
+        assert_eq!(parsed_eager.version, i32::MIN);
+        assert_eq!(parsed_lazy.version, i32::MIN);
+        assert_eq!(
+            parsed_lazy.row_groups[0].columns()[0]
+                .metadata()
+                .statistics
+                .as_ref()
+                .unwrap()
+                .null_count,
+            Some(i64::MIN)
+        );
+    }
+
+    #[test]
+    fn lazy_footer_page_index_only_on_last_column_zero_chunks_parsed() {
+        use std::io::Cursor;
+
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let allocator = tas.allocator();
+
+        let col_count = 105usize;
+        let rg_count = 4usize;
+        let mut thrift = build_synthetic_thrift_footer(col_count, rg_count, 100, false, false);
+        // Attach page index ONLY to the very last column (col 104 of 105) in the very last RG (RG 3).
+        let last_chunk = &mut thrift.row_groups[rg_count - 1].columns[col_count - 1];
+        last_chunk.offset_index_offset = Some(4096);
+        last_chunk.offset_index_length = Some(64);
+        last_chunk.column_index_offset = Some(4160);
+        last_chunk.column_index_length = Some(64);
+
+        let raw_footer = serialize_thrift_footer(&thrift);
+
+        // 1. Via ParquetDecoder::read_from_footer
+        let dec_footer = ParquetDecoder::read_from_footer(allocator.clone(), &raw_footer).unwrap();
+        assert!(dec_footer.metadata.has_page_index());
+        for rg_idx in 0..rg_count - 1 {
+            assert!(!dec_footer.metadata.row_groups[rg_idx].has_page_index());
+        }
+        assert!(dec_footer.metadata.row_groups[rg_count - 1].has_page_index());
+        assert_eq!(dec_footer.metadata.parsed_column_chunk_count(), 0);
+        assert!(dec_footer.get_or_init_page_index().is_some());
+        // Prebuilt FilePageIndex must NOT parse any lazy ColumnChunks.
+        assert_eq!(dec_footer.metadata.parsed_column_chunk_count(), 0);
+        drop(dec_footer);
+
+        // 2. Via ParquetDecoder::read (full file with PAR1 header + body + footer + len + PAR1)
+        let mut file_bytes = Vec::new();
+        file_bytes.extend_from_slice(b"PAR1");
+        file_bytes.resize(4096 + 128, 0);
+        file_bytes.extend_from_slice(&raw_footer);
+        file_bytes.extend_from_slice(&(raw_footer.len() as u32).to_le_bytes());
+        file_bytes.extend_from_slice(b"PAR1");
+        let file_len = file_bytes.len() as u64;
+
+        let mut cursor = Cursor::new(file_bytes.as_slice());
+        let dec_file = ParquetDecoder::read(allocator.clone(), &mut cursor, file_len).unwrap();
+        assert!(dec_file.metadata.has_page_index());
+        assert_eq!(dec_file.metadata.parsed_column_chunk_count(), 0);
+        assert!(dec_file.get_or_init_page_index().is_some());
+        assert_eq!(dec_file.metadata.parsed_column_chunk_count(), 0);
+        drop(dec_file);
+
+        // 3. Also verify read_metadata_lazy_with_size handles small footers cleanly with 0 parsed chunks.
+        let mut cursor2 = Cursor::new(file_bytes.as_slice());
+        let lazy_meta =
+            parquet2::read::read_metadata_lazy_with_size(&mut cursor2, file_len).unwrap();
+        assert!(lazy_meta.has_page_index());
+        assert_eq!(lazy_meta.parsed_column_chunk_count(), 0);
+
+        drop(allocator);
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+    fn bench_lazy_vs_eager_thrift_footer_105cols_226rgs() {
+        use parquet2::read::{
+            deserialize_metadata, deserialize_metadata_lazy, deserialize_metadata_slice,
+            SharedFooterBytes,
+        };
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let col_count = 105usize;
+        let rg_count = 226usize;
+        let thrift = build_synthetic_thrift_footer(col_count, rg_count, 442_478, true, true);
+        let raw = serialize_thrift_footer(&thrift);
+        let shared = SharedFooterBytes::from_vec(raw.clone());
+        let max_size = raw.len().saturating_mul(2).saturating_add(1024);
+        let iters = 10usize;
+
+        eprintln!(
+            "Synthetic ClickBench-scale footer: {col_count} cols x {rg_count} RGs = {} chunks, raw Thrift size = {:.2} MiB",
+            col_count * rg_count,
+            raw.len() as f64 / (1024.0 * 1024.0)
+        );
+
+        // Warmup allocator and caches before timing.
+        for _ in 0..2 {
+            black_box(deserialize_metadata(raw.as_slice(), max_size).unwrap());
+            black_box(deserialize_metadata_lazy(shared.clone(), max_size).unwrap());
+        }
+
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let m = deserialize_metadata(black_box(raw.as_slice()), max_size).unwrap();
+            black_box(m);
+        }
+        let eager_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let m = deserialize_metadata_slice(black_box(raw.as_slice()), max_size).unwrap();
+            black_box(m);
+        }
+        let slice_eager_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let t2 = Instant::now();
+        for _ in 0..iters {
+            let m = deserialize_metadata_lazy(black_box(shared.clone()), max_size).unwrap();
+            black_box(m);
+        }
+        let lazy_0_ms = t2.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let t3 = Instant::now();
+        for _ in 0..iters {
+            let m = deserialize_metadata_lazy(black_box(shared.clone()), max_size).unwrap();
+            m.ensure_columns_parsed(&[0, 1]).unwrap();
+            black_box(m);
+        }
+        let lazy_2_ms = t3.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let t4 = Instant::now();
+        for _ in 0..iters {
+            let m = deserialize_metadata_lazy(black_box(shared.clone()), max_size).unwrap();
+            m.ensure_columns_parsed(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+                .unwrap();
+            black_box(m);
+        }
+        let lazy_10_ms = t4.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let t5 = Instant::now();
+        for _ in 0..iters {
+            let m = deserialize_metadata_lazy(black_box(shared.clone()), max_size).unwrap();
+            m.ensure_all_columns_parsed().unwrap();
+            black_box(m);
+        }
+        let lazy_all_ms = t5.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        // Warm cache repeat hit on 2 columns.
+        let warm = deserialize_metadata_lazy(shared, max_size).unwrap();
+        warm.ensure_columns_parsed(&[0, 1]).unwrap();
+        let t6 = Instant::now();
+        for _ in 0..1_000 {
+            warm.ensure_columns_parsed(&[0, 1]).unwrap();
+        }
+        let warm_us = t6.elapsed().as_secs_f64() * 1_000_000.0 / 1_000.0;
+
+        eprintln!("  Eager reference (TCompactInputProtocol): {eager_ms:.2} ms");
+        eprintln!(
+            "  Eager fast slice (CompactSliceReader):   {slice_eager_ms:.2} ms ({:.2}x)",
+            eager_ms / slice_eager_ms
+        );
+        eprintln!(
+            "  Lazy 0/105 cols (count(*) / compile):    {lazy_0_ms:.2} ms ({:.2}x)",
+            eager_ms / lazy_0_ms
+        );
+        eprintln!(
+            "  Lazy 2/105 cols (2-col projection):      {lazy_2_ms:.2} ms ({:.2}x)",
+            eager_ms / lazy_2_ms
+        );
+        eprintln!(
+            "  Lazy 10/105 cols (10-col projection):    {lazy_10_ms:.2} ms ({:.2}x)",
+            eager_ms / lazy_10_ms
+        );
+        eprintln!(
+            "  Lazy 105/105 cols (SELECT *):            {lazy_all_ms:.2} ms ({:.2}x)",
+            eager_ms / lazy_all_ms
+        );
+        eprintln!("  Warm cache hit 2/105 cols:               {warm_us:.2} us");
     }
 }
