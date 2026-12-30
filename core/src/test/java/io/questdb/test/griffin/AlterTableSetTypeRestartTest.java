@@ -35,9 +35,11 @@ import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.TableWriterMetadata;
 import io.questdb.cairo.TxReader;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
+import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.MemoryTag;
@@ -578,6 +580,23 @@ public class AlterTableSetTypeRestartTest extends AbstractAlterTableSetTypeResta
                 }
                 try (TableReader reader = engine.getReader("t_upsert")) {
                     assertEquals(TableWriter.WAL_DEDUP_VERSION_EPOCH + 2L, reader.getMetadata().getDedupVersion());
+                }
+
+                // Verify txn_seq/_meta.0 written at SET TYPE WAL also preserved the pre-conversion
+                // dedupVersion so replicas initializing from _meta.0 start at the same version.
+                for (String name : new String[]{"t_skip", "t_upsert"}) {
+                    final TableToken tt = engine.verifyTableName(name);
+                    try (Path meta0Path = new Path();
+                         MemoryMARW meta0Mem = Vm.getCMARWInstance();
+                         TableWriterMetadata meta0 = new TableWriterMetadata(tt)) {
+                        meta0Path.of(engine.getConfiguration().getDbRoot())
+                                .concat(tt)
+                                .concat(WalUtils.SEQ_DIR)
+                                .concat(WalUtils.INITIAL_META_FILE_NAME);
+                        meta0Mem.smallFile(engine.getConfiguration().getFilesFacade(), meta0Path.$(), MemoryTag.MMAP_DEFAULT);
+                        meta0.reload(meta0Path, meta0Mem);
+                        assertEquals(TableWriter.WAL_DEDUP_VERSION_EPOCH + 1L, meta0.getDedupVersion());
+                    }
                 }
 
                 serverMain.execute("INSERT INTO t_skip VALUES ('2024-01-01', 1, 99)");

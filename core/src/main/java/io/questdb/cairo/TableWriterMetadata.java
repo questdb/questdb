@@ -72,6 +72,7 @@ public class TableWriterMetadata extends AbstractRecordMetadata implements Table
         return dedupMode;
     }
 
+    @Override
     public long getDedupVersion() {
         return dedupVersion;
     }
