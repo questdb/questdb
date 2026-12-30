@@ -910,6 +910,70 @@ public class AlterTableSetTypeRestartTest extends AbstractAlterTableSetTypeResta
     }
 
     @Test
+    public void testWalDedupVersionDerivesFromColumnStructureVersionAcrossSymbolGrowth() throws Exception {
+        assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startWithWalApplyDisabled()) {
+                final CairoEngine engine = serverMain.getEngine();
+                serverMain.execute(
+                        "CREATE TABLE t_sym_dedup (ts TIMESTAMP, s SYMBOL CAPACITY 2, k INT, v INT) " +
+                                "TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, k)"
+                );
+                // Grow symbol capacity (bumps metadataVersion without bumping columnStructureVersion)
+                // and alter a table parameter (also bumps metadataVersion only).
+                serverMain.execute(
+                        "INSERT INTO t_sym_dedup " +
+                                "SELECT '2024-01-01T00:00:00'::TIMESTAMP + x * 1_000_000L, 'sym_' || x, x::INT, x::INT " +
+                                "FROM long_sequence(10)"
+                );
+                serverMain.execute("ALTER TABLE t_sym_dedup SET PARAM maxUncommittedRows = 1234");
+                drainWalQueue(engine);
+
+                final long csvBefore;
+                final long mvBefore;
+                try (TableReader reader = engine.getReader("t_sym_dedup")) {
+                    csvBefore = reader.getTxFile().getColumnStructureVersion();
+                    mvBefore = reader.getTxFile().getMetadataVersion();
+                    assertEquals(0L, csvBefore);
+                    assertTrue("symbol growth + SET PARAM must advance metadataVersion past csv [mv=" + mvBefore + "]", mvBefore >= 2L);
+                    assertEquals(0L, reader.getMetadata().getDedupVersion());
+                }
+
+                // Disable dedup: bumpDedupVersion reads csvBefore (0) -> EPOCH + 1, then commits csv = 1.
+                serverMain.execute("ALTER TABLE t_sym_dedup DEDUP DISABLE");
+                drainWalQueue(engine);
+                try (TableReader reader = engine.getReader("t_sym_dedup")) {
+                    final long csv = reader.getTxFile().getColumnStructureVersion();
+                    final long mv = reader.getTxFile().getMetadataVersion();
+                    assertEquals(csvBefore + 1L, csv);
+                    assertTrue("mv must stay strictly above csv [mv=" + mv + ", csv=" + csv + "]", mv > csv);
+                    assertEquals(TableWriter.WAL_DEDUP_VERSION_EPOCH + csv, reader.getMetadata().getDedupVersion());
+                }
+
+                // Add a column (bumps csv and mv), then bump mv alone with SET PARAM, then re-enable dedup.
+                serverMain.execute("ALTER TABLE t_sym_dedup ADD COLUMN extra INT");
+                serverMain.execute("ALTER TABLE t_sym_dedup SET PARAM maxUncommittedRows = 2345");
+                drainWalQueue(engine);
+                final long csvMid;
+                try (TableReader reader = engine.getReader("t_sym_dedup")) {
+                    csvMid = reader.getTxFile().getColumnStructureVersion();
+                    assertEquals(csvBefore + 2L, csvMid);
+                    assertTrue(reader.getTxFile().getMetadataVersion() > csvMid);
+                }
+
+                serverMain.execute("ALTER TABLE t_sym_dedup DEDUP ENABLE UPSERT KEYS(ts, k)");
+                drainWalQueue(engine);
+                try (TableReader reader = engine.getReader("t_sym_dedup")) {
+                    final long csv = reader.getTxFile().getColumnStructureVersion();
+                    final long mv = reader.getTxFile().getMetadataVersion();
+                    assertEquals(csvMid + 1L, csv);
+                    assertTrue(mv > csv);
+                    assertEquals(TableWriter.WAL_DEDUP_VERSION_EPOCH + csv, reader.getMetadata().getDedupVersion());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testWalRoundTripKeepsMetaHeaderFields() throws Exception {
         // SET TYPE BYPASS WAL followed by SET TYPE WAL is the way out of a WAL transaction that keeps
         // failing. Converting back to WAL resets the metadata version in _meta. The header fields that the
