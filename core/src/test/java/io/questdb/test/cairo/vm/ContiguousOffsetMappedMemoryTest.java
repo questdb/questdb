@@ -47,6 +47,21 @@ public class ContiguousOffsetMappedMemoryTest extends AbstractTest {
     private final FilesFacade ff = TestFilesFacadeImpl.INSTANCE;
 
     @Test
+    public void testBorrowedDescriptorAcrossReopen() throws Exception {
+        assertRetainedDescriptor(true);
+    }
+
+    @Test
+    public void testDescriptorKeptAfterPathOpen() throws Exception {
+        assertRetainedDescriptor(false);
+    }
+
+    @Test
+    public void testExtendByOneWithUnalignedOffset() throws Exception {
+        assertUnalignedGrowth(false);
+    }
+
+    @Test
     public void testExtendAfterZeroSizeOpen() throws Exception {
         try (Path path = new Path().of(root)) {
             path.concat(testName.getMethodName());
@@ -63,6 +78,11 @@ public class ContiguousOffsetMappedMemoryTest extends AbstractTest {
                 }
             });
         }
+    }
+
+    @Test
+    public void testGrowToFileSizeWithUnalignedOffset() throws Exception {
+        assertUnalignedGrowth(true);
     }
 
     @Test
@@ -239,6 +259,82 @@ public class ContiguousOffsetMappedMemoryTest extends AbstractTest {
 
                         Assert.assertEquals(lo, memoryR.getLong(lo));
                         Assert.assertEquals(lo, memoryROffset.getLong(lo));
+                    }
+                }
+            });
+        }
+    }
+
+    private void assertRetainedDescriptor(boolean isBorrowed) throws Exception {
+        try (Path path = new Path().of(root)) {
+            path.concat(testName.getMethodName());
+            final long size = 2L * Files.PAGE_SIZE;
+            createFile(ff, path, size / Long.BYTES, true);
+            TestUtils.assertMemoryLeak(() -> {
+                final var tracking = new TestFilesFacadeImpl() {
+                    private boolean isClosed;
+                    private long retained = -1;
+
+                    @Override
+                    public boolean close(long fd) {
+                        if (fd > -1 && fd == retained) {
+                            isClosed = true;
+                        }
+                        return super.close(fd);
+                    }
+                };
+                try {
+                    try (MemoryCMORImpl view = new MemoryCMORImpl(true)) {
+                        if (isBorrowed) {
+                            tracking.retained = ff.openRONoCache(path.$());
+                            Assert.assertTrue(tracking.retained > -1);
+                        }
+                        view.ofOffset(tracking, tracking.retained, true, path.$(), Long.BYTES, size, MemoryTag.MMAP_DEFAULT, 0);
+                        if (isBorrowed) {
+                            Assert.assertEquals(tracking.retained, view.getFd());
+                            Assert.assertEquals(Long.BYTES, view.getLong(Long.BYTES));
+                            view.ofOffset(tracking, path.$(), Files.PAGE_SIZE, size, MemoryTag.MMAP_TABLE_READER);
+                            Assert.assertEquals(Files.PAGE_SIZE, view.getLong(Files.PAGE_SIZE));
+                        } else {
+                            tracking.retained = view.getFd();
+                            Assert.assertTrue(tracking.retained > -1);
+                        }
+                    }
+                    Assert.assertFalse(tracking.isClosed);
+                    Assert.assertEquals(size, ff.length(tracking.retained));
+                } finally {
+                    if (tracking.retained > -1 && !tracking.isClosed) {
+                        ff.close(tracking.retained);
+                    }
+                }
+            });
+        }
+    }
+
+    private void assertUnalignedGrowth(boolean isToFileSize) throws Exception {
+        try (Path path = new Path().of(root)) {
+            path.concat(testName.getMethodName());
+            final long size = 32L * Files.PAGE_SIZE;
+            createFile(ff, path, size / Long.BYTES, true);
+            TestUtils.assertMemoryLeak(() -> {
+                try (MemoryCMORImpl view = new MemoryCMORImpl()) {
+                    for (int page = 0; page < 2; page++) {
+                        final long lo = (page + 1L) * Files.PAGE_SIZE - Long.BYTES;
+                        view.ofOffset(ff, path.$(), lo, size - 1, MemoryTag.MMAP_TABLE_READER);
+                        Assert.assertEquals(size - lo - 1, view.size());
+                        if (isToFileSize) {
+                            view.growToFileSize();
+                        } else {
+                            Assert.assertEquals(lo, view.getLong(lo));
+                            view.extend(size - lo);
+                        }
+                        Assert.assertEquals(size - lo, view.size());
+                        Assert.assertEquals(size, ff.length(view.getFd()));
+                        Assert.assertEquals(size - Long.BYTES, view.getLong(size - Long.BYTES));
+                        Assert.assertEquals(view.addressOf(lo) + size - lo, view.addressHi());
+                        view.extend(size - lo - 1);
+                        Assert.assertEquals(size - lo, view.size());
+                        Assert.assertFalse(view.isMapped(size - lo, 1));
                     }
                 }
             });

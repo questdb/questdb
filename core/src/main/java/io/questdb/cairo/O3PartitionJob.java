@@ -211,7 +211,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                         tsHi = cachedPlainTsHi;
                     } else {
                         tsFd = openTimestampColumnRO(pathToTable, partitionTimestamp, srcNameTxn, tableWriter);
-                        tsAddr = TableUtils.mapRO(ff, tsFd, tsMapSize, MemoryTag.MMAP_O3);
+                        tsAddr = mapTimestampColumnRO(ff, tsFd, tsMapSize);
                         tsLo = Unsafe.getLong(tsAddr + rowOffset * Long.BYTES);
                         // A partition never written as a composite records no upper bound, and an unbounded piece
                         // claims every incoming row, so it can be neither cut nor kept.
@@ -244,7 +244,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     if (piece > -1) {
                         if (tsAddr == 0) {
                             tsFd = openTimestampColumnRO(pathToTable, partitionTimestamp, srcNameTxn, tableWriter);
-                            tsAddr = TableUtils.mapRO(ff, tsFd, tsMapSize, MemoryTag.MMAP_O3);
+                            tsAddr = mapTimestampColumnRO(ff, tsFd, tsMapSize);
                         }
                         applyCutResolved(boundsOut, piece, cutTs, tsAddr, e, 0, 0, true);
                     }
@@ -266,7 +266,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             if (cutsOut.size() > 0) {
                 if (tsAddr == 0) {
                     tsFd = openTimestampColumnRO(pathToTable, partitionTimestamp, srcNameTxn, tableWriter);
-                    tsAddr = TableUtils.mapRO(ff, tsFd, tsMapSize, MemoryTag.MMAP_O3);
+                    tsAddr = mapTimestampColumnRO(ff, tsFd, tsMapSize);
                 }
                 for (int c = cutsOut.size() - O3CompositeMergeStrategy.LONGS_PER_CUT;
                      c >= 0;
@@ -310,7 +310,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                             && replaceRangeTsLo <= tsHi) {
                         if (tsAddr == 0) {
                             tsFd = openTimestampColumnRO(pathToTable, partitionTimestamp, srcNameTxn, tableWriter);
-                            tsAddr = TableUtils.mapRO(ff, tsFd, tsMapSize, MemoryTag.MMAP_O3);
+                            tsAddr = mapTimestampColumnRO(ff, tsFd, tsMapSize);
                         }
                         applyCutResolved(boundsOut, p, replaceRangeTsLo, tsAddr, e, 0, 0, false);
                     }
@@ -323,7 +323,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                             && hiCutTs <= tsHi) {
                         if (tsAddr == 0) {
                             tsFd = openTimestampColumnRO(pathToTable, partitionTimestamp, srcNameTxn, tableWriter);
-                            tsAddr = TableUtils.mapRO(ff, tsFd, tsMapSize, MemoryTag.MMAP_O3);
+                            tsAddr = mapTimestampColumnRO(ff, tsFd, tsMapSize);
                         }
                         applyCutResolved(boundsOut, p, hiCutTs, tsAddr, e, 0, 0, false);
                     }
@@ -2212,6 +2212,12 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 Unsafe.getLong(tsAddr + (row - 1) * Long.BYTES),
                 upperTsLo
         );
+    }
+
+    private static long mapTimestampColumnRO(FilesFacade ff, long fd, long size) {
+        // A cached source frame can adopt the planner's mapping before async cleanup runs.
+        // Let it reserve space only if the column has outgrown a view of this same file.
+        return TableUtils.mmap(ff, fd, size, 0, Files.MAP_RO_COLUMN, MemoryTag.MMAP_O3);
     }
 
     private static long openTimestampColumnRO(

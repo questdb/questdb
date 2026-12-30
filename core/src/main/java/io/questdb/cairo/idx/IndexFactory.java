@@ -52,10 +52,33 @@ public final class IndexFactory {
             long partitionTimestamp,
             long pinnedTableTxn
     ) {
+        return createReader(indexType, direction, configuration, path, columnName, columnNameTxn, partitionTxn, columnTop,
+                metadata, columnVersionReader, partitionTimestamp, pinnedTableTxn, false);
+    }
+
+    public static IndexReader createReader(
+            byte indexType,
+            int direction,
+            CairoConfiguration configuration,
+            Path path,
+            CharSequence columnName,
+            long columnNameTxn,
+            long partitionTxn,
+            long columnTop,
+            RecordMetadata metadata,
+            ColumnVersionReader columnVersionReader,
+            long partitionTimestamp,
+            long pinnedTableTxn,
+            boolean isGrowthExpected
+    ) {
         return switch (indexType) {
-            case IndexType.BITMAP -> direction == IndexReader.DIR_FORWARD
-                    ? new BitmapIndexFwdReader(configuration, path, columnName, columnNameTxn, partitionTxn, columnTop)
-                    : new BitmapIndexBwdReader(configuration, path, columnName, columnNameTxn, partitionTxn, columnTop);
+            case IndexType.BITMAP -> {
+                final AbstractBitmapIndexReader reader = direction == IndexReader.DIR_FORWARD
+                        ? new BitmapIndexFwdReader()
+                        : new BitmapIndexBwdReader();
+                reader.of(configuration, path, columnName, columnNameTxn, partitionTxn, columnTop, isGrowthExpected);
+                yield reader;
+            }
             case IndexType.POSTING, IndexType.POSTING_DELTA, IndexType.POSTING_EF ->
                     direction == IndexReader.DIR_FORWARD
                             ? new PostingIndexFwdReader(configuration, path, columnName, columnNameTxn, partitionTxn, columnTop, metadata, columnVersionReader, partitionTimestamp, pinnedTableTxn)

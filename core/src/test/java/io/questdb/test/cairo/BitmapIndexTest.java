@@ -166,6 +166,240 @@ public class BitmapIndexTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBackwardAndConcurrentValueGrowth() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            create(configuration, path.trimTo(plen), "x", 4);
+            final long block = 4 * Long.BYTES + BitmapIndexUtils.VALUE_BLOCK_FILE_RESERVED;
+            try (BitmapIndexWriter writer = new BitmapIndexWriter(configuration, path.trimTo(plen), "x", COLUMN_NAME_TXN_NONE)) {
+                writer.add(0, 0);
+                writer.add(1, 1);
+                try (
+                        BitmapIndexBwdReader back = new BitmapIndexBwdReader(configuration, path.trimTo(plen), "x", COLUMN_NAME_TXN_NONE, -1, 0);
+                        ConcurrentBitmapIndexFwdReader shared = new ConcurrentBitmapIndexFwdReader(configuration, path.trimTo(plen), "x", COLUMN_NAME_TXN_NONE, -1, 0)
+                ) {
+                    Assert.assertEquals(2 * block, back.getValueMemorySize());
+                    Assert.assertEquals(2 * block, shared.getValueMemorySize());
+                    for (int i = 2; i <= 5; i++) {
+                        writer.add(1, i);
+                    }
+                    back.reloadConditionally();
+                    shared.reloadConditionally();
+                    Assert.assertEquals(3 * block, back.getValueMemorySize());
+                    Assert.assertEquals(3 * block, shared.getValueMemorySize());
+                    final LongList temp = new LongList();
+                    assertThat("[5,4,3,2,1]", back.getCursor(1, 0, 5), temp);
+                    assertThat("[1,2,3,4,5]", shared.getCursor(1, 0, 5), temp);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testClosedForwardReaderHasNoValueMapping() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            create(configuration, path.trimTo(plen), "x", 4);
+            try (BitmapIndexWriter writer = new BitmapIndexWriter(configuration, path.trimTo(plen), "x", COLUMN_NAME_TXN_NONE)) {
+                writer.add(0, 0);
+                final BitmapIndexFwdReader forward = new BitmapIndexFwdReader(configuration, path.trimTo(plen), "x", COLUMN_NAME_TXN_NONE, -1, 0);
+                try (forward) {
+                    for (int i = 1; i <= 8; i++) {
+                        writer.add(0, i);
+                    }
+                    forward.reloadConditionally();
+                }
+                Assert.assertFalse(forward.isOpen());
+                Assert.assertEquals(0, forward.getValueMemorySize());
+                Assert.assertEquals(0, forward.getValueMemorySizeToTouch());
+            }
+        });
+    }
+
+    @Test
+    public void testFailedConcurrentReloadRetriesValueGrowth() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final IndexRemapFacade ff = new IndexRemapFacade();
+            create(configuration, path.trimTo(plen), "x", 4);
+            try (BitmapIndexWriter writer = new BitmapIndexWriter(configuration, path.trimTo(plen), "x", COLUMN_NAME_TXN_NONE)) {
+                writer.add(0, 0);
+                try (ConcurrentBitmapIndexFwdReader reader = new ConcurrentBitmapIndexFwdReader(ff.configuration(), path.trimTo(plen), "x", COLUMN_NAME_TXN_NONE, -1, 0)) {
+                    for (int i = 1; i <= 4; i++) {
+                        writer.add(0, i);
+                    }
+                    ff.isArmed = true;
+                    try {
+                        reader.reloadConditionally();
+                        Assert.fail("expected value remap failure");
+                    } catch (CairoException e) {
+                        Assert.assertEquals(12, e.getErrno());
+                        Assert.assertEquals("could not remap file [previousSize=48, newSize=96, offset=0, fd=" + ff.failedFd + "]", e.getFlyweightMessage().toString());
+                    }
+                    ff.failedFd = -1;
+                    Assert.assertEquals(48, reader.getValueMemorySize());
+                    reader.reloadConditionally();
+                    Assert.assertEquals(96, reader.getValueMemorySize());
+                    assertThat("[0,1,2,3,4]", reader.getCursor(0, 0, 4), new LongList());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFailedKeyGrowthRetriesReload() throws Exception {
+        checkFailedKeyGrowth(true);
+    }
+
+    @Test
+    public void testFailedKeyGrowthRetriesUpdate() throws Exception {
+        checkFailedKeyGrowth(false);
+    }
+
+    @Test
+    public void testForwardValueGrowthFailureAndRetry() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final IndexRemapFacade ff = new IndexRemapFacade();
+            final CairoConfiguration readConfiguration = ff.configuration();
+            final LongList temp = new LongList();
+            for (int request = 0; request < 2; request++) {
+                final String column = "x" + request;
+                create(configuration, path.trimTo(plen), column, 4);
+                try (BitmapIndexWriter writer = new BitmapIndexWriter(configuration, path.trimTo(plen), column, COLUMN_NAME_TXN_NONE)) {
+                    writer.add(0, 0);
+                    writer.add(1, 1);
+                    try (BitmapIndexFwdReader reader = new BitmapIndexFwdReader(readConfiguration, path.trimTo(plen), column, COLUMN_NAME_TXN_NONE, -1, 0)) {
+                        for (int i = 2; i <= 5; i++) {
+                            writer.add(1, i);
+                        }
+                        ff.isArmed = true;
+                        reader.reloadConditionally();
+                        assertThat("[0]", reader.getCursor(0, 0, 5), temp);
+                        Assert.assertTrue(ff.isArmed);
+                        try {
+                            if (request == 0) {
+                                reader.getValueMemorySize();
+                            } else {
+                                assertThat("[1,2,3,4,5]", reader.getCursor(1, 0, 5), temp);
+                            }
+                            Assert.fail("expected remap failure");
+                        } catch (CairoException e) {
+                            Assert.assertEquals(12, e.getErrno());
+                            Assert.assertEquals("could not remap file [previousSize=96, newSize=144, offset=0, fd=" + ff.failedFd + "]", e.getFlyweightMessage().toString());
+                        }
+                        Assert.assertFalse(ff.isArmed);
+                        ff.failedFd = -1;
+                        assertThat("[0]", reader.getCursor(0, 0, 5), temp);
+                        reader.reloadConditionally();
+                        assertThat("[1,2,3,4,5]", reader.getCursor(1, 0, 5), temp);
+                        Assert.assertEquals(144, reader.getValueMemorySize());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testForwardMapGrowthBatchesKeys() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final IndexRemapFacade ff = new IndexRemapFacade();
+            final LongList temp = new LongList();
+            final long block = 4 * Long.BYTES + BitmapIndexUtils.VALUE_BLOCK_FILE_RESERVED;
+            for (int first = 0; first < 2; first++) {
+                final String column = "x" + first;
+                create(configuration, path.trimTo(plen), column, 4);
+                try (BitmapIndexWriter writer = new BitmapIndexWriter(configuration, path.trimTo(plen), column, COLUMN_NAME_TXN_NONE)) {
+                    writer.add(0, 0);
+                    writer.add(1, 1);
+                    writer.add(3, 2);
+                    try (BitmapIndexFwdReader reader = new BitmapIndexFwdReader(ff.configuration(), path.trimTo(plen), column, COLUMN_NAME_TXN_NONE, -1, 0)) {
+                        Assert.assertEquals(3 * block, reader.getValueMemorySize());
+                        ff.count = 0;
+                        for (int i = 3; i <= 6; i++) {
+                            writer.add(1, i);
+                        }
+                        for (int i = 7; i <= 10; i++) {
+                            writer.add(3, i);
+                        }
+                        reader.reloadConditionally();
+                        assertThat("[0]", reader.getCursor(0, 0, 10), temp);
+                        assertThat("[]", reader.getCursor(2, 0, 10), temp);
+                        Assert.assertEquals(0, reader.countMatchesInRange(2, 0, 10, BitmapIndexUtils.UNBOUNDED_BLOCK_HOPS));
+                        Assert.assertEquals(0, ff.count);
+                        if (first == 0) {
+                            assertThat("[1,3,4,5,6]", reader.getCursor(1, 0, 10), temp);
+                        } else {
+                            Assert.assertEquals(5, reader.countMatchesInRange(1, 0, 10, BitmapIndexUtils.UNBOUNDED_BLOCK_HOPS));
+                        }
+                        Assert.assertEquals(1, ff.count);
+                        assertThat("[2,7,8,9,10]", reader.getCursor(3, 0, 10), temp);
+                        Assert.assertEquals(1, ff.count);
+                        Assert.assertEquals(5 * block, reader.getValueMemorySize());
+
+                        // A key can publish a later block before the reader next checks the header.
+                        for (int i = 11; i <= 14; i++) {
+                            writer.add(1, i);
+                        }
+                        assertThat("[1,3,4,5,6,11,12,13,14]", reader.getCursor(1, 0, 14), temp);
+                        Assert.assertEquals(6 * block, reader.getValueMemorySize());
+                        Assert.assertEquals(2, ff.count);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testForwardMapGrowthOnDemand() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final IndexRemapFacade facade = new IndexRemapFacade();
+            final CairoConfiguration readConfiguration = facade.configuration();
+            final LongList temp = new LongList();
+            final long block = 4 * Long.BYTES + BitmapIndexUtils.VALUE_BLOCK_FILE_RESERVED;
+            for (int use = 0; use < 5; use++) {
+                final String column = "x" + use;
+                create(configuration, path.trimTo(plen), column, 4);
+                try (BitmapIndexWriter writer = new BitmapIndexWriter(configuration, path.trimTo(plen), column, COLUMN_NAME_TXN_NONE)) {
+                    writer.add(0, 0);
+                    writer.add(1, 1);
+                    try (BitmapIndexFwdReader reader = new BitmapIndexFwdReader(readConfiguration, path.trimTo(plen), column, COLUMN_NAME_TXN_NONE, -1, 0)) {
+                        Assert.assertEquals(2 * block, reader.getValueMemorySize());
+                        facade.count = 0;
+                        for (int i = 2; i <= 512; i++) {
+                            writer.add(1, i);
+                            reader.reloadConditionally();
+                            assertThat("[0]", reader.getCursor(0, 0, Long.MAX_VALUE), temp);
+                            Assert.assertEquals(1, reader.countMatchesInRange(0, 0, i, BitmapIndexUtils.UNBOUNDED_BLOCK_HOPS));
+                        }
+                        Assert.assertEquals(0, facade.count);
+                        switch (use) {
+                            // IndexReader.getCursor returns offsets relative to the inclusive minimum.
+                            case 0 -> assertThat("[0,1,2,3,4]", reader.getCursor(1, 507, 511), temp);
+                            case 1 -> Assert.assertEquals(509, Unsafe.getLong(reader.getValueBaseAddress() + 128 * block));
+                            case 2 -> Assert.assertEquals(129 * block, reader.getValueMemorySize());
+                            case 3 -> Assert.assertEquals(510, reader.countMatchesInRange(1, 2, 511, BitmapIndexUtils.UNBOUNDED_BLOCK_HOPS));
+                            case 4 -> {
+                                final var frames = reader.getFrameCursor(1, 509, 512);
+                                final var frame = frames.nextIndexFrame();
+                                Assert.assertEquals(4, frame.getSize());
+                                for (int j = 0; j < 4; j++) {
+                                    Assert.assertEquals(509 + j, Unsafe.getLong(frame.getAddress() + (long) j * Long.BYTES));
+                                }
+                                Assert.assertEquals(0, frames.nextIndexFrame().getSize());
+                            }
+                            default -> throw new AssertionError();
+                        }
+                        Assert.assertEquals(1, facade.count);
+                        reader.reloadConditionally();
+                        Assert.assertEquals(129 * block, reader.getValueMemorySize());
+                        Assert.assertEquals(512, Unsafe.getLong(reader.getValueBaseAddress() + 128 * block + 3 * Long.BYTES));
+                        assertThat("[1,2,3]", reader.getCursor(1, 0, 3), temp);
+                        assertThat("[]", reader.getCursor(2, 0, Long.MAX_VALUE), temp);
+                        Assert.assertEquals(1, facade.count);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testAdd() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             LongList list = new LongList();
@@ -2659,6 +2893,42 @@ public class BitmapIndexTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReopenChecksValueLengthOnColumnOrPartitionChange() throws Exception {
+        final AtomicBoolean isShort = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long length(LPSZ name) {
+                return isShort.get() ? 0 : super.length(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            try (BitmapIndexWriter writer = new BitmapIndexWriter(configuration)) {
+                for (int version = 0; version < 2; version++) {
+                    writer.of(path.trimTo(plen), "x", version, 4);
+                    writer.add(0, version + 1);
+                }
+            }
+            for (int columnTxn = 0; columnTxn < 2; columnTxn++) {
+                final int partitionTxn = 1 - columnTxn;
+                try (BitmapIndexBwdReader reader = new BitmapIndexBwdReader(configuration, path.trimTo(plen), "x", 0, 0, 0)) {
+                    isShort.set(true);
+                    try {
+                        reader.of(configuration, path, "x", columnTxn, partitionTxn, 0, true);
+                        Assert.fail("a new file version must pass the length check");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "bitmap index value file too short");
+                    } finally {
+                        isShort.set(false);
+                    }
+                    Assert.assertFalse(reader.isOpen());
+                    reader.of(configuration, path, "x", columnTxn, partitionTxn, 0, true);
+                    assertThat(columnTxn == 0 ? "[1]" : "[2]", reader.getCursor(0, 0, Long.MAX_VALUE), new LongList());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testRollbackOnEmptyIndexDiskFullKeepsHeaderCovered() throws Exception {
         // At the smallest value page the OS allows (4 KiB on Linux x86, 16 KiB on macOS arm64, 64 KiB on Windows) a
         // block of a quarter page of values (two pages and 16 bytes) is larger than the value file a new writer maps,
@@ -3531,6 +3801,42 @@ public class BitmapIndexTest extends AbstractCairoTest {
         }
     }
 
+    private void checkFailedKeyGrowth(boolean isReload) throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final IndexRemapFacade ff = new IndexRemapFacade();
+            create(configuration, path.trimTo(plen), "x", 4);
+            try (BitmapIndexWriter writer = new BitmapIndexWriter(configuration, path.trimTo(plen), "x", COLUMN_NAME_TXN_NONE)) {
+                writer.add(0, 0);
+                try (BitmapIndexFwdReader reader = new BitmapIndexFwdReader(ff.configuration(), path.trimTo(plen), "x", COLUMN_NAME_TXN_NONE, -1, 0)) {
+                    writer.add(1, 1);
+                    ff.isArmed = true;
+                    try {
+                        if (isReload) {
+                            reader.reloadConditionally();
+                        } else {
+                            reader.updateKeyCount();
+                        }
+                        Assert.fail("expected key remap failure");
+                    } catch (CairoException e) {
+                        Assert.assertEquals(12, e.getErrno());
+                        Assert.assertEquals("could not remap file [previousSize=96, newSize=128, offset=0, fd=" + ff.failedFd + "]", e.getFlyweightMessage().toString());
+                    }
+                    ff.failedFd = -1;
+                    Assert.assertEquals(96, reader.getKeyMemorySize());
+                    Assert.assertEquals(1, reader.getKeyCount());
+                    if (isReload) {
+                        reader.reloadConditionally();
+                    } else {
+                        reader.updateKeyCount();
+                    }
+                    Assert.assertEquals(128, reader.getKeyMemorySize());
+                    Assert.assertEquals(2, reader.getKeyCount());
+                    assertThat("[1]", reader.getCursor(1, 0, 1), new LongList());
+                }
+            }
+        });
+    }
+
     private void closeOffThread(RowCursor cursor) throws InterruptedException {
         final Thread t = new Thread(cursor::close);
         t.start();
@@ -4211,6 +4517,39 @@ public class BitmapIndexTest extends AbstractCairoTest {
             scannedAtQuestion.clear();
             seekDataCount = 0;
             seekHoleCount = 0;
+        }
+    }
+
+    private static final class IndexRemapFacade extends TestFilesFacadeImpl {
+        private int count;
+        private long failedFd = -1;
+        private boolean isArmed;
+
+        @Override
+        public int errno() {
+            return failedFd >= 0 ? 12 : super.errno();
+        }
+
+        @Override
+        public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
+            if (memoryTag == MemoryTag.MMAP_INDEX_READER) {
+                count++;
+                if (isArmed) {
+                    isArmed = false;
+                    failedFd = fd;
+                    return FilesFacade.MAP_FAILED;
+                }
+            }
+            return super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
+        }
+
+        private CairoConfiguration configuration() {
+            return new DefaultTestCairoConfiguration(root) {
+                @Override
+                public @NotNull FilesFacade getFilesFacade() {
+                    return IndexRemapFacade.this;
+                }
+            };
         }
     }
 

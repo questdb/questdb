@@ -28,6 +28,8 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -1201,6 +1203,71 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTouchBitmapLengthFailureAndRetry() throws Exception {
+        final BitmapLengthFacade ff = new BitmapLengthFacade();
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE x (s SYMBOL INDEX TYPE BITMAP CAPACITY 16_384, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO x VALUES ('a', 1)");
+            engine.releaseAllWriters();
+            final String query = "SELECT touch(SELECT s FROM x)";
+            ff.reportedLength = -1;
+            try {
+                TestUtils.printSql(engine, sqlExecutionContext, query, sink);
+                Assert.fail("expected bitmap length error");
+            } catch (CairoException e) {
+                Assert.assertEquals(5, e.getErrno());
+                Assert.assertEquals(
+                        "could not get bitmap index value file length [fd=" + ff.lastFd + "]",
+                        e.getFlyweightMessage().toString()
+                );
+            }
+            ff.reportedLength = 1L << 22;
+            // A preallocated file can be longer than the single published block.
+            final long pages = (16_384 * Long.BYTES + 16 + Files.PAGE_SIZE - 1) / Files.PAGE_SIZE;
+            assertQuery(query).expectSize().returns("""
+                    touch
+                    {"data_pages": 1, "index_key_pages":1, "index_values_pages": %d}
+                    """.formatted(pages));
+        });
+    }
+
+    @Test
+    public void testTouchOnlyBackedBitmapPages() throws Exception {
+        final BitmapLengthFacade ff = new BitmapLengthFacade();
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE x (s SYMBOL INDEX TYPE BITMAP CAPACITY 16_384, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO x VALUES ('a', 1)");
+            engine.releaseAllWriters();
+            // A legacy writer could leave only the first value of the last block
+            // on disk. Keep the whole test file so a mistaken touch is harmless.
+            ff.reportedLength = Long.BYTES;
+            assertQuery("SELECT touch(SELECT s FROM x)").expectSize().returns("""
+                    touch
+                    {"data_pages": 1, "index_key_pages":1, "index_values_pages": 1}
+                    """);
+            Assert.assertTrue(ff.lengthChecks > 0);
+            assertQuery("SELECT s FROM x WHERE s = 'a'").returns("s\na\n");
+            assertQuery("SELECT s FROM x LATEST ON ts PARTITION BY s").expectSize().returns("s\na\n");
+        });
+    }
+
+    @Test
+    public void testTouchPostingValueSize() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (s SYMBOL INDEX TYPE POSTING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO x VALUES ('a', 1), ('b', 2), (NULL, 3)");
+            drainWalQueue();
+            try (TableReader reader = getReader("x")) {
+                Assert.assertEquals(3, reader.openPartition(0));
+                final IndexReader index = reader.getIndexReader(0, 0, IndexReader.DIR_BACKWARD);
+                final long valueSize = index.getValueMemorySize();
+                Assert.assertTrue(valueSize > 0);
+                Assert.assertEquals(valueSize, index.getValueMemorySizeToTouch());
+            }
+        });
+    }
+
+    @Test
     public void testTouchTableNoTimestampColumnSelected() throws Exception {
         assertMemoryLeak(() -> {
             final String query = "select touch(select g,a,b from x where k in '1970-01-22')";
@@ -1414,6 +1481,49 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                         """,
                 ctx
         );
+    }
+
+    private static final class BitmapLengthFacade extends TestFilesFacadeImpl {
+        private final LongHashSet values = new LongHashSet();
+        private long lastFd;
+        private int lengthChecks;
+        private long reportedLength;
+
+        @Override
+        public boolean close(long fd) {
+            synchronized (values) {
+                values.remove(fd);
+            }
+            return super.close(fd);
+        }
+
+        @Override
+        public int errno() {
+            return reportedLength < 0 && lastFd > 0 ? 5 : super.errno();
+        }
+
+        @Override
+        public long length(long fd) {
+            synchronized (values) {
+                if (reportedLength != 0 && values.contains(fd)) {
+                    lengthChecks++;
+                    lastFd = fd;
+                    return reportedLength;
+                }
+            }
+            return super.length(fd);
+        }
+
+        @Override
+        public long openRO(LPSZ name) {
+            long fd = super.openRO(name);
+            if (fd >= 0 && Utf8s.endsWithAscii(name, Files.SEPARATOR + "s.v")) {
+                synchronized (values) {
+                    values.add(fd);
+                }
+            }
+            return fd;
+        }
     }
 
     private static final class TargetTrackingFilesFacade extends TestFilesFacadeImpl {

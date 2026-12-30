@@ -41,6 +41,9 @@ public class BitmapIndexBwdReader extends AbstractBitmapIndexReader {
     private final ObjList<Cursor> freeCursors = new ObjList<>();
     private final ObjList<NullCursor> freeNullCursors = new ObjList<>();
 
+    BitmapIndexBwdReader() {
+    }
+
     public BitmapIndexBwdReader(
             CairoConfiguration configuration,
             Path path,

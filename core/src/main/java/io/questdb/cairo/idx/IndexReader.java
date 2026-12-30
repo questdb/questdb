@@ -282,6 +282,14 @@ public interface IndexReader extends Closeable {
     long getValueMemorySize();
 
     /**
+     * Number of bytes a page walk may touch. Some indexes describe whole
+     * blocks even when the file ends partway through the final block.
+     */
+    default long getValueMemorySizeToTouch() {
+        return getValueMemorySize();
+    }
+
+    /**
      * Returns true when the frame producer must copy covered values into frame buffers.
      * A reader may return false only when worker threads can reopen the exact hit range
      * through {@link #getDetachedCursor} after the reader freezes. In that case, the

@@ -96,7 +96,9 @@ public class MemoryCMORImpl extends MemoryCMRImpl implements MemoryCMOR {
 
     @Override
     public void extend(long newSize) {
-        if (newSize > size) {
+        // The caller counts from offset. Only the mapping includes the
+        // prefix between the start of the first page and offset.
+        if (newSize > size()) {
             setSize0(newSize + offset - mapFileOffset);
         }
     }
@@ -113,7 +115,7 @@ public class MemoryCMORImpl extends MemoryCMRImpl implements MemoryCMOR {
             throw CairoException.critical(ff.errno()).put("could not get length fd: ").put(fd);
         }
 
-        extend(length - mapFileOffset);
+        extend(length - offset);
     }
 
     @Override
@@ -135,16 +137,18 @@ public class MemoryCMORImpl extends MemoryCMRImpl implements MemoryCMOR {
 
     @Override
     public void ofOffset(FilesFacade ff, long fd, boolean keepFdOpen, LPSZ name, long lo, long hi, int memoryTag, int opts) {
-        this.memoryTag = memoryTag;
+        close();
+        this.ff = ff;
         if (fd > -1) {
-            close();
-            this.closeFdOnClose = !keepFdOpen;
-            this.ff = ff;
             this.fd = fd;
         } else {
-            this.closeFdOnClose = !keepFdOpen;
-            openFile(ff, name);
+            bypassedFdCache = isBypassFdCache();
+            this.fd = bypassedFdCache
+                    ? TableUtils.openRONoCache(ff, name, LOG)
+                    : TableUtils.openRO(ff, name, LOG);
         }
+        this.closeFdOnClose = !keepFdOpen;
+        this.memoryTag = memoryTag;
         mapLazy(lo, hi);
     }
 
@@ -166,16 +170,6 @@ public class MemoryCMORImpl extends MemoryCMRImpl implements MemoryCMOR {
         } else {
             this.size = 0;
         }
-    }
-
-    private void openFile(FilesFacade ff, LPSZ name) {
-        close();
-        this.ff = ff;
-        final boolean bypass = isBypassFdCache();
-        fd = bypass
-                ? TableUtils.openRONoCache(ff, name, LOG)
-                : TableUtils.openRO(ff, name, LOG);
-        bypassedFdCache = bypass;
     }
 
     private void setSize0(long newSize) {

@@ -69,6 +69,7 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MmapCache;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -2214,20 +2215,7 @@ public final class TableUtils {
      * @return read-only memory address
      */
     public static long mapRO(FilesFacade ff, long fd, long size, long offset, int memoryTag) {
-        assert fd != -1;
-        assert offset % Files.PAGE_SIZE == 0;
-        final long address = ff.mmap(fd, size, offset, Files.MAP_RO, memoryTag);
-        if (address == FilesFacade.MAP_FAILED) {
-            throw CairoException.critical(ff.errno())
-                    .put("could not mmap ")
-                    .put(" [size=").put(size)
-                    .put(", offset=").put(offset)
-                    .put(", fd=").put(fd)
-                    .put(", memUsed=").put(Unsafe.getMemUsed())
-                    .put(", fileLen=").put(ff.length(fd))
-                    .put(']');
-        }
-        return address;
+        return mmap(ff, fd, size, offset, Files.MAP_RO, memoryTag);
     }
 
     /**
@@ -2313,6 +2301,25 @@ public final class TableUtils {
         throw CairoException.critical(ff.errno()).put("No space left [size=").put(size).put(", fd=").put(fd).put(']');
     }
 
+    public static long mapReadOnly(FilesFacade ff, long fd, long address, long previousSize, long size, int flags, int tag, MmapCache.Mapping mapping) {
+        final long result = ff.mapReadOnly(fd, address, previousSize, size, flags, tag, mapping);
+        if (result == FilesFacade.MAP_FAILED) {
+            throw previousSize == 0 ? mmapError(ff, fd, size, 0) : mremapError(ff, fd, previousSize, size, 0);
+        }
+        return result;
+    }
+
+    // The caller supplies the mapping mode and ensures the requested data is available.
+    public static long mmap(FilesFacade ff, long fd, long size, long offset, int flags, int memoryTag) {
+        assert fd != -1;
+        assert offset % Files.PAGE_SIZE == 0;
+        final long address = ff.mmap(fd, size, offset, flags, memoryTag);
+        if (address == FilesFacade.MAP_FAILED) {
+            throw mmapError(ff, fd, size, offset);
+        }
+        return address;
+    }
+
     public static long mremap(
             FilesFacade ff,
             long fd,
@@ -2337,13 +2344,7 @@ public final class TableUtils {
     ) {
         final long page = ff.mremap(fd, prevAddress, prevSize, newSize, offset, mapMode, memoryTag);
         if (page == FilesFacade.MAP_FAILED) {
-            int errno = ff.errno();
-            // The mapping at prevAddress stays valid and the caller still owns it: see Files.mremap0()
-            throw CairoException.critical(errno).put("could not remap file [previousSize=").put(prevSize)
-                    .put(", newSize=").put(newSize)
-                    .put(", offset=").put(offset)
-                    .put(", fd=").put(fd)
-                    .put(']');
+            throw mremapError(ff, fd, prevSize, newSize, offset);
         }
         return page;
     }
@@ -2410,7 +2411,11 @@ public final class TableUtils {
     }
 
     public static long openRO(FilesFacade ff, LPSZ path, Log log) {
-        final long fd = ff.openRO(path);
+        return openRO(ff, path, log, null);
+    }
+
+    public static long openRO(FilesFacade ff, LPSZ path, Log log, @Nullable MmapCache.Mapping mapping) {
+        final long fd = mapping == null ? ff.openRO(path) : ff.openRO(path, mapping);
         if (fd > -1) {
             log.debug().$("open [file=").$(path).$(", fd=").$(fd).I$();
             return fd;
@@ -3911,6 +3916,26 @@ public final class TableUtils {
                 || Chars.equals("v", fileName, kindLo, kindHi)
                 || Chars.equals("pk", fileName, kindLo, kindHi)
                 || Chars.equals("pci", fileName, kindLo, kindHi);
+    }
+
+    private static CairoException mmapError(FilesFacade ff, long fd, long size, long offset) {
+        return CairoException.critical(ff.errno())
+                .put("could not mmap ")
+                .put(" [size=").put(size)
+                .put(", offset=").put(offset)
+                .put(", fd=").put(fd)
+                .put(", memUsed=").put(Unsafe.getMemUsed())
+                .put(", fileLen=").put(ff.length(fd))
+                .put(']');
+    }
+
+    private static CairoException mremapError(FilesFacade ff, long fd, long prevSize, long newSize, long offset) {
+        // The caller still owns the original mapping after a failed remap.
+        return CairoException.critical(ff.errno()).put("could not remap file [previousSize=").put(prevSize)
+                .put(", newSize=").put(newSize)
+                .put(", offset=").put(offset)
+                .put(", fd=").put(fd)
+                .put(']');
     }
 
     /**

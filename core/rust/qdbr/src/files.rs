@@ -22,6 +22,94 @@
  *
  ******************************************************************************/
 
+#[cfg(target_os = "linux")]
+fn fits_growth_budget(vdso: libc::c_ulong, mapped: i64, capacity: i64) -> bool {
+    // Estimate the normal mmap window from the vDSO. This cannot tell us
+    // which ranges the JVM or other allocators have already taken.
+    let window = vdso.checked_next_power_of_two().unwrap_or_default();
+    // Stop speculating once tracked mappings reach 1/8 of that window.
+    // For 2x mappings, at most half of this allowance goes to unused space.
+    // Exact mappings can still use the rest.
+    let budget = (window / 8) as i64;
+    mapped >= 0 && capacity > 0 && capacity <= budget - mapped
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn has_unlimited_address_space(status: libc::c_int, soft_limit: libc::rlim_t) -> bool {
+    status == 0 && soft_limit == libc::RLIM_INFINITY
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn is_buffered_regular_file(info: &libc::statx) -> bool {
+    let dax = libc::STATX_ATTR_DAX as u64;
+    info.stx_mask & libc::STATX_TYPE != 0
+        && info.stx_mode as libc::mode_t & libc::S_IFMT == libc::S_IFREG
+        && info.stx_attributes_mask & dax != 0
+        && info.stx_attributes & dax == 0
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn is_supported_file_system(status: libc::c_int, magic: libc::c_long) -> bool {
+    const XFS_SUPER_MAGIC: libc::c_long = 0x58465342;
+    status == 0
+        && matches!(
+            magic,
+            libc::EXT4_SUPER_MAGIC | XFS_SUPER_MAGIC | libc::TMPFS_MAGIC
+        )
+}
+
+// mmap(2) leaves access to newly added file regions unspecified. Linux buffered
+// faults on these file systems check the current i_size, including after growth.
+// Require positive identification. In particular, DAX bypasses filemap_fault.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn can_reserve(fd: libc::c_int) -> bool {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    let status = unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut limit) };
+    if !has_unlimited_address_space(status, limit.rlim_cur) {
+        return false;
+    }
+
+    // Use the syscall directly so the library also loads on pre-statx glibc.
+    let mut info: libc::statx = unsafe { std::mem::zeroed() };
+    let status = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            fd,
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
+            libc::STATX_TYPE,
+            &mut info,
+        )
+    };
+    if status != 0 || !is_buffered_regular_file(&info) {
+        return false;
+    }
+
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    let status = unsafe { libc::fstatfs(fd, &mut fs) };
+    is_supported_file_system(status, fs.f_type)
+}
+
+// The pinned libc crate does not expose statx on all Linux targets, including
+// x86-64 musl. Keep the JNI entry point and request the exact length there.
+#[cfg(all(target_os = "linux", not(target_env = "gnu")))]
+fn can_reserve(_fd: libc::c_int) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_std_MmapCache_canReserve0(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    fd: jni::sys::jint,
+    mapped: jni::sys::jlong,
+    capacity: jni::sys::jlong,
+) -> jni::sys::jboolean {
+    let vdso = unsafe { libc::getauxval(libc::AT_SYSINFO_EHDR) };
+    (fits_growth_budget(vdso, mapped, capacity) && can_reserve(fd)).into()
+}
+
 #[cfg(target_os = "windows")]
 #[no_mangle]
 pub extern "system" fn Java_io_questdb_std_Files_isDir(
@@ -536,6 +624,96 @@ fn without_verbatim_prefix(path: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::without_verbatim_prefix;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reservation_budget_tracks_the_process_address_window() {
+        use super::fits_growth_budget;
+
+        for bits in [36, 39, 42, 47, 48, 52] {
+            let window = 1u64 << bits;
+            let budget = (window / 8) as i64;
+            for base in [window / 2 + 4096, window * 7 / 8, window - 4096] {
+                assert!(fits_growth_budget(base, 0, budget));
+                assert!(!fits_growth_budget(base, 0, budget + 1));
+                assert!(fits_growth_budget(base, budget - 1, 1));
+                assert!(!fits_growth_budget(base, budget, 1));
+                assert!(!fits_growth_budget(base, -1, 1));
+                assert!(!fits_growth_budget(base, 0, 0));
+                assert!(!fits_growth_budget(base, 0, -1));
+                assert!(!fits_growth_budget(base, i64::MAX, i64::MAX));
+            }
+        }
+        assert!(!fits_growth_budget(0, 0, 1));
+        assert!(!fits_growth_budget(u64::MAX, 0, 1));
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn reservation_requires_successful_file_system_lookup() {
+        assert!(!super::is_supported_file_system(-1, libc::EXT4_SUPER_MAGIC));
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn reservation_requires_a_local_buffered_file() {
+        use super::{is_buffered_regular_file, is_supported_file_system};
+        use libc::{STATX_ATTR_DAX, STATX_TYPE, S_IFDIR, S_IFREG};
+
+        assert!(is_supported_file_system(0, 0xef53));
+        assert!(is_supported_file_system(0, 0x58465342));
+        assert!(is_supported_file_system(0, 0x01021994));
+        assert!(!is_supported_file_system(0, 0x6969)); // NFS
+        assert!(!is_supported_file_system(0, 0x794c7630)); // overlayfs
+        let mut info: libc::statx = unsafe { std::mem::zeroed() };
+        info.stx_mask = STATX_TYPE;
+        info.stx_mode = (S_IFREG | 0o600) as u16;
+        assert!(!is_buffered_regular_file(&info));
+        info.stx_attributes_mask = STATX_ATTR_DAX as u64;
+        assert!(is_buffered_regular_file(&info));
+        info.stx_attributes = STATX_ATTR_DAX as u64;
+        assert!(!is_buffered_regular_file(&info));
+        info.stx_attributes = 0;
+        info.stx_mode = S_IFDIR as u16;
+        assert!(!is_buffered_regular_file(&info));
+        info.stx_mode = S_IFREG as u16;
+        info.stx_mask = 0;
+        assert!(!is_buffered_regular_file(&info));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reservation_rejects_bad_descriptors_and_non_files() -> std::io::Result<()> {
+        use super::can_reserve;
+        use std::os::fd::AsRawFd;
+
+        assert!(!can_reserve(-1));
+        let dir = std::fs::File::open(".")?;
+        assert!(!can_reserve(dir.as_raw_fd()));
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "gnu")))]
+    #[test]
+    fn reservation_requires_a_supported_linux_abi() -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        let file = tempfile::tempfile()?;
+        assert!(!super::can_reserve(file.as_raw_fd()));
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn shared_growth_respects_address_space_limit() {
+        use super::has_unlimited_address_space;
+        use libc::RLIM_INFINITY;
+
+        assert!(has_unlimited_address_space(0, RLIM_INFINITY));
+        assert!(!has_unlimited_address_space(0, RLIM_INFINITY - 1));
+        assert!(!has_unlimited_address_space(0, 0));
+        assert!(!has_unlimited_address_space(-1, RLIM_INFINITY));
+    }
 
     #[test]
     fn verbatim_prefix_is_dropped() {

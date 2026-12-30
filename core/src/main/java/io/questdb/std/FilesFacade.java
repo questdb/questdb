@@ -250,6 +250,18 @@ public interface FilesFacade {
 
     void madvise(long address, long len, int advise);
 
+    /**
+     * Open or resize a read-only view at offset zero. The default preserves
+     * mmap and mremap overrides. The caller owns the temporary result.
+     */
+    default long mapReadOnly(long fd, long address, long previousSize, long size, int flags, int tag, MmapCache.Mapping mapping) {
+        final long result = previousSize == 0
+                ? mmap(fd, size, 0, flags, tag)
+                : mremap(fd, address, previousSize, size, 0, flags, tag);
+        mapping.capture(result);
+        return result;
+    }
+
     int mkdir(LPSZ path, int mode);
 
     int mkdirs(Path path, int mode);
@@ -278,6 +290,12 @@ public interface FilesFacade {
     long openCleanRW(LPSZ name, long size);
 
     long openRO(LPSZ name);
+
+    /** The standard facade returns the mapping key while it holds the descriptor cache lock. */
+    default long openRO(LPSZ name, MmapCache.Mapping mapping) {
+        mapping.of(-1, 0);
+        return openRO(name);
+    }
 
     long openRONoCache(LPSZ path);
 

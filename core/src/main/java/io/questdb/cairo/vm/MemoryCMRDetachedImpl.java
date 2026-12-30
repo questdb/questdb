@@ -26,6 +26,7 @@ package io.questdb.cairo.vm;
 
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.str.LPSZ;
 
@@ -88,6 +89,10 @@ public class MemoryCMRDetachedImpl extends MemoryCMRImpl {
         }
         if (newSize > 0) {
             if (fd != -1) {
+                // A late append can grow an older partition too.
+                if (newSize > size()) {
+                    mapFlags = Files.MAP_RO_GROW;
+                }
                 super.changeSize(newSize);
                 return true;
             }

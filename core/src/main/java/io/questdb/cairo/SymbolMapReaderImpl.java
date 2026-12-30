@@ -24,13 +24,13 @@
 
 package io.questdb.cairo;
 
+import io.questdb.cairo.idx.AbstractBitmapIndexReader;
 import io.questdb.cairo.idx.ConcurrentBitmapIndexFwdReader;
 import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.RowCursor;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
-import io.questdb.cairo.vm.Vm;
-import io.questdb.cairo.vm.api.MemoryCMR;
+import io.questdb.cairo.vm.MemoryCMRImpl;
 import io.questdb.cairo.vm.api.MemoryR;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -81,14 +81,14 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
     private static final VarHandle VALUE_HASH = MethodHandles.arrayElementVarHandle(long[].class);
     private static final int VALUE_HASHES_SIZE = 1024;
     private final AtomicReference<SymbolMapCachePool> cachePool = new AtomicReference<>();
-    private final MemoryCMR charMem;
+    private final MemoryCMRImpl charMem;
     private final StringSink columnNameSink = new StringSink();
     private final ConcurrentBitmapIndexFwdReader indexReader;
     // keyOf() must not rebind the valueOf() flyweight supplied by its caller.
     private final DirectString keyOfView = new DirectString();
     // The left runs of keys that a sort of the symbol keys merges, freed once the sort ends, see sortNewKeys().
     private final DirectIntList mergedKeys = new DirectIntList(0, MemoryTag.NATIVE_TABLE_READER, true);
-    private final MemoryCMR offsetMem;
+    private final MemoryCMRImpl offsetMem;
     private final SymbolTableView ownView = new SymbolTableView();
     private final Path path = new Path();
     // The keys of the first sortedKeyCount symbols in the order of their values, see sortNewKeys().
@@ -115,8 +115,8 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
     private long[] valueHashes;
 
     public SymbolMapReaderImpl() {
-        this.charMem = Vm.getCMRInstance();
-        this.offsetMem = Vm.getCMRInstance();
+        this.charMem = new MemoryCMRImpl();
+        this.offsetMem = new MemoryCMRImpl();
         this.indexReader = new ConcurrentBitmapIndexFwdReader();
     }
 
@@ -138,8 +138,8 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
             int symbolCount,
             boolean bypassWalFdCache
     ) {
-        this.charMem = bypassWalFdCache ? Vm.getCMRInstance(configuration) : Vm.getCMRInstance();
-        this.offsetMem = bypassWalFdCache ? Vm.getCMRInstance(configuration) : Vm.getCMRInstance();
+        this.charMem = bypassWalFdCache ? new MemoryCMRImpl(configuration) : new MemoryCMRImpl();
+        this.offsetMem = bypassWalFdCache ? new MemoryCMRImpl(configuration) : new MemoryCMRImpl();
         this.indexReader = bypassWalFdCache
                 ? new ConcurrentBitmapIndexFwdReader(configuration)
                 : new ConcurrentBitmapIndexFwdReader();
@@ -376,29 +376,25 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
             // we left off. Where we left off is stored externally to symbol map
             final long offsetMemSize = SymbolMapWriter.keyToOffset(symbolCount) + Long.BYTES;
             LOG.debug().$("offsetMem.of [columnName=").$(path).$(",offsetMemSize=").$(offsetMemSize).I$();
-            offsetMem.of(ff, path.$(), offsetMemSize, offsetMemSize, MemoryTag.MMAP_INDEX_READER);
+            offsetMem.ofColumn(ff, path.$(), offsetMemSize, MemoryTag.MMAP_INDEX_READER, -1, true);
             this.symbolCapacity = offsetMem.getInt(SymbolMapWriter.HEADER_CAPACITY);
             assert symbolCapacity > 0;
             this.cached = offsetMem.getBool(SymbolMapWriter.HEADER_CACHE_ENABLED);
             this.nullValue = offsetMem.getBool(SymbolMapWriter.HEADER_NULL_FLAG);
 
-            // index reader is used to identify attempts to store duplicate symbol value
-            // partition txn does not matter, because symbol is at the root of the table dir (not at partition level)
-            // Symbol-table de-dup index is BITMAP — metadata + cover params unused.
-            indexReader.of(configuration, path.trimTo(plen), columnName, columnNameTxn, -1, 0, null, null, 0);
+            indexReader.ofSymbolMap(configuration, path.trimTo(plen), columnName, columnNameTxn, null);
 
             long charSize = offsetMem.getLong(maxOffset);
             // char file size can be zero only if symbolCount is zero
             assert charSize > 0 || symbolCount == 0;
             // this is the place where symbol values are stored
-            charMem.of(
+            charMem.ofColumn(
                     ff,
                     charFileName(path.trimTo(plen), columnName, columnNameTxn),
-                    ff.getMapPageSize(),
                     charSize,
                     MemoryTag.MMAP_INDEX_READER,
-                    CairoConfiguration.O_NONE,
-                    -1
+                    -1,
+                    true
             );
 
             // we use index hash maximum equals to half of symbol capacity, which
@@ -432,6 +428,10 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
 
     @Override
     public void updateSymbolCount(int symbolCount) {
+        updateSymbolCount(symbolCount, null);
+    }
+
+    void updateSymbolCount(int symbolCount, @Nullable AbstractBitmapIndexReader.Reload reload) {
         if (symbolCount > this.symbolCount) {
             this.symbolCount = symbolCount;
             this.maxOffset = SymbolMapWriter.keyToOffset(symbolCount);
@@ -452,8 +452,7 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
         // Refresh contains null flag.
         this.nullValue = offsetMem.getBool(SymbolMapWriter.HEADER_NULL_FLAG);
         // Refresh index reader to avoid memory remapping on keyOf() calls.
-        // partition txn does not matter, because symbol is at the root of the table dir (not at partition level)
-        indexReader.of(configuration, path, columnNameSink, columnNameTxn, -1, 0, null, null, 0);
+        indexReader.ofSymbolMap(configuration, path, columnNameSink, columnNameTxn, reload);
     }
 
     @Override

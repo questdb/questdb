@@ -1777,6 +1777,14 @@ public interface CairoConfiguration {
      */
     boolean isMatViewRowExpiryCleanupEnabled();
 
+    /**
+     * Whether eligible Linux read-only mappings may reserve virtual space for
+     * future file growth. Readers still follow their own transaction bounds.
+     */
+    default boolean isMmapGrowthEnabled() {
+        return true;
+    }
+
     boolean isMultiKeyDedupEnabled();
 
     boolean isO3PartitionMergeAppendEnabled();
