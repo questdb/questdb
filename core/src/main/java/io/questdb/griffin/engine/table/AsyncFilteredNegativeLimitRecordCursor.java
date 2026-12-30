@@ -262,6 +262,13 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
         return fanOut != null && rowCount >= rowLimit;
     }
 
+    /**
+     * Whether the cursor returns the master rows of a join, whose older rows it may read through the tasks.
+     */
+    public boolean isJoinMaster() {
+        return isJoinMaster;
+    }
+
     @Override
     public boolean isOpen() {
         return isOpen;

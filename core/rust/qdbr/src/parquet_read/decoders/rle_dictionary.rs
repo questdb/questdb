@@ -9,8 +9,7 @@ use crate::parquet_read::decoders::dictionary::PrimitiveDictDecoder;
 use crate::parquet_read::decoders::{RepeatN, RleIterator};
 use crate::parquet_read::ColumnChunkBuffers;
 
-use parquet2::encoding::bitpacked;
-use parquet2::encoding::hybrid_rle::{Decoder, HybridEncoded};
+use parquet2::encoding::hybrid_rle::Decoder;
 
 /// Maintains current decoded run and transitions to the next run on demand.
 struct Slicer<'a> {
@@ -24,39 +23,7 @@ impl<'a> Slicer<'a> {
     }
 
     fn decode(&mut self) -> ParquetResult<()> {
-        let iter_err = || Err(fmt_err!(Layout, "Unexpected end of rle iterator"));
-
-        let Some(ref mut decoder) = self.decoder else {
-            return iter_err();
-        };
-
-        let Some(run) = decoder.next() else {
-            return iter_err();
-        };
-
-        let num_bits = decoder.num_bits();
-        match run? {
-            HybridEncoded::Bitpacked(values) => {
-                if num_bits == 8 {
-                    // Fast path: each byte IS a dict index, skip the unpack step.
-                    self.data = RleIterator::ByteIndices { data: values, pos: 0 };
-                } else {
-                    let count = values.len() * 8 / num_bits;
-                    let inner_decoder =
-                        bitpacked::Decoder::<u32>::try_new(values, num_bits, count)?;
-                    self.data = RleIterator::Bitpacked(inner_decoder)
-                }
-            }
-            HybridEncoded::Rle(pack, repeat) => {
-                let mut bytes = [0u8; std::mem::size_of::<u32>()];
-                pack.iter().zip(bytes.iter_mut()).for_each(|(src, dst)| {
-                    *dst = *src;
-                });
-                let value = u32::from_le_bytes(bytes);
-                let iterator = RepeatN::new(value, repeat);
-                self.data = RleIterator::Rle(iterator);
-            }
-        }
+        self.data = RleIterator::next_run(&mut self.decoder)?;
         Ok(())
     }
 
@@ -124,6 +91,11 @@ where
         Ok(())
     }
 
+    fn push_gap(&mut self, count: usize) -> ParquetResult<()> {
+        self.buffers_offset += count;
+        Ok(())
+    }
+
     fn push_nulls(&mut self, count: usize) -> ParquetResult<()> {
         let out = unsafe { self.buffers_ptr.add(self.buffers_offset) };
         for i in 0..count {
@@ -168,76 +140,14 @@ where
                         n
                     }
                 }
-                RleIterator::Bitpacked(bp) => {
-                    let dict_len = self.dict.len();
-                    let out_base = self.buffers_ptr;
-                    let mut offset = self.buffers_offset;
-                    let mut consumed = 0usize;
-                    let unpack_ptr = bp.unpacked.as_ref().as_ptr();
-
-                    while consumed < remaining && bp.remaining > 0 {
-                        let avail_in_pack = (32 - bp.current_pack_index).min(bp.remaining);
-                        let n = avail_in_pack.min(remaining - consumed);
-                        let start = bp.current_pack_index;
-
-                        for i in 0..n {
-                            let idx = unsafe { *unpack_ptr.add(start + i) };
-                            if idx >= dict_len {
-                                #[allow(clippy::redundant_locals)]
-                                let idx = idx; // capture for error message, avoids a `mov` to the stack before the comparison in the loop
-                                self.buffers_offset = offset;
-                                return Err(fmt_err!(
-                                    Layout,
-                                    "index {} is out of dict bounds {}",
-                                    idx,
-                                    dict_len
-                                ));
-                            }
-                            unsafe {
-                                *out_base.add(offset) = self.dict.get_dict_value(idx);
-                            }
-                            offset += 1;
-                        }
-
-                        bp.current_pack_index += n;
-                        bp.remaining -= n;
-                        consumed += n;
-
-                        if bp.current_pack_index == 32 {
-                            bp.decode_next_pack();
-                        }
+                RleIterator::Packed(packed) => {
+                    let n = remaining.min(packed.remaining());
+                    // SAFETY: decode paths reserve the output upfront, and `n` values remain.
+                    unsafe {
+                        let out = self.buffers_ptr.add(self.buffers_offset);
+                        self.dict.decode_packed(packed, n, out)?;
                     }
-
-                    self.buffers_offset = offset;
-                    consumed
-                }
-                RleIterator::ByteIndices { data, pos } => {
-                    let dict_len = self.dict.len();
-                    let out_base = self.buffers_ptr;
-                    let mut offset = self.buffers_offset;
-                    let avail = data.len() - *pos;
-                    let n = remaining.min(avail);
-                    let bytes = &data[*pos..];
-
-                    for i in 0..n {
-                        let idx = unsafe { *bytes.get_unchecked(i) } as u32;
-                        if idx >= dict_len {
-                            self.buffers_offset = offset;
-                            return Err(fmt_err!(
-                                Layout,
-                                "index {} is out of dict bounds {}",
-                                idx,
-                                dict_len
-                            ));
-                        }
-                        unsafe {
-                            *out_base.add(offset) = self.dict.get_dict_value(idx);
-                        }
-                        offset += 1;
-                    }
-
-                    *pos += n;
-                    self.buffers_offset = offset;
+                    self.buffers_offset += n;
                     n
                 }
             };
@@ -318,9 +228,11 @@ where
 mod tests {
     use crate::allocator::TestAllocatorState;
     use crate::parquet_read::column_sink::Pushable;
+    use crate::parquet_read::decoders::dictionary::RleLocalIsGlobalSymbolDictDecoder;
     use crate::parquet_read::decoders::{
         rle_dictionary::PrimitiveDictDecoder, RleDictionaryDecoder,
     };
+    use crate::parquet_read::page::DictPage;
     use crate::parquet_read::ColumnChunkBuffers;
 
     fn encode_rle_data(values: &[u32], num_bits: u8) -> Vec<u8> {
@@ -459,7 +371,7 @@ mod tests {
 
     #[test]
     fn test_rle_dict_decoder_push_slice_with_8bit_indices() {
-        // 8 bits per index triggers the ByteIndices fast path in FastSlicerInner::decode
+        // 8 bits per index are whole bytes, the width that needs no shifts
         let tas = TestAllocatorState::new();
         let allocator = tas.allocator();
         let mut buffers = create_test_buffers(&allocator);
@@ -808,6 +720,61 @@ mod tests {
             RleDictionaryDecoder::try_new(&encoded, dict, 5, I32_NULL, &mut buffers).unwrap();
         decoder.reserve(5).unwrap();
         assert!(decoder.push_slice(5).is_err()); // oob index 3
+    }
+
+    #[test]
+    fn test_rle_dict_decoder_oob_index_in_bulk_decode() {
+        // Long runs unpack 256 indexes at a time and check only the largest one. Indexes of eight
+        // bits need no unpacking.
+        const DICT_LEN: usize = 10;
+        const COUNT: usize = 1000;
+        let dict_values: Vec<i32> = (0..DICT_LEN as i32).map(|i| i * 100).collect();
+        let symbols = DictPage {
+            buffer: &[],
+            num_values: DICT_LEN,
+            is_sorted: false,
+        };
+        let bad_indexes = [None, Some(0), Some(255), Some(256), Some(COUNT - 1)];
+        for (num_bits, bad_index) in bad_indexes.into_iter().flat_map(|at| [(4, at), (8, at)]) {
+            let mut indexes: Vec<u32> = (0..COUNT).map(|i| (i * 7 % DICT_LEN) as u32).collect();
+            if let Some(at) = bad_index {
+                indexes[at] = DICT_LEN as u32;
+            }
+            let encoded = encode_rle_data(&indexes, num_bits);
+
+            let tas = TestAllocatorState::new();
+            let mut buffers = create_test_buffers(&tas.allocator());
+            let dict = TestPrimitiveDictDecoder::new(dict_values.clone());
+            let mut decoder =
+                RleDictionaryDecoder::try_new(&encoded, dict, COUNT, I32_NULL, &mut buffers)
+                    .unwrap();
+            decoder.reserve(COUNT).unwrap();
+            let result = decoder.push_slice(COUNT);
+            if bad_index.is_none() {
+                result.unwrap();
+                let expected: Vec<i32> = indexes.iter().map(|&i| i as i32 * 100).collect();
+                assert_eq!(read_i32_results(&buffers), expected);
+            } else {
+                let message = result.unwrap_err().to_string();
+                assert!(message.contains("index 10"), "{message}");
+            }
+
+            let mut buffers = create_test_buffers(&tas.allocator());
+            let dict = RleLocalIsGlobalSymbolDictDecoder::new(&symbols);
+            let mut decoder =
+                RleDictionaryDecoder::try_new(&encoded, dict, COUNT, I32_NULL, &mut buffers)
+                    .unwrap();
+            decoder.reserve(COUNT).unwrap();
+            let result = decoder.push_slice(COUNT);
+            if bad_index.is_none() {
+                result.unwrap();
+                let expected: Vec<i32> = indexes.iter().map(|&i| i as i32).collect();
+                assert_eq!(read_i32_results(&buffers), expected);
+            } else {
+                let message = result.unwrap_err().to_string();
+                assert!(message.contains("index 10"), "{message}");
+            }
+        }
     }
 
     // --- Large data spanning multiple runs ---
@@ -1259,9 +1226,9 @@ mod tests {
     #[test]
     fn test_rle_dict_decoder_bitwidth_over_32_errors() {
         // A foreign RLE_DICTIONARY page whose index bit width (40) exceeds the
-        // 32-bit u32 the indices unpack into. bitpacked::Decoder::<u32> only
-        // generates unpack arms for 0..=32; a wider width would reach
-        // unreachable!("invalid num_bits 40") and abort the JVM across JNI.
+        // 32-bit u32 the indices unpack into. `PackedValues` has kernels for
+        // 0..=32 bits only, and a panic on a wider width would abort the JVM
+        // across JNI.
         // The decode must surface a clean error instead. Wire format:
         // [40 = bit width, 0x03 = bitpacked indicator (1 group of 8 indices),
         // then 40 data bytes = 8 * 40 bits].

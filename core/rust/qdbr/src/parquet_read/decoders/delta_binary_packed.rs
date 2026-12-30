@@ -13,11 +13,12 @@ use parquet2::encoding::{uleb128, zigzag_leb128};
 
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_read::column_sink::Pushable;
-use crate::parquet_read::decoders::unpack::{unpack32, unpack64};
+use crate::parquet_read::decoders::bit_unpack::{Delta, PACK_SIZE};
 use crate::parquet_read::ColumnChunkBuffers;
 
 #[derive(Debug, Default)]
 pub(crate) struct Miniblock<'a> {
+    /// The page from the start of the miniblock on, which holds at least the whole miniblock.
     pub(crate) data: &'a [u8],
     pub(crate) num_bits: u8,
 }
@@ -168,6 +169,11 @@ where
         };
         s.advance_block(0)?;
         Ok((s, first_value.as_()))
+    }
+
+    /// The number of values the header declares.
+    pub(crate) fn value_count(&self) -> usize {
+        usize::try_from(self.value_count).unwrap_or(usize::MAX)
     }
 
     pub(crate) fn get_end_pointer(&self) -> ParquetResult<*const u8> {
@@ -343,13 +349,14 @@ where
             .miniblock_offset
             .checked_add(miniblock_bytes)
             .ok_or_else(|| fmt_err!(Layout, "delta binary packed miniblock offset overflow"))?;
+        if next_miniblock_offset > self.page_data.len() {
+            return Err(fmt_err!(
+                Layout,
+                "delta binary packed miniblock exceeds page size"
+            ));
+        }
         let current = Miniblock {
-            data: self
-                .page_data
-                .get(self.miniblock_offset..next_miniblock_offset)
-                .ok_or_else(|| {
-                    fmt_err!(Layout, "delta binary packed miniblock exceeds page size")
-                })?,
+            data: &self.page_data[self.miniblock_offset..],
             num_bits,
         };
 
@@ -377,9 +384,12 @@ where
     buffers_offset: usize,
     iterator: MiniblockIterator<'a, U>,
     null_value: T,
+    /// The last value of the pack decoded last, or the first value of the page before any pack.
     current_value: U,
     consumed_initial_value: bool,
-    values: [U; 32],
+    /// The values of the current pack, as the column stores them. Those before `value_index` are
+    /// consumed.
+    values: [T; PACK_SIZE],
     value_index: usize,
     miniblock: Miniblock<'a>,
     miniblock_pack_index: usize,
@@ -389,7 +399,7 @@ where
 impl<'a, T, U> DeltaBinaryPackedDecoder<'a, T, U>
 where
     T: Copy + Debug + 'static,
-    U: AsPrimitive<T> + Default + WrappingAdd + Copy + 'static,
+    U: Delta + AsPrimitive<T>,
     i64: AsPrimitive<U>,
 {
     pub fn try_new(
@@ -421,10 +431,10 @@ where
             buffers,
             null_value,
             current_value: first_value,
-            values: [U::default(); 32],
+            values: [null_value; PACK_SIZE],
             iterator: miniblock_iterator,
             consumed_initial_value,
-            value_index: 32,
+            value_index: PACK_SIZE,
             miniblock,
             // Index of the current pack in the miniblock
             miniblock_pack_index,
@@ -432,9 +442,9 @@ where
         })
     }
 
+    /// Returns the page from the next pack of 32 values on, and the bit width of the pack.
     #[inline(always)]
-    fn unpack_next(&mut self) -> ParquetResult<()> {
-        // We need to decode the next pack of values in the miniblock
+    fn next_pack(&mut self) -> ParquetResult<(&'a [u8], usize)> {
         if self.miniblock_pack_index == self.packs_per_miniblock {
             // We need to advance to the next miniblock
             match self.iterator.next_miniblock()? {
@@ -464,65 +474,101 @@ where
             .miniblock_pack_index
             .checked_mul(pack_size)
             .ok_or_else(|| fmt_err!(Layout, "delta binary packed pack offset overflow"))?;
-        let end = offset
-            .checked_add(pack_size)
-            .ok_or_else(|| fmt_err!(Layout, "delta binary packed pack end overflow"))?;
-        let data =
-            self.miniblock.data.get(offset..end).ok_or_else(|| {
-                fmt_err!(Layout, "delta binary packed pack exceeds miniblock size")
-            })?;
+        let data = self
+            .miniblock
+            .data
+            .get(offset..)
+            .filter(|data| data.len() >= pack_size)
+            .ok_or_else(|| fmt_err!(Layout, "delta binary packed pack exceeds miniblock size"))?;
         self.miniblock_pack_index += 1;
+        Ok((data, num_bits))
+    }
 
+    /// Decodes the next pack of 32 values into `values`.
+    #[inline(always)]
+    fn unpack_next(&mut self) -> ParquetResult<()> {
+        let (data, num_bits) = self.next_pack()?;
         let values = self.values.as_mut_ptr();
-        match std::mem::size_of::<U>() {
-            4 => unpack32(data, values.cast(), num_bits),
-            8 => unpack64(data, values.cast(), num_bits),
-            _ => unreachable!("unsupported size"),
-        }
-
+        // SAFETY: `values` takes a pack.
+        self.current_value = unsafe {
+            decode_delta_pack(
+                data,
+                num_bits,
+                self.iterator.min_delta,
+                self.current_value,
+                values,
+            )
+        };
+        self.value_index = 0;
         Ok(())
     }
+}
+
+/// The values that [`decode_delta_pack`] writes at a time when they are evenly spaced.
+const LANES: usize = 8;
+
+/// Writes the values that follow `current` to `output`, converted to `T`, and returns the last one.
+/// Each value is the one before plus `min_delta` and its delta, which `data` starts with.
+///
+/// # Safety
+/// `output` must be valid for writing [`PACK_SIZE`] values.
+#[inline(always)]
+pub(crate) unsafe fn decode_delta_pack<T, U>(
+    data: &[u8],
+    num_bits: usize,
+    min_delta: U,
+    current: U,
+    output: *mut T,
+) -> U
+where
+    T: Copy + 'static,
+    U: Delta + AsPrimitive<T>,
+{
+    if num_bits == 0 {
+        // Evenly spaced values, such as the timestamps of regular samples.
+        let mut steps = [U::default(); LANES];
+        let mut step = U::default();
+        for steps in steps.iter_mut() {
+            step = step.wrapping_add(&min_delta);
+            *steps = step;
+        }
+        let mut base = current;
+        for lane in (0..PACK_SIZE).step_by(LANES) {
+            for (i, steps) in steps.iter().enumerate() {
+                // SAFETY: the caller vouches for the output.
+                unsafe { output.add(lane + i).write(base.wrapping_add(steps).as_()) };
+            }
+            base = base.wrapping_add(&step);
+        }
+        return base;
+    }
+    // SAFETY: the caller vouches for the output.
+    unsafe { U::add_up(data, num_bits, min_delta, current, output) }
 }
 
 impl<'a, T, U> Pushable for DeltaBinaryPackedDecoder<'a, T, U>
 where
     T: Copy + Debug + WrappingAdd<Output = T> + 'static,
-    U: AsPrimitive<T> + Default + WrappingAdd + Copy + 'static,
+    U: Delta + AsPrimitive<T>,
     i64: AsPrimitive<U>,
 {
     #[inline]
     fn push(&mut self) -> ParquetResult<()> {
-        if !self.consumed_initial_value {
-            // SAFETY: destination pointer stays in-bounds because decode paths reserve output upfront.
-            unsafe {
-                let out = self.buffers_ptr.add(self.buffers_offset);
-                *out = self.current_value.as_();
-            }
-            self.buffers_offset += 1;
+        let value = if !self.consumed_initial_value {
             self.consumed_initial_value = true;
-            return Ok(());
-        }
-
-        if self.value_index == 32 {
-            self.unpack_next()?;
-            self.value_index = 0;
-        }
-
-        self.current_value = self.current_value.wrapping_add(
-            &self
-                .iterator
-                .min_delta
-                .wrapping_add(&self.values[self.value_index]),
-        );
+            self.current_value.as_()
+        } else {
+            if self.value_index == PACK_SIZE {
+                self.unpack_next()?;
+            }
+            self.value_index += 1;
+            self.values[self.value_index - 1]
+        };
         // SAFETY: destination pointer stays in-bounds because decode paths reserve output upfront.
         unsafe {
-            self.buffers_ptr
-                .add(self.buffers_offset)
-                .write(self.current_value.as_());
+            self.buffers_ptr.add(self.buffers_offset).write(value);
         }
         self.buffers_offset += 1;
-        self.value_index += 1;
-
         Ok(())
     }
 
@@ -533,6 +579,11 @@ where
             *self.buffers_ptr.add(self.buffers_offset) = self.null_value;
         }
         self.buffers_offset += 1;
+        Ok(())
+    }
+
+    fn push_gap(&mut self, count: usize) -> ParquetResult<()> {
+        self.buffers_offset += count;
         Ok(())
     }
 
@@ -552,83 +603,38 @@ where
 
     #[inline(always)]
     fn push_slice(&mut self, mut count: usize) -> ParquetResult<()> {
-        if count == 0 {
-            return Ok(());
-        }
-
-        let mut current_value = self.current_value;
-        let mut value_index = self.value_index;
-        let mut buffers_offset = self.buffers_offset;
-        let buffers_ptr = self.buffers_ptr;
-
-        if !self.consumed_initial_value {
-            // SAFETY: destination pointer stays in-bounds because decode paths reserve output upfront.
-            unsafe {
-                *buffers_ptr.add(buffers_offset) = current_value.as_();
-            }
-            buffers_offset += 1;
-            self.consumed_initial_value = true;
+        if count > 0 && !self.consumed_initial_value {
+            self.push()?;
             count -= 1;
-        }
-
-        while count > 0 && value_index != 32 {
-            current_value = current_value.wrapping_add(
-                &self
-                    .iterator
-                    .min_delta
-                    .wrapping_add(&self.values[value_index]),
-            );
-            // SAFETY: destination pointer stays in-bounds because decode paths reserve output upfront.
-            unsafe {
-                *buffers_ptr.add(buffers_offset) = current_value.as_();
-            }
-            buffers_offset += 1;
-            value_index += 1;
-            count -= 1;
-        }
-
-        while count >= 32 {
-            self.unpack_next()?;
-            let min_delta = self.iterator.min_delta;
-            for (i, value) in self.values.iter().enumerate() {
-                current_value = current_value.wrapping_add(&min_delta.wrapping_add(value));
-                // SAFETY: destination pointer stays in-bounds because decode paths reserve output upfront.
-                unsafe {
-                    *buffers_ptr.add(buffers_offset + i) = current_value.as_();
-                }
-            }
-            buffers_offset += 32;
-            count -= 32;
         }
 
         while count > 0 {
-            if value_index == 32 {
-                self.unpack_next()?;
-                value_index = 0;
-            }
-
-            let to_write = count.min(32 - value_index);
             // SAFETY: destination pointer stays in-bounds because decode paths reserve output upfront.
-            unsafe {
-                for i in 0..to_write {
-                    current_value = current_value.wrapping_add(
-                        &self
-                            .iterator
-                            .min_delta
-                            .wrapping_add(&self.values[value_index + i]),
-                    );
-                    *buffers_ptr.add(buffers_offset + i) = current_value.as_();
+            let out = unsafe { self.buffers_ptr.add(self.buffers_offset) };
+            let written = if self.value_index < PACK_SIZE || count < PACK_SIZE {
+                if self.value_index == PACK_SIZE {
+                    self.unpack_next()?;
                 }
-            }
-            buffers_offset += to_write;
-            value_index += to_write;
-            count -= to_write;
+                let written = count.min(PACK_SIZE - self.value_index);
+                let values = &self.values[self.value_index..self.value_index + written];
+                for (i, &value) in values.iter().enumerate() {
+                    // SAFETY: as above.
+                    unsafe { out.add(i).write(value) };
+                }
+                self.value_index += written;
+                written
+            } else {
+                let (data, num_bits) = self.next_pack()?;
+                let min_delta = self.iterator.min_delta;
+                // SAFETY: as above.
+                self.current_value = unsafe {
+                    decode_delta_pack(data, num_bits, min_delta, self.current_value, out)
+                };
+                PACK_SIZE
+            };
+            self.buffers_offset += written;
+            count -= written;
         }
-
-        self.current_value = current_value;
-        self.value_index = value_index;
-        self.buffers_offset = buffers_offset;
-
         Ok(())
     }
 
@@ -649,34 +655,16 @@ where
 
     #[inline]
     fn skip(&mut self, mut count: usize) -> ParquetResult<()> {
-        if count == 0 {
-            return Ok(());
-        }
-
-        if !self.consumed_initial_value {
+        if count > 0 && !self.consumed_initial_value {
             self.consumed_initial_value = true;
             count -= 1;
         }
 
-        while count > 0 {
-            if self.value_index == 32 {
-                self.unpack_next()?;
-                self.value_index = 0;
-            }
-
-            let to_write = count.min(32 - self.value_index);
-            for i in 0..to_write {
-                self.current_value = self.current_value.wrapping_add(
-                    &self
-                        .iterator
-                        .min_delta
-                        .wrapping_add(&self.values[self.value_index + i]),
-                );
-            }
-            self.value_index += to_write;
-            count -= to_write;
+        while count > PACK_SIZE - self.value_index {
+            count -= PACK_SIZE - self.value_index;
+            self.unpack_next()?;
         }
-
+        self.value_index += count;
         Ok(())
     }
 }
@@ -687,11 +675,18 @@ mod tests {
     use parquet2::encoding::{uleb128, zigzag_leb128};
 
     use crate::allocator::TestAllocatorState;
+    use crate::parquet::error::ParquetResult;
     use crate::parquet_read::column_sink::Pushable;
+    use crate::parquet_read::decoders::bit_unpack::Delta;
     use crate::parquet_read::decoders::delta_binary_packed::{
         DeltaBinaryPackedDecoder, MiniblockIterator,
     };
     use crate::parquet_read::ColumnChunkBuffers;
+
+    use num_traits::{AsPrimitive, WrappingAdd};
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+    use std::fmt::Debug;
 
     fn create_buffers(allocator: &crate::allocator::QdbAllocator) -> ColumnChunkBuffers {
         ColumnChunkBuffers::new(allocator.clone())
@@ -1536,6 +1531,145 @@ mod tests {
         assert_eq!(decoded, values.len());
         assert_eq!(walk, dec.consumed_bytes());
         assert_eq!(walk, data.len());
+    }
+
+    /// Random values whose deltas take up to `num_bits` bits.
+    fn random_values(rnd: &mut StdRng, num_bits: u32, count: usize) -> Vec<i64> {
+        let max = 1i64 << (num_bits - 2);
+        (0..count).map(|_| rnd.random_range(-max..max)).collect()
+    }
+
+    /// Decodes pages of `U` values into a column of `T` through a random mix of calls.
+    fn check_conversion<T, U>()
+    where
+        T: Copy + Debug + PartialEq + WrappingAdd<Output = T> + 'static,
+        U: Delta + AsPrimitive<T>,
+        i64: AsPrimitive<T> + AsPrimitive<U>,
+    {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let mut rnd = StdRng::seed_from_u64(0xde17a);
+        let null: T = 77i64.as_();
+        for num_bits in 2..=8 * size_of::<U>() as u32 {
+            let page_values = random_values(&mut rnd, num_bits, 1000);
+            let data = encode_delta_binary_packed(&page_values);
+            let mut buffers = create_buffers(&allocator);
+            let mut decoder =
+                DeltaBinaryPackedDecoder::<T, U>::try_new(&data, &mut buffers, null).unwrap();
+            decoder.reserve(100 * page_values.len()).unwrap();
+            let mut expected: Vec<T> = vec![];
+            let mut values = page_values.as_slice();
+            while !values.is_empty() {
+                let count = rnd.random_range(0..=100).min(values.len());
+                match rnd.random_range(0..5) {
+                    0 => {
+                        decoder.push().unwrap();
+                        expected.push(values[0].as_());
+                        values = &values[1..];
+                    }
+                    1 => {
+                        decoder.push_nulls(count).unwrap();
+                        expected.extend(std::iter::repeat_n(null, count));
+                    }
+                    2 => {
+                        decoder.skip(count).unwrap();
+                        values = &values[count..];
+                    }
+                    _ => {
+                        decoder.push_slice(count).unwrap();
+                        expected.extend(values[..count].iter().map(|v| -> T { v.as_() }));
+                        values = &values[count..];
+                    }
+                }
+            }
+            assert_eq!(read_column::<T>(&buffers, expected.len()), expected);
+        }
+    }
+
+    /// Decodes damaged pages value by value and in larger pieces, which must read the same values
+    /// or both fail. Returns the number of pages that failed.
+    fn check_damaged_pages<T, U>() -> usize
+    where
+        T: Copy + Debug + PartialEq + WrappingAdd<Output = T> + 'static,
+        U: Delta + AsPrimitive<T>,
+        i64: AsPrimitive<T> + AsPrimitive<U>,
+    {
+        const COUNT: usize = 300;
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let mut rnd = StdRng::seed_from_u64(0xbadde17a);
+        let decode = |data: &[u8], piece: usize| -> ParquetResult<Vec<T>> {
+            let mut buffers = create_buffers(&allocator);
+            let mut decoder =
+                DeltaBinaryPackedDecoder::<T, U>::try_new(data, &mut buffers, 0i64.as_())?;
+            decoder.reserve(COUNT)?;
+            for at in (0..COUNT).step_by(piece) {
+                match piece {
+                    1 => decoder.push()?,
+                    _ => decoder.push_slice(piece.min(COUNT - at))?,
+                }
+            }
+            Ok(read_column(&buffers, COUNT))
+        };
+        let mut error_count = 0;
+        for round in 0..600 {
+            let num_bits = rnd.random_range(2..=8 * size_of::<U>() as u32);
+            let mut data = encode_delta_binary_packed(&random_values(&mut rnd, num_bits, COUNT));
+            if round % 3 == 0 {
+                data.truncate(rnd.random_range(0..data.len()));
+            } else {
+                // Every other damaged byte is in the header or the bit widths of the first block.
+                let end = if round % 3 == 1 { 20 } else { data.len() };
+                let at = rnd.random_range(0..end.min(data.len()));
+                data[at] = rnd.random();
+            }
+            let piece = rnd.random_range(2..=COUNT);
+            let one_by_one = decode(&data, 1).ok();
+            let in_pieces = decode(&data, piece).ok();
+            assert_eq!(one_by_one, in_pieces, "round {round}, pieces of {piece}");
+            error_count += one_by_one.is_none() as usize;
+        }
+        error_count
+    }
+
+    fn read_column<T: Copy>(buffers: &ColumnChunkBuffers, count: usize) -> Vec<T> {
+        // The decoders write past the length of `data_vec`, into the capacity they reserved.
+        let column = buffers.data_vec.as_ptr().cast::<T>();
+        // SAFETY: the caller decoded `count` values.
+        unsafe { std::slice::from_raw_parts(column, count) }.to_vec()
+    }
+
+    // The pairs of column and page types that `decode_page` has decoders for.
+
+    #[test]
+    fn converts_values_in_random_pieces() {
+        check_conversion::<i8, i32>();
+        check_conversion::<i16, i32>();
+        check_conversion::<i32, i32>();
+        check_conversion::<i64, i32>();
+        check_conversion::<i8, i64>();
+        check_conversion::<i16, i64>();
+        check_conversion::<i32, i64>();
+        check_conversion::<i64, i64>();
+    }
+
+    #[test]
+    fn damaged_pages_decode_alike_in_any_pieces() {
+        let error_counts = [
+            check_damaged_pages::<i8, i32>(),
+            check_damaged_pages::<i16, i32>(),
+            check_damaged_pages::<i32, i32>(),
+            check_damaged_pages::<i64, i32>(),
+            check_damaged_pages::<i8, i64>(),
+            check_damaged_pages::<i16, i64>(),
+            check_damaged_pages::<i32, i64>(),
+            check_damaged_pages::<i64, i64>(),
+        ];
+        // Some pages fail, and some decode to other values.
+        assert!(
+            error_counts.iter().all(|count| (50..550).contains(count)),
+            "{error_counts:?}"
+        );
     }
 
     #[test]

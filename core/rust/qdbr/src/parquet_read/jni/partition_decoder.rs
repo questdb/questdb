@@ -6,7 +6,7 @@ use crate::parquet_metadata::jni::reader::JniParquetMetaReader;
 use crate::parquet_metadata::reader::ParquetMetaReader;
 use crate::parquet_read::jni::validate_jni_column_types;
 use crate::parquet_read::parquet_meta_decode::{
-    decode_row_group, decode_row_group_filtered, ColumnChunkSource,
+    decode_row_group, decode_row_group_filtered, decode_row_group_window, ColumnChunkSource,
 };
 use crate::parquet_read::row_groups::ParquetColumnIndex;
 use crate::parquet_read::{DecodeContext, RowGroupBuffers};
@@ -54,6 +54,49 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetParti
         Ok(count) => count as u32,
         Err(mut err) => {
             err.add_context("error in ParquetPartitionDecoder.decodeRowGroup");
+            err.into_cairo_exception().throw(env)
+        }
+    }
+}
+
+/// Decode the next window of the rows `[row_group_lo, row_group_hi)` of a row group and return its
+/// exclusive end, see `decode_row_group_window`.
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetPartitionDecoder_decodeRowGroupWindow(
+    mut env: JNIEnv,
+    _class: JClass,
+    ctx: *mut DecodeContext,
+    parquet_file_ptr: *const u8,
+    parquet_file_size: u64,
+    parquet_meta_reader_ptr: *const JniParquetMetaReader,
+    row_group_bufs: *mut RowGroupBuffers,
+    columns: *const (ParquetColumnIndex, ColumnType),
+    column_count: u32,
+    row_group_index: u32,
+    row_group_lo: u32,
+    row_group_hi: u32,
+    window_lo: u32,
+    window_size: u32,
+) -> u32 {
+    let env = &mut env;
+    let res = parquet_meta_decode_row_group_window_impl(
+        ctx,
+        parquet_file_ptr,
+        parquet_file_size,
+        parquet_meta_reader_ptr,
+        row_group_bufs,
+        columns,
+        column_count,
+        row_group_index,
+        row_group_lo,
+        row_group_hi,
+        window_lo,
+        window_size,
+    );
+    match res {
+        Ok(window_hi) => window_hi as u32,
+        Err(mut err) => {
+            err.add_context("error in ParquetPartitionDecoder.decodeRowGroupWindow");
             err.into_cairo_exception().throw(env)
         }
     }
@@ -433,6 +476,8 @@ fn parquet_meta_decode_row_group_filtered_from_buffers_impl<const FILL_NULLS: bo
         unsafe { slice::from_raw_parts(filtered_rows_ptr, filtered_rows_count) }
     };
 
+    // Java reads the filtered rows only.
+    ctx.leaves_gaps = true;
     decode_row_group_filtered::<FILL_NULLS>(
         ctx,
         row_group_bufs,
@@ -507,6 +552,8 @@ fn parquet_meta_decode_row_group_filtered_impl<const FILL_NULLS: bool>(
         unsafe { slice::from_raw_parts(filtered_rows_ptr, filtered_rows_count) }
     };
 
+    // Java reads the filtered rows only.
+    ctx.leaves_gaps = true;
     decode_row_group_filtered::<FILL_NULLS>(
         ctx,
         row_group_bufs,
@@ -579,6 +626,71 @@ fn parquet_meta_decode_row_group_impl(
         row_group_index as usize,
         row_group_lo as usize,
         row_group_hi as usize,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parquet_meta_decode_row_group_window_impl(
+    ctx: *mut DecodeContext,
+    parquet_file_ptr: *const u8,
+    parquet_file_size: u64,
+    parquet_meta_reader_ptr: *const JniParquetMetaReader,
+    row_group_bufs: *mut RowGroupBuffers,
+    columns: *const (ParquetColumnIndex, ColumnType),
+    column_count: u32,
+    row_group_index: u32,
+    row_group_lo: u32,
+    row_group_hi: u32,
+    window_lo: u32,
+    window_size: u32,
+) -> ParquetResult<usize> {
+    if ctx.is_null() {
+        return Err(fmt_err!(InvalidType, "decode context pointer is null"));
+    }
+    if row_group_bufs.is_null() {
+        return Err(fmt_err!(InvalidType, "row group buffers pointer is null"));
+    }
+    if columns.is_null() && column_count > 0 {
+        return Err(fmt_err!(InvalidType, "columns pointer is null"));
+    }
+    if column_count > 0 {
+        let col_pairs = unsafe { slice::from_raw_parts(columns, column_count as usize) };
+        validate_jni_column_types(col_pairs)?;
+    }
+    if parquet_meta_reader_ptr.is_null() {
+        return Err(fmt_err!(
+            InvalidType,
+            "JniParquetMetaReader pointer is null"
+        ));
+    }
+    if parquet_file_ptr.is_null() || parquet_file_size == 0 {
+        return Err(fmt_err!(
+            InvalidType,
+            "parquet file pointer is null or size is zero"
+        ));
+    }
+
+    let parquet_meta_reader: &ParquetMetaReader = unsafe { &*parquet_meta_reader_ptr }.reader();
+    let file_data = unsafe { slice::from_raw_parts(parquet_file_ptr, parquet_file_size as usize) };
+    let ctx = unsafe { &mut *ctx };
+    let row_group_bufs = unsafe { &mut *row_group_bufs };
+    let col_pairs = if columns.is_null() {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(columns, column_count as usize) }
+    };
+
+    decode_row_group_window(
+        ctx,
+        row_group_bufs,
+        file_data,
+        parquet_meta_reader,
+        col_pairs,
+        row_group_index as usize,
+        row_group_lo as usize,
+        row_group_hi as usize,
+        window_lo as usize,
+        window_size as usize,
     )
 }
 

@@ -117,6 +117,15 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
         this.memoryTracker = source.memoryTracker;
     }
 
+    /**
+     * Ends the window decode of {@link ParquetDecoder#decodeRowGroupWindow} and publishes the rows that
+     * {@link #retainWindowRows} kept, at their rows of the frame. Of the columns decoded in windows, only these rows
+     * can be read.
+     */
+    public void finishWindows() {
+        finishWindows(ptr);
+    }
+
     public long getChunkAuxPtr(int columnIndex) {
         final long chunksPtr = Unsafe.getLong(ptr + CHUNKS_PTR_OFFSET);
         assert chunksPtr != 0;
@@ -226,6 +235,14 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
     }
 
     /**
+     * Copies the strings of rows of the last window of {@link ParquetDecoder#decodeRowGroupWindow} aside, so that they
+     * outlive the window. The rows are relative to the first row of the frame, ascending, and lie in the window.
+     */
+    public void retainWindowRows(long rowsAddress, long rowCount, int frameRowCount) {
+        retainWindowRows(ptr, rowsAddress, rowCount, frameRowCount);
+    }
+
+    /**
      * Binds the per-query memory tracker. Takes effect on the next (re)allocation
      * of the native buffers: for a {@code keepClosed} instance the matching
      * {@link #reopen()} captures it, so callers must set the tracker before
@@ -271,12 +288,16 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
 
     private static native void destroy(long impl);
 
+    private static native void finishWindows(long impl);
+
     private static native void installExternalColumnViews(
             long impl,
             int columnOffset,
             long viewsAddress,
             int viewCount
     );
+
+    private static native void retainWindowRows(long impl, long rowsAddress, long rowCount, int frameRowCount);
 
     static {
         Os.init();

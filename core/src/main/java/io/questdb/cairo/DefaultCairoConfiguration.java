@@ -1506,6 +1506,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public int getSqlParquetDecodeWindowSize() {
+        return 128 * 1024;
+    }
+
+    @Override
     public int getSqlPivotMaxProducedColumns() {
         return 5_000;
     }

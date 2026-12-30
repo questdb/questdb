@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PageFrameMemory;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.SymbolTableSource;
@@ -287,6 +288,66 @@ public class AsyncFilter implements QuietCloseable {
             long frameRowCount
     ) {
         filteredRows.clear();
+        filterRows(slotId, frameMemory, record, pageAddressCache, dataAddresses, auxAddresses, filteredRows, 0, frameRowCount);
+        final long filteredRowCount = filteredRows.size();
+        if (frameMemory.getFrameFormat() == PartitionFormat.PARQUET) {
+            getSelectivityStats(slotId).update(filteredRowCount, frameRowCount);
+        }
+        return filteredRowCount;
+    }
+
+    /**
+     * Navigates {@code pool} to a Parquet frame with the filter columns only and filters it as {@link #filterFrame}
+     * does, a window at a time where the frame decodes in windows, see {@link PageFrameMemoryPool#navigateToWindow}.
+     * The returned memory holds at least the filtered rows of the filter columns;
+     * {@link PageFrameMemory#populateRemainingColumns} adds the other columns.
+     */
+    protected PageFrameMemory filterFrameWindows(
+            int slotId,
+            PageFrameMemoryPool pool,
+            int frameIndex,
+            PageFrameMemoryRecord record,
+            PageFrameAddressCache pageAddressCache,
+            DirectLongList dataAddresses,
+            DirectLongList auxAddresses,
+            DirectLongList filteredRows
+    ) {
+        filteredRows.clear();
+        final PageFrameMemory frameMemory = pool.navigateToWindow(frameIndex, filterUsedColumnIndexes);
+        record.init(frameMemory);
+        long rowLo = 0;
+        do {
+            final long rowHi = frameMemory.getWindowRowHi();
+            final long filteredRowsLo = filteredRows.size();
+            filterRows(slotId, frameMemory, record, pageAddressCache, dataAddresses, auxAddresses, filteredRows, rowLo, rowHi);
+            pool.retainWindowRows(filteredRows, filteredRowsLo);
+            rowLo = rowHi;
+        } while (pool.nextWindow());
+        pool.finishWindows();
+        if (frameMemory.getFrameFormat() == PartitionFormat.PARQUET) {
+            getSelectivityStats(slotId).update(filteredRows.size(), rowLo);
+        }
+        return frameMemory;
+    }
+
+    /**
+     * Adds to {@code filteredRows} the rows of {@code [rowLo, rowHi)} that pass the filter, see {@link #filterFrame}.
+     */
+    protected void filterRows(
+            int slotId,
+            PageFrameMemory frameMemory,
+            PageFrameMemoryRecord record,
+            PageFrameAddressCache pageAddressCache,
+            DirectLongList dataAddresses,
+            DirectLongList auxAddresses,
+            DirectLongList filteredRows,
+            long rowLo,
+            long rowHi
+    ) {
+        if (rowLo >= rowHi) {
+            return;
+        }
+        final long filteredRowsLo = filteredRows.size();
         if (isCompiledFilterApplicable(frameMemory)) {
             AsyncFilterUtils.applyCompiledFilter(
                     compiledFilter,
@@ -297,19 +358,15 @@ public class AsyncFilter implements QuietCloseable {
                     dataAddresses,
                     auxAddresses,
                     filteredRows,
-                    frameRowCount
+                    rowLo,
+                    rowHi
             );
             if (compiledFilter.isPartial()) {
-                AsyncFilterUtils.applyResidualFilter(getResidualFilter(slotId), filteredRows, record);
+                AsyncFilterUtils.applyResidualFilter(getResidualFilter(slotId), filteredRows, record, filteredRowsLo);
             }
         } else {
-            AsyncFilterUtils.applyFilter(filter.get(slotId), filteredRows, record, frameRowCount);
+            AsyncFilterUtils.applyFilter(filter.get(slotId), filteredRows, record, rowLo, rowHi);
         }
-        final long filteredRowCount = filteredRows.size();
-        if (frameMemory.getFrameFormat() == PartitionFormat.PARQUET) {
-            getSelectivityStats(slotId).update(filteredRowCount, frameRowCount);
-        }
-        return filteredRowCount;
     }
 
     /**

@@ -7,9 +7,9 @@
 
 use crate::parquet::error::{fmt_err, ParquetError, ParquetResult};
 use crate::parquet_read::column_sink::Pushable;
+use crate::parquet_read::decoders::bit_unpack::PackedValues;
 use crate::parquet_read::decoders::plain::BOOLEAN_BITMAP_LUT;
 use crate::parquet_read::ColumnChunkBuffers;
-use parquet2::encoding::bitpacked;
 use parquet2::encoding::hybrid_rle::{Decoder as HybridRunDecoder, HybridEncoded as HybridRun};
 use std::ptr;
 
@@ -45,50 +45,47 @@ impl RepeatN {
     }
 }
 
-type BitpackedIterator<'a> = bitpacked::Decoder<'a, u32>;
-
+/// The current run of a hybrid RLE stream.
 pub enum RleIterator<'a> {
-    Bitpacked(BitpackedIterator<'a>),
+    Packed(PackedValues<'a>),
     Rle(RepeatN),
-    /// Fast path for 8-bit bitpacked data: each byte is a dict index.
-    /// Avoids the unpack step entirely.
-    ByteIndices {
-        data: &'a [u8],
-        pos: usize,
-    },
 }
 
 #[allow(clippy::should_implement_trait)]
-impl RleIterator<'_> {
+impl<'a> RleIterator<'a> {
+    /// Takes the next run of `decoder`, which is `None` for a stream of a single run.
+    pub fn next_run(decoder: &mut Option<HybridRunDecoder<'a>>) -> ParquetResult<Self> {
+        let iter_err = || fmt_err!(Layout, "Unexpected end of rle iterator");
+        let decoder = decoder.as_mut().ok_or_else(iter_err)?;
+        match decoder.next().ok_or_else(iter_err)?? {
+            HybridRun::Bitpacked(values) => {
+                PackedValues::try_new(values, decoder.num_bits()).map(RleIterator::Packed)
+            }
+            HybridRun::Rle(pack, repeat) => {
+                let mut bytes = [0u8; size_of::<u32>()];
+                pack.iter().zip(bytes.iter_mut()).for_each(|(src, dst)| {
+                    *dst = *src;
+                });
+                let value = u32::from_le_bytes(bytes);
+                Ok(RleIterator::Rle(RepeatN::new(value, repeat)))
+            }
+        }
+    }
+
     #[inline(always)]
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<u32> {
         match self {
-            RleIterator::Bitpacked(iter) => iter.next(),
+            RleIterator::Packed(values) => values.next(),
             RleIterator::Rle(iter) => iter.next(),
-            RleIterator::ByteIndices { data, pos } => {
-                if *pos < data.len() {
-                    let val = data[*pos] as u32;
-                    *pos += 1;
-                    Some(val)
-                } else {
-                    None
-                }
-            }
         }
     }
 
     #[inline]
     pub fn skip(&mut self, n: usize) -> usize {
         match self {
-            RleIterator::Bitpacked(iter) => iter.advance(n),
+            RleIterator::Packed(values) => values.skip(n),
             RleIterator::Rle(iter) => iter.skip(n),
-            RleIterator::ByteIndices { data, pos } => {
-                let avail = data.len() - *pos;
-                let skipped = n.min(avail);
-                *pos += skipped;
-                skipped
-            }
         }
     }
 }
@@ -387,6 +384,11 @@ impl Pushable for RleBooleanDecoder<'_> {
         Ok(())
     }
 
+    fn push_gap(&mut self, count: usize) -> ParquetResult<()> {
+        self.buffers_offset += count;
+        Ok(())
+    }
+
     fn push_nulls(&mut self, count: usize) -> ParquetResult<()> {
         if count == 0 {
             return Ok(());
@@ -458,6 +460,22 @@ mod tests {
 
         let expected: Vec<u8> = values.iter().map(|&v| v as u8).collect();
         assert_eq!(&buffers.data_vec[..], expected.as_slice());
+    }
+
+    #[test]
+    fn test_rle_boolean_decoder_gap_keeps_positions() {
+        let tas = TestAllocatorState::new();
+        let mut buffers = create_buffers(&tas.allocator());
+        let encoded = encode_rle_bools(&[true, false, true]);
+        let mut decoder = RleBooleanDecoder::try_new(&encoded, 3, &mut buffers, 9).unwrap();
+        decoder.reserve(6).unwrap();
+        decoder.push().unwrap();
+        // The rows of a gap stay undefined.
+        decoder.push_gap(3).unwrap();
+        decoder.push_slice(2).unwrap();
+        assert_eq!(buffers.data_vec.len(), 6);
+        assert_eq!(buffers.data_vec[0], 1);
+        assert_eq!(&buffers.data_vec[4..], [0, 1]);
     }
 
     #[test]

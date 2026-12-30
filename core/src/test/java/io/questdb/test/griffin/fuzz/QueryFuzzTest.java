@@ -276,6 +276,8 @@ public class QueryFuzzTest extends AbstractCairoTest {
             }
             config.getHashJoinBuildMode().applyProperties(node1.getConfigurationOverrides());
             setProperty(PropertyKey.CAIRO_SQL_LATEST_BY_JIT_ENABLED, Boolean.toString(rnd.nextBoolean()));
+            // The VARCHAR pages of these tables are too small for the default window size.
+            setProperty(PropertyKey.CAIRO_SQL_PARQUET_DECODE_WINDOW_SIZE, 1 + rnd.nextInt(1_000));
 
             final WorkerPool queryPool = new TestWorkerPool(QUERY_POOL_NAME, queryWorkerCount, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
             WorkerPoolUtils.setupQueryJobs(queryPool, engine, true);
@@ -2139,6 +2141,11 @@ public class QueryFuzzTest extends AbstractCairoTest {
             node1.setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, shardingThreshold);
             LOG.info().$("sharding threshold coin [threshold=").$(shardingThreshold).I$();
         }
+
+        // The VARCHAR pages of these tables are too small for the default window size. 0 decodes them whole.
+        final int decodeWindowSize = rnd.nextInt(4) > 0 ? 1 + rnd.nextInt(1_000) : 0;
+        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_DECODE_WINDOW_SIZE, decodeWindowSize);
+        LOG.info().$("parquet decode window [size=").$(decodeWindowSize).I$();
 
         if (config.getPageFrameMaxRows() > 0) {
             node1.setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1);

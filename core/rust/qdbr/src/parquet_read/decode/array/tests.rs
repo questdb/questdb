@@ -101,6 +101,7 @@ fn filtered(
             page_row_count: page.len(),
             row_group_lo,
             rows_filter,
+            leaves_gaps: false,
         },
     )
 }

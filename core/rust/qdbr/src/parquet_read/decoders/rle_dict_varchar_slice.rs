@@ -7,16 +7,14 @@
 
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_read::column_sink::Pushable;
-use crate::parquet_read::decoders::dictionary::BaseVarDictDecoder;
+use crate::parquet_read::decoders::dictionary::{for_each_packed_index, BaseVarDictDecoder};
 use crate::parquet_read::decoders::{try_reserve_dict_values, RepeatN, RleIterator};
 use crate::parquet_read::page::DictPage;
+use crate::parquet_read::varchar_entries::{push_entry_gap, AUX_ENTRY_SIZE};
 use crate::parquet_read::ColumnChunkBuffers;
 use crate::parquet_write::varchar::SLICE_NULL_HEADER;
 
-use parquet2::encoding::bitpacked;
-use parquet2::encoding::hybrid_rle::{Decoder, HybridEncoded};
-
-const AUX_ENTRY_SIZE: usize = 16;
+use parquet2::encoding::hybrid_rle::Decoder;
 
 pub struct RleDictVarcharSliceDecoder<'a> {
     buffers: &'a mut ColumnChunkBuffers,
@@ -92,37 +90,7 @@ impl<'a> RleDictVarcharSliceDecoder<'a> {
     }
 
     fn decode_next_run(&mut self) -> ParquetResult<()> {
-        let iter_err = || Err(fmt_err!(Layout, "Unexpected end of rle iterator"));
-
-        let Some(ref mut decoder) = self.decoder else {
-            return iter_err();
-        };
-
-        let Some(run) = decoder.next() else {
-            return iter_err();
-        };
-
-        let num_bits = decoder.num_bits();
-        match run? {
-            HybridEncoded::Bitpacked(values) => {
-                if num_bits == 8 {
-                    self.data = RleIterator::ByteIndices { data: values, pos: 0 };
-                } else {
-                    let count = values.len() * 8 / num_bits;
-                    let inner_decoder =
-                        bitpacked::Decoder::<u32>::try_new(values, num_bits, count)?;
-                    self.data = RleIterator::Bitpacked(inner_decoder);
-                }
-            }
-            HybridEncoded::Rle(pack, repeat) => {
-                let mut bytes = [0u8; std::mem::size_of::<u32>()];
-                pack.iter().zip(bytes.iter_mut()).for_each(|(src, dst)| {
-                    *dst = *src;
-                });
-                let value = u32::from_le_bytes(bytes);
-                self.data = RleIterator::Rle(RepeatN::new(value, repeat));
-            }
-        }
+        self.data = RleIterator::next_run(&mut self.decoder)?;
         Ok(())
     }
 
@@ -191,6 +159,12 @@ impl Pushable for RleDictVarcharSliceDecoder<'_> {
                 .aux_vec
                 .set_len(self.buffers.aux_vec.len() + AUX_ENTRY_SIZE);
         }
+        Ok(())
+    }
+
+    fn push_gap(&mut self, count: usize) -> ParquetResult<()> {
+        // SAFETY: decode paths reserve the output upfront.
+        unsafe { push_entry_gap(&mut self.buffers.aux_vec, count) };
         Ok(())
     }
 
@@ -263,107 +237,20 @@ impl Pushable for RleDictVarcharSliceDecoder<'_> {
                         n
                     }
                 }
-                RleIterator::Bitpacked(bp) => {
-                    let dict_len = self.dict_len;
+                RleIterator::Packed(packed) => {
+                    let n = remaining.min(packed.remaining());
                     let dict_aux = &self.dict_aux;
-                    let mut consumed = 0usize;
-                    let unpack_ptr = bp.unpacked.as_ref().as_ptr();
-
-                    while consumed < remaining && bp.remaining > 0 {
-                        let avail_in_pack = (32 - bp.current_pack_index).min(bp.remaining);
-                        let n = avail_in_pack.min(remaining - consumed);
-                        let start = bp.current_pack_index;
-
-                        let aux_ptr = unsafe {
-                            self.buffers
-                                .aux_vec
-                                .as_mut_ptr()
-                                .add(self.buffers.aux_vec.len())
-                        };
-
-                        for i in 0..n {
-                            let idx = unsafe { *unpack_ptr.add(start + i) };
-                            if idx >= dict_len {
-                                unsafe {
-                                    self.buffers.aux_vec.set_len(
-                                        self.buffers.aux_vec.len() + consumed * AUX_ENTRY_SIZE,
-                                    );
-                                }
-                                return Err(fmt_err!(
-                                    Layout,
-                                    "index {} is out of dict bounds {}",
-                                    idx,
-                                    dict_len
-                                ));
-                            }
-                            let entry = dict_aux[idx as usize];
-                            unsafe {
-                                let addr =
-                                    aux_ptr.add((consumed + i) * AUX_ENTRY_SIZE).cast::<u64>();
-                                std::ptr::write_unaligned(addr, entry[0]);
-                                std::ptr::write_unaligned(addr.add(1), entry[1]);
-                            }
-                        }
-
-                        bp.current_pack_index += n;
-                        bp.remaining -= n;
-                        consumed += n;
-
-                        if bp.current_pack_index == 32 {
-                            bp.decode_next_pack();
-                        }
-                    }
-
+                    let aux_vec = &mut self.buffers.aux_vec;
+                    // SAFETY: decode paths reserve the output upfront, and `n` indexes remain.
                     unsafe {
-                        self.buffers
-                            .aux_vec
-                            .set_len(self.buffers.aux_vec.len() + consumed * AUX_ENTRY_SIZE);
-                    }
-                    consumed
-                }
-                RleIterator::ByteIndices { data, pos } => {
-                    let dict_len = self.dict_len;
-                    let dict_aux = &self.dict_aux;
-                    let avail = data.len() - *pos;
-                    let n = remaining.min(avail);
-                    let bytes = &data[*pos..];
-
-                    let aux_ptr = unsafe {
-                        self.buffers
-                            .aux_vec
-                            .as_mut_ptr()
-                            .add(self.buffers.aux_vec.len())
-                    };
-
-                    for i in 0..n {
-                        let idx = unsafe { *bytes.get_unchecked(i) } as u32;
-                        if idx >= dict_len {
-                            unsafe {
-                                self.buffers
-                                    .aux_vec
-                                    .set_len(self.buffers.aux_vec.len() + i * AUX_ENTRY_SIZE);
-                            }
-                            *pos += i;
-                            return Err(fmt_err!(
-                                Layout,
-                                "index {} is out of dict bounds {}",
-                                idx,
-                                dict_len
-                            ));
-                        }
-                        let entry = dict_aux[idx as usize];
-                        unsafe {
-                            let addr = aux_ptr.add(i * AUX_ENTRY_SIZE).cast::<u64>();
-                            std::ptr::write_unaligned(addr, entry[0]);
-                            std::ptr::write_unaligned(addr.add(1), entry[1]);
-                        }
-                    }
-
-                    *pos += n;
-                    unsafe {
-                        self.buffers
-                            .aux_vec
-                            .set_len(self.buffers.aux_vec.len() + n * AUX_ENTRY_SIZE);
+                        let aux_ptr = aux_vec.as_mut_ptr().add(aux_vec.len());
+                        for_each_packed_index(packed, n, self.dict_len, |i, index| {
+                            aux_ptr
+                                .add(i * AUX_ENTRY_SIZE)
+                                .cast::<[u64; 2]>()
+                                .write_unaligned(dict_aux[index as usize]);
+                        })?;
+                        aux_vec.set_len(aux_vec.len() + n * AUX_ENTRY_SIZE);
                     }
                     n
                 }
@@ -1692,7 +1579,7 @@ mod tests {
         assert!(decoder.push_slice(5).is_err());
     }
 
-    // push_slice OOB in ByteIndices (8-bit) path
+    // push_slice OOB with 8-bit indexes
     #[test]
     fn test_oob_index_in_push_slice_8bit() {
         let tas = TestAllocatorState::new();
@@ -2077,9 +1964,9 @@ mod tests {
     #[test]
     fn test_bitwidth_over_32_errors() {
         // A foreign RLE_DICTIONARY page whose index bit width (40) exceeds the
-        // 32-bit u32 the indices unpack into. bitpacked::Decoder::<u32> only
-        // generates unpack arms for 0..=32; a wider width would reach
-        // unreachable!("invalid num_bits 40") and abort the JVM across JNI.
+        // 32-bit u32 the indices unpack into. `PackedValues` has kernels for
+        // 0..=32 bits only, and a panic on a wider width would abort the JVM
+        // across JNI.
         // The decode must surface a clean error instead. Wire format:
         // [40 = bit width, 0x03 = bitpacked indicator (1 group of 8 indices),
         // then 40 data bytes = 8 * 40 bits].

@@ -26,6 +26,7 @@ package io.questdb.cairo.sql.async;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameAddressCache;
@@ -38,6 +39,7 @@ import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
@@ -119,20 +121,36 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
             @NotNull DirectLongList dataAddresses,
             @NotNull DirectLongList auxAddresses
     ) {
-        final int columnCount = pageAddressCache.getColumnCount();
+        populateJitAddresses(frameMemory, pageAddressCache, dataAddresses, auxAddresses, 0);
+    }
 
+    /**
+     * Collects the column addresses for a compiled filter that starts at row {@code rowLo} of the frame.
+     */
+    public static void populateJitAddresses(
+            @NotNull PageFrameMemory frameMemory,
+            @NotNull PageFrameAddressCache pageAddressCache,
+            @NotNull DirectLongList dataAddresses,
+            @NotNull DirectLongList auxAddresses,
+            long rowLo
+    ) {
+        final IntList columnTypes = pageAddressCache.getColumnTypes();
         dataAddresses.clear();
-        for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
-            dataAddresses.add(frameMemory.getPageAddress(columnIndex));
-        }
-
         auxAddresses.clear();
-        for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
-            auxAddresses.add(
-                    pageAddressCache.isVarSizeColumn(columnIndex)
-                            ? frameMemory.getAuxPageAddress(columnIndex)
-                            : 0
-            );
+        for (int columnIndex = 0, n = pageAddressCache.getColumnCount(); columnIndex < n; columnIndex++) {
+            final int columnType = columnTypes.getQuick(columnIndex);
+            long dataAddress = frameMemory.getPageAddress(columnIndex);
+            long auxAddress = 0;
+            if (pageAddressCache.isVarSizeColumn(columnIndex)) {
+                auxAddress = frameMemory.getAuxPageAddress(columnIndex);
+                if (auxAddress != 0) {
+                    auxAddress += ColumnType.getDriver(columnType).getAuxVectorOffset(rowLo);
+                }
+            } else if (dataAddress != 0) {
+                dataAddress += rowLo << ColumnType.pow2SizeOf(columnType);
+            }
+            dataAddresses.add(dataAddress);
+            auxAddresses.add(auxAddress);
         }
     }
 
@@ -382,6 +400,15 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
     public PageFrameMemory populateFrameMemory(IntHashSet columnIndexes) {
         assert taskType != TYPE_TOP_K;
         frameMemory = frameMemoryPool.navigateTo(frameIndex, columnIndexes);
+        return frameMemory;
+    }
+
+    /**
+     * Populates the frame memory with the first window of the frame, see {@link PageFrameMemoryPool#navigateToWindow}.
+     */
+    public PageFrameMemory populateFrameMemoryWindow(@Nullable IntHashSet columnIndexes) {
+        assert taskType != TYPE_TOP_K;
+        frameMemory = frameMemoryPool.navigateToWindow(frameIndex, columnIndexes);
         return frameMemory;
     }
 

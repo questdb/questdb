@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.TableReader;
+import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
@@ -39,6 +40,8 @@ import io.questdb.std.DirectIntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Rnd;
+import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8SplitString;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -71,6 +74,9 @@ import java.util.concurrent.TimeUnit;
  *   <li>{@link VarcharDecompress}: VARCHAR_SLICE row-group decode for LZ4_RAW, ZSTD, and SNAPPY
  *       (short 8-byte strings vs long 80-byte URL-like strings).</li>
  *   <li>{@link SubRangeDecode}: partial row-range decode over a multi-page INT64 column chunk.</li>
+ *   <li>{@link VarcharScan}: LZ4_RAW VARCHAR_SLICE decode that also reads every string, as a filter does, with
+ *       whole pages and with windows. Windows save memory bandwidth, so run it with one thread and with all
+ *       threads: {@code -t 1} and {@code -t max}.</li>
  * </ul>
  * <p>
  * Run:
@@ -237,6 +243,70 @@ public class ParquetDecodeFixesBenchmark {
         @TearDown(Level.Trial)
         public void tearDown() throws Exception {
             closePartition();
+        }
+    }
+
+    @State(Scope.Thread)
+    @BenchmarkMode(Mode.AverageTime)
+    @OutputTimeUnit(TimeUnit.MICROSECONDS)
+    @Warmup(iterations = 3, time = 1)
+    @Measurement(iterations = 5, time = 1)
+    @Fork(1)
+    public static class VarcharScan extends BaseDecodeState {
+        @Param({"8", "80"})
+        public int stringLength;
+        // 0 decodes whole pages, 131072 is the server's default window.
+        @Param({"0", "131072"})
+        public int windowSize;
+        private final Utf8SplitString view = new Utf8SplitString();
+
+        @Benchmark
+        public long decodeAndRead() {
+            if (windowSize == 0) {
+                decoder.decodeRowGroup(rowGroupBuffers, columns, 0, 0, rowGroupSize);
+                return readStrings(0, rowGroupSize);
+            }
+            long acc = 0;
+            for (int lo = 0; lo < rowGroupSize; ) {
+                final int hi = decoder.decodeRowGroupWindow(rowGroupBuffers, columns, 0, 0, rowGroupSize, lo, windowSize);
+                acc += readStrings(lo, hi);
+                lo = hi;
+            }
+            return acc;
+        }
+
+        @Setup(Level.Trial)
+        public void setUp() throws Exception {
+            // Random numbers between constant parts, so that LZ4 finds short matches, as in real URLs.
+            initPartition(
+                    "parquet-varchar-scan-bench-",
+                    ParquetCompression.COMPRESSION_LZ4_RAW,
+                    0,
+                    "CREATE TABLE t (s VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                    "INSERT INTO t SELECT left(rnd_int(1_000, 9_999, 0) || '.example.com/catalog/' || rnd_int(10_000, 99_999, 0)"
+                            + " || '/item?id=' || rnd_long(1_000_000_000, 9_999_999_999, 0) || '&session='"
+                            + " || rnd_long(1_000_000_000_000_000, 9_999_999_999_999_999, 0) || '&source=search', " + stringLength + ")"
+                            + ", timestamp_sequence('2024-01-01', 100_000L) FROM long_sequence(" + ROW_GROUP_ROWS + ")",
+                    "INSERT INTO t VALUES ('x', '2024-01-02T00:00:00.000000Z')",
+                    ColumnType.VARCHAR_SLICE
+            );
+        }
+
+        @TearDown(Level.Trial)
+        public void tearDown() throws Exception {
+            closePartition();
+        }
+
+        private long readStrings(int rowLo, int rowHi) {
+            final long auxAddr = rowGroupBuffers.getChunkAuxPtr(0);
+            long acc = 0;
+            for (int row = rowLo; row < rowHi; row++) {
+                final Utf8Sequence value = VarcharTypeDriver.getSliceValue(auxAddr, row, view);
+                for (int i = 0, n = value.size() - Long.BYTES; i <= n; i += Long.BYTES) {
+                    acc += value.longAt(i);
+                }
+            }
+            return acc;
         }
     }
 

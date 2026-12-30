@@ -92,63 +92,35 @@ public class AsyncFilteredRecordCursorFactory extends AbstractAsyncFilteredRecor
             @NotNull SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable PageFrameSequence<?> stealingFrameSequence
     ) {
-        long frameRowCount = task.getFrameRowCount();
         final AsyncFilterAtom atom = task.getFrameSequence(AsyncFilterAtom.class).getAtom();
 
-        final boolean isParquetFrame = task.isParquetFrame();
         final boolean owner = stealingFrameSequence != null && stealingFrameSequence == task.getFrameSequence();
         final int filterId = atom.maybeAcquireFilter(workerId, owner, circuitBreaker);
         // The slot is held from here on, so everything below belongs inside the try that releases
         // it: populateFrameMemory() navigates to the frame, which decodes parquet and can breach the
         // per-query memory limit. See PerWorkerLocks.acquireSlot().
         try {
-            final boolean useLateMaterialization = atom.shouldUseLateMaterialization(filterId, isParquetFrame, task.isCountOnly());
+            final boolean useLateMaterialization = atom.shouldUseLateMaterialization(filterId, task);
 
+            // The collector reads the rows of a task that is not count-only, so a frame decodes in windows only when
+            // the task counts the rows, or adds the columns of the rows that pass once it has filtered them.
             final PageFrameMemory frameMemory;
             if (useLateMaterialization) {
-                frameMemory = task.populateFrameMemory(atom.getFilterUsedColumnIndexes());
-                // A frame whose row count is inexact reports its decoded count once populated.
-                frameRowCount = task.getFrameRowCount();
+                frameMemory = task.populateFrameMemoryWindow(atom.getFilterUsedColumnIndexes());
             } else {
                 frameMemory = task.populateFrameMemory();
-                // A frame whose row count is inexact reports its decoded count once populated.
-                frameRowCount = task.getFrameRowCount();
             }
+            // A frame whose row count is inexact reports its decoded count once populated.
+            final long frameRowCount = task.getFrameRowCount();
             record.init(frameMemory);
 
             final DirectLongList rows = task.getFilteredRows();
             rows.clear();
+            atom.filterWithJavaFilter(task, record, filterId, useLateMaterialization);
 
-            final Function filter = atom.getFilter(filterId);
-            if (task.isCountOnly()) {
-                long count = 0;
-                for (long r = 0; r < frameRowCount; r++) {
-                    record.setRowIndex(r);
-                    if (filter.getBool(record)) {
-                        count++;
-                    }
-                }
-                task.setFilteredRowCount(count);
-            } else { // normal filter task
-                for (long r = 0; r < frameRowCount; r++) {
-                    record.setRowIndex(r);
-                    if (filter.getBool(record)) {
-                        rows.add(r);
-                    }
-                }
-
-                if (isParquetFrame) {
-                    atom.getSelectivityStats(filterId).update(rows.size(), frameRowCount);
-                }
-                if (useLateMaterialization && task.populateRemainingColumns(atom.getLateMaterializationSkipColumnIndexes(), rows, true)) {
-                    record.init(frameMemory);
-                }
-                task.setFilteredRowCount(rows.size());
-
-                // Pre-touch native columns, if asked.
-                if (frameMemory.getFrameFormat() == PartitionFormat.NATIVE) {
-                    atom.preTouchColumns(record, rows, frameRowCount);
-                }
+            // Pre-touch native columns, if asked.
+            if (!task.isCountOnly() && frameMemory.getFrameFormat() == PartitionFormat.NATIVE) {
+                atom.preTouchColumns(record, rows, frameRowCount);
             }
         } finally {
             atom.releaseFilter(filterId);

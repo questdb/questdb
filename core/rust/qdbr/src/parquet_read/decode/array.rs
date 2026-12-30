@@ -104,6 +104,8 @@ fn decode_filtered_rows<T: DataPageSlicer, const FILL_NULLS: bool, const D: usiz
         page_row_count,
         row_group_lo,
         rows_filter,
+        // Array rows have no fixed size, so the rows of a gap are NULL.
+        leaves_gaps: _,
     } = filter;
     if FILL_NULLS {
         reserve_aux(buffers, rows.start, rows.end)?;

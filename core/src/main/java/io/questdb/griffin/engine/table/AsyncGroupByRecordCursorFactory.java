@@ -37,10 +37,12 @@ import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PageFrameFilteredMemoryRecord;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
+import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -279,8 +281,7 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             @NotNull UnorderedPageFrameSequence<?> frameSequence,
             @Nullable UnorderedPageFrameSequence<?> stealingFrameSequence
     ) {
-        long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
-        assert frameRowCount > 0;
+        assert frameSequence.getFrameRowCount(frameIndex) > 0;
         @SuppressWarnings("unchecked") final AsyncGroupByAtom atom = ((UnorderedPageFrameSequence<AsyncGroupByAtom>) frameSequence).getAtom();
 
         final boolean owner = stealingFrameSequence == frameSequence;
@@ -297,9 +298,7 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             if (!frameSequence.isActive()) {
                 return;
             }
-            final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex);
-            // A frame whose row count is inexact reports its decoded count once decoded.
-            frameRowCount = frameMemory.getRowCount();
+            final PageFrameMemory frameMemory = frameMemoryPool.navigateToWindow(frameIndex, null);
             record.init(frameMemory);
 
             atom.resetLocalStats(slotId);
@@ -311,11 +310,17 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             record.setRowIndex(0);
             long baseRowId = record.getRowId();
 
-            if (fragment.isNotSharded()) {
-                aggregateNonShardedBatched(record, frameRowCount, baseRowId, atom, slotId, fragment, mapSink);
-            } else {
-                aggregateSharded(record, frameRowCount, baseRowId, functionUpdater, fragment, mapSink);
-            }
+            long rowLo = 0;
+            do {
+                // A frame whose row count is inexact reports its decoded count once decoded.
+                final long rowHi = frameMemory.getWindowRowHi();
+                if (fragment.isNotSharded()) {
+                    aggregateNonShardedBatched(record, rowLo, rowHi, baseRowId, atom, slotId, fragment, mapSink);
+                } else {
+                    aggregateSharded(record, rowLo, rowHi, baseRowId, functionUpdater, fragment, mapSink);
+                }
+                rowLo = rowHi;
+            } while (frameMemoryPool.nextWindow());
 
             atom.maybeEnableSharding(fragment);
         } catch (Throwable th) {
@@ -327,6 +332,27 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             } finally {
                 atom.release(slotId);
             }
+        }
+    }
+
+    private static void aggregateFiltered(
+            PageFrameMemoryRecord record,
+            DirectLongList rows,
+            long baseRowId,
+            AsyncGroupByAtom atom,
+            int slotId,
+            GroupByFunctionsUpdater functionUpdater,
+            GroupByMapFragment fragment,
+            RecordSink mapSink
+    ) {
+        if (fragment.isNotSharded()) {
+            if (record instanceof PageFrameFilteredMemoryRecord) {
+                aggregateFilteredNonSharded(record, rows, baseRowId, functionUpdater, fragment, mapSink);
+            } else {
+                aggregateFilteredNonShardedBatched(record, rows, baseRowId, atom, slotId, fragment, mapSink);
+            }
+        } else {
+            aggregateFilteredSharded(record, rows, baseRowId, functionUpdater, fragment, mapSink);
         }
     }
 
@@ -422,7 +448,8 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
 
     private static void aggregateNonShardedBatched(
             PageFrameMemoryRecord record,
-            long frameRowCount,
+            long rowLo,
+            long rowHi,
             long baseRowId,
             AsyncGroupByAtom atom,
             int slotId,
@@ -440,15 +467,16 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
         batchList.ensureCapacity(batchSize);
         final long batchAddr = batchList.getAddress();
 
-        for (long batchStart = 0; batchStart < frameRowCount; batchStart += batchSize) {
-            final long batchEnd = Math.min(batchStart + batchSize, frameRowCount);
+        for (long batchStart = rowLo; batchStart < rowHi; batchStart += batchSize) {
+            final long batchEnd = Math.min(batchStart + batchSize, rowHi);
             GroupByUtils.aggregateKeyedBatch(record, map, mapSink, functions, mapValue, batchAddr, 0, batchStart, batchEnd, baseRowId);
         }
     }
 
     private static void aggregateSharded(
             PageFrameMemoryRecord record,
-            long frameRowCount,
+            long rowLo,
+            long rowHi,
             long baseRowId,
             GroupByFunctionsUpdater functionUpdater,
             GroupByMapFragment fragment,
@@ -456,7 +484,7 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
     ) {
         // The first map is used to write keys.
         final Map lookupShard = fragment.getShards().getQuick(0);
-        for (long r = 0; r < frameRowCount; r++) {
+        for (long r = rowLo; r < rowHi; r++) {
             record.setRowIndex(r);
 
             final MapKey lookupKey = lookupShard.withKey();
@@ -497,9 +525,9 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             if (!frameSequence.isActive()) {
                 return;
             }
-            record = filterCtx.filter(record, frameSequence.getPageFrameAddressCache(), slotId, frameIndex);
+            final PageFrameAddressCache addressCache = frameSequence.getPageFrameAddressCache();
+            final boolean isParquetFrame = addressCache.getFrameFormat(frameIndex) == PartitionFormat.PARQUET;
             atom.resetLocalStats(slotId);
-            final DirectLongList rows = filterCtx.getFilteredRows(slotId);
             final GroupByFunctionsUpdater functionUpdater = atom.getFunctionUpdater(slotId);
             final GroupByMapFragment fragment = atom.getFragment(slotId);
             final RecordSink mapSink = atom.getMapSink(slotId);
@@ -507,14 +535,27 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
                 fragment.shard();
             }
             final long baseRowId = Rows.toRowID(frameIndex, 0);
-            if (fragment.isNotSharded()) {
-                if (record instanceof PageFrameFilteredMemoryRecord) {
-                    aggregateFilteredNonSharded(record, rows, baseRowId, functionUpdater, fragment, mapSink);
-                } else {
-                    aggregateFilteredNonShardedBatched(record, rows, baseRowId, atom, slotId, fragment, mapSink);
-                }
+            if (filterCtx.shouldUseLateMaterialization(slotId, isParquetFrame, false)) {
+                record = filterCtx.filter(record, addressCache, slotId, frameIndex);
+                final DirectLongList rows = filterCtx.getFilteredRows(slotId);
+                aggregateFiltered(record, rows, baseRowId, atom, slotId, functionUpdater, fragment, mapSink);
             } else {
-                aggregateFilteredSharded(record, rows, baseRowId, functionUpdater, fragment, mapSink);
+                final PageFrameMemoryPool frameMemoryPool = filterCtx.getMemoryPool(slotId);
+                final PageFrameMemory frameMemory = frameMemoryPool.navigateToWindow(frameIndex, null);
+                record.init(frameMemory);
+                long filteredRowCount = 0;
+                long rowLo = 0;
+                do {
+                    // A frame whose row count is inexact reports its decoded count once decoded.
+                    final long rowHi = frameMemory.getWindowRowHi();
+                    final DirectLongList rows = filterCtx.filterWindow(slotId, frameMemory, record, addressCache, rowLo, rowHi);
+                    filteredRowCount += rows.size();
+                    aggregateFiltered(record, rows, baseRowId, atom, slotId, functionUpdater, fragment, mapSink);
+                    rowLo = rowHi;
+                } while (frameMemoryPool.nextWindow());
+                if (isParquetFrame) {
+                    filterCtx.getSelectivityStats(slotId).update(filteredRowCount, rowLo);
+                }
             }
             atom.maybeEnableSharding(fragment);
         } catch (Throwable th) {

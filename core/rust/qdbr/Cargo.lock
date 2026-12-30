@@ -1362,7 +1362,6 @@ dependencies = [
  "rand",
  "rapidhash",
  "rayon",
- "seq-macro",
  "serde",
  "tempfile",
  "windows-sys 0.61.2",

@@ -203,6 +203,7 @@ public abstract class AbstractAsyncFilteredRecordCursorFactory<T extends AsyncFi
         if (fanOut != null) {
             fanOut.setRowLimit(limitOrder != scanOrder ? limitRowCount : 0);
         }
+        frameSequence.getAtom().setMaterializedRowLimit(getMaterializedRowLimit(fanOut), limitOrder == ORDER_DESC);
         if (limitRowCount < 0) {
             cursor.of(execute(executionContext, null, limitOrder), Long.MAX_VALUE);
             if (lastRowsCursor == null) {
@@ -335,6 +336,21 @@ public abstract class AbstractAsyncFilteredRecordCursorFactory<T extends AsyncFi
             }
         }
         return cleanupFailure;
+    }
+
+    /**
+     * The rows of a page frame whose columns the cursor reads through the task, see
+     * {@link AsyncFilterAtom#setMaterializedRowLimit}.
+     */
+    private long getMaterializedRowLimit(@Nullable AsyncFilterFanOut fanOut) {
+        if (limitRowCount < 0) {
+            return Long.MAX_VALUE;
+        }
+        if (limitOrder != scanOrder) {
+            // The cursor of the last rows takes their row ids, and reads them once it has seen every frame it needs.
+            return fanOut != null || negativeLimitCursor.isJoinMaster() ? Long.MAX_VALUE : 0;
+        }
+        return limitRowCount;
     }
 
     /**

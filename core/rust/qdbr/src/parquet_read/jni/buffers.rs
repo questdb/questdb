@@ -70,6 +70,59 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuff
 }
 
 #[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuffers_finishWindows(
+    mut env: JNIEnv,
+    _class: JClass,
+    buffers: *mut RowGroupBuffers,
+) {
+    if buffers.is_null() {
+        CairoException::new("row group buffers pointer is null").throw::<()>(&mut env);
+        return;
+    }
+    // SAFETY: `buffers` is a live RowGroupBuffers pointer created by `create`;
+    // Java serialises mutation of one instance.
+    let buffers = unsafe { &mut *buffers };
+    if let Err(error) = buffers.finish_windows() {
+        error.into_cairo_exception().throw::<()>(&mut env);
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuffers_retainWindowRows(
+    mut env: JNIEnv,
+    _class: JClass,
+    buffers: *mut RowGroupBuffers,
+    rows_addr: i64,
+    row_count: i64,
+    frame_row_count: i32,
+) {
+    if buffers.is_null()
+        || row_count < 0
+        || frame_row_count < 0
+        || (row_count > 0 && rows_addr == 0)
+        || !(rows_addr as usize).is_multiple_of(std::mem::align_of::<i64>())
+    {
+        CairoException::new("invalid window row arguments").throw::<()>(&mut env);
+        return;
+    }
+    let rows = if row_count == 0 {
+        &[]
+    } else {
+        // SAFETY: Java supplies `row_count` longs in a live direct buffer for the duration of
+        // this call; alignment and null are checked.
+        unsafe { slice::from_raw_parts(rows_addr as *const i64, row_count as usize) }
+    };
+    // SAFETY: `buffers` is a live RowGroupBuffers pointer created by `create`;
+    // Java serialises mutation of one instance.
+    let buffers = unsafe { &mut *buffers };
+    if let Err(error) = buffers.retain_window_rows(rows, frame_row_count as usize) {
+        error.into_cairo_exception().throw::<()>(&mut env);
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuffers_columnChunkBuffersSize(
     _env: JNIEnv,
     _class: JClass,

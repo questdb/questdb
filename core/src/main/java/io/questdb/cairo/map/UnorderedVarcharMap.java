@@ -102,7 +102,7 @@ public class UnorderedVarcharMap implements Map, Reopenable {
     static final int SIZE_IS_NULL = 1 << 30;
     private static final int KEY_SINK_INITIAL_CAPACITY = 16;
     private static final int MIN_KEY_CAPACITY = 16;
-    private final GroupByAllocator allocator;
+    private final FastGroupByAllocator allocator;
     private final UnorderedVarcharMapCursor cursor;
     private final long entrySize;
     private final boolean isDeferredKeyCopy;
@@ -326,77 +326,22 @@ public class UnorderedVarcharMap implements Map, Reopenable {
     @Override
     public void merge(Map srcMap, MapValueMergeFunction mergeFunc) {
         assert this != srcMap;
-        long srcMapSize = srcMap.size();
-        if (srcMapSize == 0) {
-            return;
+        if (srcMap.size() > 0) {
+            merge((UnorderedVarcharMap) srcMap, mergeFunc, false);
         }
-        UnorderedVarcharMap srcVarcharMap = (UnorderedVarcharMap) srcMap;
+    }
 
-        final long blockSlots = Map.mergeBlockSlots(srcVarcharMap.keyCapacity, srcMapSize, keyCapacity, loadFactor);
-        final long blockCount = srcVarcharMap.keyCapacity / blockSlots;
-        final long blockSize = blockSlots * entrySize;
-        for (long block = 0; block < blockCount; block++) {
-            final long blockStart = srcVarcharMap.memStart + Map.mergeBlock(block, blockCount) * blockSize;
-            OUTER:
-            for (long srcAddr = blockStart, blockLimit = blockStart + blockSize; srcAddr < blockLimit; srcAddr += entrySize) {
-                long srcHashSizeFlags = Unsafe.getLong(srcAddr);
-                if (srcHashSizeFlags == 0) {
-                    continue;
-                }
-
-                long srcPtrWithUnstableFlags = Unsafe.getLong(srcAddr + 8);
-                int srcSize = unpackSize(srcHashSizeFlags);
-
-                // mask is guaranteed to have 32 or fewer bits sets -> we can use the stored 32 LSBs of the
-                // hash since the higher bits will be masked out and won't contribute to destAddr calculation
-                long srcHash = unpackHash(srcHashSizeFlags);
-                long destAddr = getStartAddress(srcHash & mask);
-
-                for (; ; ) {
-                    long dstHashSizeFlags = Unsafe.getLong(destAddr);
-                    if (dstHashSizeFlags == 0) {
-                        break;
-                    } else if (makePackComparable(dstHashSizeFlags) == makePackComparable(srcHashSizeFlags)) {
-                        // lower 32 bits of hash, size, and flags match, let's compare keys.
-                        long dstPtrWithUnstableFlags = Unsafe.getLong(destAddr + 8);
-
-                        if (Vect.memeq(srcPtrWithUnstableFlags & PTR_MASK, dstPtrWithUnstableFlags & PTR_MASK, srcSize)) {
-                            // Match found, merge values.
-                            mergeFunc.merge(
-                                    valueAt(destAddr),
-                                    srcVarcharMap.valueAt(srcAddr)
-                            );
-                            continue OUTER;
-                        }
-                    }
-                    destAddr = getNextAddress(destAddr);
-                }
-                // dst key not found, insert src key-value pair
-                if ((srcPtrWithUnstableFlags & PTR_UNSTABLE_MASK) == 0) {
-                    // stable pointer
-                    Unsafe.copyMemory(srcAddr, destAddr, entrySize);
-                } else {
-                    // unstable pointer, copy key to our memory
-                    long arenaPtr = allocator.malloc(srcSize);
-                    Unsafe.copyMemory(srcPtrWithUnstableFlags & PTR_MASK, arenaPtr, srcSize);
-                    long arenaPtrWithUnstableFlags = arenaPtr | PTR_UNSTABLE_MASK;
-                    Unsafe.putLong(destAddr, srcHashSizeFlags);
-                    Unsafe.putLong(destAddr + 8, arenaPtrWithUnstableFlags);
-
-                    // copy value
-                    Unsafe.copyMemory(srcAddr + KEY_SIZE, destAddr + KEY_SIZE, entrySize - KEY_SIZE);
-                }
-                size++;
-                if (--free == 0) {
-                    try {
-                        rehash();
-                    } catch (CairoException e) {
-                        free = 1;
-                        throw e;
-                    }
-                }
-            }
+    @Override
+    public void mergeAndClose(Map srcMap, MapValueMergeFunction mergeFunc) {
+        assert this != srcMap;
+        if (srcMap.size() > 0) {
+            final UnorderedVarcharMap srcVarcharMap = (UnorderedVarcharMap) srcMap;
+            // The keys stay where they are, so the merge does not read the ones this map does not hold yet. They take
+            // no more memory than before the merge, also when both maps hold them.
+            final boolean ownsSrcKeys = allocator.takeChunks(srcVarcharMap.allocator);
+            merge(srcVarcharMap, mergeFunc, ownsSrcKeys);
         }
+        srcMap.close();
     }
 
     @Override
@@ -674,6 +619,74 @@ public class UnorderedVarcharMap implements Map, Reopenable {
 
     private long getStartAddress(long index) {
         return getStartAddress(memStart, index);
+    }
+
+    private void merge(UnorderedVarcharMap srcMap, MapValueMergeFunction mergeFunc, boolean ownsSrcKeys) {
+        final long blockSlots = Map.mergeBlockSlots(srcMap.keyCapacity, srcMap.size, keyCapacity, loadFactor);
+        final long blockCount = srcMap.keyCapacity / blockSlots;
+        final long blockSize = blockSlots * entrySize;
+        for (long block = 0; block < blockCount; block++) {
+            final long blockStart = srcMap.memStart + Map.mergeBlock(block, blockCount) * blockSize;
+            OUTER:
+            for (long srcAddr = blockStart, blockLimit = blockStart + blockSize; srcAddr < blockLimit; srcAddr += entrySize) {
+                long srcHashSizeFlags = Unsafe.getLong(srcAddr);
+                if (srcHashSizeFlags == 0) {
+                    continue;
+                }
+
+                long srcPtrWithUnstableFlags = Unsafe.getLong(srcAddr + 8);
+                int srcSize = unpackSize(srcHashSizeFlags);
+
+                // mask is guaranteed to have 32 or fewer bits sets -> we can use the stored 32 LSBs of the
+                // hash since the higher bits will be masked out and won't contribute to destAddr calculation
+                long srcHash = unpackHash(srcHashSizeFlags);
+                long destAddr = getStartAddress(srcHash & mask);
+
+                for (; ; ) {
+                    long dstHashSizeFlags = Unsafe.getLong(destAddr);
+                    if (dstHashSizeFlags == 0) {
+                        break;
+                    } else if (makePackComparable(dstHashSizeFlags) == makePackComparable(srcHashSizeFlags)) {
+                        // lower 32 bits of hash, size, and flags match, let's compare keys.
+                        long dstPtrWithUnstableFlags = Unsafe.getLong(destAddr + 8);
+
+                        if (Vect.memeq(srcPtrWithUnstableFlags & PTR_MASK, dstPtrWithUnstableFlags & PTR_MASK, srcSize)) {
+                            // Match found, merge values.
+                            mergeFunc.merge(
+                                    valueAt(destAddr),
+                                    srcMap.valueAt(srcAddr)
+                            );
+                            continue OUTER;
+                        }
+                    }
+                    destAddr = getNextAddress(destAddr);
+                }
+                // dst key not found, insert src key-value pair
+                if (ownsSrcKeys || (srcPtrWithUnstableFlags & PTR_UNSTABLE_MASK) == 0) {
+                    // our memory already, or a stable pointer
+                    Unsafe.copyMemory(srcAddr, destAddr, entrySize);
+                } else {
+                    // unstable pointer, copy key to our memory
+                    long arenaPtr = allocator.malloc(srcSize);
+                    Unsafe.copyMemory(srcPtrWithUnstableFlags & PTR_MASK, arenaPtr, srcSize);
+                    long arenaPtrWithUnstableFlags = arenaPtr | PTR_UNSTABLE_MASK;
+                    Unsafe.putLong(destAddr, srcHashSizeFlags);
+                    Unsafe.putLong(destAddr + 8, arenaPtrWithUnstableFlags);
+
+                    // copy value
+                    Unsafe.copyMemory(srcAddr + KEY_SIZE, destAddr + KEY_SIZE, entrySize - KEY_SIZE);
+                }
+                size++;
+                if (--free == 0) {
+                    try {
+                        rehash();
+                    } catch (CairoException e) {
+                        free = 1;
+                        throw e;
+                    }
+                }
+            }
+        }
     }
 
     private FlyweightPackedMapValue probe0(

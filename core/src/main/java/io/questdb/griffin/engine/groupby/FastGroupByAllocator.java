@@ -204,6 +204,41 @@ public class FastGroupByAllocator implements GroupByAllocator {
         this.memoryTracker = tracker;
     }
 
+    /**
+     * Takes over the memory that {@code src} handed out, which stays where it is, and leaves {@code src} empty. Returns
+     * false, and changes nothing, when another memory tracker accounts for the memory of {@code src}.
+     */
+    public boolean takeChunks(FastGroupByAllocator src) {
+        if (src.memoryTracker != memoryTracker) {
+            return false;
+        }
+        final DirectLongLongHashMap srcChunks = src.chunks;
+        final int n = srcChunks.capacity();
+        int i = 0;
+        try {
+            for (; i < n; i++) {
+                final long ptr = srcChunks.keyAtRaw(i);
+                if (ptr != 0) {
+                    chunks.put(ptr, srcChunks.valueAtRaw(i));
+                }
+            }
+        } catch (Throwable th) {
+            // The memory remains with src. The put that failed to grow the index may have added its key.
+            for (int j = Math.min(i, n - 1); j > -1; j--) {
+                final long ptr = srcChunks.keyAtRaw(j);
+                final long index = ptr != 0 ? chunks.keyIndex(ptr) : 0;
+                if (index < 0) {
+                    chunks.removeAt(index);
+                }
+            }
+            throw th;
+        }
+        allocated += src.allocated;
+        srcChunks.clear();
+        src._close();
+        return true;
+    }
+
     private void _close() {
         // The chunk index is lazy (openOnInit=false). An allocator closed without
         // ever being reopened (e.g. a SAMPLE BY subquery factory torn down on a

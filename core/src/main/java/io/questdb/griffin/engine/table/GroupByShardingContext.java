@@ -276,8 +276,7 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
         // Now do the actual merge.
         for (int i = 0; i < perWorkerMapCount; i++) {
             final Map srcMap = perWorkerFragments.getQuick(i).getMap();
-            destMap.merge(srcMap, functionUpdater);
-            srcMap.close();
+            destMap.mergeAndClose(srcMap, functionUpdater);
         }
 
         // Don't forget to update the stats.
@@ -330,12 +329,10 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
         for (int i = 0; i < perWorkerMapCount; i++) {
             final GroupByMapFragment srcFragment = perWorkerFragments.getQuick(i);
             final Map srcMap = srcFragment.getShards().getQuick(shardIndex);
-            destMap.merge(srcMap, functionUpdater);
-            srcMap.close();
+            destMap.mergeAndClose(srcMap, functionUpdater);
         }
         // Merge shard from the owner fragment.
-        destMap.merge(srcOwnerMap, functionUpdater);
-        srcOwnerMap.close();
+        destMap.mergeAndClose(srcOwnerMap, functionUpdater);
 
         // Don't forget to update the stats.
         if (configuration.isGroupByPresizeEnabled()) {

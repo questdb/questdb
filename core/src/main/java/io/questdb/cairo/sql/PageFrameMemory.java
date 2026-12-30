@@ -163,6 +163,15 @@ public interface PageFrameMemory {
     int getSourceColumnType(int columnIndex);
 
     /**
+     * Exclusive end of the rows the memory holds: the end of the current window of a frame that
+     * {@link PageFrameMemoryPool#navigateToWindow(int, IntHashSet)} decodes a window at a time, and
+     * {@link #getRowCount()} in any other case.
+     */
+    default long getWindowRowHi() {
+        return getRowCount();
+    }
+
+    /**
      * Returns true if any column has a column top (zero address).
      */
     boolean hasColumnTops();

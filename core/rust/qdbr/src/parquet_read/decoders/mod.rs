@@ -3,6 +3,8 @@
 //! These modules translate Parquet page payloads into QuestDB column buffers and
 //! share small conversion/iteration utilities used across decode paths.
 
+/// Bit-packed integers: reads at any position, and running sums of packed deltas.
+mod bit_unpack;
 /// Physical-to-logical value converters shared by primitive decoders.
 mod converters;
 /// Delta-binary-packed primitive decoder (`DELTA_BINARY_PACKED`).
@@ -19,7 +21,6 @@ mod rle;
 mod rle_dict_varchar_slice;
 /// Hybrid RLE + dictionary index decoder (`RLE_DICTIONARY`).
 mod rle_dictionary;
-pub(crate) mod unpack;
 
 use crate::parquet::error::{fmt_err, ParquetResult};
 
@@ -27,9 +28,12 @@ pub use self::dictionary::{
     BasePrimitiveDictDecoder, BaseVarDictDecoder, ConvertablePrimitiveDictDecoder,
     FixedDictDecoder, PrimitiveDictDecoder, RleLocalIsGlobalSymbolDictDecoder, VarDictDecoder,
 };
+pub use bit_unpack::PackedValues;
+pub(crate) use bit_unpack::PACK_SIZE;
 pub use converters::*;
 pub use delta_binary_packed::DeltaBinaryPackedDecoder;
 pub(crate) use delta_binary_packed::MiniblockIterator;
+pub(crate) use delta_length_array::decode_length_pack;
 pub use delta_length_array::DeltaLAVarcharSliceDecoder;
 pub use plain::{PlainBooleanDecoder, PlainPrimitiveDecoder};
 pub use rle::{RepeatN, RleBooleanDecoder, RleIterator};

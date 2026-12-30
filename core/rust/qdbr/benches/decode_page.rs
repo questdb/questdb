@@ -337,6 +337,64 @@ fn make_i64_data(row_count: usize, null_pct: u8, null_value: i64) -> Vec<i64> {
     data
 }
 
+/// Pseudo-random values from the whole range of the type.
+fn make_random_i64_data(row_count: usize, null_pct: u8) -> Vec<i64> {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    (0..row_count)
+        .map(|i| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            if is_null_at(i, null_pct) {
+                i64::MIN
+            } else {
+                // The low bits of the state have short periods.
+                (state ^ state >> 32) as i64
+            }
+        })
+        .collect()
+}
+
+/// As [`make_random_i64_data`], for `i32`.
+fn make_random_i32_data(row_count: usize, null_pct: u8) -> Vec<i32> {
+    make_random_i64_data(row_count, null_pct)
+        .into_iter()
+        .map(|value| {
+            if value == i64::MIN {
+                i32::MIN
+            } else {
+                value as i32
+            }
+        })
+        .collect()
+}
+
+/// Ascending values that differ by pseudo-random steps.
+fn make_uneven_i64_data(row_count: usize, null_pct: u8, max_step: u64) -> Vec<i64> {
+    let mut value = 1_700_000_000_000_000;
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    (0..row_count)
+        .map(|i| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            value += ((state >> 32) % max_step) as i64;
+            if is_null_at(i, null_pct) {
+                i64::MIN
+            } else {
+                value
+            }
+        })
+        .collect()
+}
+
+/// As [`make_uneven_i64_data`], for `i32`.
+fn make_uneven_i32_data(row_count: usize, null_pct: u8, max_step: u64) -> Vec<i32> {
+    make_uneven_i64_data(row_count, null_pct, max_step)
+        .into_iter()
+        .map(|value| match value {
+            i64::MIN => i32::MIN,
+            _ => (value - 1_700_000_000_000_000) as i32,
+        })
+        .collect()
+}
+
 fn decimal_primitive_type(
     physical_type: PhysicalType,
     precision: usize,
@@ -1561,6 +1619,55 @@ fn build_cases() -> Vec<BenchCase> {
         &INT_ENCODINGS,
         |np| make_i64_data(ROW_COUNT, np, i64::MIN)
     );
+    // Evenly spaced values leave the delta encoding with nothing to pack.
+    simd_cases!(
+        cases,
+        options,
+        "timestamp_steps_below_100",
+        Timestamp,
+        &[Encoding::DeltaBinaryPacked],
+        |np| make_uneven_i64_data(ROW_COUNT, np, 100)
+    );
+    simd_cases!(
+        cases,
+        options,
+        "timestamp_steps_below_1m",
+        Timestamp,
+        &[Encoding::DeltaBinaryPacked],
+        |np| make_uneven_i64_data(ROW_COUNT, np, 1_000_000)
+    );
+    simd_cases!(
+        cases,
+        options,
+        "int_steps_below_100",
+        Int,
+        &[Encoding::DeltaBinaryPacked],
+        |np| make_uneven_i32_data(ROW_COUNT, np, 100)
+    );
+    simd_cases!(
+        cases,
+        options,
+        "int_random",
+        Int,
+        &[Encoding::DeltaBinaryPacked],
+        |np| make_random_i32_data(ROW_COUNT, np)
+    );
+    simd_cases!(
+        cases,
+        options,
+        "long_random",
+        Long,
+        &[Encoding::DeltaBinaryPacked],
+        |np| make_random_i64_data(ROW_COUNT, np)
+    );
+    simd_cases!(
+        cases,
+        options,
+        "timestamp_steps_below_1h",
+        Timestamp,
+        &[Encoding::DeltaBinaryPacked],
+        |np| make_uneven_i64_data(ROW_COUNT, np, 3_600_000_000)
+    );
     simd_cases!(cases, options, "float", Float, &[Encoding::Plain], |np| {
         make_f32_data(ROW_COUNT, np)
     });
@@ -1918,6 +2025,18 @@ fn build_cases() -> Vec<BenchCase> {
             let primitive_type = primitive_type_for(column_type);
             let (page, dict) =
                 build_var_rle_dict_pages(&values, null_pct, ROW_COUNT, primitive_type);
+            let slice_primitive_type = primitive_type_for(column_type);
+            let (slice_page, slice_dict) =
+                build_var_rle_dict_pages(&values, null_pct, ROW_COUNT, slice_primitive_type);
+            cases.push(build_case_ascii(
+                format!("varchar_slice_dict_c{card}_n{null_pct}"),
+                slice_page,
+                Some(slice_dict),
+                ColumnType::new(ColumnTypeTag::VarcharSlice, 0),
+                None,
+                Some(true),
+                ROW_COUNT,
+            ));
             cases.push(build_case(
                 format!("varchar_dict_c{card}_n{null_pct}"),
                 page,

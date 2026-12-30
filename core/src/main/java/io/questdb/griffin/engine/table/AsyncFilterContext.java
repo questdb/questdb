@@ -170,11 +170,16 @@ public class AsyncFilterContext extends AsyncFilter implements Mutable {
                 false
         );
         final PageFrameMemoryPool pool = getMemoryPool(slotId);
-        final PageFrameMemory frameMemory = isLateMaterialization ? pool.navigateTo(frameIndex, filterColumns) : pool.navigateTo(frameIndex);
-        record.init(frameMemory);
         final DirectLongList rows = getFilteredRows(slotId);
-        // A frame whose row count is inexact reports its decoded count once decoded.
-        filterFrame(slotId, frameMemory, record, addressCache, frameMemory.getRowCount());
+        final PageFrameMemory frameMemory;
+        if (isLateMaterialization) {
+            frameMemory = filterFrameWindows(slotId, pool, frameIndex, record, addressCache);
+        } else {
+            frameMemory = pool.navigateTo(frameIndex);
+            record.init(frameMemory);
+            // A frame whose row count is inexact reports its decoded count once decoded.
+            filterFrame(slotId, frameMemory, record, addressCache, frameMemory.getRowCount());
+        }
         if (isLateMaterialization && rows.size() > 0 && frameMemory.populateRemainingColumns(filterColumns, rows, false)) {
             final PageFrameFilteredMemoryRecord filteredRecord = getPageFrameFilteredMemoryRecord(slotId);
             filteredRecord.of(frameMemory, record, filterColumns);
@@ -205,6 +210,57 @@ public class AsyncFilterContext extends AsyncFilter implements Mutable {
                 getFilteredRows(slotId),
                 frameRowCount
         );
+    }
+
+    /**
+     * Navigates the memory pool of {@code slotId} to a Parquet frame and filters it, see
+     * {@link AsyncFilter#filterFrameWindows}, into the filtered rows of {@code slotId}.
+     */
+    public PageFrameMemory filterFrameWindows(
+            int slotId,
+            PageFrameMemoryPool pool,
+            int frameIndex,
+            PageFrameMemoryRecord record,
+            PageFrameAddressCache pageAddressCache
+    ) {
+        return filterFrameWindows(
+                slotId,
+                pool,
+                frameIndex,
+                record,
+                pageAddressCache,
+                getDataAddresses(slotId),
+                getAuxAddresses(slotId),
+                getFilteredRows(slotId)
+        );
+    }
+
+    /**
+     * Leaves in the filtered rows of {@code slotId} the rows of the window {@code [rowLo, rowHi)} of the frame that
+     * pass the filter. The caller updates the selectivity statistics once it has filtered all windows of the frame.
+     */
+    public DirectLongList filterWindow(
+            int slotId,
+            PageFrameMemory frameMemory,
+            PageFrameMemoryRecord record,
+            PageFrameAddressCache pageAddressCache,
+            long rowLo,
+            long rowHi
+    ) {
+        final DirectLongList filteredRows = getFilteredRows(slotId);
+        filteredRows.clear();
+        filterRows(
+                slotId,
+                frameMemory,
+                record,
+                pageAddressCache,
+                getDataAddresses(slotId),
+                getAuxAddresses(slotId),
+                filteredRows,
+                rowLo,
+                rowHi
+        );
+        return filteredRows;
     }
 
     /**
