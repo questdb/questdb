@@ -226,7 +226,10 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             final long tzOffset = constantZoneOffset(tz, constantZoneRules(tz, call.argumentAt(4).getPosition(), timestampDriver), timestampDriver);
             range.of(range.getLo(), CommonUtils.shiftWithinRange(range.getHi(), tzOffset));
         }
-        MonotonicTimestampFunctionFactory.mapFloorWithOriginRange(range, effectiveOrigin(call, arguments, timestampDriver));
+        final CharSequence unitStr = arguments.constant(call.argumentAt(0)).getStrA(null);
+        final int unitPos = call.argumentAt(0).getPosition();
+        MonotonicTimestampFunctionFactory.mapFloorWithOriginRange(range, effectiveOrigin(call, arguments, timestampDriver), timestampDriver,
+                CommonUtils.getStrideMultiple(unitStr, unitPos), CommonUtils.getStrideUnit(unitStr, unitPos));
         return true;
     }
 

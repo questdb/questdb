@@ -1,0 +1,184 @@
+# name: test/sql/aggregate/having/test_having.test
+# description: Test HAVING clause
+# Expected results agree with DuckDB and PostgreSQL, except the queries that depend on SQLite's
+# alias rule, which PostgreSQL rejects. QuestDB differences are noted above each query.
+# group: [having]
+
+statement ok
+CREATE TABLE test (a INTEGER, b INTEGER)
+
+statement ok
+INSERT INTO test VALUES (11, 22), (13, 22), (12, 21)
+
+# HAVING with condition on group
+query IR
+SELECT b, SUM(a) AS sum FROM test GROUP BY b HAVING b=21 ORDER BY b;
+----
+21	12
+
+# HAVING with condition on sum
+query IR
+SELECT b, SUM(a) FROM test GROUP BY b HAVING SUM(a) < 20 ORDER BY b;
+----
+21	12
+
+# HAVING with condition on ALIAS
+# CONTROVERSIAL: this DOES work in SQLite, but not in PostgreSQL
+query IR
+SELECT b, SUM(a) AS sum FROM test GROUP BY b HAVING sum < 20 ORDER BY b;
+----
+21	12
+
+# HAVING on an aggregate that the select list does not hold
+query IR
+SELECT b, SUM(a) AS sum FROM test GROUP BY b HAVING COUNT(*) = 1 ORDER BY b;
+----
+21	12
+
+# expression in having
+query IR
+SELECT b, SUM(a) FROM test GROUP BY b HAVING SUM(a)+10>28;
+----
+22	24
+
+# a key and an aggregate in one condition
+query IR
+SELECT b, SUM(a) FROM test GROUP BY b HAVING b = 21 OR SUM(a) > 20 ORDER BY b;
+----
+21	12
+22	24
+
+query IR
+SELECT b, SUM(a) FROM test GROUP BY b HAVING NOT (SUM(a) > 20) ORDER BY b;
+----
+21	12
+
+query IR
+SELECT b, SUM(a) FROM test GROUP BY b HAVING SUM(a) IN (12, 13) ORDER BY b;
+----
+21	12
+
+query IR
+SELECT b, SUM(a) FROM test GROUP BY b HAVING COUNT(DISTINCT a) = 2 ORDER BY b;
+----
+22	24
+
+# uncorrelated subquery in having
+query IR
+SELECT b, SUM(a) FROM test GROUP BY b HAVING SUM(a)>(SELECT SUM(t.a)*0.5 FROM test t);
+----
+22	24
+
+# QuestDB difference: correlated sub-queries are not supported
+statement error Invalid table name or alias
+SELECT test.b, SUM(a) FROM test GROUP BY test.b HAVING SUM(a)=(SELECT SUM(a) FROM test t WHERE test.b=t.b) ORDER BY test.b;
+
+# HAVING without GROUP BY filters the single group
+query R
+SELECT SUM(a) FROM test HAVING SUM(a) > 30;
+----
+36
+
+query R
+SELECT SUM(a) FROM test HAVING SUM(a) > 40;
+----
+
+query I
+SELECT COUNT(*) FROM test WHERE a > 100 HAVING COUNT(*) = 0;
+----
+0
+
+query II
+SELECT b, COUNT(*) FROM test WHERE a > 100 GROUP BY b HAVING COUNT(*) = 0;
+----
+
+# a column that is neither grouped nor aggregated
+statement error column must appear in GROUP BY clause or aggregate function
+SELECT b, SUM(a) FROM test GROUP BY b HAVING a > 11;
+
+statement error HAVING requires GROUP BY, SAMPLE BY or an aggregate function
+SELECT b FROM test HAVING b > 21;
+
+# QuestDB difference: without GROUP BY, the columns outside aggregates are the keys, which
+# PostgreSQL rejects
+query IR
+SELECT b, SUM(a) FROM test HAVING COUNT(*) > 1;
+----
+22	24
+
+# QuestDB difference: a name that is not a grouping key reads the select alias, so a is SUM(a)
+# here, where PostgreSQL reads the column a and rejects the query
+query IR
+SELECT b, SUM(a) AS a FROM test GROUP BY b HAVING a > 20;
+----
+22	24
+
+# a grouping key wins over a select alias of the same name, as in PostgreSQL
+query IR
+SELECT b % 2 AS b, SUM(a) FROM test GROUP BY test.b HAVING b = 21;
+----
+1	12
+
+# so does a grouping expression over a column that an alias names, as in PostgreSQL; DuckDB reads
+# the alias and returns no row
+query IR
+SELECT b % 2 AS k, SUM(a) AS b FROM test GROUP BY test.b % 2 HAVING b % 2 = 1;
+----
+1	12
+
+# a condition repeats a boolean grouping expression, also under NOT
+query TR
+SELECT b <> 21 AS k, SUM(a) FROM test GROUP BY b <> 21 HAVING b <> 21;
+----
+true	24
+
+query TR
+SELECT b = 21 AS k, SUM(a) FROM test GROUP BY b = 21 HAVING NOT (b = 21);
+----
+false	24
+
+query TR
+SELECT b <> 21 AS k, SUM(a) FROM test GROUP BY b <> 21 HAVING b != 21;
+----
+true	24
+
+# a CASE over a boolean grouping expression reads the key
+query IR
+SELECT CASE WHEN b = 21 THEN 1 ELSE 0 END AS k, SUM(a) FROM test GROUP BY b = 21 ORDER BY k;
+----
+0	24
+1	12
+
+query TR
+SELECT b = 21 AS k, SUM(a) FROM test GROUP BY b = 21 HAVING CASE WHEN b = 21 THEN SUM(a) > 20 ELSE SUM(a) > 0 END;
+----
+false	24
+
+# DISTINCT returns the selected columns, not the aggregate that only HAVING reads
+query IR
+SELECT DISTINCT b, SUM(a) FROM test GROUP BY b HAVING COUNT(*) > 1;
+----
+22	24
+
+# HAVING reads the computed value of an alias
+query II
+SELECT b, COUNT(*) + 1 AS n FROM test GROUP BY b HAVING n > 2 OR n < 0 ORDER BY b;
+----
+22	3
+
+# QuestDB difference: HAVING needs GROUP BY, SAMPLE BY or an aggregate function, where PostgreSQL
+# groups all rows
+statement error HAVING requires GROUP BY, SAMPLE BY or an aggregate function
+SELECT 42 FROM test HAVING 42 > 20;
+
+# QuestDB difference: without FROM, HAVING reads as the alias of the column before it
+statement error 'from' or 'over' expected
+SELECT 42 HAVING 42 > 20;
+
+# QuestDB difference: a NULL literal is not a boolean condition, as in WHERE
+statement error boolean expression expected
+SELECT b, SUM(a) FROM test GROUP BY b HAVING NULL;
+
+# HAVING after ORDER BY is a syntax error, as in PostgreSQL
+statement error HAVING must be placed before the WINDOW, SUBSAMPLE, ORDER BY and LIMIT clauses
+SELECT b, SUM(a) FROM test GROUP BY b ORDER BY b HAVING SUM(a) > 20;
