@@ -230,8 +230,9 @@ public class DdlListenerTest extends AbstractCairoTest {
                     calls.clear();
                     try {
                         execute(
-                                "CREATE TABLE x AS (SELECT CASE WHEN x = 2 THEN NULL ELSE x::TIMESTAMP END ts, x v FROM long_sequence(3)) "
-                                        + "TIMESTAMP(ts) PARTITION BY DAY " + walMode
+                                """
+                                        CREATE TABLE x AS (SELECT CASE WHEN x = 2 THEN NULL ELSE x::TIMESTAMP END ts, x v FROM long_sequence(3))
+                                        TIMESTAMP(ts) PARTITION BY DAY\s""" + walMode
                         );
                         Assert.fail("expected the copy to fail");
                     } catch (CairoException e) {
@@ -507,8 +508,9 @@ public class DdlListenerTest extends AbstractCairoTest {
                 calls.clear();
                 engine.setDdlListener(newCreateAndDropRecorder(calls, null, false));
                 assertExceptionNoLeakCheck(
-                        "CREATE TABLE x AS (SELECT CASE WHEN x = 2 THEN NULL ELSE x::TIMESTAMP END ts, x v FROM long_sequence(3)) "
-                                + "TIMESTAMP(ts) PARTITION BY DAY " + walMode,
+                        """
+                                CREATE TABLE x AS (SELECT CASE WHEN x = 2 THEN NULL ELSE x::TIMESTAMP END ts, x v FROM long_sequence(3))
+                                TIMESTAMP(ts) PARTITION BY DAY\s""" + walMode,
                         13,
                         "designated timestamp column cannot be NULL"
                 );
@@ -527,15 +529,17 @@ public class DdlListenerTest extends AbstractCairoTest {
                 calls.clear();
                 // the second row has no designated timestamp
                 assertExceptionNoLeakCheck(
-                        "CREATE TABLE x AS (SELECT CASE WHEN x = 2 THEN NULL ELSE x::TIMESTAMP END ts, x v FROM long_sequence(3)) "
-                                + "TIMESTAMP(ts) PARTITION BY DAY " + walMode,
+                        """
+                                CREATE TABLE x AS (SELECT CASE WHEN x = 2 THEN NULL ELSE x::TIMESTAMP END ts, x v FROM long_sequence(3))
+                                TIMESTAMP(ts) PARTITION BY DAY\s""" + walMode,
                         13,
                         "designated timestamp column cannot be NULL"
                 );
                 // a value that the copy cannot cast
                 assertExceptionNoLeakCheck(
-                        "CREATE TABLE y AS (SELECT x::TIMESTAMP ts, x * 500 v FROM long_sequence(3)), CAST(v AS BYTE) "
-                                + "TIMESTAMP(ts) PARTITION BY DAY " + walMode,
+                        """
+                                CREATE TABLE y AS (SELECT x::TIMESTAMP ts, x * 500 v FROM long_sequence(3)), CAST(v AS BYTE)
+                                TIMESTAMP(ts) PARTITION BY DAY\s""" + walMode,
                         0,
                         "inconvertible value: 500 [LONG -> BYTE]"
                 );
@@ -657,11 +661,11 @@ public class DdlListenerTest extends AbstractCairoTest {
             // default DdlListener treats rolled back creation as a drop
             engine.setDdlListener(newCreateAndDropRecorder(calls, null, false));
             try {
-                execute(
-                        "CREATE LIVE VIEW LV_TARGET FLUSH EVERY 1s START FROM NOW AS ("
-                                + "SELECT ts, avg_x, count(*) OVER (PARTITION BY avg_x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn "
-                                + "FROM mv_cycle)"
-                );
+                execute("""
+                        CREATE LIVE VIEW LV_TARGET FLUSH EVERY 1s START FROM NOW AS (
+                            SELECT ts, avg_x, count(*) OVER (PARTITION BY avg_x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn
+                            FROM mv_cycle
+                        )""");
                 Assert.fail("expected the loop to be refused");
             } catch (CairoException e) {
                 assertContains(e.getFlyweightMessage(), "circular dependency detected for live view");
@@ -679,11 +683,11 @@ public class DdlListenerTest extends AbstractCairoTest {
                 engine.setDdlListener(newCreateAndDropRecorder(calls, failingCall));
                 calls.clear();
                 try {
-                    execute(
-                            "CREATE LIVE VIEW LV_TARGET FLUSH EVERY 1s START FROM NOW AS ("
-                                    + "SELECT ts, avg_x, count(*) OVER (PARTITION BY avg_x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn "
-                                    + "FROM mv_cycle)"
-                    );
+                    execute("""
+                            CREATE LIVE VIEW LV_TARGET FLUSH EVERY 1s START FROM NOW AS (
+                                SELECT ts, avg_x, count(*) OVER (PARTITION BY avg_x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn
+                                FROM mv_cycle
+                            )""");
                     Assert.fail("expected the loop to be refused");
                 } catch (CairoException e) {
                     assertContains(e.getFlyweightMessage(), "circular dependency detected for live view");
@@ -787,10 +791,9 @@ public class DdlListenerTest extends AbstractCairoTest {
             engine.setDdlListener(newCreateAndDropRecorder(calls, null));
             failNextTableRemoval.set(true);
             try {
-                execute(
-                        "CREATE TABLE x AS (SELECT CASE WHEN x = 2 THEN NULL ELSE x::TIMESTAMP END ts, x v FROM long_sequence(3)) "
-                                + "TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL"
-                );
+                execute("""
+                        CREATE TABLE x AS (SELECT CASE WHEN x = 2 THEN NULL ELSE x::TIMESTAMP END ts, x v FROM long_sequence(3))
+                        TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
                 Assert.fail("expected the drop to fail");
             } catch (CairoException e) {
                 assertContains(e.getFlyweightMessage(), "could not remove table");
@@ -806,6 +809,72 @@ public class DdlListenerTest extends AbstractCairoTest {
             );
             Assert.assertNotNull(engine.getTableTokenIfExists("x"));
             execute("DROP TABLE x");
+        });
+    }
+
+    @Test
+    public void testDdlListenerInterruptRetriesDropStartedOnFailedCreate() throws Exception {
+        // When onTableOrViewOrMatViewDropStarted() fails because the calling thread was interrupted,
+        // failed-CREATE cleanup must retry DropStarted uninterruptibly, avoid suppressing the interrupt
+        // failure onto the create error, still run rollback + DropFinished, and preserve the thread's
+        // interrupt status on exit.
+        assertMemoryLeak(() -> {
+            final StringSink calls = new StringSink();
+            for (String walMode : new String[]{"WAL", "BYPASS WAL"}) {
+                calls.clear();
+                final AtomicBoolean hasInterruptedOnce = new AtomicBoolean(false);
+                engine.setDdlListener(new DefaultDdlListener() {
+                    @Override
+                    public void onTableOrViewOrMatViewCreateRolledBack(SecurityContext securityContext, TableToken tableToken) {
+                        calls.put("rolled back ").put(tableToken.getTableName()).put('\n');
+                    }
+
+                    @Override
+                    public void onTableOrViewOrMatViewCreated(SecurityContext securityContext, TableToken tableToken, int tableKind) {
+                        calls.put("created ").put(tableToken.getTableName()).put('\n');
+                    }
+
+                    @Override
+                    public void onTableOrViewOrMatViewDropFinished(CharSequence name) {
+                        calls.put("finished ").put(name).put('\n');
+                    }
+
+                    @Override
+                    public void onTableOrViewOrMatViewDropStarted(CharSequence name) {
+                        calls.put("started ").put(name).put('\n');
+                        if (hasInterruptedOnce.compareAndSet(false, true)) {
+                            Thread.currentThread().interrupt();
+                            throw CairoException.nonCritical().put("interrupted waiting for drop fence");
+                        }
+                    }
+                });
+                try {
+                    execute(
+                            """
+                                    CREATE TABLE x AS (SELECT CASE WHEN x = 2 THEN NULL ELSE x::TIMESTAMP END ts, x v FROM long_sequence(3))
+                                    TIMESTAMP(ts) PARTITION BY DAY\s""" + walMode
+                    );
+                    Assert.fail("expected the copy to fail");
+                } catch (CairoException e) {
+                    assertContains(e.getFlyweightMessage(), "designated timestamp column cannot be NULL");
+                    Assert.assertEquals(0, e.getSuppressed().length);
+                    Assert.assertTrue("interrupt status must be preserved on exit", Thread.currentThread().isInterrupted());
+                } finally {
+                    Thread.interrupted();
+                }
+                assertEquals(
+                        """
+                                created x
+                                started x
+                                started x
+                                rolled back x
+                                finished x
+                                """,
+                        calls
+                );
+                Assert.assertNull(engine.getTableTokenIfExists("x"));
+                drainWalQueue();
+            }
         });
     }
 
@@ -1229,8 +1298,9 @@ public class DdlListenerTest extends AbstractCairoTest {
             try {
                 // the second row has no designated timestamp
                 assertExceptionNoLeakCheck(
-                        "CREATE TABLE x AS (SELECT CASE WHEN x = 2 THEN NULL ELSE x::TIMESTAMP END ts, x v FROM long_sequence(3)) "
-                                + "TIMESTAMP(ts) PARTITION BY DAY WAL",
+                        """
+                                CREATE TABLE x AS (SELECT CASE WHEN x = 2 THEN NULL ELSE x::TIMESTAMP END ts, x v FROM long_sequence(3))
+                                TIMESTAMP(ts) PARTITION BY DAY WAL""",
                         13,
                         "designated timestamp column cannot be NULL"
                 );
