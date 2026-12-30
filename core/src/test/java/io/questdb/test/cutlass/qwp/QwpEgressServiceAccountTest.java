@@ -28,6 +28,7 @@ import io.questdb.Bootstrap;
 import io.questdb.FactoryProviderImpl;
 import io.questdb.PropBootstrapConfiguration;
 import io.questdb.PropServerConfiguration;
+import io.questdb.PropertyKey;
 import io.questdb.ServerConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.SecurityContext;
@@ -46,10 +47,14 @@ import io.questdb.cutlass.qwp.protocol.QwpVarint;
 import io.questdb.cutlass.qwp.server.egress.QwpEgressUpgradeProcessor;
 import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
 import io.questdb.std.Chars;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.FilesFacadeImpl;
 import io.questdb.std.Misc;
+import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractBootstrapTest;
 import io.questdb.test.TestServerMain;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.After;
@@ -61,11 +66,16 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -88,6 +98,12 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
     // counts the role switches of the node, each of which makes every security context forget the account it
     // assumed, as Enterprise's does
     private static final AtomicInteger ROLE_SWITCHES = new AtomicInteger();
+    // how many of the next switches between accounts fail before they work again
+    private static final AtomicInteger SWITCH_FAILURES = new AtomicInteger();
+    // the principals that created a table, in order
+    private static final List<String> TABLE_CREATORS = new CopyOnWriteArrayList<>();
+    // the service accounts that do not exist or are disabled
+    private static final Set<String> UNAVAILABLE = ConcurrentHashMap.newKeySet();
     private static final String WHO = "SELECT current_user() u, session_user() s FROM long_sequence(1)";
     // whether the security contexts ignore the account they are to assume, and keep running as the principal
     private static volatile boolean isAssumeIgnored;
@@ -109,6 +125,9 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
         ASSUMABLE.clear();
         ASSUMABLE.add("sa");
         ASSUMABLE.add("s\u00e9rvice \u20ac\uD834\uDD1E");
+        SWITCH_FAILURES.set(0);
+        TABLE_CREATORS.clear();
+        UNAVAILABLE.clear();
         isAssumeIgnored = false;
         isRoleSwitchedByTruncate = false;
         isSwitchFailing = false;
@@ -118,6 +137,9 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
     @After
     public void tearDownServiceAccounts() {
         ASSUMABLE.clear();
+        SWITCH_FAILURES.set(0);
+        TABLE_CREATORS.clear();
+        UNAVAILABLE.clear();
         isAssumeIgnored = false;
         isRoleSwitchedByTruncate = false;
         isSwitchFailing = false;
@@ -237,6 +259,48 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testExportRunsAsTheAccountThatSubmittedIt() throws Exception {
+        // COPY answers once its export is queued. The export runs as the account that
+        // submitted it, whatever the connection's next queries run as.
+        createDummyConfiguration(
+                PropertyKey.CAIRO_SQL_COPY_ROOT + "=export",
+                PropertyKey.EXPORT_WORKER_COUNT + "=1"
+        );
+        assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startWithServiceAccounts();
+                 QwpQueryClient client = newClient()) {
+                client.connect();
+                // the only export worker waits for the first row of a table, so the exports behind it stay queued
+                serverMain.execute("CREATE TABLE awaited (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                copy(client, "COPY (SELECT x FROM long_sequence(1) WHERE x > 0 AND wait_wal_table('awaited', 1))"
+                        + " TO 'waiting' WITH FORMAT PARQUET");
+
+                final String asPrincipal = copy(client, "COPY (SELECT current_user() u FROM long_sequence(1)) TO 'principal' WITH FORMAT PARQUET");
+                client.setServiceAccount("sa");
+                final String asAccount = copy(client, "COPY (SELECT current_user() u FROM long_sequence(2)) TO 'account' WITH FORMAT PARQUET");
+                client.setServiceAccount("s\u00e9rvice \u20ac\uD834\uDD1E");
+                Assert.assertEquals(Arrays.asList("s\u00e9rvice \u20ac\uD834\uDD1E", PRINCIPAL), who(client));
+                client.setServiceAccount(null);
+                Assert.assertEquals(Arrays.asList(PRINCIPAL, PRINCIPAL), who(client));
+
+                serverMain.assertSql(
+                        "SELECT username FROM export_activity() WHERE export_id = '" + asAccount + "'",
+                        "username\nsa\n"
+                );
+                serverMain.execute("INSERT INTO awaited VALUES (1::TIMESTAMP)");
+                for (String id : new String[]{asPrincipal, asAccount}) {
+                    TestUtils.assertEventually(() -> serverMain.assertSql(
+                            "SELECT phase, status, message FROM 'sys.copy_export_log' WHERE id = '" + id + "' LIMIT -1",
+                            "phase\tstatus\tmessage\nsuccess\tfinished\t\n"
+                    ));
+                }
+                serverMain.assertSql("SELECT u FROM read_parquet('principal.parquet')", "u\nadmin\n");
+                serverMain.assertSql("SELECT u FROM read_parquet('account.parquet')", "u\nsa\nsa\n");
+            }
+        });
+    }
+
+    @Test
     public void testFailedSwitchLeavesTheClientTheAccountItNamed() throws Exception {
         // The context can neither assume an account nor leave the one it assumed for
         // the query before, so the connection keeps running as that one. The query
@@ -265,6 +329,84 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
                     Assert.assertEquals(Arrays.asList(account != null ? account : PRINCIPAL, PRINCIPAL), who(client));
                     Assert.assertEquals(account, client.getServiceAccount());
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testFailureThatPassesLeavesTheClientTheAccountItNamed() throws Exception {
+        // The context cannot tell, for a moment, whether the principal may assume the
+        // account: a reload of the access lists fails, and the next one works. The
+        // query fails, and the connection leaves the account of the query before, if
+        // it ran as one. That refuses no account, so the client keeps the one it
+        // named, or none, and its next query runs as it.
+        assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startWithServiceAccounts()) {
+                final String other = "s\u00e9rvice \u20ac\uD834\uDD1E";
+                // what the query before ran as, and what the failing one names
+                for (String[] accounts : new String[][]{{null, "sa"}, {"sa", "sa"}, {"sa", other}, {"sa", null}}) {
+                    try (QwpQueryClient client = newClient()) {
+                        client.connect();
+                        if (accounts[0] != null) {
+                            client.setServiceAccount(accounts[0]);
+                            Assert.assertEquals(Arrays.asList(accounts[0], PRINCIPAL), who(client));
+                        }
+                        client.setServiceAccount(accounts[1]);
+                        SWITCH_FAILURES.set(1);
+                        final Rows failed = new Rows(client);
+                        client.execute(WHO, failed);
+                        Assert.assertEquals(0, SWITCH_FAILURES.get());
+                        Assert.assertEquals(QwpConstants.STATUS_INTERNAL_ERROR, failed.errorStatus);
+                        Assert.assertEquals("[-1] cannot refresh the access lists", failed.error);
+                        Assert.assertTrue(failed.values.isEmpty());
+                        Assert.assertEquals(accounts[1], failed.accountAtEnd);
+                        Assert.assertEquals(accounts[1], client.getServiceAccount());
+                        Assert.assertEquals(Arrays.asList(accounts[1] != null ? accounts[1] : PRINCIPAL, PRINCIPAL), who(client));
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testImportRunsAsTheAccountThatSubmittedIt() throws Exception {
+        // As an export, see testExportRunsAsTheAccountThatSubmittedIt(). The import
+        // creates its table once it has opened the file, which waits until the
+        // connection runs as the principal again.
+        createDummyConfiguration(PropertyKey.CAIRO_SQL_COPY_ROOT + "=import");
+        Files.writeString(Files.createDirectories(Path.of(root, "import")).resolve("in.csv"), "x\n1\n2\n");
+        final CountDownLatch mayOpen = new CountDownLatch(1);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (Utf8s.endsWithAscii(name, "in.csv")) {
+                    try {
+                        Assert.assertTrue(mayOpen.await(1, TimeUnit.MINUTES));
+                    } catch (InterruptedException e) {
+                        throw new AssertionError(e);
+                    }
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startWithServiceAccounts(ff);
+                 QwpQueryClient client = newClient()) {
+                client.connect();
+                client.setServiceAccount("sa");
+                TABLE_CREATORS.clear();
+                final String id = copy(client, "COPY imported FROM 'in.csv' WITH HEADER true");
+                client.setServiceAccount(null);
+                Assert.assertEquals(Arrays.asList(PRINCIPAL, PRINCIPAL), who(client));
+                mayOpen.countDown();
+
+                TestUtils.assertEventually(() -> serverMain.assertSql(
+                        "SELECT status, rows_imported FROM 'sys.text_import_log' WHERE id = '" + id + "' LIMIT -1",
+                        "status\trows_imported\nfinished\t2\n"
+                ));
+                Assert.assertEquals(List.of("sa"), TABLE_CREATORS);
+            } finally {
+                mayOpen.countDown();
             }
         });
     }
@@ -394,9 +536,9 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
 
     @Test
     public void testRefusedAccountRunsTheConnectionAsThePrincipal() throws Exception {
-        // An account the principal may not assume, or no longer may, fails the
-        // query that names it, as /exec fails a request whose qdbServiceAccount
-        // cookie it refuses. The error points nowhere in the SQL text, and the
+        // An account that is disabled, or that the principal may not assume, or no
+        // longer may, fails the query that names it, as /exec fails a request whose
+        // qdbServiceAccount cookie it refuses. The error points nowhere in the SQL text, and the
         // connection, and so the client, runs as the principal afterwards.
         assertMemoryLeak(() -> {
             try (TestServerMain ignored = startWithServiceAccounts();
@@ -411,6 +553,19 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
                 Assert.assertNull(refused.accountAtEnd);
                 Assert.assertNull(client.getServiceAccount());
                 Assert.assertEquals(Arrays.asList(PRINCIPAL, PRINCIPAL), who(client));
+
+                // disabled while the connection runs as the account
+                client.setServiceAccount("sa");
+                Assert.assertEquals(Arrays.asList("sa", PRINCIPAL), who(client));
+                UNAVAILABLE.add("sa");
+                final Rows disabled = new Rows(client);
+                client.execute(WHO, disabled);
+                Assert.assertEquals(QwpConstants.STATUS_INTERNAL_ERROR, disabled.errorStatus);
+                Assert.assertEquals("[-1] Service account is disabled [name=sa]", disabled.error);
+                Assert.assertNull(disabled.accountAtEnd);
+                Assert.assertNull(client.getServiceAccount());
+                Assert.assertEquals(Arrays.asList(PRINCIPAL, PRINCIPAL), who(client));
+                UNAVAILABLE.clear();
 
                 // revoked while the connection runs as the account
                 client.setServiceAccount("sa");
@@ -505,6 +660,17 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
         });
     }
 
+    /**
+     * Runs a COPY statement and returns the id of the export or import it queued.
+     */
+    private static String copy(QwpQueryClient client, String sql) {
+        final Rows rows = new Rows(client);
+        client.execute(sql, rows);
+        Assert.assertNull(rows.error, rows.error);
+        Assert.assertEquals(1, rows.values.size());
+        return rows.values.get(0);
+    }
+
     private static QwpQueryClient newClient() {
         return QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";failover=off;");
     }
@@ -515,6 +681,10 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
      * as {@link #openingServiceAccount}.
      */
     private static TestServerMain startWithServiceAccounts() {
+        return startWithServiceAccounts(FilesFacadeImpl.INSTANCE);
+    }
+
+    private static TestServerMain startWithServiceAccounts(FilesFacade ff) {
         final SecurityContextFactory factory = new SecurityContextFactory() {
             @Override
             public SecurityContext getInstance(@NotNull PrincipalContext principalContext, byte interfaceId) {
@@ -537,7 +707,7 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
                                 getEnv(),
                                 bootstrap.getLog(),
                                 bootstrap.getBuildInformation(),
-                                FilesFacadeImpl.INSTANCE,
+                                ff,
                                 bootstrap.getMicrosecondClock(),
                                 (configuration, engine, freeOnExit) -> new FactoryProviderImpl(configuration) {
                                     @Override
@@ -644,9 +814,10 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
     /**
      * Runs as the principal, or as the service account it assumed, as
      * Enterprise's security context does; allows every operation. It may assume
-     * the accounts of {@link #ASSUMABLE}, which the tests change while it runs,
-     * so it refuses an account it may no longer assume, and fails to switch while
-     * {@link #isSwitchFailing} is set. It starts as {@code assumed}, as
+     * the accounts of {@link #ASSUMABLE} that are not {@link #UNAVAILABLE}, which
+     * the tests change while it runs, so it refuses an account it may no longer
+     * assume. It fails to switch while {@link #isSwitchFailing} is set or
+     * {@link #SWITCH_FAILURES} are left. It starts as {@code assumed}, as
      * Enterprise's does once the qdbServiceAccount cookie of the request has run,
      * and forgets the account when the node switches role, see
      * {@link #ROLE_SWITCHES}, as Enterprise's connection gets a new context then.
@@ -664,8 +835,17 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
         }
 
         @Override
+        public SecurityContext asBackgroundContext() {
+            final CharSequence current = getPrincipal();
+            return new ServiceAccountSecurityContext(principal, Chars.equals(current, principal) ? null : current.toString());
+        }
+
+        @Override
         public void assumeServiceAccount(CharSequence serviceAccountName) {
             checkSwitch();
+            if (UNAVAILABLE.contains(Chars.toString(serviceAccountName))) {
+                throw CairoException.serviceAccountRefusal().put("Service account is disabled [name=").put(serviceAccountName).put(']');
+            }
             if (!ASSUMABLE.contains(Chars.toString(serviceAccountName))) {
                 throw CairoException.authorization().put("User cannot assume service account [user=").put(principal)
                         .put(", service account=").put(serviceAccountName).put(']');
@@ -675,6 +855,11 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
             }
             roleSwitches = ROLE_SWITCHES.get();
             assumed = Chars.toString(serviceAccountName);
+        }
+
+        @Override
+        public void authorizeTableCreate() {
+            TABLE_CREATORS.add(getPrincipal().toString());
         }
 
         @Override
@@ -715,7 +900,7 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
         }
 
         private static void checkSwitch() {
-            if (isSwitchFailing) {
+            if (isSwitchFailing || SWITCH_FAILURES.getAndUpdate(n -> Math.max(n - 1, 0)) > 0) {
                 throw CairoException.nonCritical().put("cannot refresh the access lists");
             }
         }

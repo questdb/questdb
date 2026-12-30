@@ -198,8 +198,8 @@ public final class QwpEgressMsgKind {
     public static final int QUERY_FLAG_RESET_DICT = 0x01;
     /**
      * {@code QUERY_REQUEST.query_flags} bit: run the query as the service
-     * account the request names, and report the account the connection runs as
-     * after the query. The request carries
+     * account the request names, and report the account that the client's next
+     * query is to name. The request carries
      * {@code service_account:varint_len+utf8} after {@code query_flags}, behind
      * the fields of the lower flag bits: after {@code max_rows} when
      * {@link #QUERY_FLAG_MAX_ROWS} is set too. A name assumes that account, as
@@ -221,7 +221,10 @@ public final class QwpEgressMsgKind {
      * other flags: the account the query ran as, empty for its principal.
      * {@code ASSUME SERVICE ACCOUNT} and {@code EXIT SERVICE ACCOUNT} change
      * it, and so does the server, which switches back to the principal when
-     * the principal can no longer assume the account. A security context that
+     * the principal can no longer assume the account. A server that could not
+     * check the account, such as a replica that cannot refresh its access
+     * lists, fails the query too, but reports the account the query was to run
+     * as, so the client's next query tries again. A security context that
      * drops the account by itself while the query runs, as QuestDB
      * Enterprise's does when the node switches role, does not change it: the
      * next query names the account again, and the server checks it again. A

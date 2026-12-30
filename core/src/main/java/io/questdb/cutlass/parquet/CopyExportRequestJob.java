@@ -293,6 +293,8 @@ public class CopyExportRequestJob extends AbstractQueueConsumerJob<CopyExportReq
                         .setInterruption(true)
                         .setCancellation(true);
             }
+            // Looks at the principal again, whose permissions and memory limit can have changed while the export waited.
+            localTaskCopy.getSecurityContext().checkEntityEnabled();
             serialExporter.of(localTaskCopy);
             final SqlExecutionContextImpl executionContext = serialExporter.getSqlExecutionContext();
             owner.begin(entry.getSqlText(), executionContext, CompiledQuery.SELECT);

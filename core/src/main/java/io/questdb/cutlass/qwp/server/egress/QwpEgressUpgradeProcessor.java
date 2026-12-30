@@ -1461,10 +1461,11 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * not read the connection. The query's circuit breaker then hears the
      * CANCEL through {@link QwpEgressCancelProbe} and cancels the query, but
      * only where the thread that serves the connection consults it. A parallel
-     * filter that finds few rows, and a statement that writes, do not, and run
-     * to their end. The frame loop later drops the CANCEL here, as one for a
-     * query that has ended. A stream parked on write backpressure still hears
-     * it only once the send resumes.
+     * filter that finds few rows, a statement that writes, and a pseudo-SELECT
+     * once it has taken effect, such as COPY, do not, and run to their end. The
+     * frame loop later drops the CANCEL here, as one for a query that has ended.
+     * A stream parked on write backpressure still hears it only once the send
+     * resumes.
      */
     private void handleCancel(HttpConnectionContext context, QwpEgressProcessorState state, long payload, int length) {
         try {
@@ -2090,11 +2091,13 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * records the account it runs as, which its trailer reports, see
      * {@link QwpEgressProcessorState#recordQueryServiceAccount()}.
      * <p>
-     * A security context can also fail to leave the account of an earlier
-     * request, as QuestDB Enterprise's does on a replica that cannot refresh its
-     * access lists. The request then fails too, and its trailer reports the
-     * account it was to run as rather than that earlier one, which the client
-     * would otherwise take for its own: the client's next query tries again.
+     * A security context can also fail to tell whether the principal may run as
+     * the account, as QuestDB Enterprise's does on a replica that cannot refresh
+     * its access lists. That refuses no account, and may pass: the request fails
+     * too, but its trailer reports the account it was to run as, so the client's
+     * next query tries again. It reports neither the principal, which the client
+     * would run its next queries as, nor the account of an earlier request, which
+     * the connection may still run as when the context could not leave it either.
      *
      * @return false when the request failed, and its {@code QUERY_ERROR} went out
      */
@@ -2127,8 +2130,11 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             return true;
         } catch (CairoException e) {
             exitAssumedServiceAccount(securityContext);
-            state.recordQueryServiceAccount();
-            LOG.info().$("Egress service account refused [fd=").$(context.getFd())
+            if (e.isAuthorizationError() || e.isServiceAccountRefusal()) {
+                state.recordQueryServiceAccount();
+            }
+            // Any other error does not answer for the account, so the trailer keeps the one the request names.
+            LOG.info().$("Egress service account not assumed [fd=").$(context.getFd())
                     .$(", requestId=").$(requestId)
                     .$(", serviceAccount=").$safe(serviceAccount)
                     .$(", error=").$safe(e.getFlyweightMessage()).I$();
@@ -2719,13 +2725,19 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                         QwpEgressMsgKind.NO_ERROR_POSITION);
                 return;
             }
+            // The answer of a pseudo-SELECT, such as COPY, is one row, and the statement
+            // has taken effect: neither a CANCEL nor its timeout may replace the row, and
+            // it does not wait for credit, where a CANCEL would end it.
+            final boolean isPseudoSelect = state.isStreamingPseudoSelect();
             // The page-frame path never consults the breaker inside the SQL layer; this
             // between-batch check is the only timeout/disconnect enforcement it gets.
-            circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+            if (!isPseudoSelect) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+            }
             // Credit-limited streams park when the client-advertised budget hits
             // zero. The next CREDIT frame replenishes via handleCredit and
             // re-enters streamResults to continue.
-            if (state.isStreamingCreditLimited() && state.getStreamingCreditRemaining() <= 0) {
+            if (!isPseudoSelect && state.isStreamingCreditLimited() && state.getStreamingCreditRemaining() <= 0) {
                 LOG.debug().$("Egress streaming credit-suspended [fd=").$(context.getFd())
                         .$(", requestId=").$(requestId)
                         .$(", batchSeq=").$(state.getStreamingBatchSeq())

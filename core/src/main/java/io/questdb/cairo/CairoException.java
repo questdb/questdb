@@ -125,6 +125,7 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     private static final int FLAG_SCHEMA_MISMATCH = 1 << 9;
     private static final int FLAG_DATA_SYNC_FAILURE = 1 << 10;
     private static final int FLAG_MANAGED_ZONE_REFUSAL = 1 << 11;
+    private static final int FLAG_SERVICE_ACCOUNT_REFUSAL = 1 << 12;
     protected final StringSink message = new StringSink();
     protected final StringSink nativeBacktrace = new StringSink();
     protected int errno;
@@ -432,6 +433,18 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
                 .put(']');
     }
 
+    /**
+     * The refusal to run as a service account that does not exist or is disabled, or for a principal that cannot run as
+     * one, such as another service account. One that the user has no grant to assume is refused with
+     * {@link #authorization()}. Either answers for the account, unlike a failure to look it up, such as on a replica
+     * that cannot refresh its access lists, after which the same request can pass. The QWP egress endpoint tells the
+     * two apart: a refusal ends the account the client names with its queries, a failure does not. Every such site uses
+     * this factory, so {@link #isServiceAccountRefusal()} is correct by construction.
+     */
+    public static CairoException serviceAccountRefusal() {
+        return nonCritical().setServiceAccountRefusal();
+    }
+
     public static CairoException tableDoesNotExist(CharSequence tableName) {
         return critical(TABLE_DOES_NOT_EXIST).put("table does not exist [table=").put(tableName).put(']');
     }
@@ -616,6 +629,15 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
 
     public boolean isSequencerMetadataOpenFailed() {
         return errno == SEQUENCER_METADATA_OPEN_FAILED;
+    }
+
+    /**
+     * Whether this refuses to run as a service account for a reason other than a missing grant, which is an
+     * {@link #isAuthorizationError()} (set only by {@link #serviceAccountRefusal()}). Implies the error is
+     * non-critical, and that the same request fails again until the account or the principal changes.
+     */
+    public boolean isServiceAccountRefusal() {
+        return (flags & FLAG_SERVICE_ACCOUNT_REFUSAL) != 0;
     }
 
     public boolean isTableDoesNotExist() {
@@ -823,6 +845,11 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
 
     private CairoException setSchemaMismatch() {
         this.flags |= FLAG_SCHEMA_MISMATCH;
+        return this;
+    }
+
+    private CairoException setServiceAccountRefusal() {
+        this.flags |= FLAG_SERVICE_ACCOUNT_REFUSAL;
         return this;
     }
 

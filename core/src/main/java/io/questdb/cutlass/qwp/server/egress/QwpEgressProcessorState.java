@@ -172,6 +172,8 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     private boolean isQueryServiceAccountRecorded;
     // True while a page-frame stream reads its frames backward; see beginStreamingPageFrame.
     private boolean isStreamingPageFrameBackward;
+    // whether the active stream carries the answer of a pseudo-SELECT, see isStreamingPseudoSelect()
+    private boolean isStreamingPseudoSelect;
     // Effective per-batch row cap for this connection: the minimum of the
     // server's hard cap ({@code QwpEgressUpgradeProcessor.MAX_ROWS_PER_BATCH})
     // and any client-requested limit sent via {@code X-QWP-Max-Batch-Rows} or
@@ -304,7 +306,9 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
      * checking at all). A positive value puts the stream under byte-based flow
      * control: the server tracks {@code creditRemaining} (in bytes of egress
      * payload), refuses to start a new batch when it hits zero, and parks the
-     * stream until a CREDIT frame replenishes it.
+     * stream until a CREDIT frame replenishes it. The one row that a
+     * pseudo-SELECT answers with never waits, see
+     * {@link #isStreamingPseudoSelect()}.
      */
     private long streamingCreditInitial;
     /**
@@ -529,6 +533,7 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         this.streamingCreditSuspended = false;
         this.streamingRowsEmitted = 0;
         this.streamingFactoryCacheable = compiledQueryType == CompiledQuery.SELECT && queryCacheable;
+        this.isStreamingPseudoSelect = compiledQueryType == CompiledQuery.PSEUDO_SELECT;
         this.streamingSqlText = sqlText != null ? Chars.toString(sqlText) : null;
         this.streamingActive = true;
         // Native symbol keys are per-cursor: clear the per-column native-key -> conn-id
@@ -858,6 +863,7 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         streamingCreditRemaining.set(0);
         streamingCreditSuspended = false;
         streamingFactoryCacheable = false;
+        isStreamingPseudoSelect = false;
         streamingPageFrameIndex = 0;
         streamingPageFrameRow = 0;
         streamingPageFrameRowHi = 0;
@@ -1228,6 +1234,17 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     }
 
     /**
+     * True if the active stream carries the answer of a pseudo-SELECT, such as
+     * {@code COPY}: one row that says what the statement did. The statement has
+     * taken effect once its cursor is open, so nothing may replace that row. A
+     * client that reads a cancellation or a timeout instead takes the statement for
+     * one that did not run.
+     */
+    public boolean isStreamingPseudoSelect() {
+        return isStreamingPseudoSelect;
+    }
+
+    /**
      * True when the current request set {@link QwpEgressMsgKind#QUERY_FLAG_VARIABLES}:
      * its {@code QUERY_ERROR} ends with the {@code error_source} trailer.
      */
@@ -1354,8 +1371,8 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
      * Records {@code serviceAccount}, null or empty for the principal, as the one
      * the current request runs as, see {@link #getQueryServiceAccount}. The
      * processor records the account a request is to run as before the security
-     * context switches to it, so an error reports that one when the switch fails
-     * and leaves the connection running as the account of an earlier request.
+     * context switches to it, so an error reports that one when the context could
+     * not tell whether the principal may run as it.
      */
     public void recordQueryServiceAccount(@Nullable CharSequence serviceAccount) {
         queryServiceAccount.clear();

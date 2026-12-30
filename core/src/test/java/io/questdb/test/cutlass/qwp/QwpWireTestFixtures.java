@@ -581,6 +581,31 @@ public final class QwpWireTestFixtures {
     }
 
     /**
+     * Runs a statement that answers with a row, on a connection of its own, with a CANCEL of it in the same
+     * write, and returns the RESULT_BATCH that carries the row. A statement that has taken effect answers so
+     * whatever the client sends meanwhile; any other answer, such as the QUERY_ERROR of a cancelled query,
+     * fails.
+     *
+     * @param extraHeaders header lines of the upgrade request, each with its CRLF, such as an Authorization
+     */
+    public static byte[] readRowOfCancelledStatement(int port, String extraHeaders, String sql) throws Exception {
+        try (Socket socket = new Socket("127.0.0.1", port)) {
+            socket.setSoTimeout(120_000);
+            performReadHandshake(socket, "", extraHeaders);
+            final InputStream in = socket.getInputStream();
+            assertQwpMessageKind(readServerFrame(in), QwpEgressMsgKind.SERVER_INFO);
+            final ByteArrayOutputStream frames = new ByteArrayOutputStream();
+            frames.write(maskedFrame(WebSocketOpcode.BINARY, buildQueryRequest(1, sql)));
+            frames.write(maskedFrame(WebSocketOpcode.BINARY, buildCancelFrame(1)));
+            frames.writeTo(socket.getOutputStream());
+            final byte[] batch = readServerFrame(in);
+            assertQwpMessageKind(batch, QwpEgressMsgKind.RESULT_BATCH);
+            assertQwpMessageKind(readServerFrame(in), QwpEgressMsgKind.RESULT_END);
+            return batch;
+        }
+    }
+
+    /**
      * Reads one unmasked server-to-client WebSocket frame and returns its payload.
      * Blocks until the frame is fully received (bounded by the socket's SO_TIMEOUT).
      */
