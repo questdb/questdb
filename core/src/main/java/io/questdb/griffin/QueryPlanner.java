@@ -523,6 +523,11 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     }
 
     @TestOnly
+    int getPlanConstantPoolCapacity() {
+        return planNodePools.constants.getCapacity();
+    }
+
+    @TestOnly
     int getPlanFunctionPoolCapacity() {
         return planNodePools.functions.getCapacity();
     }
@@ -545,6 +550,11 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     @TestOnly
     int getReferencedColumnsCapacity() {
         return binder.getReferencedColumnsCapacity();
+    }
+
+    @TestOnly
+    int getRetainedInAllFoldedColumnSetCount() {
+        return planNodePools.getRetainedInAllFoldedColumnSetCount();
     }
 
     @TestOnly

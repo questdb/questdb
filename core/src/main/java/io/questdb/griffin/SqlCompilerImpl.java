@@ -1136,6 +1136,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
+    public int getPlanConstantPoolCapacity() {
+        return planner.getPlanConstantPoolCapacity();
+    }
+
+    @TestOnly
     public int getPlanFunctionPoolCapacity() {
         return planner.getPlanFunctionPoolCapacity();
     }
@@ -1158,6 +1163,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     @TestOnly
     public int getReferencedColumnsCapacity() {
         return planner.getReferencedColumnsCapacity();
+    }
+
+    @TestOnly
+    public int getRetainedInAllFoldedColumnSetCount() {
+        return planner.getRetainedInAllFoldedColumnSetCount();
     }
 
     @TestOnly

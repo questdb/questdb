@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.bool;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.BindCallContext;
@@ -98,9 +99,11 @@ public class AndFunctionFactory implements FunctionFactory {
             if (leftConst.getBooleanValue()) {
                 if (right instanceof ConstantExpression rightConst) {
                     if (leftConst.isInAllFolded() && !rightConst.isInAllFolded()) {
-                        return rightConst.getBooleanValue()
-                                ? bindContext.nextConstant().ofBoolean(true, position).markInAllFolded()
-                                : right;
+                        if (!rightConst.getBooleanValue()) {
+                            return right;
+                        }
+                        bindContext.markInAllFoldedDecision();
+                        return left;
                     }
                     if (rightConst.getBooleanValue() && leftConst.isInAllFolded() && rightConst.isInAllFolded()
                             && leftConst.getInAllFoldedColumnCount() >= rightConst.getInAllFoldedColumnCount()) {
@@ -119,6 +122,17 @@ public class AndFunctionFactory implements FunctionFactory {
             if (right instanceof ConstantExpression rightConst && !rightConst.getBooleanValue() && !rightConst.isInAllFolded()) {
                 return bindContext.nextConstant().ofBoolean(false, position);
             }
+            if (leftConst.isInAllFolded() && leftConst.getDataType() == ColumnType.BOOLEAN) {
+                bindContext.markInAllFoldedDecision();
+                if (right instanceof ConstantExpression rightConst
+                        && !rightConst.getBooleanValue()
+                        && rightConst.isInAllFolded()
+                        && rightConst.getDataType() == ColumnType.BOOLEAN
+                        && rightConst.getInAllFoldedColumnCount() > leftConst.getInAllFoldedColumnCount()) {
+                    return right;
+                }
+                return left;
+            }
             final ConstantExpression result = bindContext.nextConstant().ofBoolean(false, position);
             return leftConst.isInAllFolded() ? result.markInAllFolded() : result;
         }
@@ -128,6 +142,10 @@ public class AndFunctionFactory implements FunctionFactory {
                     bindContext.markInAllFoldedDecision();
                 }
                 return left;
+            }
+            if (rightConst.isInAllFolded() && rightConst.getDataType() == ColumnType.BOOLEAN) {
+                bindContext.markInAllFoldedDecision();
+                return right;
             }
             final ConstantExpression result = bindContext.nextConstant().ofBoolean(false, position);
             return rightConst.isInAllFolded() ? result.markInAllFolded() : result;

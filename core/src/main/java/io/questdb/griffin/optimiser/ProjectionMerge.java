@@ -577,8 +577,17 @@ final class ProjectionMerge implements OptimiserPass {
         for (int i = 0, n = expressions.size(); i < n; i++) {
             final BoundExpression expression = expressions.getQuick(i);
             final int index = expression instanceof ColumnExpression column ? innerOutput.getColumnIndexById(column.getColumnId()) : -1;
-            expressions.setQuick(i, index >= 0 && !(innerExpressions.getQuick(index) instanceof ColumnExpression)
-                    ? innerExpressions.getQuick(index) : context.getRewriter().remapColumns(expression, inner));
+            if (index >= 0 && !(innerExpressions.getQuick(index) instanceof ColumnExpression)) {
+                BoundExpression merged = innerExpressions.getQuick(index);
+                if (expression.hasFoldedSubqueries() || expression.hasInAllFoldedColumns()) {
+                    merged = context.getRewriter().copy(merged);
+                    merged.copyFoldedSubqueriesFrom(expression);
+                    context.getRewriter().copyRemappedInAllColumns(expression, inner, merged);
+                }
+                expressions.setQuick(i, merged);
+            } else {
+                expressions.setQuick(i, context.getRewriter().remapColumns(expression, inner));
+            }
         }
         project.replaceInput(0, inner.getChild());
     }

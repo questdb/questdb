@@ -164,6 +164,7 @@ public final class BoundExpressionRewriter implements Mutable {
             return expression;
         }
     };
+    private final PlanVisitor inAllClearPlanVisitor = this::clearUnselectedPlanInAllColumns;
     private final PlanVisitor inAllHarvestPlanVisitor = this::harvestPlanInAllColumns;
     private final ExpressionVisitor foreignInAllExtractor = this::extractForeignInAllColumn;
     private final IntHashSet inAllIds = new IntHashSet();
@@ -174,6 +175,13 @@ public final class BoundExpressionRewriter implements Mutable {
         final int columnId = referencedColumnId(expression);
         if (columnId > -1) {
             inAllIds.add(columnId);
+        }
+        final IntList cols = expression.getInAllFoldedColumns();
+        if (cols != null && cols.size() > 0) {
+            for (int i = 0, n = cols.size(); i < n; i++) {
+                inAllIds.add(cols.getQuick(i));
+            }
+            expression.clearInAllFoldedColumns();
         }
         return TreeWalk.CONTINUE;
     };
@@ -266,6 +274,22 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     /**
+     * Copies {@code IN ALL}-folded column ids attached to {@code source} onto {@code target}, remapping any id that
+     * {@code projection} produces through {@code projection}'s expression for that output.
+     */
+    public void copyRemappedInAllColumns(BoundExpression source, ProjectPlan projection, BoundExpression target) {
+        if (!source.hasInAllFoldedColumns()) {
+            return;
+        }
+        projectionRemap.of(projection, true);
+        try {
+            projectionRemap.copyRemappedInAllColumns(source, target);
+        } finally {
+            projectionRemap.of(null, false);
+        }
+    }
+
+    /**
      * Removes any {@code IN ALL}-folded column ids attached to {@code expression} (or its descendants) whose owning
      * join input differs from {@code targetInput}, appending those foreign column ids into {@code foreignIdsSink}.
      */
@@ -316,23 +340,29 @@ public final class BoundExpressionRewriter implements Mutable {
             }
         }
         final int count = inAllFoldedColumnIds.size();
-        if (count == 0) {
-            return;
-        }
-        inAllIds.clear();
-        for (int i = 0; i < count; i++) {
-            inAllIds.add(inAllFoldedColumnIds.getQuick(i));
-        }
-        matchedInAllIds.clear();
-        markInAllReads(plan);
-        int write = 0;
-        for (int i = 0; i < count; i++) {
-            final int id = inAllFoldedColumnIds.getQuick(i);
-            if (!matchedInAllIds.contains(id)) {
-                inAllFoldedColumnIds.setQuick(write++, id);
+        if (count > 0) {
+            inAllIds.clear();
+            for (int i = 0; i < count; i++) {
+                inAllIds.add(inAllFoldedColumnIds.getQuick(i));
+            }
+            matchedInAllIds.clear();
+            markInAllReads(plan);
+            inAllFoldedColumnIds.clear();
+            for (int i = 0, n = inAllIds.size(); i < n; i++) {
+                final int id = inAllIds.get(i);
+                if (!matchedInAllIds.contains(id)) {
+                    inAllFoldedColumnIds.add(id);
+                }
             }
         }
-        inAllFoldedColumnIds.setPos(write);
+        if (isPreservingViewSubqueries && liveColumnIds != null) {
+            harvestLiveColumnIds = liveColumnIds;
+            try {
+                plan.walkTopDown(inAllClearPlanVisitor);
+            } finally {
+                harvestLiveColumnIds = null;
+            }
+        }
     }
 
     /**
@@ -1214,7 +1244,7 @@ public final class BoundExpressionRewriter implements Mutable {
             boolean hasForeign = false;
             for (int i = 0, n = cols.size(); i < n; i++) {
                 final int id = cols.getQuick(i);
-                if (LogicalPlans.joinColumnSource(foreignJoin, id) != foreignTargetInput) {
+                if (LogicalPlans.findJoinColumnSource(foreignJoin, id) != foreignTargetInput) {
                     foreignInAllSink.add(id);
                     hasForeign = true;
                 } else {
@@ -1232,19 +1262,28 @@ public final class BoundExpressionRewriter implements Mutable {
         return TreeWalk.CONTINUE;
     }
 
+    private TreeWalk clearUnselectedPlanInAllColumns(LogicalPlan plan) {
+        return walkPlanInAllColumns(plan, false);
+    }
+
     private TreeWalk harvestPlanInAllColumns(LogicalPlan plan) {
         if (harvestLiveColumnIds == null) {
             plan.visitReads(inAllHarvestExpressionVisitor);
             return TreeWalk.CONTINUE;
         }
+        return walkPlanInAllColumns(plan, true);
+    }
+
+    private TreeWalk walkPlanInAllColumns(LogicalPlan plan, boolean isLive) {
+        final ExpressionVisitor visitor = isLive ? inAllHarvester : inAllClearer;
         switch (plan) {
             case ProjectPlan project -> {
                 final OutputSchema output = project.getOutput();
                 final ObjList<BoundExpression> expressions = project.getExpressions();
                 for (int i = 0, n = expressions.size(); i < n; i++) {
-                    expressions.getQuick(i).walk(
-                            harvestLiveColumnIds.contains(output.getColumnId(i)) ? inAllHarvester : inAllClearer
-                    );
+                    if (harvestLiveColumnIds.contains(output.getColumnId(i)) == isLive) {
+                        expressions.getQuick(i).walk(visitor);
+                    }
                 }
             }
             case WindowPlan window -> {
@@ -1252,16 +1291,16 @@ public final class BoundExpressionRewriter implements Mutable {
                 final ObjList<FunctionExpression> functions = window.getFunctions();
                 final ObjList<WindowSpec> specs = window.getSpecs();
                 for (int i = 0, n = functions.size(); i < n; i++) {
-                    final ExpressionVisitor visitor = harvestLiveColumnIds.contains(columnIds.getQuick(i))
-                            ? inAllHarvester : inAllClearer;
-                    functions.getQuick(i).walk(visitor);
-                    final WindowSpec spec = specs.getQuick(i);
-                    if (spec.getAnchor() != null) {
-                        spec.getAnchor().walk(visitor);
-                    }
-                    final ObjList<BoundExpression> partitionBy = spec.getPartitionBy();
-                    for (int j = 0, m = partitionBy.size(); j < m; j++) {
-                        partitionBy.getQuick(j).walk(visitor);
+                    if (harvestLiveColumnIds.contains(columnIds.getQuick(i)) == isLive) {
+                        functions.getQuick(i).walk(visitor);
+                        final WindowSpec spec = specs.getQuick(i);
+                        if (spec.getAnchor() != null) {
+                            spec.getAnchor().walk(visitor);
+                        }
+                        final ObjList<BoundExpression> partitionBy = spec.getPartitionBy();
+                        for (int j = 0, m = partitionBy.size(); j < m; j++) {
+                            partitionBy.getQuick(j).walk(visitor);
+                        }
                     }
                 }
             }
@@ -1270,17 +1309,17 @@ public final class BoundExpressionRewriter implements Mutable {
                 final ObjList<BoundExpression> keys = grouping.getGroupingExpressions();
                 final int keyCount = keys.size();
                 for (int i = 0; i < keyCount; i++) {
-                    keys.getQuick(i).walk(
-                            harvestLiveColumnIds.contains(output.getColumnId(i)) ? inAllHarvester : inAllClearer
-                    );
+                    if (harvestLiveColumnIds.contains(output.getColumnId(i)) == isLive) {
+                        keys.getQuick(i).walk(visitor);
+                    }
                 }
                 final ObjList<FunctionExpression> aggregates = grouping.getAggregates();
                 for (int i = 0, n = aggregates.size(); i < n; i++) {
-                    aggregates.getQuick(i).walk(
-                            harvestLiveColumnIds.contains(output.getColumnId(keyCount + i)) ? inAllHarvester : inAllClearer
-                    );
+                    if (harvestLiveColumnIds.contains(output.getColumnId(keyCount + i)) == isLive) {
+                        aggregates.getQuick(i).walk(visitor);
+                    }
                 }
-                if (grouping instanceof SampleByPlan sample) {
+                if (isLive && grouping instanceof SampleByPlan sample) {
                     if (sample.getFrom() != null) {
                         sample.getFrom().walk(inAllHarvester);
                     }
@@ -1297,16 +1336,36 @@ public final class BoundExpressionRewriter implements Mutable {
                 }
             }
             case FillPlan fill -> {
+                if (isLive) {
+                    if (fill.getFrom() != null) {
+                        fill.getFrom().walk(inAllHarvester);
+                    }
+                    if (fill.getTo() != null) {
+                        fill.getTo().walk(inAllHarvester);
+                    }
+                    if (fill.getOffset() != null) {
+                        fill.getOffset().walk(inAllHarvester);
+                    }
+                    if (fill.getTimezone() != null) {
+                        fill.getTimezone().walk(inAllHarvester);
+                    }
+                }
                 final IntList targets = fill.getTargetColumnIds();
                 final ObjList<BoundExpression> values = fill.getValues();
                 for (int i = 0, n = targets.size(); i < n; i++) {
-                    final BoundExpression v = values.getQuick(i);
-                    if (v != null) {
-                        v.walk(harvestLiveColumnIds.contains(targets.getQuick(i)) ? inAllHarvester : inAllClearer);
+                    if (harvestLiveColumnIds.contains(targets.getQuick(i)) == isLive) {
+                        final BoundExpression v = values.getQuick(i);
+                        if (v != null) {
+                            v.walk(visitor);
+                        }
                     }
                 }
             }
-            default -> plan.visitReads(inAllHarvestExpressionVisitor);
+            default -> {
+                if (isLive) {
+                    plan.visitReads(inAllHarvestExpressionVisitor);
+                }
+            }
         }
         return TreeWalk.CONTINUE;
     }
@@ -1372,6 +1431,22 @@ public final class BoundExpressionRewriter implements Mutable {
                 && (fact == null || fact == constant.getAdministrativeFact())) {
             return constant;
         }
+        if (isCollectingInAll && !hasSubqueries
+                && constant.isInAllFolded()
+                && constant.getDataType() == ColumnType.BOOLEAN
+                && (fact == null || fact == constant.getAdministrativeFact())) {
+            if (other instanceof ConstantExpression otherConst
+                    && otherConst.getLongValue() == 0
+                    && otherConst.isInAllFolded()
+                    && otherConst.getDataType() == ColumnType.BOOLEAN
+                    && (fact == null || fact == otherConst.getAdministrativeFact())
+                    && otherConst.getInAllFoldedColumnCount() > constant.getInAllFoldedColumnCount()) {
+                collectInAllColumnsOnto(otherConst, constant);
+                return otherConst;
+            }
+            collectInAllColumnsOnto(constant, other);
+            return constant;
+        }
         final ConstantExpression result = constants.next().ofBoolean(false, position).withAdministrativeFact(fact);
         if (isInAll) {
             result.markInAllFolded();
@@ -1404,6 +1479,18 @@ public final class BoundExpressionRewriter implements Mutable {
             if (inAllIds.contains(id)) {
                 matchedInAllIds.add(id);
                 plan.visitOutputReads(i, inAllReadCollector);
+            }
+        }
+        if (plan instanceof FillPlan fill) {
+            final IntList targets = fill.getTargetColumnIds();
+            final ObjList<BoundExpression> values = fill.getValues();
+            for (int i = 0, n = targets.size(); i < n; i++) {
+                if (inAllIds.contains(targets.getQuick(i))) {
+                    final BoundExpression v = values.getQuick(i);
+                    if (v != null) {
+                        v.walk(inAllExpressionVisitor);
+                    }
+                }
             }
         }
         // Visit inputs in reverse order so LATERAL/UNNEST inputs expand their outer-column
@@ -1440,6 +1527,22 @@ public final class BoundExpressionRewriter implements Mutable {
                 && !otherConst.isInAllFolded();
         if (!constant.hasFoldedSubqueries() && !constant.hasInAllFoldedColumns() && !isPropagateInAll) {
             return other;
+        }
+        if (constant.isInAllFolded()
+                && constant.getDataType() == ColumnType.BOOLEAN
+                && !constant.hasFoldedSubqueries()
+                && other instanceof ConstantExpression otherConst
+                && otherConst.getLongValue() != 0
+                && otherConst.isInAllFolded()
+                && otherConst.getDataType() == ColumnType.BOOLEAN
+                && otherConst.getAdministrativeFact() == null
+                && !otherConst.hasFoldedSubqueries()) {
+            if (otherConst.getInAllFoldedColumnCount() >= constant.getInAllFoldedColumnCount()) {
+                otherConst.copyInAllFoldedColumnsFrom(constant);
+                return otherConst;
+            }
+            constant.copyInAllFoldedColumnsFrom(otherConst);
+            return constant;
         }
         final BoundExpression result = copy(other);
         if (constant.hasFoldedSubqueries()) {

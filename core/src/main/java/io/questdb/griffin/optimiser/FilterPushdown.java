@@ -109,6 +109,7 @@ final class FilterPushdown implements OptimiserPass {
     private final ObjList<JoinInput> equivalentTargets = new ObjList<>();
     private final ObjectPool<FilterPlan> filters;
     private final IntList foreignInAllColumnIds = new IntList();
+    private final ObjList<ConstantExpression> foreignOwnerCarriers = new ObjList<>();
     // the conjuncts under the guard of a guarded filter a split reads, and where each goes, see splitGuardedConjunctions()
     private final IntList guardedConjunctTargets = new IntList();
     private final ObjList<BoundExpression> guardedConjuncts = new ObjList<>();
@@ -311,6 +312,7 @@ final class FilterPushdown implements OptimiserPass {
         conjunctScope = null;
         conjunctSplit.clear();
         foreignInAllColumnIds.clear();
+        foreignOwnerCarriers.clear();
         guardedConjuncts.clear();
         guardedConjunctTargets.clear();
         guardedPartIndexes.clear();
@@ -2001,33 +2003,45 @@ final class FilterPushdown implements OptimiserPass {
             pushSourceJoinFilter(join.getInputs().getQuick(i), pushed);
         }
         if (foreignInAllColumnIds.size() > foreignBase) {
-            final int inputCount = join.getInputs().size();
+            final ObjList<JoinInput> inputs = join.getInputs();
+            final int inputCount = inputs.size();
+            final int carrierBase = foreignOwnerCarriers.size();
             ConstantExpression outerCarrier = null;
-            for (int owner = 0; owner < inputCount; owner++) {
-                ConstantExpression ownerCarrier = null;
+            for (int o = 0; o < inputCount; o++) {
+                foreignOwnerCarriers.add(null);
+            }
+            try {
                 for (int k = foreignBase, m = foreignInAllColumnIds.size(); k < m; k++) {
                     final int colId = foreignInAllColumnIds.getQuick(k);
-                    if (LogicalPlans.joinColumnSource(join, colId) == owner) {
+                    final int owner = LogicalPlans.findJoinColumnSource(join, colId);
+                    if (owner >= 0 && inputs.getQuick(owner).getInput() != null) {
+                        ConstantExpression ownerCarrier = foreignOwnerCarriers.getQuick(carrierBase + owner);
                         if (ownerCarrier == null) {
                             ownerCarrier = rewriter.newInAllCarrier(predicate.getPosition());
+                            foreignOwnerCarriers.setQuick(carrierBase + owner, ownerCarrier);
                         }
                         ownerCarrier.addInAllFoldedColumn(colId);
+                    } else {
+                        if (outerCarrier == null) {
+                            outerCarrier = rewriter.newInAllCarrier(predicate.getPosition());
+                        }
+                        outerCarrier.addInAllFoldedColumn(colId);
                     }
                 }
-                if (ownerCarrier != null) {
-                    pushSourceJoinFilter(join.getInputs().getQuick(owner), ownerCarrier);
-                }
-            }
-            for (int k = foreignBase, m = foreignInAllColumnIds.size(); k < m; k++) {
-                final int colId = foreignInAllColumnIds.getQuick(k);
-                if (LogicalPlans.joinColumnSource(join, colId) < 0) {
-                    if (outerCarrier == null) {
-                        outerCarrier = rewriter.newInAllCarrier(predicate.getPosition());
+                foreignInAllColumnIds.setPos(foreignBase);
+                for (int owner = 0; owner < inputCount; owner++) {
+                    final ConstantExpression ownerCarrier = foreignOwnerCarriers.getQuick(carrierBase + owner);
+                    if (ownerCarrier != null) {
+                        pushSourceJoinFilter(inputs.getQuick(owner), ownerCarrier);
                     }
-                    outerCarrier.addInAllFoldedColumn(colId);
                 }
+            } finally {
+                foreignInAllColumnIds.setPos(foreignBase);
+                for (int o = 0; o < inputCount; o++) {
+                    foreignOwnerCarriers.setQuick(carrierBase + o, null);
+                }
+                foreignOwnerCarriers.setPos(carrierBase);
             }
-            foreignInAllColumnIds.setPos(foreignBase);
             if (outerCarrier != null) {
                 residual = rewriter.combineConstantFilter(residual, outerCarrier, predicate.getPosition());
             }

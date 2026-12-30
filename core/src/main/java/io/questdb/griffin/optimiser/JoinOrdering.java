@@ -76,6 +76,7 @@ final class JoinOrdering implements OptimiserPass {
     private final ColumnReads columnReads;
     private final OptimiserContext context;
     private final ObjectPool<FilterPlan> filters;
+    private final ObjList<ConstantExpression> inAllCarriers = new ObjList<>();
     private final ObjList<BoundExpression> placed;
     private final IntHashSet readColumnIds = new IntHashSet();
     private final JoinOrderSolver solver;
@@ -119,6 +120,7 @@ final class JoinOrdering implements OptimiserPass {
     public void clear() {
         solver.clear();
         columnReads.clear();
+        inAllCarriers.clear();
         readColumnIds.clear();
         readJoin = null;
         dependentDepth = 0;
@@ -270,7 +272,7 @@ final class JoinOrdering implements OptimiserPass {
         }
         int target = -1;
         for (int i = 0, n = foldedColumns.size(); i < n; i++) {
-            final int source = LogicalPlans.joinColumnSource(join, foldedColumns.getQuick(i));
+            final int source = LogicalPlans.findJoinColumnSource(join, foldedColumns.getQuick(i));
             if (source >= 0) {
                 target = Math.max(target, orderedPosition(join, source));
             }
@@ -389,42 +391,60 @@ final class JoinOrdering implements OptimiserPass {
             placed.setQuick(target, context.getRewriter().combineConjunction(placed.getQuick(target), residual, residual.getPosition()));
         }
         final ObjList<BoundExpression> constantFilters = graph.getConstantFilters();
-        for (int i = 0, n = constantFilters.size(); i < n; i++) {
-            final BoundExpression constantFilter = constantFilters.getQuick(i);
-            final int target = constantFilterTarget(ordered, hasBarriers, orderedPosition(join, graph.getConstantFilterOrigin(i)), last, constantFilter);
-            if (constantFilter instanceof ConstantExpression constant && constant.hasInAllFoldedColumns()) {
-                final int inAllTarget = inAllConstantTarget(join, graph, i, hasBarriers, constant, target);
-                if (inAllTarget < target) {
-                    if (constant.getLongValue() != 0 && constant.getAdministrativeFact() == null && !constant.hasFoldedSubqueries()) {
-                        placed.setQuick(inAllTarget, context.getRewriter().combineConstantFilter(placed.getQuick(inAllTarget), constant, constant.getPosition()));
-                        continue;
+        inAllCarriers.clear();
+        inAllCarriers.setPos(ordered.size());
+        try {
+            for (int i = 0, n = constantFilters.size(); i < n; i++) {
+                final BoundExpression constantFilter = constantFilters.getQuick(i);
+                final int target = constantFilterTarget(ordered, hasBarriers, orderedPosition(join, graph.getConstantFilterOrigin(i)), last, constantFilter);
+                if (constantFilter instanceof ConstantExpression constant && constant.hasInAllFoldedColumns()) {
+                    final int inAllTarget = inAllConstantTarget(join, graph, i, hasBarriers, constant, target);
+                    final boolean isPureCarrier = constant.getLongValue() != 0
+                            && constant.getAdministrativeFact() == null
+                            && !constant.hasFoldedSubqueries();
+                    if (inAllTarget < target || isPureCarrier) {
+                        final int carrierSlot = Math.min(inAllTarget, target);
+                        ConstantExpression carrier = inAllCarriers.getQuick(carrierSlot);
+                        if (carrier == null) {
+                            carrier = context.getRewriter().newInAllCarrier(constant);
+                            inAllCarriers.setQuick(carrierSlot, carrier);
+                        } else {
+                            carrier.copyInAllFoldedColumnsFrom(constant);
+                        }
+                        if (isPureCarrier) {
+                            continue;
+                        }
                     }
-                    final ConstantExpression carrier = context.getRewriter().newInAllCarrier(constant);
-                    placed.setQuick(inAllTarget, context.getRewriter().combineConstantFilter(placed.getQuick(inAllTarget), carrier, carrier.getPosition()));
+                }
+                placed.setQuick(target, context.getRewriter().combineConstantFilter(placed.getQuick(target), constantFilter, constantFilter.getPosition()));
+            }
+            for (int i = 0; i <= last; i++) {
+                final ConstantExpression carrier = inAllCarriers.getQuick(i);
+                if (carrier != null) {
+                    placed.setQuick(i, context.getRewriter().combineConstantFilter(placed.getQuick(i), carrier, carrier.getPosition()));
+                }
+                final JoinInput input = ordered.getQuick(i);
+                if (input.isKeyed()
+                        && input.getOnResidual() instanceof ConstantExpression constant
+                        && constant.isInAllFolded()
+                        && constant.getLongValue() != 0
+                        && constant.getAdministrativeFact() == null
+                        && !constant.hasFoldedSubqueries()
+                        && !constant.hasInAllFoldedColumns()) {
+                    input.setOnResidual(null);
+                }
+                final BoundExpression predicate = placed.getQuick(i);
+                if (predicate != null) {
+                    if (i == 0) {
+                        final FilterPlan filter = filters.next().of(input.getInput(), predicate, predicate.getPosition());
+                        input.setInput(filter);
+                    } else {
+                        input.setPostJoinFilter(predicate);
+                    }
                 }
             }
-            placed.setQuick(target, context.getRewriter().combineConstantFilter(placed.getQuick(target), constantFilter, constantFilter.getPosition()));
-        }
-        for (int i = 0; i <= last; i++) {
-            final JoinInput input = ordered.getQuick(i);
-            if (input.isKeyed()
-                    && input.getOnResidual() instanceof ConstantExpression constant
-                    && constant.isInAllFolded()
-                    && constant.getLongValue() != 0
-                    && constant.getAdministrativeFact() == null
-                    && !constant.hasFoldedSubqueries()
-                    && !constant.hasInAllFoldedColumns()) {
-                input.setOnResidual(null);
-            }
-            final BoundExpression predicate = placed.getQuick(i);
-            if (predicate != null) {
-                if (i == 0) {
-                    final FilterPlan filter = filters.next().of(input.getInput(), predicate, predicate.getPosition());
-                    input.setInput(filter);
-                } else {
-                    input.setPostJoinFilter(predicate);
-                }
-            }
+        } finally {
+            inAllCarriers.clear();
         }
     }
 }

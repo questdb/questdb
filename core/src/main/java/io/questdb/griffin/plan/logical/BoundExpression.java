@@ -30,6 +30,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * A compilation-owned expression description. Populate before publication and do
@@ -201,13 +202,7 @@ public abstract sealed class BoundExpression implements Mutable
         if (inAllFoldedColumns != null) {
             inAllFoldedColumns.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
         }
-        if (inAllFoldedColumnSet != null) {
-            if (inAllFoldedColumnSet.capacity() > OutputSchema.MAX_RETAINED_CAPACITY) {
-                inAllFoldedColumnSet = null;
-            } else {
-                inAllFoldedColumnSet.clear();
-            }
-        }
+        inAllFoldedColumnSet = null;
     }
 
     public void copyFoldedSubqueriesFrom(BoundExpression other) {
@@ -287,6 +282,11 @@ public abstract sealed class BoundExpression implements Mutable
 
     public boolean hasInAllFoldedColumns() {
         return inAllFoldedColumns != null && inAllFoldedColumns.size() > 0;
+    }
+
+    @TestOnly
+    public boolean hasRetainedInAllFoldedColumnSet() {
+        return inAllFoldedColumnSet != null;
     }
 
     public int getPosition() {

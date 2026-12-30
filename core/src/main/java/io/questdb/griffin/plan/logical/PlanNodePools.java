@@ -185,6 +185,19 @@ public final class PlanNodePools implements Mutable {
         return max;
     }
 
+    @TestOnly
+    public int getRetainedInAllFoldedColumnSetCount() {
+        int count = 0;
+        count += retainedInAllFoldedColumnSetCount(columns);
+        count += retainedInAllFoldedColumnSetCount(constants);
+        count += retainedInAllFoldedColumnSetCount(cursors);
+        count += retainedInAllFoldedColumnSetCount(functions);
+        count += retainedInAllFoldedColumnSetCount(outerColumns);
+        count += retainedInAllFoldedColumnSetCount(parameters);
+        count += retainedInAllFoldedColumnSetCount(types);
+        return count;
+    }
+
     /**
      * Recycles all plan nodes and expressions without ending the statement's retention window.
      */
@@ -216,6 +229,16 @@ public final class PlanNodePools implements Mutable {
         } else {
             pool.rewind(0);
         }
+    }
+
+    private static int retainedInAllFoldedColumnSetCount(ObjectPool<? extends BoundExpression> pool) {
+        int count = 0;
+        for (int i = 0, n = pool.getCapacity(); i < n; i++) {
+            if (pool.peekQuick(i).hasRetainedInAllFoldedColumnSet()) {
+                count++;
+            }
+        }
+        return count;
     }
 
     private void clear(boolean isEndOfStatement) {

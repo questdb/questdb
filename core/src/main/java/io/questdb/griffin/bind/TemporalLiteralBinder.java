@@ -430,6 +430,7 @@ final class TemporalLiteralBinder implements Mutable {
                         break;
                     }
                 }
+                return FOLD_FALSE;
             }
             dropMembers(positions);
         } else if (!isMatchable) {
@@ -479,11 +480,15 @@ final class TemporalLiteralBinder implements Mutable {
                 retained = droppedMembers.getQuick(0);
             }
         }
+        final boolean isPreservingViewInAll = ctx.isViewDefinitionCompile && ctx.valueSubqueryDepth == 0;
         int kept = droppedMembers.getQuick(0);
         for (int i = kept, k = 0; i < count; i++) {
             if (k < droppedCount && droppedMembers.getQuick(k) == i) {
                 k++;
-                if (i != retained && RequirementFact.firstAdministrative(arguments.getQuick(i)) == null) {
+                final BoundExpression arg = arguments.getQuick(i);
+                if (i != retained
+                        && RequirementFact.firstAdministrative(arg) == null
+                        && !(isPreservingViewInAll && (arg.hasInAllFoldedColumns() || arg.hasFoldedSubqueries()))) {
                     continue;
                 }
                 final ComparedInstant instant = argumentInstants.getQuick(i);
@@ -564,6 +569,7 @@ final class TemporalLiteralBinder implements Mutable {
             replacement.markInAllFolded();
             binder.collectInAllFoldedColumns(replacement, argument);
         }
+        replacement.copyFoldedSubqueriesFrom(argument);
         final CharSequence text = literalText(argument);
         if (text != null && argumentInstants.getQuick(index).isLiteralOf(value, type)) {
             FunctionBinder.markSource(replacement, argument);
@@ -619,6 +625,8 @@ final class TemporalLiteralBinder implements Mutable {
     void attachIntervalSearch(int index, IntervalSearch search) {
         final ConstantExpression bound = (ConstantExpression) arguments.getQuick(index);
         final ConstantExpression searched = ctx.planNodes.constants.next().of(bound, bound.getSource()).withIntervalSearch(search);
+        searched.copyFoldedSubqueriesFrom(bound);
+        searched.copyInAllFoldedColumnsFrom(bound);
         arguments.setQuick(index, searched);
     }
 

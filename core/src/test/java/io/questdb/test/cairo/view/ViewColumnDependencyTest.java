@@ -1877,6 +1877,279 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
     }
 
     @Test
+    public void testOverridableAllCorrelatedJoinsUnnestProjectionMergeTemporalAndStackedViews() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE TABLE z (ts TIMESTAMP, k SYMBOL, e LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO z VALUES ('1970-01-01T00:00:00.000000Z', 'k1', 10)");
+            execute("CREATE TABLE x_arr (ts TIMESTAMP, k SYMBOL, a LONG, b LONG, arr DOUBLE[]) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO x_arr VALUES ('1970-01-01T00:00:00.000000Z', 'k1', 1, 2, ARRAY[1.0, 2.0])");
+            execute("CREATE TABLE x_date (dt DATE, k SYMBOL, a LONG, b LONG)");
+            execute("INSERT INTO x_date VALUES ('1970-01-01'::DATE, 'k1', 1, 2), ('1970-01-02'::DATE, 'k2', 3, 4)");
+            drainWalQueue();
+
+            final String[] readsB = {"SELECT * FROM v", "DECLARE @b := (2,) SELECT * FROM v"};
+            final String[] readsD = {"SELECT * FROM v", "DECLARE @d := (6,) SELECT * FROM v"};
+            final String[] readsK = {"SELECT * FROM v", "DECLARE @k := ('k1',) SELECT * FROM v"};
+            final String[] readsKOther = {"SELECT * FROM v", "DECLARE @k := ('other',) SELECT * FROM v"};
+
+            // D1: Outer-scope IN ALL column referenced inside a correlated join (exercises JoinOrdering,
+            // BoundExpressionRewriter.extractForeignInAllColumn, and FilterPushdown.pushSingleSourceJoinFilter
+            // with findJoinColumnSource instead of joinColumnSource).
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @b := ALL
+                            SELECT o.a, l.c
+                            FROM x o
+                            CROSS JOIN LATERAL (
+                                SELECT y.c
+                                FROM y JOIN z ON y.k = z.k
+                                WHERE y.c > 0 AND (o.b IN @b OR y.d > 0)
+                            ) l""",
+                    "{x=[a, b], y=[c, d, k], z=[k]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @b := ALL
+                            SELECT o.a, l.c
+                            FROM x o
+                            CROSS JOIN LATERAL (
+                                SELECT y.c
+                                FROM y JOIN z ON y.k = z.k
+                                WHERE o.b IN @b AND y.c > 0
+                                UNION ALL
+                                SELECT y.c
+                                FROM y JOIN z ON y.k = z.k
+                                WHERE o.b IN @b AND z.e > 0
+                            ) l""",
+                    "{x=[a, b], y=[c, k], z=[e, k]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @b := ALL
+                            SELECT o.a, l.cnt
+                            FROM x o
+                            CROSS JOIN LATERAL (
+                                SELECT count() AS cnt
+                                FROM y JOIN z ON y.k = z.k
+                                WHERE y.c > 0 AND (o.b IN @b OR z.e > 0)
+                                GROUP BY y.k
+                            ) l""",
+                    "{x=[a, b], y=[c, k], z=[e, k]}",
+                    readsB
+            );
+
+            // D2: FilterPushdown pushing a conjunct carrying a foreign IN ALL column owned by an UNNEST JoinInput
+            // (getInput() == null) routes the UNNEST column into residual instead of crashing with AssertionError/NPE.
+            final String[] readsVals = {"SELECT * FROM v", "DECLARE @vals := (1.0,) SELECT * FROM v"};
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @vals := ALL
+                            SELECT a, val
+                            FROM (
+                                SELECT t.a, t.b, u.val
+                                FROM x_arr t, UNNEST(t.arr) AS u(val)
+                            )
+                            WHERE a > 0 AND (val IN @vals OR a > 1)""",
+                    "{x_arr=[a, arr]}",
+                    readsVals
+            );
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @vals := ALL
+                            WITH u AS (
+                                SELECT t.a, u.val
+                                FROM x_arr t, UNNEST(t.arr) AS u(val)
+                            )
+                            SELECT a FROM u WHERE a > 0 AND (val IN @vals OR a > 1)""",
+                    "{x_arr=[a, arr]}",
+                    readsVals
+            );
+
+            // D3: ProjectionMerge.mergeComputingProject (invoked by LateralBodySimplification on nested
+            // derived tables in LATERAL bodies) preserves foldedSubqueries and remaps inAllFoldedColumns
+            // when replacing an outer ColumnExpression with an inner computed expression.
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @d := ALL
+                            SELECT o.a, l.flag
+                            FROM x o
+                            CROSS JOIN LATERAL (
+                                SELECT (f AND (d IN @d OR a > 0)) AS flag
+                                FROM (SELECT (c + 1 > 0) AS f, c AS a, d FROM y WHERE y.k = o.k)
+                            ) l""",
+                    "{x=[a, k], y=[c, d, k]}",
+                    readsD
+            );
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @d := ALL
+                            SELECT o.a, l.flag
+                            FROM x o
+                            CROSS JOIN LATERAL (
+                                SELECT (f AND (d2 IN @d OR a > 0)) AS flag
+                                FROM (SELECT (c + 1 > 0) AS f, c AS a, d + 1 AS d2 FROM y WHERE y.k = o.k)
+                            ) l""",
+                    "{x=[a, k], y=[c, d, k]}",
+                    "SELECT * FROM v",
+                    "DECLARE @d := (7,) SELECT * FROM v"
+            );
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @d := ALL
+                            SELECT o.a, l.flag
+                            FROM x o
+                            CROSS JOIN LATERAL (
+                                SELECT (f AND (k IN (SELECT z.k FROM z WHERE z.e > 0) OR d IN @d)) AS flag
+                                FROM (SELECT (c + 1 > 0) AS f, d, k FROM y WHERE y.k = o.k)
+                            ) l""",
+                    "{x=[a, k], y=[c, d, k], z=[e, k]}",
+                    readsD
+            );
+
+            // D4: TemporalLiteralBinder.attachIntervalSearch preserves inAllFoldedColumns on TIMESTAMP and DATE
+            // interval-text IN predicates (both single-element and multi-element interval syntax).
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @k := ALL
+                            SELECT a FROM x
+                            WHERE ts IN (CASE WHEN k IN @k THEN '1970-01-01' ELSE '1970-01-02' END)""",
+                    "{x=[a, k, ts]}",
+                    readsK
+            );
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @k := ALL
+                            SELECT a FROM x
+                            WHERE ts IN ('1970-01-01T00', CASE WHEN k IN @k THEN '1970-01-01;1h' ELSE '1970-01-02;1h' END)""",
+                    "{x=[a, k, ts]}",
+                    readsK
+            );
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @k := ALL
+                            SELECT a FROM x_date
+                            WHERE dt IN (CASE WHEN k IN @k THEN '1970-01-01' ELSE '1970-01-02' END)""",
+                    "{x_date=[a, dt, k]}",
+                    readsK
+            );
+
+            // D5: TemporalLiteralBinder.canonicalizeTemporalMembers preserves inAllFoldedColumns for unmatchable
+            // cross-precision members both when all members drop (FOLD_FALSE) and on partial drops (FOLD_NONE).
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @k := ALL
+                            SELECT a FROM x
+                            WHERE ts IN (CASE WHEN k IN @k THEN '1970-01-01T00:00:00.000000001Z'::TIMESTAMP_NS ELSE '1970-01-01T00:00:00.000000000Z'::TIMESTAMP_NS END)
+                              AND b = 2""",
+                    "{x=[a, b, k, ts]}",
+                    readsKOther
+            );
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @k := ALL
+                            SELECT a FROM x
+                            WHERE ts IN ('1970-01-01T00:00:00.000000002Z', CASE WHEN k IN @k THEN '1970-01-01T00:00:00.000000001Z' ELSE '1970-01-01T00:00:00.000000Z' END)
+                              AND b = 2""",
+                    "{x=[a, b, k, ts]}",
+                    readsKOther
+            );
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @k := ALL
+                            SELECT a FROM x
+                            WHERE ts IN ('1970-01-01T00:00:00.000000Z', CASE WHEN k IN @k THEN '1970-01-01T00:00:00.000000001Z' ELSE '1970-01-01T01:00:00.000000Z' END)""",
+                    "{x=[a, k, ts]}",
+                    readsKOther
+            );
+
+            // D6: BoundExpressionRewriter.harvestAndMarkInAllColumns transitively expands inAllFoldedColumns
+            // through unselected inner outputs referenced by outer IN ALL predicates (HAVING, LIMIT, WINDOW),
+            // while still clearing truly dead unselected outputs.
+            final String[] readsStacked = {"SELECT * FROM v", "DECLARE @k := ('other',), @f := (2,) SELECT * FROM v"};
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @k := ALL, OVERRIDABLE @f := ALL
+                            SELECT a FROM (
+                                SELECT a, CASE WHEN k IN @k THEN 1 ELSE b END AS flag FROM x
+                            )
+                            GROUP BY a
+                            HAVING max(flag) IN @f""",
+                    "{x=[a, b, k]}",
+                    readsStacked
+            );
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @k := ALL, OVERRIDABLE @f := ALL
+                            SELECT a FROM (
+                                SELECT a, CASE WHEN k IN @k THEN 1 ELSE b END AS flag FROM x LIMIT 10
+                            )
+                            WHERE flag IN @f""",
+                    "{x=[a, b, k]}",
+                    readsStacked
+            );
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @k := ALL, OVERRIDABLE @f := ALL
+                            SELECT a FROM (
+                                SELECT a, sum(CASE WHEN k IN @k THEN 1 ELSE b END) OVER (PARTITION BY a ORDER BY ts) AS w FROM x
+                            )
+                            WHERE w IN @f""",
+                    "{x=[a, b, k, ts]}",
+                    readsStacked
+            );
+            // Stacked IN ALL referencing an outer-scope column inside a correlated LATERAL HAVING
+            // (exercises preserving unmatched outer-scope ids discovered during markInAllReads).
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @b := ALL, OVERRIDABLE @f := ALL
+                            SELECT o.a, l.cnt FROM x o
+                            CROSS JOIN LATERAL (
+                                SELECT count() AS cnt FROM y
+                                WHERE y.k = o.k
+                                GROUP BY y.c
+                                HAVING max(CASE WHEN o.b IN @b THEN 1 ELSE y.d END) IN @f
+                            ) l""",
+                    "{x=[a, b, k], y=[c, d, k]}",
+                    "SELECT * FROM v",
+                    "DECLARE @b := (99,), @f := (6,) SELECT * FROM v"
+            );
+            // Negative control for D6: truly dead unselected inner output must still NOT lend b.
+            assertReads(
+                    false,
+                    """
+                            DECLARE OVERRIDABLE @k := ALL
+                            SELECT a FROM (
+                                SELECT a, CASE WHEN k IN @k THEN 1 ELSE b END AS dead FROM x
+                            )""",
+                    "{x=[a]}",
+                    "SELECT * FROM v",
+                    "DECLARE @k := ('other',) SELECT * FROM v"
+            );
+        });
+    }
+
+    @Test
     public void testOverridableAllJoinForwardReferencesInView() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
