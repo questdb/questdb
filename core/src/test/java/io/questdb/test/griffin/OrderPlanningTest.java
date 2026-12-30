@@ -212,19 +212,20 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                           intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
                             """)
                     .withBatchPlan("""
-                            --------------------------------------------
-                            | Id | Operation         | Table | Workers |
-                            --------------------------------------------
-                            |  0 | Top K             |       |       1 |
-                            |  1 | └─Group By        |       |       1 |
-                            |* 2 |   └─Interval Scan | t     |       1 |
-                            --------------------------------------------
+                            ------------------------------------------
+                            | Id | Operation       | Table | Workers |
+                            ------------------------------------------
+                            |  0 | Top K           |       |       1 |
+                            |* 1 | └─Interval Scan | t     |       1 |
+                            ------------------------------------------
 
                               0 - keys: [s desc]
                                   limit: 1
-                              1 - keys: [s]
-                                  values: [avg(x), min(x), max(x)]
-                              2 - intervals: ts in [2024-01-01, 2024-01-02)
+                                  keys: [s]
+                              1 - intervals: ts in [2024-01-01, 2024-01-02)
+
+                            Note
+                              - operation 0 fuses partition merge into top-N
                             """)
                     .returns("""
                             s	avg	min	max
@@ -945,24 +946,22 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                                         Frame forward scan on: t
                             """)
                     .withBatchPlan("""
-                            -------------------------------------------------
-                            | Id | Operation              | Table | Workers |
-                            -------------------------------------------------
-                            |  0 | Sort                   |       |       1 |
-                            |  1 | └─Projection           |       |       1 |
-                            |* 2 |   └─Hash Join          |       |       1 |
-                            |  3 |     ├─Table Scan       | t     |       1 |
-                            |  4 |     └─Hash Build       |       |       1 |
-                            |  5 |       └─Projection     |       |       1 |
-                            |  6 |         └─Sort         |       |       1 |
-                            |  7 |           └─Table Scan | t     |       1 |
-                            -------------------------------------------------
+                            -----------------------------------------------
+                            | Id | Operation            | Table | Workers |
+                            -----------------------------------------------
+                            |  0 | Sort                 |       |       1 |
+                            |  1 | └─Projection         |       |       1 |
+                            |* 2 |   └─Hash Join        |       |       1 |
+                            |  3 |     ├─Table Scan     | t     |       1 |
+                            |  4 |     └─Hash Build     |       |       1 |
+                            |  5 |       └─Projection   |       |       1 |
+                            |  6 |         └─Table Scan | t     |       1 |
+                            -----------------------------------------------
 
                               0 - keys: [x, bx]
                               1 - columns: [a.x, b.x AS bx]
                               2 - condition: a.s = b.s
                               5 - columns: [s, x]
-                              6 - keys: [ts desc]
                             """)
                     .returns("""
                             x	bx
@@ -1000,23 +999,20 @@ public class OrderPlanningTest extends AbstractCairoTest {
             assertQuery("SELECT s, x FROM (SELECT s, x, ts FROM t WHERE ts IN '2024-01-01') ORDER BY s")
                     .noLeakCheck()
                     .withPlan("""
-                            SelectedRecord
-                                SortedSymbolIndex
-                                    Index forward scan on: s
-                                      symbolOrder: asc
-                                    Interval forward scan on: t
-                                      intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
+                            SortedSymbolIndex
+                                Index forward scan on: s
+                                  symbolOrder: asc
+                                Interval forward scan on: t
+                                  intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
                             """)
                     .withBatchPlan("""
-                            ---------------------------------------
-                            | Id | Operation    | Table | Workers |
-                            ---------------------------------------
-                            |  0 | Projection   |       |       1 |
-                            |* 1 | └─Index Scan | t     |       1 |
-                            ---------------------------------------
+                            -------------------------------------
+                            | Id | Operation  | Table | Workers |
+                            -------------------------------------
+                            |* 0 | Index Scan | t     |       1 |
+                            -------------------------------------
 
-                              0 - columns: [s, x]
-                              1 - intervals: ts in [2024-01-01, 2024-01-02)
+                              0 - intervals: ts in [2024-01-01, 2024-01-02)
                                   order: s, ts
                             """)
                     .returns("""
@@ -1676,8 +1672,8 @@ public class OrderPlanningTest extends AbstractCairoTest {
 
     @Test
     public void testWindowOfReducedCallPassesItsOrderToAnotherCall() throws Exception {
-        // the batch engine takes last_value() over the row itself out of its window; the other call of that order still
-        // gets the backward scan it streams over, and ties of a sort come in the order of that scan on both engines
+        // last_value() keeps its ORDER BY ts DESC requirement (WindowCallReduction was removed), so calls sharing
+        // that order stream backward together and ties of a sort come in the order of that scan on both engines.
         assertMemoryLeak(() -> {
             createWindowTable();
             assertQuery("SELECT ts, v, rank() OVER (ORDER BY ts DESC) r, last_value(v) OVER (ORDER BY ts DESC) l FROM w WHERE v > 7")
@@ -1694,11 +1690,9 @@ public class OrderPlanningTest extends AbstractCairoTest {
                             -----------------------------------------
 
                               0 - columns: [ts, v, r, l]
-                              1 - functions: [rank() AS r]
+                              1 - functions: [rank() AS r, last_value(v) AS l]
                                   order by: [ts desc]
                                   frame: range between unbounded preceding and current row
-                                  functions: [last_value(v) AS l]
-                                  frame: rows between current row and current row
                               2 - filter: v > 7
                                   order: ts desc
 
@@ -1723,20 +1717,22 @@ public class OrderPlanningTest extends AbstractCairoTest {
                             9.0	S0	1	9.0
                             8.0	S2	1	8.0
                             """);
-            // calls that required different orders, an order of more keys, which a scan does not deliver, and another
-            // direction pass nothing on, and the rows come in the order of the table
+            // conflicting ORDERED_INPUT directions drop the backward scan, while non-conflicting calls keep the
+            // backward scan that last_value(v) OVER (ORDER BY ts DESC) requires
             withQueryEngine(QueryEngine.BATCH, () -> {
+                assertQuery("SELECT v, last_value(v) OVER (ORDER BY ts DESC) l, last_value(v) OVER (ORDER BY ts) m, rank() OVER (ORDER BY ts DESC) r FROM w")
+                        .noLeakCheck()
+                        .assertsPlanNotContaining("order: ts desc");
                 for (String others : new String[]{
-                        "last_value(v) OVER (ORDER BY ts) m, rank() OVER (ORDER BY ts DESC) r",
                         "rank() OVER (ORDER BY ts DESC, v) r",
                         "rank() OVER (ORDER BY ts) r",
                         "rank() OVER (ORDER BY v DESC) r"
                 }) {
                     assertQuery("SELECT v, last_value(v) OVER (ORDER BY ts DESC) l, " + others + " FROM w")
                             .noLeakCheck()
-                            .assertsPlanNotContaining("order: ts desc");
+                            .assertsPlanContaining("order: ts desc");
                 }
-                // a call that requires the order itself does so with or without the reduced one
+                // a call that requires the order itself does so alongside last_value()
                 assertQuery("""
                         SELECT v, last_value(v) OVER (ORDER BY ts DESC) l, rank() OVER (ORDER BY ts DESC) r,
                         avg(v) OVER (ORDER BY ts DESC RANGE 2 SECONDS PRECEDING) a FROM w""")

@@ -36,6 +36,8 @@ import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PlanToFactoryRules;
+import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.str.StringSink;
@@ -398,14 +400,14 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Filter filter: ca.ch<9\n", "filter: 1<id\n")
                     .withPlanNotContaining("Outer Join")
-                    .withBatchPlanContaining("2 - filter: ca.ch < 9\n", "6 - filter: ca.id > 1\n")
+                    .withBatchPlanContaining("2 - filter: ca.ch < 9\n", "4 - filter: ca.id > 1\n", "6 - filter: cb.id > 1\n")
                     .withBatchPlanNotContaining("Hash Left Join", "Hash Right Join", "Hash Full Join")
                     .returns("id\tbid\n2\t2\n");
             assertQuery(query.formatted("ca.id > 1 AND ca.ch < 9"))
                     .noLeakCheck()
                     .withPlanContaining("Filter filter: ca.ch<9\n", "filter: 1<id\n")
                     .withPlanNotContaining("Outer Join")
-                    .withBatchPlanContaining("2 - filter: ca.ch < 9\n", "6 - filter: ca.id > 1\n")
+                    .withBatchPlanContaining("2 - filter: ca.ch < 9\n", "4 - filter: ca.id > 1\n", "6 - filter: cb.id > 1\n")
                     .withBatchPlanNotContaining("Hash Left Join", "Hash Right Join", "Hash Full Join")
                     .returns("id\tbid\n2\t2\n");
             // nothing rejects the NULL-extended row of cb row 3, so the conjunct reads its NULL
@@ -940,21 +942,34 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertExpressionColumns(BoundExpression expression, OutputSchema input) {
+    private static void assertExpressionColumns(BoundExpression expression, OutputSchema input, int allowedPrunedTimestampId) {
         if (expression instanceof ColumnExpression column) {
-            Assert.assertTrue(input.getColumnIndexById(column.getColumnId()) >= 0);
+            Assert.assertTrue(
+                    column.getColumnId() == allowedPrunedTimestampId
+                            || input.getColumnIndexById(column.getColumnId()) >= 0
+            );
         } else if (expression instanceof FunctionExpression function) {
             for (int i = 0, n = function.getArgumentCount(); i < n; i++) {
-                assertExpressionColumns(function.argumentAt(i), input);
+                assertExpressionColumns(function.argumentAt(i), input, allowedPrunedTimestampId);
             }
         }
     }
 
     private static void assertPrunedInputs(LogicalPlan plan) {
         Assert.assertEquals(-1, plan.getOutput().getColumnIndexQuiet("unused"));
-        if (plan instanceof FilterPlan) {
-            final FilterPlan filter = (FilterPlan) plan;
-            assertExpressionColumns(filter.getPredicate(), filter.getChild().getOutput());
+        if (plan instanceof FilterPlan filter) {
+            int allowedPrunedTimestampId = -1;
+            if (PlanToFactoryRules.isFusedFilter(filter)
+                    && filter.getChild() instanceof ScanPlan scan
+                    && scan.getNativeTimestampColumnId() >= 0
+                    && scan.getNativeTimestampColumnName() != null) {
+                Assert.assertNotEquals(ScanPlan.IntervalScan.NONE, scan.getIntervalScan());
+                allowedPrunedTimestampId = scan.getNativeTimestampColumnId();
+                if (scan.getResidual() != null) {
+                    assertExpressionColumns(scan.getResidual(), scan.getOutput(), -1);
+                }
+            }
+            assertExpressionColumns(filter.getPredicate(), filter.getChild().getOutput(), allowedPrunedTimestampId);
         }
         for (int i = 0, n = plan.inputCount(); i < n; i++) {
             assertPrunedInputs(plan.inputAt(i));

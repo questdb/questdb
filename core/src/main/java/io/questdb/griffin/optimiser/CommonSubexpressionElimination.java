@@ -175,7 +175,7 @@ final class CommonSubexpressionElimination implements OptimiserPass {
         return "common subexpression elimination";
     }
 
-    private static boolean isCallLocallyFallible(FunctionExpression call) {
+    static boolean isCallLocallyFallible(FunctionExpression call) {
         final FunctionFactoryDescriptor overload = call.getOverload();
         if (!Fallibility.areArgumentsInfallible(call) || overload.getFactory().isFallible(call.getArguments())) {
             return true;
@@ -259,15 +259,6 @@ final class CommonSubexpressionElimination implements OptimiserPass {
         return hasCoarseTime && hasNanoTime;
     }
 
-    private static boolean isCheapCastPrimitive(int type) {
-        return switch (ColumnType.tagOf(type)) {
-            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT,
-                 ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.DATE,
-                 ColumnType.TIMESTAMP -> true;
-            default -> false;
-        };
-    }
-
     /**
      * Returns true when native lowering depends on the enclosing AST node or lowers the call directly to a constant:
      * <ul>
@@ -280,7 +271,7 @@ final class CommonSubexpressionElimination implements OptimiserPass {
      *     whereas hoisting them forces {@code LENGTH_STR(NULL) = -1}.</li>
      * </ul>
      */
-    private static boolean isContextSensitive(FunctionExpression call) {
+    static boolean isContextSensitive(FunctionExpression call) {
         final ScalarLowering.Operation op = call.getOverload().getScalarLowering();
         if (op == ScalarLowering.Operation.TODAY
                 || op == ScalarLowering.Operation.TOMORROW
@@ -298,6 +289,15 @@ final class CommonSubexpressionElimination implements OptimiserPass {
                 && isIntOrNarrower(start.getDataType())
                 && isIntOrNarrower(len.getDataType())
                 && start.getInt() + len.getInt() < 1;
+    }
+
+    private static boolean isCheapCastPrimitive(int type) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT,
+                 ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.DATE,
+                 ColumnType.TIMESTAMP -> true;
+            default -> false;
+        };
     }
 
     private static boolean isIntOrNarrower(int type) {

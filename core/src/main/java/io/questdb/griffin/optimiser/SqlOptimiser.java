@@ -242,6 +242,7 @@ public final class SqlOptimiser implements Mutable {
         passes.add(new WindowTopN(context, planNodes, copier));
         // Sharing takes over a sub-query that a single expression reads.
         passes.add(new SubqueryMerge(context));
+        passes.add(new ConstantGroupKeyElimination(context, planNodes));
         // Sharing meets the plans of the statement with every column that its sub-queries, optimised already, may read.
         subplanSharingIndex = passes.size();
         passes.add(new SubplanSharing(context, planNodes));
