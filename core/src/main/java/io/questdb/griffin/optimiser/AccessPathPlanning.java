@@ -43,8 +43,10 @@ import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ComparisonOperator;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
+import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.GuardedReadPlan;
@@ -53,19 +55,27 @@ import io.questdb.griffin.plan.logical.IndexOrder;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
+import io.questdb.griffin.plan.logical.LeafPlan;
+import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
+import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.griffin.plan.logical.SetOperationKind;
+import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortKeys;
+import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
+import io.questdb.griffin.plan.logical.WindowPlan;
+import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
@@ -181,6 +191,95 @@ final class AccessPathPlanning implements Mutable {
         countKeyIds = null;
         foundWithin = null;
         withinOutput = null;
+    }
+
+    private static boolean isAscendingTimestampSort(SortPlan sort) {
+        if (sort.getColumnIds().size() == 0
+                || sort.getDirections().getQuick(0) != SortDirection.ASCENDING
+                || sort.getNullPlacement(0) != null) {
+            return false;
+        }
+        return isDesignatedTimestamp(sort.getChild(), sort.getColumnIds().getQuick(0));
+    }
+
+    /**
+     * Whether {@code plan} may stop reading {@code plan.inputAt(inputIndex)} early when its own consumer is limited
+     * ({@code isLimited}) or {@code plan} is itself a LIMIT. Exhaustive over the sealed {@link LogicalPlan} hierarchy
+     * so every operator explicitly decides whether each input streams lazily or drains in full.
+     */
+    private static boolean isChildLimited(LogicalPlan plan, int inputIndex, boolean isLimited) {
+        return switch (plan) {
+            case LimitPlan _ -> true;
+            case DistinctPlan _, FillPlan _, FilterPlan _, GuardedReadPlan _, HorizonJoinPlan _, ProjectPlan _,
+                 SampleByPlan _, WindowJoinPlan _ -> isLimited;
+            case JoinPlan join -> isLimited
+                    && (inputIndex == 0 || join.getOrderedInputs().getQuick(inputIndex).getJoinType().isTemporal());
+            case SetOperationPlan operation -> isLimited && (inputIndex == 0 || operation.getOperation().isUnion());
+            case SortPlan sort -> isLimited && isAscendingTimestampSort(sort);
+            case WindowPlan window -> isLimited && isStreamingWindow(window);
+            case AggregatePlan aggregate -> isLimited && isStreamingAggregate(aggregate);
+            case LatestByPlan _, LeafPlan _ -> false;
+        };
+    }
+
+    private static boolean isDesignatedTimestamp(LogicalPlan plan, int columnId) {
+        while (true) {
+            if (plan instanceof ProjectPlan project) {
+                final ColumnExpression column = LogicalPlans.passedColumn(project, columnId);
+                if (column == null || !column.isDirectReference()) {
+                    return false;
+                }
+                columnId = column.getColumnId();
+                plan = project.getChild();
+            } else if (plan instanceof FilterPlan || plan instanceof FillPlan || plan instanceof DistinctPlan || plan instanceof WindowPlan) {
+                plan = plan.inputAt(0);
+            } else if (plan instanceof SetOperationPlan union && union.getOperation() == SetOperationKind.UNION_ALL) {
+                final int index = union.getOutput().getColumnIndexById(columnId);
+                return index >= 0 && union.isTimestampOrderPushable(index);
+            } else {
+                final OutputSchema output = plan.getOutput();
+                final int tsIndex = output.getTimestampIndex();
+                return tsIndex >= 0 && output.getColumnId(tsIndex) == columnId;
+            }
+        }
+    }
+
+    private static boolean isStreamingAggregate(AggregatePlan aggregate) {
+        if (aggregate.hasGroupingSets() || aggregate.hasSharedConsumers()) {
+            return false;
+        }
+        final ObjList<BoundExpression> keys = aggregate.getGroupingExpressions();
+        final LogicalPlan child = aggregate.getChild();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final BoundExpression key = keys.getQuick(i);
+            final int keyType = key.getDataType();
+            if (!ColumnType.isTimestamp(keyType) && keyType != ColumnType.LONG && keyType != ColumnType.INT) {
+                continue;
+            }
+            final int index = LogicalPlans.orderSourceIndex(child, key);
+            if (index >= 0 && isDesignatedTimestamp(child, child.getOutput().getColumnId(index))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isStreamingWindow(WindowPlan window) {
+        final ObjList<FunctionExpression> functions = window.getFunctions();
+        final ObjList<WindowSpec> specs = window.getSpecs();
+        for (int i = 0, n = specs.size(); i < n; i++) {
+            if ((functions.getQuick(i).getFunctionFlags() & BoundExpression.MULTI_PASS) != 0) {
+                return false;
+            }
+            final WindowSpec spec = specs.getQuick(i);
+            final IntList order = spec.getOrderByColumnIds();
+            if (order.size() > 0 && (order.size() != 1
+                    || spec.getOrderByDirections().getQuick(0) != SortDirection.ASCENDING
+                    || !isDesignatedTimestamp(window.getChild(), order.getQuick(0)))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static int keyPosition(BoundExpression expression, IntList keyIds) {
@@ -927,6 +1026,10 @@ final class AccessPathPlanning implements Mutable {
      * node's consumer, then the operators of the node.
      */
     private void walk(LogicalPlan plan, boolean isTimestampRequired) throws SqlException {
+        walk(plan, isTimestampRequired, false);
+    }
+
+    private void walk(LogicalPlan plan, boolean isTimestampRequired, boolean isLimited) throws SqlException {
         if (plan instanceof AggregatePlan producer && producer.getReaderCount() > 0) {
             if (walkedProducers.indexOf(producer) > -1) {
                 return;
@@ -941,46 +1044,47 @@ final class AccessPathPlanning implements Mutable {
                 planSubqueries(scan);
             }
             case LatestByPlan latest -> walkLatestBy(latest, isTimestampRequired);
-            case AggregatePlan aggregate -> walkAggregate(aggregate, isTimestampRequired);
+            case AggregatePlan aggregate -> walkAggregate(aggregate, isTimestampRequired, isLimited);
             case DomainReadPlan read -> walk(read.getProducer(), false);
-            case JoinPlan join -> walkJoin(join, isTimestampRequired);
-            case WindowJoinPlan windowJoin -> walkWindowJoin(windowJoin, isTimestampRequired);
-            case HorizonJoinPlan horizon -> walkHorizon(horizon, isTimestampRequired);
-            case GuardedReadPlan read -> walkGuardedRead(read, isTimestampRequired);
+            case JoinPlan join -> walkJoin(join, isTimestampRequired, isLimited);
+            case WindowJoinPlan windowJoin -> walkWindowJoin(windowJoin, isTimestampRequired, isLimited);
+            case HorizonJoinPlan horizon -> walkHorizon(horizon, isTimestampRequired, isLimited);
+            case GuardedReadPlan read -> walkGuardedRead(read, isTimestampRequired, isLimited);
             case SampleByPlan sample ->
-                    walk(PlanToFactoryRules.sampleByBase(sample), operatorPlanning.requiresInputTimestamp(sample, 0, isTimestampRequired));
+                    walk(PlanToFactoryRules.sampleByBase(sample), operatorPlanning.requiresInputTimestamp(sample, 0, isTimestampRequired), isChildLimited(sample, 0, isLimited));
             default -> {
                 for (int i = 0, n = plan.inputCount(); i < n; i++) {
-                    walk(plan.inputAt(i), operatorPlanning.requiresInputTimestamp(plan, i, isTimestampRequired));
+                    walk(plan.inputAt(i), operatorPlanning.requiresInputTimestamp(plan, i, isTimestampRequired), isChildLimited(plan, i, isLimited));
                 }
             }
         }
         planSubqueries(plan);
-        operatorPlanning.planOperators(plan, isTimestampRequired);
+        operatorPlanning.planOperators(plan, isTimestampRequired, isLimited);
     }
 
-    private void walkAggregate(AggregatePlan aggregate, boolean isTimestampRequired) throws SqlException {
+    private void walkAggregate(AggregatePlan aggregate, boolean isTimestampRequired, boolean isLimited) throws SqlException {
+        final boolean isInputLimited = isChildLimited(aggregate, 0, isLimited);
         if (PlanToFactoryRules.horizonRead(aggregate) != null) {
             final HorizonJoinPlan horizon = (HorizonJoinPlan) aggregate.getChild();
             final boolean isHorizonTimestampRequired = operatorPlanning.requiresInputTimestamp(aggregate, 0, isTimestampRequired);
-            walkHorizon(horizon, isHorizonTimestampRequired);
+            walkHorizon(horizon, isHorizonTimestampRequired, isInputLimited);
             planSubqueries(horizon);
             return;
         }
         if (!planPosting(aggregate)) {
-            walk(aggregate.getChild(), operatorPlanning.requiresInputTimestamp(aggregate, 0, isTimestampRequired));
+            walk(aggregate.getChild(), operatorPlanning.requiresInputTimestamp(aggregate, 0, isTimestampRequired), isInputLimited);
             return;
         }
         planScanSubqueries(aggregate.getChild(), PlanToFactoryRules.postingDistinctScan(aggregate));
     }
 
-    private void walkGuardedRead(GuardedReadPlan read, boolean isTimestampRequired) throws SqlException {
+    private void walkGuardedRead(GuardedReadPlan read, boolean isTimestampRequired, boolean isLimited) throws SqlException {
         final boolean wasCapturing = isCapturing;
         // An execution reads either input, so the intervals of neither bound the rows of the other.
         isCapturing = false;
         try {
             for (int i = 0, n = read.inputCount(); i < n; i++) {
-                walk(read.inputAt(i), operatorPlanning.requiresInputTimestamp(read, i, isTimestampRequired));
+                walk(read.inputAt(i), operatorPlanning.requiresInputTimestamp(read, i, isTimestampRequired), isChildLimited(read, i, isLimited));
             }
         } finally {
             isCapturing = wasCapturing;
@@ -992,34 +1096,34 @@ final class AccessPathPlanning implements Mutable {
      * parallel, which a sort of the master reads while it is planned, see {@link OperatorPlanning#planOperators},
      * depends on the time frames its slaves serve.
      */
-    private void walkHorizon(HorizonJoinPlan horizon, boolean isTimestampRequired) throws SqlException {
+    private void walkHorizon(HorizonJoinPlan horizon, boolean isTimestampRequired, boolean isLimited) throws SqlException {
         for (int i = 0, n = horizon.getSlaves().size(); i < n; i++) {
             final LogicalPlan slave = horizon.getSlaves().getQuick(i).getInput();
             final FilterPlan filter = PlanToFactoryRules.temporalStolenFilter(slave);
             final ScanPlan previous = horizonSlaveScan;
             horizonSlaveScan = filter != null ? PlanToFactoryRules.fusedScan(filter) : null;
             try {
-                walk(slave, operatorPlanning.requiresInputTimestamp(horizon, i + 1, isTimestampRequired));
+                walk(slave, operatorPlanning.requiresInputTimestamp(horizon, i + 1, isTimestampRequired), isChildLimited(horizon, i + 1, isLimited));
             } finally {
                 horizonSlaveScan = previous;
             }
         }
-        walk(horizon.getMaster(), operatorPlanning.requiresInputTimestamp(horizon, 0, isTimestampRequired));
+        walk(horizon.getMaster(), operatorPlanning.requiresInputTimestamp(horizon, 0, isTimestampRequired), isChildLimited(horizon, 0, isLimited));
     }
 
-    private void walkJoin(JoinPlan join, boolean isTimestampRequired) throws SqlException {
+    private void walkJoin(JoinPlan join, boolean isTimestampRequired, boolean isLimited) throws SqlException {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         final boolean wasCapturing = isCapturing;
         final boolean wasJoinInput = isJoinInput;
         isJoinInput = true;
         try {
-            walk(ordered.getQuick(0).getInput(), operatorPlanning.requiresInputTimestamp(join, 0, isTimestampRequired));
+            walk(ordered.getQuick(0).getInput(), operatorPlanning.requiresInputTimestamp(join, 0, isTimestampRequired), isChildLimited(join, 0, isLimited));
             operatorPlanning.addGeneratedInput(ordered.getQuick(0));
             isCapturing = false;
             for (int i = 1, n = ordered.size(); i < n; i++) {
                 final JoinInput step = ordered.getQuick(i);
                 if (step.getInput() != null) {
-                    walk(step.getInput(), operatorPlanning.requiresInputTimestamp(join, i, isTimestampRequired));
+                    walk(step.getInput(), operatorPlanning.requiresInputTimestamp(join, i, isTimestampRequired), isChildLimited(join, i, isLimited));
                     operatorPlanning.addGeneratedInput(step);
                 }
             }
@@ -1038,10 +1142,10 @@ final class AccessPathPlanning implements Mutable {
             planScanSubqueries(input, scan);
             return;
         }
-        walk(PlanToFactoryRules.latestByBase(latest), isInputTimestampRequired);
+        walk(PlanToFactoryRules.latestByBase(latest), isInputTimestampRequired, isChildLimited(latest, 0, false));
     }
 
-    private void walkWindowJoin(WindowJoinPlan windowJoin, boolean isTimestampRequired) throws SqlException {
+    private void walkWindowJoin(WindowJoinPlan windowJoin, boolean isTimestampRequired, boolean isLimited) throws SqlException {
         final boolean wasCapturing = isCapturing;
         final int level = ++captureLevel;
         if (capturedIntervals.size() == level) {
@@ -1051,12 +1155,12 @@ final class AccessPathPlanning implements Mutable {
         capturedTypes.extendAndSet(level, MODEL_NONE);
         try {
             isCapturing = true;
-            walk(windowJoin.getMaster(), operatorPlanning.requiresInputTimestamp(windowJoin, 0, isTimestampRequired));
+            walk(windowJoin.getMaster(), operatorPlanning.requiresInputTimestamp(windowJoin, 0, isTimestampRequired), isChildLimited(windowJoin, 0, isLimited));
             isCapturing = false;
             for (int i = 0, n = windowJoin.getSteps().size(); i < n; i++) {
                 final WindowJoinStep step = windowJoin.getSteps().getQuick(i);
                 pendingStep = capturedTypes.getQuick(level) != MODEL_NONE && step.isTableSource() && !step.isDynamic() ? step : null;
-                walk(step.getSlave(), operatorPlanning.requiresInputTimestamp(windowJoin, i + 1, isTimestampRequired));
+                walk(step.getSlave(), operatorPlanning.requiresInputTimestamp(windowJoin, i + 1, isTimestampRequired), isChildLimited(windowJoin, i + 1, isLimited));
                 pendingStep = null;
             }
         } finally {

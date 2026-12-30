@@ -1040,29 +1040,37 @@ final class PhysicalChoiceVerifier {
             return isPlanned ? PlanVerifier.CHOICE_UNPLANNED : null;
         }
         final boolean isValid = (algorithm == SampleByPlan.Algorithm.INTERPOLATE) == OperatorPlanning.isLinearFill(sample)
-                && (sample.getPreAggregation() == null || algorithm == SampleByPlan.Algorithm.INTERPOLATE && isPreAggregationValid(sample, isPlanned))
+                && (sample.getPreAggregation() == null
+                || (algorithm == SampleByPlan.Algorithm.INTERPOLATE || algorithm == SampleByPlan.Algorithm.STREAM_GROUP_BY)
+                && isPreAggregationValid(sample, isPlanned))
                 && switch (algorithm) {
             case INTERPOLATE -> true;
             case FIRST_LAST_INDEX ->
                     OperatorPlanning.firstLastIndexScan(sample, PlanToFactoryRules.sampleByBase(sample)) != null;
             case FILL_NONE -> OperatorPlanning.isFillNone(sample);
             case FILL_VALUE -> !OperatorPlanning.isFillNone(sample);
+            case STREAM_GROUP_BY -> OperatorPlanning.isFillNone(sample)
+                    && sample.getPreAggregation() != null && sample.getPreAggregation().isParallel()
+                    && (sample.getGroupingExpressions().size() == 0
+                    || sample.getGroupingExpressions().size() == 1 && sample.getBucketKeyIndex() == 0);
         };
         return isValid ? null : PlanVerifier.SAMPLE_BY_ALGORITHM;
     }
 
     /**
-     * Whether the stream GROUP BY under the interpolating SAMPLE BY may aggregate its buckets, see
-     * {@link SampleByPlan#getPreAggregation()}: the SAMPLE BY binds the bucket, every aggregate keeps a fixed-size state
-     * whole in its map value and is stable within the execution, and a parallel one has parallel functions over page
-     * frames or the filter it steals.
+     * Whether the stream GROUP BY under an interpolating SAMPLE BY or for a {@link SampleByPlan.Algorithm#STREAM_GROUP_BY}
+     * SAMPLE BY may aggregate its buckets, see {@link SampleByPlan#getPreAggregation()}: the SAMPLE BY binds the bucket,
+     * every aggregate keeps its whole state in its map value and is stable within the execution (with fixed-size scalar
+     * states when interpolating), and a parallel one has parallel functions over page frames or the filter it steals.
      */
     private static boolean isPreAggregationValid(SampleByPlan sample, boolean isPlanned) {
         final BoundExpression bucket = sample.getBucket();
         if (bucket == null) {
             return false;
         }
-        final int required = BoundExpression.SELF_CONTAINED_STATE | BoundExpression.STABLE_WITHIN_EXECUTION | BoundExpression.SCALAR_STATE;
+        final int required = sample.getAlgorithm() == SampleByPlan.Algorithm.INTERPOLATE
+                ? BoundExpression.SELF_CONTAINED_STATE | BoundExpression.STABLE_WITHIN_EXECUTION | BoundExpression.SCALAR_STATE
+                : BoundExpression.SELF_CONTAINED_STATE | BoundExpression.STABLE_WITHIN_EXECUTION;
         final ObjList<FunctionExpression> aggregates = sample.getAggregates();
         for (int i = 0, n = aggregates.size(); i < n; i++) {
             if ((aggregates.getQuick(i).getFunctionFlags() & required) != required) {
@@ -1071,7 +1079,7 @@ final class PhysicalChoiceVerifier {
         }
         final LogicalPlan base = PlanToFactoryRules.sampleByBase(sample);
         return switch (sample.getPreAggregation()) {
-            case SERIAL -> true;
+            case SERIAL -> sample.getAlgorithm() == SampleByPlan.Algorithm.INTERPOLATE;
             case PARALLEL ->
                     OperatorPlanning.hasParallelFunctions(sample) && (bucket.getFunctionFlags() & BoundExpression.NO_PARALLELISM) == 0
                             && !isUnsatisfied(PhysicalProperties.supportsPageFrameCursor(base), isPlanned);
