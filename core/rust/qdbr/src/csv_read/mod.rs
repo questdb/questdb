@@ -32,6 +32,7 @@
 
 pub mod batch;
 pub mod copy_ingest;
+pub(crate) mod file_stream;
 #[cfg(feature = "jni-exports")]
 pub mod jni;
 pub mod parsers;
@@ -2155,7 +2156,11 @@ mod tests {
                     next_byte
                 };
                 if b == b'\r' && next1 != Some(b'\n') {
-                    st.had_bare_cr = true;
+                    if !in_q {
+                        st.had_bare_cr_even = true;
+                    } else {
+                        st.had_bare_cr_odd = true;
+                    }
                 }
                 if b == b'"' {
                     st.had_quotes = true;
@@ -2205,6 +2210,9 @@ mod tests {
         let samples: &[(&[u8], bool, bool)] = &[
             (b"a,b\nc,d\n", false, false),
             (b"a,\"b\"\"c\"\r\n\r\nd,e\n", false, false),
+            // RFC-4180 bare CR inside quoted field (e.g. ClickBench hits.csv `"p\r"`): valid!
+            (b"0,0,5,\"p\r\",1,1,1,6\n", false, false),
+            (b"1,\"foo\rbar\rbaz\",2\r\n", false, false),
             (b"12\" pipe,1\n", false, true),
             (b"a\"\"b,1\n", false, true),
             (b"\"foo\"bar,1\n", false, true),
@@ -2215,7 +2223,7 @@ mod tests {
 
         for &(sample, exp_cr, exp_non_rfc) in samples {
             let ref_st = scalar_reference(sample, b',', None, None, None);
-            assert_eq!(ref_st.had_bare_cr, exp_cr);
+            assert_eq!(ref_st.had_bare_cr_even, exp_cr);
             assert_eq!(ref_st.had_non_rfc_quote_even, exp_non_rfc);
             let wide = scan_chunk_boundary(sample, b',', None, None, None, tier);
             let narrow = scan_chunk_boundary_narrow_for_test(sample, b',', None, None, None, tier);
@@ -2225,8 +2233,9 @@ mod tests {
             assert_eq!(scalar, ref_st, "scalar mismatch on {:?}", sample);
         }
 
-        // Sweep every length 0..=130 across SIMD 32-byte and 64-byte boundaries with context bytes.
-        let pattern = b"1,\"ab\"\"cd\nef\",2\r\n\n3,12\"pipe,4\r5,\"x\"\n";
+        // Sweep every length 0..=130 across SIMD 32-byte and 64-byte boundaries with context bytes,
+        // including quoted bare CR `"p\r"` landing right on 32B/64B chunk boundaries.
+        let pattern = b"1,\"ab\"\"cd\nef\r\",\"p\r\",2\r\n\n3,12\"pipe,4\r5,\"x\"\n";
         let mut buf = Vec::with_capacity(140);
         while buf.len() < 140 {
             buf.extend_from_slice(pattern);
@@ -2550,5 +2559,193 @@ mod tests {
             err.is_fallback,
             "recover_tile_copy must propagate named-TZ fallback in SKIP_ROW mode"
         );
+    }
+
+    #[test]
+    fn copy_ingest_multi_worker_skip_row_unclosed_quote_and_error_priority() {
+        use super::copy_ingest::{
+            CopyColSpec, CopyIngestSession, COPY_ERR_FALLBACK, COPY_ERR_TS_PARSE,
+        };
+        use super::parsers::TS_FMT_ISO_T_MICROS_Z;
+        use crate::parquet_write::direct_sink::PARTITION_BY_DAY;
+
+        let tas = TestAllocatorState::new();
+        let specs = vec![
+            CopyColSpec {
+                name: "id".to_string(),
+                col_id: 0,
+                col_type: ColumnType::new(ColumnTypeTag::Int, 0),
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+                file_col_idx: Some(0),
+                ts_format_mode: 0,
+            },
+            CopyColSpec {
+                name: "ts".to_string(),
+                col_id: 1,
+                col_type: ColumnType::new(ColumnTypeTag::Timestamp, 0),
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: true,
+                file_col_idx: Some(1),
+                ts_format_mode: TS_FMT_ISO_T_MICROS_Z,
+            },
+            CopyColSpec {
+                name: "note".to_string(),
+                col_id: 2,
+                col_type: ColumnType::new(ColumnTypeTag::Varchar, 0),
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+                file_col_idx: Some(2),
+                ts_format_mode: 0,
+            },
+        ];
+
+        // Case 1 (L3 Finding #3): Multi-worker (>= 1 MiB -> >= 2 slices) SKIP_ROW CSV where
+        // an unclosed quote opens inside Worker 0 and runs to EOF. Phase 2 re-syncs Worker 1+
+        // to empty slices (parity 0), so EOF quote balance must check ALL workers, not just last!
+        let mut unclosed_csv = Vec::with_capacity(1_300_000);
+        for i in 0..10_000usize {
+            let line = format!("{i},2024-01-01T00:00:00.000000Z,ok_row_{i:06}\n");
+            unclosed_csv.extend_from_slice(line.as_bytes());
+        }
+        // Open an unclosed quote in Worker 0's slice (~400 KiB < 512 KiB).
+        unclosed_csv
+            .extend_from_slice(b"10000,2024-01-01T00:00:01.000000Z,\"unclosed_quote_to_eof\n");
+        for i in 10_001..35_000usize {
+            let line = format!("{i},2024-01-01T00:00:02.000000Z,tail_row_{i:06}\n");
+            unclosed_csv.extend_from_slice(line.as_bytes());
+        }
+        assert!(unclosed_csv.len() > 1_024 * 1024);
+        let fb = CopyIngestSession::stage(
+            tas.allocator(),
+            "l3_unclosed_quote".to_string(),
+            specs.clone(),
+            1,
+            PARTITION_BY_DAY,
+            false,
+            &unclosed_csv,
+            0,
+            0,
+            b',',
+            3,
+            true, // SKIP_ROW
+            4,
+            None,
+        )
+        .err()
+        .expect("unclosed quote in Worker 0 under SKIP_ROW must trigger COPY_ERR_FALLBACK");
+        assert_eq!(fb.error_kind, COPY_ERR_FALLBACK);
+        assert_eq!(tas.rss_mem_used(), 0);
+
+        // Case 2 (L3 Finding #4): Multi-worker ABORT CSV where Worker 0 hits a column error AND
+        // a later short row, while Worker 1 hits a higher-priority timestamp parse error.
+        // Worker 0's deferred scan must not clobber Worker 1's TS error with a bogus actual_end!
+        let mut prio_csv = Vec::with_capacity(1_300_000);
+        for i in 0..5_000usize {
+            let line = format!("{i},2024-01-01T00:00:00.000000Z,ok_row_{i:06}\n");
+            prio_csv.extend_from_slice(line.as_bytes());
+        }
+        // Worker 0: bad int column error followed by a short-column structural error.
+        prio_csv.extend_from_slice(b"not_an_int,2024-01-01T00:00:01.000000Z,bad_col\n");
+        prio_csv.extend_from_slice(b"5001,2024-01-01T00:00:01.000000Z\n");
+        for i in 5_002..25_000usize {
+            let line = format!("{i},2024-01-01T00:00:02.000000Z,mid_row_{i:06}\n");
+            prio_csv.extend_from_slice(line.as_bytes());
+        }
+        // Worker 1+: invalid timestamp (must beat Worker 0's earlier column error!).
+        prio_csv.extend_from_slice(b"25000,not_a_timestamp,bad_ts_in_worker1\n");
+        for i in 25_001..35_000usize {
+            let line = format!("{i},2024-01-01T00:00:03.000000Z,end_row_{i:06}\n");
+            prio_csv.extend_from_slice(line.as_bytes());
+        }
+        assert!(prio_csv.len() > 1_024 * 1024);
+        let ts_err = CopyIngestSession::stage(
+            tas.allocator(),
+            "l3_err_priority".to_string(),
+            specs,
+            1,
+            PARTITION_BY_DAY,
+            false,
+            &prio_csv,
+            0,
+            0,
+            b',',
+            3,
+            false, // ABORT
+            4,
+            None,
+        )
+        .err()
+        .expect("Worker 1 TS error must beat Worker 0 column error");
+        assert_eq!(ts_err.error_kind, COPY_ERR_TS_PARSE);
+        assert_eq!(ts_err.error_line_num, 25_000);
+        assert_eq!(tas.rss_mem_used(), 0);
+
+        // Case 3 (L3 Round-2 Finding #3): ABORT CSV with an early non-TS column error followed by
+        // 3,000 valid rows and a trailing unclosed quote at EOF must finish in O(B) time and
+        // preserve the earlier column error cleanly (no O(B^2) re-parsing).
+        let mut eof_quote_csv = Vec::with_capacity(140_000);
+        eof_quote_csv.extend_from_slice(b"not_an_int,2024-01-01T00:00:00.000000Z,first_col_err\n");
+        for i in 1..3_001usize {
+            let line = format!("{i},2024-01-01T00:00:01.000000Z,ok_row_{i:04}\n");
+            eof_quote_csv.extend_from_slice(line.as_bytes());
+        }
+        eof_quote_csv.extend_from_slice(b"3001,2024-01-01T00:00:02.000000Z,\"unterminated_eof");
+        let specs_eof = vec![
+            CopyColSpec {
+                name: "id".to_string(),
+                col_id: 0,
+                col_type: ColumnType::new(ColumnTypeTag::Int, 0),
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+                file_col_idx: Some(0),
+                ts_format_mode: 0,
+            },
+            CopyColSpec {
+                name: "ts".to_string(),
+                col_id: 1,
+                col_type: ColumnType::new(ColumnTypeTag::Timestamp, 0),
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: true,
+                file_col_idx: Some(1),
+                ts_format_mode: TS_FMT_ISO_T_MICROS_Z,
+            },
+            CopyColSpec {
+                name: "note".to_string(),
+                col_id: 2,
+                col_type: ColumnType::new(ColumnTypeTag::Varchar, 0),
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+                file_col_idx: Some(2),
+                ts_format_mode: 0,
+            },
+        ];
+        let col_err = CopyIngestSession::stage(
+            tas.allocator(),
+            "l3_abort_eof_quote".to_string(),
+            specs_eof,
+            1,
+            PARTITION_BY_DAY,
+            false,
+            &eof_quote_csv,
+            0,
+            0,
+            b',',
+            3,
+            false, // ABORT
+            1,
+            None,
+        )
+        .err()
+        .expect("early column error with trailing unclosed quote must return COPY_ERR_COL_SYNTAX");
+        assert_eq!(col_err.error_kind, super::copy_ingest::COPY_ERR_COL_SYNTAX);
+        assert_eq!(col_err.error_line_num, 0);
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

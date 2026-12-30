@@ -29,7 +29,6 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableUtils;
-import io.questdb.cairo.sql.ExecutionCircuitBreaker;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
@@ -46,10 +45,12 @@ public final class CsvNativeDecoder {
     public static final int COPY_ERR_COL_SYNTAX = 3;
     public static final int COPY_ERR_FALLBACK = 6;
     public static final int COPY_ERR_INTERNAL = 7;
+    public static final int COPY_ERR_IO = 8;
     public static final int COPY_ERR_NONE = 0;
     public static final int COPY_ERR_OOM = 4;
     public static final int COPY_ERR_TS_OOB = 2;
     public static final int COPY_ERR_TS_PARSE = 1;
+    public static final int COPY_PART_DIR_DESC_BYTES = 16;
     public static final int COPY_PARTITION_RESULT_BYTES = 40;
     public static final int COPY_PARTITION_TARGET_BYTES = 24;
     public static final int COPY_STATS_LONGS = 9;
@@ -60,6 +61,7 @@ public final class CsvNativeDecoder {
     public static final int EXPLICIT_HEADER_AUTO = -1;
     public static final int EXPLICIT_HEADER_FALSE = 0;
     public static final int EXPLICIT_HEADER_TRUE = 1;
+    public static final int META_FD_CREATE_BESIDE_DATA = -2;
     public static final byte TS_FMT_ISO_DATE_ONLY = 8;
     public static final byte TS_FMT_ISO_FLEXIBLE = 0;
     public static final byte TS_FMT_ISO_SPACE_MICROS = 14;
@@ -97,7 +99,12 @@ public final class CsvNativeDecoder {
 
     public static native void copyIngestDestroy(long sessionPtr);
 
-    public static native boolean copyIngestFinalizeParquet(
+    public static native boolean copyIngestFinalizeParquetFinish(
+            long jobPtr,
+            long resultsOutPtr
+    ) throws CairoException;
+
+    public static native long copyIngestFinalizeParquetStart(
             long sessionPtr,
             long targetsPtr,
             int targetCount,
@@ -112,8 +119,7 @@ public final class CsvNativeDecoder {
             double bloomFilterFpp,
             double minCompressionRatio,
             long seqTxn,
-            @Nullable ExecutionCircuitBreaker circuitBreaker,
-            long resultsOutPtr
+            long cancelFlagAddr
     ) throws CairoException;
 
     public static native void copyIngestGetMergedColumnBuffers(
@@ -133,17 +139,30 @@ public final class CsvNativeDecoder {
 
     public static native long copyIngestGetSymbolsPtr(long sessionPtr);
 
-    public static native boolean copyIngestPrepareNative(
+    public static native boolean copyIngestHasSpilled(long sessionPtr);
+
+    public static native void copyIngestJobAbort(long jobPtr);
+
+    public static native boolean copyIngestJobPoll(long jobPtr, long waitMs);
+
+    public static native boolean copyIngestPrepareNativeFinish(long jobPtr) throws CairoException;
+
+    public static native long copyIngestPrepareNativeStart(
             long sessionPtr,
             long symRemapsPtr,
             int symRemapCount,
             int targetColCount,
-            @Nullable ExecutionCircuitBreaker circuitBreaker
+            long cancelFlagAddr
     ) throws CairoException;
 
     public static native void copyIngestReleaseMergedPartition(long sessionPtr, int partIdx);
 
-    public static native long copyIngestStage(
+    public static native long copyIngestStageFinish(
+            long jobPtr,
+            long outStatsAddr
+    ) throws CairoException;
+
+    public static native long copyIngestStageStart(
             long allocatorPtr,
             long tableNamePtr,
             int tableNameLen,
@@ -156,14 +175,30 @@ public final class CsvNativeDecoder {
             boolean isNanoTs,
             long inputAddr,
             long inputLen,
+            long filePathPtr,
+            int filePathLen,
             long dataStart,
             long startLineNum,
             byte delimiter,
             int numFileCols,
             boolean isSkipBadRows,
             int workerCount,
-            @Nullable ExecutionCircuitBreaker circuitBreaker,
-            long outStatsAddr
+            long spillDirPtr,
+            int spillDirLen,
+            long spillBudgetBytes,
+            long cancelFlagAddr
+    ) throws CairoException;
+
+    public static native boolean copyIngestWriteNativeSpilledFinish(long jobPtr) throws CairoException;
+
+    public static native long copyIngestWriteNativeSpilledStart(
+            long sessionPtr,
+            long symRemapsPtr,
+            int symRemapCount,
+            int targetColCount,
+            long partDirsPtr,
+            int partDirCount,
+            long cancelFlagAddr
     ) throws CairoException;
 
     public static native long createBatchBuffers(

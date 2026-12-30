@@ -25,15 +25,17 @@
 //! Parallel SIMD CSV `COPY ... FROM` ingestion engine for both Native
 //! (`.attachable`) and `FORMAT PARQUET` (`data.parquet` + `_pm`) tables.
 //!
-//! Splits an input CSV buffer on exact RFC-4180 unquoted newline boundaries
-//! via [`scan_chunk_boundary`], decodes chunks in parallel into per-worker
-//! [`DirectParquetSink`] partition accumulators with lock-free per-worker
-//! symbol interning, merges unique symbols once into a compact binary wire
-//! buffer for `TableWriter` registration, and finalizes in parallel either
-//! straight to native `.attachable` column files or directly to Parquet
-//! partitions without intermediate uncompressed files.
+//! Reads the CSV in a single streaming parallel pass via bounded `8 MiB/worker`
+//! `pread` windows ([`file_stream::CsvSliceReader`]) with speculative boundary
+//! splitting and exact SIMD quote-parity verification (resyncing only any slice
+//! whose boundary fell inside a multiline quoted field), decodes into per-worker
+//! [`DirectParquetSink`] partition accumulators with lock-free symbol interning
+//! and bounded-memory LZ4 sorted-run spilling when exceeding memory budget,
+//! merges unique symbols once, and finalizes in parallel straight to either
+//! native `.attachable` column files or Parquet partitions (`data.parquet` + `_pm`).
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -51,7 +53,10 @@ use crate::parquet_write::direct_sink::{
 use crate::POOL;
 
 use super::batch::{CopyBatchError, CsvBatchBuffers, CsvColumnSpec, CsvCopyOptions};
-use super::simd_scan::scan_chunk_boundary;
+use super::file_stream::{
+    find_speculative_slice_start, CsvInputSource, CsvSliceReader, DEFAULT_READ_WINDOW_BYTES,
+};
+use super::simd_scan::find_first_unquoted_nl;
 use super::{CsvError, CsvResult};
 
 /// Rows parsed per worker batch before handing off to `DirectParquetSink`.
@@ -59,6 +64,9 @@ const COPY_BATCH_ROWS: usize = 4_096;
 
 /// Minimum bytes per worker chunk to engage parallel chunking.
 const MIN_PARALLEL_CHUNK_BYTES: usize = 512 * 1024;
+
+/// Minimum per-worker spill watermark when spill budget is enabled.
+const MIN_PER_WORKER_SPILL_BYTES: usize = 64 * 1024;
 
 /// Error kind codes written into `CopyIngestStats::error_kind`.
 pub const COPY_ERR_NONE: i64 = 0;
@@ -69,6 +77,7 @@ pub const COPY_ERR_OOM: i64 = 4;
 pub const COPY_ERR_CANCELLED: i64 = 5;
 pub const COPY_ERR_FALLBACK: i64 = 6;
 pub const COPY_ERR_INTERNAL: i64 = 7;
+pub const COPY_ERR_IO: i64 = 8;
 
 /// Schema descriptor for one target table column in a `COPY ... FROM` session.
 #[derive(Clone, Debug)]
@@ -146,13 +155,7 @@ impl CopySymbolInterner {
 
     #[inline(always)]
     fn hash_bytes(bytes: &[u8]) -> u64 {
-        // Fast FNV-1a 64-bit hash; symbol strings are typically short.
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        h ^ (h >> 32)
+        crate::kernel::hash::hash_var(bytes)
     }
 
     fn grow_table(&mut self) -> CsvResult<()> {
@@ -250,15 +253,6 @@ impl CopySymbolInterner {
     }
 }
 
-/// Chunk byte range and starting 0-based line number produced by SIMD boundary splitting.
-#[derive(Clone, Copy, Debug)]
-struct CsvChunkRange {
-    start: usize,
-    end: usize,
-    start_line: u64,
-    has_quotes: bool,
-}
-
 /// Result produced by one parallel CSV worker thread.
 struct WorkerStageOutput {
     sink: DirectParquetSink,
@@ -268,6 +262,19 @@ struct WorkerStageOutput {
     rows_seen: usize,
     ts_errors: usize,
     col_errors: usize,
+    actual_end: u64,
+    end_quote_parity: u8,
+}
+
+/// Outcome of running a single worker slice (preserving boundary metadata even on error
+/// so speculative boundary mismatches can discard spurious errors cleanly).
+enum WorkerSliceOutcome {
+    Ok(Box<WorkerStageOutput>),
+    Err {
+        err: CopyBatchError,
+        rows_seen: usize,
+        actual_end: Option<u64>,
+    },
 }
 
 /// Owned parallel `COPY ... FROM` session bridging Stage -> Symbol Merge -> Finalize.
@@ -287,9 +294,7 @@ pub struct CopyIngestSession {
 }
 
 impl CopyIngestSession {
-    /// Parses `input[data_start..]` in parallel across `worker_count` chunks, staging
-    /// rows into per-worker `DirectParquetSink` partition buffers and merging distinct
-    /// symbol dictionaries into a unified wire buffer.
+    /// Parses `input[data_start..]` in parallel across `worker_count` chunks (in-memory slice API).
     #[allow(clippy::too_many_arguments)]
     pub fn stage(
         allocator: QdbAllocator,
@@ -307,7 +312,49 @@ impl CopyIngestSession {
         worker_count: usize,
         cancel_flag: Option<&AtomicBool>,
     ) -> Result<Self, CopyIngestStats> {
-        let make_err_stats = |kind: i64, line: u64, off: usize, col: usize| CopyIngestStats {
+        Self::stage_from_source(
+            allocator,
+            table_name,
+            specs,
+            ts_col_idx,
+            partition_by,
+            is_nano_ts,
+            CsvInputSource::Memory(input),
+            data_start as u64,
+            start_line_num,
+            delimiter,
+            num_file_cols,
+            skip_bad_rows,
+            worker_count,
+            None,
+            0,
+            cancel_flag,
+        )
+    }
+
+    /// Parses `source[data_start..]` in a single bounded-memory parallel pass across `worker_count`
+    /// streaming `pread` / memory windows, spilling per-worker LZ4 sorted runs into `spill_dir`
+    /// whenever total buffered memory exceeds `spill_budget_bytes`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_from_source(
+        allocator: QdbAllocator,
+        table_name: String,
+        specs: Vec<CopyColSpec>,
+        ts_col_idx: usize,
+        partition_by: i32,
+        is_nano_ts: bool,
+        source: CsvInputSource<'_>,
+        data_start: u64,
+        start_line_num: u64,
+        delimiter: u8,
+        num_file_cols: usize,
+        skip_bad_rows: bool,
+        worker_count: usize,
+        spill_dir: Option<PathBuf>,
+        spill_budget_bytes: usize,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<Self, CopyIngestStats> {
+        let make_err_stats = |kind: i64, line: u64, off: u64, col: usize| CopyIngestStats {
             error_kind: kind,
             error_line_num: line as i64,
             error_byte_offset: off as i64,
@@ -321,7 +368,8 @@ impl CopyIngestSession {
             }
         }
 
-        if data_start >= input.len() {
+        let total_len = source.len();
+        if data_start >= total_len {
             return Self::empty(allocator, specs.len())
                 .map_err(|_| make_err_stats(COPY_ERR_OOM, 0, 0, 0));
         }
@@ -332,18 +380,36 @@ impl CopyIngestSession {
         }
 
         let tier = Tier::detect();
-        let chunks = split_csv_chunks(
-            input,
-            data_start,
-            start_line_num,
-            delimiter,
-            worker_count,
-            tier,
-        )?;
-        if chunks.is_empty() {
-            return Self::empty(allocator, target_col_count)
-                .map_err(|_| make_err_stats(COPY_ERR_OOM, 0, 0, 0));
+        let data_len = total_len - data_start;
+        let max_workers = worker_count.clamp(1, POOL.current_num_threads().max(1));
+        let num_slices = if max_workers <= 1 || data_len < (MIN_PARALLEL_CHUNK_BYTES * 2) as u64 {
+            1
+        } else {
+            max_workers.min((data_len / MIN_PARALLEL_CHUNK_BYTES as u64) as usize)
+        };
+
+        let slice_size = data_len.div_ceil(num_slices as u64);
+        let mut raw_his = Vec::with_capacity(num_slices);
+        let mut spec_starts = Vec::with_capacity(num_slices);
+        for w in 0..num_slices {
+            let lo = data_start + (w as u64) * slice_size;
+            let hi = (data_start + ((w as u64) + 1) * slice_size).min(total_len);
+            raw_his.push(hi);
+            if w == 0 {
+                spec_starts.push(data_start);
+            } else {
+                let start_opt = find_speculative_slice_start(&source, lo).map_err(|e| {
+                    make_err_stats(if e.is_oom { COPY_ERR_OOM } else { COPY_ERR_IO }, 0, lo, 0)
+                })?;
+                spec_starts.push(start_opt.unwrap_or(total_len));
+            }
         }
+
+        let per_worker_spill = if spill_dir.is_some() && spill_budget_bytes > 0 {
+            (spill_budget_bytes / num_slices).max(MIN_PER_WORKER_SPILL_BYTES)
+        } else {
+            0
+        };
 
         // Build DirectParquetSink ColSpecs once for all workers.
         let sink_specs: Vec<ColSpec> = specs
@@ -382,85 +448,186 @@ impl CopyIngestSession {
 
         let abort_fatal = AtomicBool::new(false);
         let earliest_ts_err_worker = AtomicUsize::new(usize::MAX);
+        let source_ref = &source;
+        let spill_dir_ref = spill_dir.as_ref();
 
-        let run_worker =
-            |(w_idx, chunk): (usize, CsvChunkRange)| -> Result<WorkerStageOutput, CopyBatchError> {
-                let mut sink = DirectParquetSink::new(
-                    allocator.clone(),
-                    table_name.clone(),
-                    sink_specs.clone(),
-                    ts_col_idx,
-                    partition_by,
-                    is_nano_ts,
-                    TS_SCALE_IDENTITY,
-                    HashSet::new(),
-                )
-                .map_err(parquet_err_to_batch_err)?;
+        let run_worker = |w_idx: usize,
+                          start_offset: u64,
+                          raw_hi: u64,
+                          is_confirmed_start: bool|
+         -> WorkerSliceOutcome {
+            let mut sink = match DirectParquetSink::new(
+                allocator.clone(),
+                table_name.clone(),
+                sink_specs.clone(),
+                ts_col_idx,
+                partition_by,
+                is_nano_ts,
+                TS_SCALE_IDENTITY,
+                HashSet::new(),
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    abort_fatal.store(true, Ordering::Relaxed);
+                    return WorkerSliceOutcome::Err {
+                        err: parquet_err_to_batch_err(e),
+                        rows_seen: 0,
+                        actual_end: None,
+                    };
+                }
+            };
+            if let Some(dir) = spill_dir_ref {
+                if per_worker_spill > 0 {
+                    sink.configure_spill(dir.clone(), per_worker_spill, w_idx as u32);
+                }
+            }
 
-                let mut bufs = CsvBatchBuffers::new_for_copy(allocator.clone(), &proj_specs)?;
+            let mut bufs = match CsvBatchBuffers::new_for_copy(allocator.clone(), &proj_specs) {
+                Ok(b) => b,
+                Err(e) => {
+                    abort_fatal.store(true, Ordering::Relaxed);
+                    return WorkerSliceOutcome::Err {
+                        err: csv_err_to_batch_err(e),
+                        rows_seen: 0,
+                        actual_end: None,
+                    };
+                }
+            };
 
-                let mut sym_interners: Vec<Option<CopySymbolInterner>> = (0..target_col_count)
-                    .map(|c| {
-                        if specs[c].col_type.tag() == ColumnTypeTag::Symbol
-                            && specs[c].file_col_idx.is_some()
-                        {
-                            Some(CopySymbolInterner::new(allocator.clone()))
-                        } else {
-                            None
+            let mut sym_interners: Vec<Option<CopySymbolInterner>> = (0..target_col_count)
+                .map(|c| {
+                    if specs[c].col_type.tag() == ColumnTypeTag::Symbol
+                        && specs[c].file_col_idx.is_some()
+                    {
+                        Some(CopySymbolInterner::new(allocator.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            let mut sym_key_bufs: Vec<Option<AcVec<i32>>> = (0..target_col_count)
+                .map(|c| {
+                    if specs[c].col_type.tag() == ColumnTypeTag::Symbol
+                        && specs[c].file_col_idx.is_some()
+                    {
+                        Some(AcVec::new_in(allocator.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            let mut descs: Vec<ColumnDesc> = specs
+                .iter()
+                .map(|s| ColumnDesc {
+                    layout: LAYOUT_ABSENT,
+                    col_type: s.col_type.code(),
+                    data_ptr: 0,
+                    data_size: 0,
+                    aux_ptr: 0,
+                    aux_size: 0,
+                    index_ptr: 0,
+                    identity_start: 0,
+                    identity_step: 1,
+                    errors_ptr: 0,
+                    error_count: 0,
+                    symbols_or_dict: 0,
+                    slice_pages: 0,
+                    slice_pages_count: 0,
+                })
+                .collect();
+
+            let mut reader = match CsvSliceReader::new(
+                source_ref,
+                start_offset,
+                raw_hi,
+                data_start,
+                delimiter,
+                DEFAULT_READ_WINDOW_BYTES,
+                tier,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    abort_fatal.store(true, Ordering::Relaxed);
+                    return WorkerSliceOutcome::Err {
+                        err: io_or_csv_batch_err(e, start_offset),
+                        rows_seen: 0,
+                        actual_end: None,
+                    };
+                }
+            };
+
+            let mut local_line = 0u64;
+            let mut rows_valid = 0usize;
+            let mut rows_seen = 0usize;
+            let mut ts_errors = 0usize;
+            let mut col_errors = 0usize;
+            let mut deferred_col_err: Option<(CopyBatchError, u64, usize)> = None;
+
+            loop {
+                if let Some(flag) = cancel_flag {
+                    if flag.load(Ordering::Relaxed) {
+                        abort_fatal.store(true, Ordering::Relaxed);
+                        return WorkerSliceOutcome::Err {
+                            err: cancelled_batch_err(),
+                            rows_seen,
+                            actual_end: None,
+                        };
+                    }
+                }
+                if abort_fatal.load(Ordering::Relaxed)
+                    || (is_confirmed_start
+                        && w_idx > earliest_ts_err_worker.load(Ordering::Relaxed))
+                {
+                    return WorkerSliceOutcome::Err {
+                        err: cancelled_batch_err(),
+                        rows_seen,
+                        actual_end: None,
+                    };
+                }
+
+                let win = match reader.next_window() {
+                    Ok(Some(w)) => w,
+                    Ok(None) => break,
+                    Err(e) => {
+                        if !e.is_fallback || is_confirmed_start {
+                            abort_fatal.store(true, Ordering::Relaxed);
                         }
-                    })
-                    .collect();
+                        return WorkerSliceOutcome::Err {
+                            err: io_or_csv_batch_err(e, start_offset),
+                            rows_seen,
+                            actual_end: None,
+                        };
+                    }
+                };
 
-                let mut sym_key_bufs: Vec<Option<AcVec<i32>>> = (0..target_col_count)
-                    .map(|c| {
-                        if specs[c].col_type.tag() == ColumnTypeTag::Symbol
-                            && specs[c].file_col_idx.is_some()
-                        {
-                            Some(AcVec::new_in(allocator.clone()))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
+                let win_bytes = win.bytes;
+                let win_abs_base = win.abs_base;
+                let win_is_slice_end = win.is_slice_end;
+                let win_has_quotes = win.has_quotes;
+                let mut cursor = 0usize;
 
-                let mut descs: Vec<ColumnDesc> = specs
-                    .iter()
-                    .map(|s| ColumnDesc {
-                        layout: LAYOUT_ABSENT,
-                        col_type: s.col_type.code(),
-                        data_ptr: 0,
-                        data_size: 0,
-                        aux_ptr: 0,
-                        aux_size: 0,
-                        index_ptr: 0,
-                        identity_start: 0,
-                        identity_step: 1,
-                        errors_ptr: 0,
-                        error_count: 0,
-                        symbols_or_dict: 0,
-                        slice_pages: 0,
-                        slice_pages_count: 0,
-                    })
-                    .collect();
-
-                let mut cursor = chunk.start;
-                let mut cur_line = chunk.start_line;
-                let mut rows_valid = 0usize;
-                let mut rows_seen = 0usize;
-                let mut ts_errors = 0usize;
-                let mut col_errors = 0usize;
-
-                while cursor < chunk.end {
+                while cursor < win_bytes.len() {
                     if let Some(flag) = cancel_flag {
                         if flag.load(Ordering::Relaxed) {
                             abort_fatal.store(true, Ordering::Relaxed);
-                            return Err(cancelled_batch_err());
+                            return WorkerSliceOutcome::Err {
+                                err: cancelled_batch_err(),
+                                rows_seen,
+                                actual_end: None,
+                            };
                         }
                     }
                     if abort_fatal.load(Ordering::Relaxed)
-                        || w_idx > earliest_ts_err_worker.load(Ordering::Relaxed)
+                        || (is_confirmed_start
+                            && w_idx > earliest_ts_err_worker.load(Ordering::Relaxed))
                     {
-                        return Err(cancelled_batch_err());
+                        return WorkerSliceOutcome::Err {
+                            err: cancelled_batch_err(),
+                            rows_seen,
+                            actual_end: None,
+                        };
                     }
 
                     let copy_opts = CsvCopyOptions {
@@ -468,72 +635,105 @@ impl CopyIngestSession {
                         designated_ts_proj_idx,
                         designated_ts_is_nano: is_nano_ts,
                         col_ts_modes: &proj_ts_modes,
-                        start_line_num: cur_line,
+                        start_line_num: local_line,
                         has_omitted_cols,
                     };
 
                     let outcome = match bufs.parse_batch_copy(
-                        input,
+                        win_bytes,
                         &mut cursor,
-                        chunk.end,
-                        true,
+                        win_bytes.len(),
+                        win_is_slice_end,
                         delimiter,
-                        chunk.has_quotes,
+                        win_has_quotes,
                         num_file_cols,
                         COPY_BATCH_ROWS,
                         copy_opts,
                         tier,
                     ) {
                         Ok(o) => o,
-                        Err(e) => {
-                            if e.is_oom || e.is_fallback {
+                        Err(mut e) => {
+                            e.byte_offset = (win_abs_base as usize).saturating_add(e.byte_offset);
+                            if e.is_oom {
                                 abort_fatal.store(true, Ordering::Relaxed);
-                                return Err(e);
+                                return WorkerSliceOutcome::Err {
+                                    err: e,
+                                    rows_seen,
+                                    actual_end: None,
+                                };
+                            }
+                            if e.is_fallback {
+                                if is_confirmed_start {
+                                    abort_fatal.store(true, Ordering::Relaxed);
+                                }
+                                return WorkerSliceOutcome::Err {
+                                    err: e,
+                                    rows_seen,
+                                    actual_end: None,
+                                };
                             }
                             if e.is_ts_error {
-                                earliest_ts_err_worker.fetch_min(w_idx, Ordering::Relaxed);
-                                return Err(e);
+                                if is_confirmed_start {
+                                    earliest_ts_err_worker.fetch_min(w_idx, Ordering::Relaxed);
+                                }
+                                return WorkerSliceOutcome::Err {
+                                    err: e,
+                                    rows_seen,
+                                    actual_end: None,
+                                };
                             }
                             // Column syntax error in ABORT mode: scan remaining designated
-                            // timestamps in this chunk so any timestamp error anywhere in the
-                            // file deterministically takes PHASE_INDEXING priority.
+                            // timestamps in this window first (before dropping `win`), then
+                            // continue across remaining windows of this slice after the loop.
+                            let mut cur_line_scan = e.next_line_num;
+                            let mut total_slice_rows = e.next_line_num as usize;
                             if let Some(ts_file_col) = specs[ts_col_idx].file_col_idx {
-                                if cursor < chunk.end
-                                    && w_idx < earliest_ts_err_worker.load(Ordering::Relaxed)
-                                {
-                                    let ts_spec = CsvColumnSpec {
-                                        file_col_idx: ts_file_col,
-                                        col_type: specs[ts_col_idx].col_type,
-                                    };
-                                    scan_remaining_timestamps_for_abort(
-                                        allocator.clone(),
-                                        ts_spec,
-                                        specs[ts_col_idx].ts_format_mode,
-                                        is_nano_ts,
-                                        has_omitted_cols,
-                                        input,
-                                        &mut cursor,
-                                        chunk.end,
-                                        e.next_line_num,
-                                        delimiter,
-                                        chunk.has_quotes,
-                                        num_file_cols,
-                                        tier,
-                                        w_idx,
-                                        cancel_flag,
-                                        &abort_fatal,
-                                        &earliest_ts_err_worker,
-                                    )?;
+                                let ts_spec = CsvColumnSpec {
+                                    file_col_idx: ts_file_col,
+                                    col_type: specs[ts_col_idx].col_type,
+                                };
+                                match scan_window_timestamps_for_abort(
+                                    allocator.clone(),
+                                    ts_spec,
+                                    specs[ts_col_idx].ts_format_mode,
+                                    is_nano_ts,
+                                    has_omitted_cols,
+                                    win_bytes,
+                                    cursor,
+                                    win_abs_base,
+                                    win_is_slice_end,
+                                    win_has_quotes,
+                                    &mut cur_line_scan,
+                                    delimiter,
+                                    num_file_cols,
+                                    tier,
+                                    w_idx,
+                                    is_confirmed_start,
+                                    cancel_flag,
+                                    &abort_fatal,
+                                    &earliest_ts_err_worker,
+                                ) {
+                                    Ok(extra) => {
+                                        total_slice_rows += extra;
+                                    }
+                                    Err(higher_err) => {
+                                        return WorkerSliceOutcome::Err {
+                                            err: higher_err,
+                                            rows_seen: total_slice_rows,
+                                            actual_end: None,
+                                        };
+                                    }
                                 }
                             }
-                            return Err(e);
+                            deferred_col_err = Some((e, cur_line_scan, total_slice_rows));
+                            break;
                         }
                     };
 
                     rows_seen += outcome.rows_seen;
                     ts_errors += outcome.ts_errors;
                     col_errors += outcome.col_errors;
-                    cur_line += outcome.rows_seen as u64;
+                    local_line += outcome.rows_seen as u64;
 
                     let n = outcome.rows_valid;
                     if n == 0 {
@@ -556,11 +756,18 @@ impl CopyIngestSession {
                             ColumnTypeTag::Symbol => {
                                 let interner = sym_interners[c].as_mut().unwrap();
                                 let keys = sym_key_bufs[c].as_mut().unwrap();
-                                interner.intern_varchar_slice_batch(
+                                if let Err(e) = interner.intern_varchar_slice_batch(
                                     bufs.column_aux_slice(p_idx),
                                     n,
                                     keys,
-                                )?;
+                                ) {
+                                    abort_fatal.store(true, Ordering::Relaxed);
+                                    return WorkerSliceOutcome::Err {
+                                        err: csv_err_to_batch_err(e),
+                                        rows_seen,
+                                        actual_end: None,
+                                    };
+                                }
                                 desc.layout = LAYOUT_FIXED;
                                 desc.data_ptr = keys.as_ptr() as u64;
                                 desc.data_size = (n * 4) as u64;
@@ -591,108 +798,278 @@ impl CopyIngestSession {
                         }
                     }
 
-                    let status = sink
-                        .append_batch(&descs, n)
-                        .map_err(parquet_err_to_batch_err)?;
+                    let status = match sink.append_batch(&descs, n) {
+                        Ok(st) => st,
+                        Err(e) => {
+                            abort_fatal.store(true, Ordering::Relaxed);
+                            return WorkerSliceOutcome::Err {
+                                err: parquet_err_to_batch_err(e),
+                                rows_seen,
+                                actual_end: None,
+                            };
+                        }
+                    };
                     if status != APPEND_OK {
                         if status == APPEND_INVALID_TS {
-                            earliest_ts_err_worker.fetch_min(w_idx, Ordering::Relaxed);
-                            return Err(CopyBatchError {
-                                is_oom: false,
-                                is_fallback: false,
-                                is_ts_error: true,
-                                is_ts_oob: true,
-                                line_num: cur_line,
-                                byte_offset: cursor,
-                                file_col_idx: specs[ts_col_idx].file_col_idx.unwrap_or(0),
-                                next_line_num: cur_line,
-                                message: "designated timestamp out of bounds".to_string(),
-                            });
+                            if is_confirmed_start {
+                                earliest_ts_err_worker.fetch_min(w_idx, Ordering::Relaxed);
+                            }
+                            return WorkerSliceOutcome::Err {
+                                err: CopyBatchError {
+                                    is_oom: false,
+                                    is_fallback: false,
+                                    is_ts_error: true,
+                                    is_ts_oob: true,
+                                    line_num: local_line,
+                                    byte_offset: (win_abs_base as usize).saturating_add(cursor),
+                                    file_col_idx: specs[ts_col_idx].file_col_idx.unwrap_or(0),
+                                    next_line_num: local_line,
+                                    message: "designated timestamp out of bounds".to_string(),
+                                },
+                                rows_seen,
+                                actual_end: None,
+                            };
                         }
                         abort_fatal.store(true, Ordering::Relaxed);
-                        return Err(internal_batch_err(format!(
-                            "DirectParquetSink rejected batch [status={status}]"
-                        )));
+                        return WorkerSliceOutcome::Err {
+                            err: internal_batch_err(format!(
+                                "DirectParquetSink rejected batch [status={status}]"
+                            )),
+                            rows_seen,
+                            actual_end: None,
+                        };
+                    }
+
+                    if let Err(e) = sink.maybe_spill(cancel_flag) {
+                        abort_fatal.store(true, Ordering::Relaxed);
+                        return WorkerSliceOutcome::Err {
+                            err: parquet_err_to_batch_err(e),
+                            rows_seen,
+                            actual_end: None,
+                        };
                     }
                 }
 
-                Ok(WorkerStageOutput {
-                    sink,
-                    sym_interners,
-                    rows_valid,
-                    rows_seen,
-                    ts_errors,
-                    col_errors,
-                })
-            };
+                if deferred_col_err.is_some() {
+                    break;
+                }
+            }
 
-        let worker_results: Vec<Result<WorkerStageOutput, CopyBatchError>> = if chunks.len() >= 2 {
-            POOL.install(|| chunks.into_par_iter().enumerate().map(run_worker).collect())
-        } else {
-            chunks.into_iter().enumerate().map(run_worker).collect()
+            if let Some((col_err, mut cur_line_scan, mut total_slice_rows)) = deferred_col_err {
+                if let Some(ts_file_col) = specs[ts_col_idx].file_col_idx {
+                    let ts_spec = CsvColumnSpec {
+                        file_col_idx: ts_file_col,
+                        col_type: specs[ts_col_idx].col_type,
+                    };
+                    match scan_remaining_windows_timestamps_for_abort(
+                        allocator.clone(),
+                        ts_spec,
+                        specs[ts_col_idx].ts_format_mode,
+                        is_nano_ts,
+                        has_omitted_cols,
+                        &mut reader,
+                        &mut cur_line_scan,
+                        delimiter,
+                        num_file_cols,
+                        tier,
+                        w_idx,
+                        is_confirmed_start,
+                        start_offset,
+                        cancel_flag,
+                        &abort_fatal,
+                        &earliest_ts_err_worker,
+                    ) {
+                        Ok(extra) => {
+                            total_slice_rows += extra;
+                        }
+                        Err(higher_err) => {
+                            return WorkerSliceOutcome::Err {
+                                err: higher_err,
+                                rows_seen: total_slice_rows,
+                                actual_end: None,
+                            };
+                        }
+                    }
+                }
+                return WorkerSliceOutcome::Err {
+                    err: col_err,
+                    rows_seen: total_slice_rows,
+                    actual_end: reader.confirmed_actual_end(),
+                };
+            }
+
+            if reader.had_fallback_syntax() {
+                if is_confirmed_start {
+                    abort_fatal.store(true, Ordering::Relaxed);
+                }
+                return WorkerSliceOutcome::Err {
+                    err: fallback_batch_err(),
+                    rows_seen,
+                    actual_end: None,
+                };
+            }
+
+            WorkerSliceOutcome::Ok(Box::new(WorkerStageOutput {
+                sink,
+                sym_interners,
+                rows_valid,
+                rows_seen,
+                ts_errors,
+                col_errors,
+                actual_end: reader.actual_end(),
+                end_quote_parity: reader.end_quote_parity(),
+            }))
         };
 
-        // Check for failures in deterministic priority order:
-        // 1. OOM, 2. Fallback, 3. Internal error, 4. Earliest timestamp error (PHASE_INDEXING),
-        // 5. Earliest column error (PHASE_BUILD_PARTITION_DIRECTS), 6. Cancelled.
-        let mut first_oom: Option<&CopyBatchError> = None;
-        let mut first_fallback: Option<&CopyBatchError> = None;
-        let mut first_internal: Option<&CopyBatchError> = None;
-        let mut first_cancelled = false;
-        let mut first_ts_err: Option<&CopyBatchError> = None;
-        let mut first_col_err: Option<&CopyBatchError> = None;
+        // Phase 1: Parallel single-pass streaming across all slices.
+        let mut worker_results: Vec<WorkerSliceOutcome> = if num_slices >= 2 {
+            POOL.install(|| {
+                (0..num_slices)
+                    .into_par_iter()
+                    .map(|w| run_worker(w, spec_starts[w], raw_his[w], w == 0))
+                    .collect()
+            })
+        } else {
+            vec![run_worker(0, spec_starts[0], raw_his[0], true)]
+        };
 
-        for res in &worker_results {
-            if let Err(err) = res {
-                if err.is_oom {
-                    if first_oom.is_none() {
-                        first_oom = Some(err);
+        // Phase 2: Verify exact boundary continuity (`actual_end[w-1] == spec_start[w]`).
+        // If a boundary landed inside a multiline quoted field, discard ONLY the affected
+        // speculative slice(s) and resync sequentially from the exact confirmed offset!
+        let mut prev_end = data_start;
+        for w in 0..num_slices {
+            if w > 0 && prev_end != spec_starts[w] {
+                if abort_fatal.load(Ordering::Relaxed) {
+                    break;
+                }
+                // Drop stale speculative output (unlinking any speculative spill file) before re-run.
+                worker_results[w] = WorkerSliceOutcome::Err {
+                    err: cancelled_batch_err(),
+                    rows_seen: 0,
+                    actual_end: None,
+                };
+                worker_results[w] = run_worker(w, prev_end, raw_his[w], true);
+            }
+            match &worker_results[w] {
+                WorkerSliceOutcome::Ok(out) => {
+                    prev_end = out.actual_end;
+                }
+                WorkerSliceOutcome::Err { actual_end: Some(end), .. } => {
+                    prev_end = *end;
+                }
+                WorkerSliceOutcome::Err { actual_end: None, .. } => {
+                    // Worker w failed fatally (fallback / OOM / IO / TS error / cancel) before
+                    // completing its slice; later speculative slices cannot safely be relied on
+                    // for errors unless they are confirmed, so stop boundary propagation here.
+                    // Truncate any unconfirmed later slices if w itself had a fatal/TS error.
+                    for later in &mut worker_results[w + 1..] {
+                        if let WorkerSliceOutcome::Err { err, .. } = later {
+                            if !err.is_oom && !is_io_err(err) && !is_cancelled_err(err) {
+                                *later = WorkerSliceOutcome::Err {
+                                    err: cancelled_batch_err(),
+                                    rows_seen: 0,
+                                    actual_end: None,
+                                };
+                            }
+                        }
                     }
-                } else if err.is_fallback {
-                    if first_fallback.is_none() {
-                        first_fallback = Some(err);
-                    }
-                } else if is_internal_err(err) {
-                    if first_internal.is_none() {
-                        first_internal = Some(err);
-                    }
-                } else if is_cancelled_err(err) {
-                    first_cancelled = true;
-                } else if err.is_ts_error {
-                    if first_ts_err.is_none() {
-                        first_ts_err = Some(err);
-                    }
-                } else if first_col_err.is_none() {
-                    first_col_err = Some(err);
+                    break;
                 }
             }
         }
 
-        if let Some(err) = first_oom {
+        // Verify EOF quote balance across all succeeded slices (an unclosed quote
+        // opening in an earlier slice runs to EOF and leaves later re-synced slices empty).
+        if worker_results
+            .iter()
+            .any(|r| matches!(r, WorkerSliceOutcome::Ok(out) if out.end_quote_parity != 0))
+        {
+            return Err(make_err_stats(COPY_ERR_FALLBACK, 0, total_len, 0));
+        }
+
+        // Check for failures in deterministic priority order:
+        // 1. OOM, 2. IO/Truncation, 3. Fallback, 4. Internal error,
+        // 5. Earliest timestamp error (PHASE_INDEXING),
+        // 6. Earliest column error (PHASE_BUILD_PARTITION_DIRECTS), 7. Cancelled.
+        let mut first_oom: Option<(u64, &CopyBatchError)> = None;
+        let mut first_io: Option<(u64, &CopyBatchError)> = None;
+        let mut first_fallback: Option<(u64, &CopyBatchError)> = None;
+        let mut first_internal: Option<(u64, &CopyBatchError)> = None;
+        let mut first_cancelled = false;
+        let mut first_ts_err: Option<(u64, &CopyBatchError)> = None;
+        let mut first_col_err: Option<(u64, &CopyBatchError)> = None;
+
+        let mut line_base = start_line_num;
+        for res in &worker_results {
+            match res {
+                WorkerSliceOutcome::Ok(out) => {
+                    line_base += out.rows_seen as u64;
+                }
+                WorkerSliceOutcome::Err { err, rows_seen, .. } => {
+                    let global_line = line_base + err.line_num;
+                    if err.is_oom {
+                        if first_oom.is_none() {
+                            first_oom = Some((global_line, err));
+                        }
+                    } else if is_io_err(err) {
+                        if first_io.is_none() {
+                            first_io = Some((global_line, err));
+                        }
+                    } else if err.is_fallback {
+                        if first_fallback.is_none() {
+                            first_fallback = Some((global_line, err));
+                        }
+                    } else if is_internal_err(err) {
+                        if first_internal.is_none() {
+                            first_internal = Some((global_line, err));
+                        }
+                    } else if is_cancelled_err(err) {
+                        first_cancelled = true;
+                    } else if err.is_ts_error {
+                        if first_ts_err.is_none() {
+                            first_ts_err = Some((global_line, err));
+                        }
+                    } else if first_col_err.is_none() {
+                        first_col_err = Some((global_line, err));
+                    }
+                    line_base += *rows_seen as u64;
+                }
+            }
+        }
+
+        if let Some((line, err)) = first_oom {
             return Err(make_err_stats(
                 COPY_ERR_OOM,
-                err.line_num,
-                err.byte_offset,
+                line,
+                err.byte_offset as u64,
                 err.file_col_idx,
             ));
         }
-        if let Some(err) = first_fallback {
+        if let Some((line, err)) = first_io {
+            return Err(make_err_stats(
+                COPY_ERR_IO,
+                line,
+                err.byte_offset as u64,
+                err.file_col_idx,
+            ));
+        }
+        if let Some((line, err)) = first_fallback {
             return Err(make_err_stats(
                 COPY_ERR_FALLBACK,
-                err.line_num,
-                err.byte_offset,
+                line,
+                err.byte_offset as u64,
                 err.file_col_idx,
             ));
         }
-        if let Some(err) = first_internal {
+        if let Some((line, err)) = first_internal {
             return Err(make_err_stats(
                 COPY_ERR_INTERNAL,
-                err.line_num,
-                err.byte_offset,
+                line,
+                err.byte_offset as u64,
                 err.file_col_idx,
             ));
         }
-        if let Some(err) = first_ts_err {
+        if let Some((line, err)) = first_ts_err {
             let kind = if err.is_ts_oob {
                 COPY_ERR_TS_OOB
             } else {
@@ -700,16 +1077,16 @@ impl CopyIngestSession {
             };
             return Err(make_err_stats(
                 kind,
-                err.line_num,
-                err.byte_offset,
+                line,
+                err.byte_offset as u64,
                 err.file_col_idx,
             ));
         }
-        if let Some(err) = first_col_err {
+        if let Some((line, err)) = first_col_err {
             return Err(make_err_stats(
                 COPY_ERR_COL_SYNTAX,
-                err.line_num,
-                err.byte_offset,
+                line,
+                err.byte_offset as u64,
                 err.file_col_idx,
             ));
         }
@@ -726,7 +1103,9 @@ impl CopyIngestSession {
         let mut total_col_errors = 0usize;
 
         for res in worker_results {
-            let out = res.unwrap();
+            let WorkerSliceOutcome::Ok(out) = res else {
+                unreachable!("all worker errors were handled above");
+            };
             total_rows_valid += out.rows_valid;
             total_rows_seen += out.rows_seen;
             total_ts_errors += out.ts_errors;
@@ -901,6 +1280,10 @@ impl CopyIngestSession {
         &self.partition_summaries
     }
 
+    pub fn has_spilled(&self) -> bool {
+        self.workers.iter().any(|w| w.has_spilled())
+    }
+
     /// Composes `worker_to_unified` with Java's `unified_to_global` remaps into
     /// `worker_to_global[w][c]` for `DirectParquetSink::merge_worker_sinks`.
     fn compose_worker_symbol_remaps(
@@ -949,6 +1332,11 @@ impl CopyIngestSession {
         if self.partition_summaries.is_empty() || self.workers.is_empty() {
             return Ok(());
         }
+        if self.has_spilled() {
+            return Err(CsvError::invalid_config(
+                "prepare_native called on spilled CopyIngestSession; use finalize_native_spilled",
+            ));
+        }
         let worker_remaps = self.compose_worker_symbol_remaps(unified_to_global)?;
         let workers = std::mem::take(&mut self.workers);
         self.worker_to_unified.clear();
@@ -963,6 +1351,37 @@ impl CopyIngestSession {
             .map_err(parquet_err_to_csv_err)?;
         self.merged_sink = Some(merged);
         Ok(())
+    }
+
+    /// Streams K-way merged sorted chunks from spilled worker runs directly into pre-created
+    /// staged native `.attachable` directories in parallel using bounded per-partition RAM & FDs.
+    pub fn finalize_native_spilled(
+        &mut self,
+        unified_to_global: &[Option<&[i32]>],
+        part_dest_dirs: &[PathBuf],
+        cancel_flag: Option<&AtomicBool>,
+    ) -> CsvResult<()> {
+        if self.partition_summaries.is_empty() || self.workers.is_empty() {
+            return Ok(());
+        }
+        let worker_remaps = self.compose_worker_symbol_remaps(unified_to_global)?;
+        let workers = std::mem::take(&mut self.workers);
+        self.worker_to_unified.clear();
+        self.unified_symbols_wire = AcVec::new_in(self.allocator.clone());
+        let part_ts_order: Vec<i64> = self
+            .partition_summaries
+            .iter()
+            .map(|&(pts, _)| pts)
+            .collect();
+
+        DirectParquetSink::write_merged_spilled_native(
+            workers,
+            &worker_remaps,
+            &part_ts_order,
+            part_dest_dirs,
+            cancel_flag,
+        )
+        .map_err(parquet_err_to_csv_err)
     }
 
     /// Returns `[data_ptr, data_bytes, aux_ptr, aux_bytes]` for a merged, sorted native partition.
@@ -1020,10 +1439,29 @@ impl CopyIngestSession {
             global_sym_descs.push(global_sd);
         }
 
+        let is_spilled = self.has_spilled();
         let worker_remaps = self.compose_worker_symbol_remaps(&unified_to_global)?;
         let workers = std::mem::take(&mut self.workers);
         self.worker_to_unified.clear();
         self.unified_symbols_wire = AcVec::new_in(self.allocator.clone());
+
+        if is_spilled {
+            let part_ts_order: Vec<i64> = self
+                .partition_summaries
+                .iter()
+                .map(|&(pts, _)| pts)
+                .collect();
+            return DirectParquetSink::encode_merged_spilled_parquet(
+                workers,
+                &worker_remaps,
+                &part_ts_order,
+                targets,
+                &global_sym_descs,
+                opts,
+                cancel_flag,
+            )
+            .map_err(parquet_err_to_csv_err);
+        }
 
         let mut merged =
             DirectParquetSink::merge_worker_sinks(workers, &worker_remaps, cancel_flag)
@@ -1036,29 +1474,34 @@ impl CopyIngestSession {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scan_remaining_timestamps_for_abort(
+fn scan_window_timestamps_for_abort(
     allocator: QdbAllocator,
     ts_spec: CsvColumnSpec,
     ts_format_mode: u8,
     is_nano_ts: bool,
     has_omitted_cols: bool,
-    input: &[u8],
-    cursor: &mut usize,
-    chunk_end: usize,
-    start_line: u64,
-    delimiter: u8,
+    win_bytes: &[u8],
+    mut cursor: usize,
+    abs_base: u64,
+    is_end: bool,
     has_quotes: bool,
+    cur_line: &mut u64,
+    delimiter: u8,
     num_file_cols: usize,
     tier: Tier,
     w_idx: usize,
+    is_confirmed_start: bool,
     cancel_flag: Option<&AtomicBool>,
     abort_fatal: &AtomicBool,
     earliest_ts_err_worker: &AtomicUsize,
-) -> Result<(), CopyBatchError> {
+) -> Result<usize, CopyBatchError> {
+    if cursor >= win_bytes.len() {
+        return Ok(0);
+    }
     let mut ts_bufs = CsvBatchBuffers::new_for_copy(allocator, &[ts_spec])?;
     let ts_modes = [ts_format_mode];
-    let mut cur_line = start_line;
-    while *cursor < chunk_end {
+    let mut extra_rows = 0usize;
+    while cursor < win_bytes.len() {
         if let Some(flag) = cancel_flag {
             if flag.load(Ordering::Relaxed) {
                 abort_fatal.store(true, Ordering::Relaxed);
@@ -1066,23 +1509,23 @@ fn scan_remaining_timestamps_for_abort(
             }
         }
         if abort_fatal.load(Ordering::Relaxed)
-            || w_idx >= earliest_ts_err_worker.load(Ordering::Relaxed)
+            || (is_confirmed_start && w_idx >= earliest_ts_err_worker.load(Ordering::Relaxed))
         {
-            return Ok(());
+            return Ok(extra_rows);
         }
         let opts = CsvCopyOptions {
             skip_bad_rows: false,
             designated_ts_proj_idx: Some(0),
             designated_ts_is_nano: is_nano_ts,
             col_ts_modes: &ts_modes,
-            start_line_num: cur_line,
+            start_line_num: *cur_line,
             has_omitted_cols,
         };
         match ts_bufs.parse_batch_copy(
-            input,
-            cursor,
-            chunk_end,
-            true,
+            win_bytes,
+            &mut cursor,
+            win_bytes.len(),
+            is_end,
             delimiter,
             has_quotes,
             num_file_cols,
@@ -1091,169 +1534,178 @@ fn scan_remaining_timestamps_for_abort(
             tier,
         ) {
             Ok(outcome) => {
-                cur_line += outcome.rows_seen as u64;
+                *cur_line += outcome.rows_seen as u64;
+                extra_rows += outcome.rows_seen;
             }
-            Err(err) => {
-                if err.is_oom || err.is_fallback {
+            Err(mut err) => {
+                let rel_err_off = err.byte_offset;
+                err.byte_offset = (abs_base as usize).saturating_add(rel_err_off);
+                if err.is_oom {
                     abort_fatal.store(true, Ordering::Relaxed);
                     return Err(err);
                 }
-                if err.is_ts_error {
-                    earliest_ts_err_worker.fetch_min(w_idx, Ordering::Relaxed);
+                if err.is_fallback {
+                    if is_confirmed_start {
+                        abort_fatal.store(true, Ordering::Relaxed);
+                    }
                     return Err(err);
                 }
-                return Ok(());
+                if err.is_ts_error {
+                    if is_confirmed_start {
+                        earliest_ts_err_worker.fetch_min(w_idx, Ordering::Relaxed);
+                    }
+                    return Err(err);
+                }
+                // Non-timestamp column/structural error: jump to the failing row when
+                // parse_batch_copy validated earlier rows without advancing cursor (e.g.
+                // trailing unclosed quote at EOF) so scanning stays O(B), not O(B^2).
+                if rel_err_off > cursor && rel_err_off <= win_bytes.len() {
+                    let validated_before = err.line_num.saturating_sub(*cur_line) as usize;
+                    cursor = rel_err_off;
+                    *cur_line += validated_before as u64;
+                    extra_rows += validated_before;
+                }
+                match find_first_unquoted_nl(&win_bytes[cursor..], false, has_quotes, tier) {
+                    Some(rel) => {
+                        cursor += rel + 1;
+                        *cur_line += 1;
+                        extra_rows += 1;
+                    }
+                    None => {
+                        *cur_line += 1;
+                        extra_rows += 1;
+                        return Ok(extra_rows);
+                    }
+                }
             }
         }
     }
-    Ok(())
+    Ok(extra_rows)
 }
 
-#[inline]
-fn is_blank_nl_at(input: &[u8], data_start: usize, nl_pos: usize) -> bool {
-    nl_pos == data_start
-        || input[nl_pos - 1] == b'\n'
-        || (input[nl_pos - 1] == b'\r' && (nl_pos == data_start + 1 || input[nl_pos - 2] == b'\n'))
-}
-
-/// Splits `input[data_start..]` into exact RFC-4180 record-aligned parallel chunks using
-/// parallel SIMD [`scan_chunk_boundary`] passes, returning `COPY_ERR_FALLBACK` whenever
-/// bare `\r`, non-RFC/mid-field quotes, or an unclosed quote at EOF are detected.
-fn split_csv_chunks(
-    input: &[u8],
-    data_start: usize,
-    start_line_num: u64,
+#[allow(clippy::too_many_arguments)]
+fn scan_remaining_windows_timestamps_for_abort(
+    allocator: QdbAllocator,
+    ts_spec: CsvColumnSpec,
+    ts_format_mode: u8,
+    is_nano_ts: bool,
+    has_omitted_cols: bool,
+    reader: &mut CsvSliceReader<'_>,
+    cur_line: &mut u64,
     delimiter: u8,
-    worker_count: usize,
+    num_file_cols: usize,
     tier: Tier,
-) -> Result<Vec<CsvChunkRange>, CopyIngestStats> {
-    let data_len = input.len().saturating_sub(data_start);
-    if data_len == 0 {
-        return Ok(Vec::new());
-    }
-    let fallback_err = || CopyIngestStats {
-        error_kind: COPY_ERR_FALLBACK,
-        ..Default::default()
-    };
+    w_idx: usize,
+    is_confirmed_start: bool,
+    fallback_offset: u64,
+    cancel_flag: Option<&AtomicBool>,
+    abort_fatal: &AtomicBool,
+    earliest_ts_err_worker: &AtomicUsize,
+) -> Result<usize, CopyBatchError> {
+    let mut ts_bufs = CsvBatchBuffers::new_for_copy(allocator, &[ts_spec])?;
+    let ts_modes = [ts_format_mode];
+    let mut extra_rows = 0usize;
 
-    let max_workers = worker_count.clamp(1, POOL.current_num_threads().max(1));
-    let num_slices = if max_workers <= 1 || data_len < MIN_PARALLEL_CHUNK_BYTES * 2 {
-        1
-    } else {
-        max_workers.min(data_len / MIN_PARALLEL_CHUNK_BYTES)
-    };
-
-    let slice_size = data_len.div_ceil(num_slices);
-    let mut raw_ranges = Vec::with_capacity(num_slices);
-    let mut pos = data_start;
-    while pos < input.len() {
-        let hi = (pos + slice_size).min(input.len());
-        raw_ranges.push((pos, hi));
-        pos = hi;
-    }
-
-    let scan_slice = |&(lo, hi): &(usize, usize)| {
-        let prev_byte = if lo > data_start {
-            Some(input[lo - 1])
-        } else {
-            None
-        };
-        let prev_prev_byte = if lo >= data_start + 2 {
-            Some(input[lo - 2])
-        } else {
-            None
-        };
-        let next_byte = if hi < input.len() {
-            Some(input[hi])
-        } else {
-            None
-        };
-        scan_chunk_boundary(
-            &input[lo..hi],
-            delimiter,
-            prev_byte,
-            prev_prev_byte,
-            next_byte,
-            tier,
-        )
-    };
-
-    let stats: Vec<_> = if raw_ranges.len() >= 2 {
-        POOL.install(|| raw_ranges.par_iter().map(scan_slice).collect())
-    } else {
-        raw_ranges.iter().map(scan_slice).collect()
-    };
-
-    if stats[0].had_bare_cr || stats[0].had_non_rfc_quote_even {
-        return Err(fallback_err());
-    }
-
-    let any_quotes = stats.iter().any(|s| s.had_quotes);
-    let mut chunks = Vec::with_capacity(raw_ranges.len());
-    let mut cur_start = data_start;
-    let mut cur_start_line = start_line_num;
-    let mut running_parity = stats[0].quote_parity;
-    let mut running_nl_count = stats[0].even_nl_count;
-
-    for i in 1..raw_ranges.len() {
-        let (raw_lo, _) = raw_ranges[i];
-        let st = stats[i];
-        if st.had_bare_cr {
-            return Err(fallback_err());
+    while let Some(win) = reader.next_window().map_err(|e| {
+        if !e.is_fallback || is_confirmed_start {
+            abort_fatal.store(true, Ordering::Relaxed);
         }
-        let bad_quote = if running_parity == 0 {
-            st.had_non_rfc_quote_even
-        } else {
-            st.had_non_rfc_quote_odd
-        };
-        if bad_quote {
-            return Err(fallback_err());
-        }
-
-        let (first_nl_opt, slice_nl_count) = if running_parity == 0 {
-            (st.first_even_nl, st.even_nl_count)
-        } else {
-            (st.first_odd_nl, st.odd_nl_count)
-        };
-        if let Some(first_nl_rel) = first_nl_opt {
-            let nl_pos = raw_lo + first_nl_rel;
-            let boundary = nl_pos + 1;
-            if boundary > cur_start {
-                chunks.push(CsvChunkRange {
-                    start: cur_start,
-                    end: boundary,
-                    start_line: cur_start_line,
-                    has_quotes: any_quotes,
-                });
-                cur_start = boundary;
-                // All non-blank unquoted newlines in prior slices plus the boundary newline if non-blank.
-                cur_start_line = start_line_num
-                    + running_nl_count
-                    + u64::from(!is_blank_nl_at(input, data_start, nl_pos));
+        io_or_csv_batch_err(e, fallback_offset)
+    })? {
+        let mut cursor = 0usize;
+        while cursor < win.bytes.len() {
+            if let Some(flag) = cancel_flag {
+                if flag.load(Ordering::Relaxed) {
+                    abort_fatal.store(true, Ordering::Relaxed);
+                    return Err(cancelled_batch_err());
+                }
+            }
+            if abort_fatal.load(Ordering::Relaxed)
+                || (is_confirmed_start && w_idx >= earliest_ts_err_worker.load(Ordering::Relaxed))
+            {
+                return Ok(extra_rows);
+            }
+            let opts = CsvCopyOptions {
+                skip_bad_rows: false,
+                designated_ts_proj_idx: Some(0),
+                designated_ts_is_nano: is_nano_ts,
+                col_ts_modes: &ts_modes,
+                start_line_num: *cur_line,
+                has_omitted_cols,
+            };
+            match ts_bufs.parse_batch_copy(
+                win.bytes,
+                &mut cursor,
+                win.bytes.len(),
+                win.is_slice_end,
+                delimiter,
+                win.has_quotes,
+                num_file_cols,
+                COPY_BATCH_ROWS,
+                opts,
+                tier,
+            ) {
+                Ok(outcome) => {
+                    *cur_line += outcome.rows_seen as u64;
+                    extra_rows += outcome.rows_seen;
+                }
+                Err(mut err) => {
+                    let rel_err_off = err.byte_offset;
+                    err.byte_offset = (win.abs_base as usize).saturating_add(rel_err_off);
+                    if err.is_oom {
+                        abort_fatal.store(true, Ordering::Relaxed);
+                        return Err(err);
+                    }
+                    if err.is_fallback {
+                        if is_confirmed_start {
+                            abort_fatal.store(true, Ordering::Relaxed);
+                        }
+                        return Err(err);
+                    }
+                    if err.is_ts_error {
+                        if is_confirmed_start {
+                            earliest_ts_err_worker.fetch_min(w_idx, Ordering::Relaxed);
+                        }
+                        return Err(err);
+                    }
+                    // Non-timestamp structural error: jump directly to the failing row when
+                    // parse_batch_copy validated earlier rows without advancing cursor (e.g.
+                    // trailing unclosed quote at EOF) so scanning stays O(B), not O(B^2).
+                    if rel_err_off > cursor && rel_err_off <= win.bytes.len() {
+                        let validated_before = err.line_num.saturating_sub(*cur_line) as usize;
+                        cursor = rel_err_off;
+                        *cur_line += validated_before as u64;
+                        extra_rows += validated_before;
+                    }
+                    match find_first_unquoted_nl(&win.bytes[cursor..], false, win.has_quotes, tier)
+                    {
+                        Some(rel) => {
+                            cursor += rel + 1;
+                            *cur_line += 1;
+                            extra_rows += 1;
+                        }
+                        None => {
+                            *cur_line += 1;
+                            extra_rows += 1;
+                            break;
+                        }
+                    }
+                }
             }
         }
-        running_parity ^= st.quote_parity;
-        running_nl_count += slice_nl_count;
     }
-
-    if running_parity != 0 {
-        return Err(fallback_err());
+    if reader.had_fallback_syntax() {
+        if is_confirmed_start {
+            abort_fatal.store(true, Ordering::Relaxed);
+        }
+        return Err(fallback_batch_err());
     }
-
-    if cur_start < input.len() {
-        chunks.push(CsvChunkRange {
-            start: cur_start,
-            end: input.len(),
-            start_line: cur_start_line,
-            has_quotes: any_quotes,
-        });
-    }
-
-    Ok(chunks)
+    Ok(extra_rows)
 }
 
 const CANCELLED_SENTINEL: &str = "__qdb_copy_cancelled__";
 const INTERNAL_SENTINEL: &str = "__qdb_copy_internal__: ";
+const IO_SENTINEL: &str = "__qdb_copy_io__: ";
 
 fn cancelled_batch_err() -> CopyBatchError {
     CopyBatchError {
@@ -1266,6 +1718,20 @@ fn cancelled_batch_err() -> CopyBatchError {
         file_col_idx: 0,
         next_line_num: 0,
         message: CANCELLED_SENTINEL.to_string(),
+    }
+}
+
+fn fallback_batch_err() -> CopyBatchError {
+    CopyBatchError {
+        is_oom: false,
+        is_fallback: true,
+        is_ts_error: false,
+        is_ts_oob: false,
+        line_num: 0,
+        byte_offset: 0,
+        file_col_idx: 0,
+        next_line_num: 0,
+        message: "RFC-4180 fallback syntax detected".to_string(),
     }
 }
 
@@ -1289,6 +1755,46 @@ fn internal_batch_err(detail: String) -> CopyBatchError {
 
 fn is_internal_err(err: &CopyBatchError) -> bool {
     err.message.starts_with(INTERNAL_SENTINEL)
+}
+
+fn is_io_err(err: &CopyBatchError) -> bool {
+    err.message.starts_with(IO_SENTINEL)
+}
+
+fn csv_err_to_batch_err(err: CsvError) -> CopyBatchError {
+    CopyBatchError {
+        is_oom: err.is_oom,
+        is_fallback: err.is_fallback,
+        is_ts_error: false,
+        is_ts_oob: false,
+        line_num: 0,
+        byte_offset: 0,
+        file_col_idx: 0,
+        next_line_num: 0,
+        message: if err.is_oom || err.is_fallback {
+            err.message
+        } else {
+            format!("{INTERNAL_SENTINEL}{}", err.message)
+        },
+    }
+}
+
+fn io_or_csv_batch_err(err: CsvError, byte_offset: u64) -> CopyBatchError {
+    CopyBatchError {
+        is_oom: err.is_oom,
+        is_fallback: err.is_fallback,
+        is_ts_error: false,
+        is_ts_oob: false,
+        line_num: 0,
+        byte_offset: byte_offset as usize,
+        file_col_idx: 0,
+        next_line_num: 0,
+        message: if err.is_oom || err.is_fallback {
+            err.message
+        } else {
+            format!("{IO_SENTINEL}{}", err.message)
+        },
+    }
 }
 
 fn parquet_err_to_csv_err(err: ParquetError) -> CsvError {

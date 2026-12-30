@@ -1694,8 +1694,34 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     if (!isColumnVersionKnown) {
                         // the traversal pins the versions for the timestamp of the attached partition
                         this.attachPartitionTimestamp = timestamp;
-                        attachPinnedColumnNameTxns.setAll(columnCount, -1L);
+                        attachPinnedColumnNameTxns.setAll(columnCount, Long.MIN_VALUE);
                         ff.iterateDir(path.$(), attachPartitionPinColumnVersionsRef);
+                        if (!hasParquetData) {
+                            for (int colIdx = 0; colIdx < columnCount; colIdx++) {
+                                if (metadata.getColumnType(colIdx) <= 0) {
+                                    continue;
+                                }
+                                final long seenTxn = attachPinnedColumnNameTxns.getQuick(colIdx);
+                                if (!forceRenamePartitionDir) {
+                                    // COPY attach: pin each present column file's exact nameTxn (including -1 for
+                                    // plain .d files when ALTER TABLE ADD COLUMN set a >= 0 default nameTxn), and
+                                    // record columnTop = partitionSize for columns absent from the .attachable dir.
+                                    if (seenTxn == Long.MIN_VALUE) {
+                                        columnVersionWriter.upsertColumnTop(timestamp, colIdx, partitionSize);
+                                    } else if (seenTxn != columnVersionWriter.getColumnNameTxn(timestamp, colIdx)
+                                            || columnVersionWriter.getColumnTop(timestamp, colIdx) != 0L) {
+                                        columnVersionWriter.upsert(timestamp, colIdx, seenTxn, 0L);
+                                    }
+                                } else if (seenTxn >= 0L) {
+                                    columnVersionWriter.upsert(
+                                            timestamp,
+                                            colIdx,
+                                            seenTxn,
+                                            getColumnTop(timestamp, colIdx, 0)
+                                    );
+                                }
+                            }
+                        }
                     }
 
                     // The parquet partition might be lacking the _pm file, we need to create it
@@ -2609,6 +2635,34 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             @Nullable ObjList<ObjList<String>> newSymbolsToAdd,
             boolean isStagingFilesSynced
     ) {
+        return commitDirectParquetPartitions(
+                stagingRoot,
+                partitionMeta,
+                symbolNullFlags,
+                expectedSeqTxn,
+                expectedTxn,
+                expectedMetadataVersion,
+                expectedMetadataVersion,
+                expectedTableName,
+                expectedSymbolCounts,
+                newSymbolsToAdd,
+                isStagingFilesSynced
+        );
+    }
+
+    public long commitDirectParquetPartitions(
+            Path stagingRoot,
+            LongList partitionMeta,
+            BitSet symbolNullFlags,
+            long expectedSeqTxn,
+            long expectedTxn,
+            long expectedMetadataVersion,
+            long expectedStructureVersion,
+            CharSequence expectedTableName,
+            @Nullable IntList expectedSymbolCounts,
+            @Nullable ObjList<ObjList<String>> newSymbolsToAdd,
+            boolean isStagingFilesSynced
+    ) {
         checkDistressed();
         if (partitionMeta.size() <= 0 || (partitionMeta.size() % 5) != 0) {
             throw CairoException.nonCritical()
@@ -2658,6 +2712,33 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             throw TableReferenceOutOfDateException.of(expectedTableName);
         }
 
+        // Pre-validate eligibility, counts, and partition overlap before scaling symbol capacities
+        // outside the sequencer write lock so a declining commit never performs unnecessary work.
+        if (!isDirectParquetCommitPreconditionsMet(
+                partitionMeta,
+                partCount,
+                expectedSeqTxn,
+                expectedTxn,
+                expectedSymbolCounts
+        )) {
+            return -1;
+        }
+        if (tableToken.isWal()) {
+            if (engine.getTableSequencerAPI().getStructureVersion(tableToken) != expectedStructureVersion) {
+                throw TableReferenceOutOfDateException.of(expectedTableName);
+            }
+            if (engine.getTableSequencerAPI().getTxnTracker(tableToken).getSeqTxn() != expectedSeqTxn) {
+                return -1;
+            }
+        }
+
+        // Pre-scale symbol map hash tables BEFORE acquiring the sequencer write lock so bulk
+        // mapWriter.put() inserts never degenerate into linear probe chains under the write lock
+        // and symbol capacities stay properly scaled after commit.
+        preScaleSymbolCapacitiesForIncoming(newSymbolsToAdd);
+        final long effectiveExpectedTxn = getTxn();
+        final long effectiveExpectedMetaVersion = getMetadataVersion();
+
         final long sizeBefore = size();
         final long prevMaxTimestamp = txWriter.getMaxTimestamp();
         final long totalRows;
@@ -2665,7 +2746,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             totalRows = engine.getTableSequencerAPI().runDirectParquetCommitUnderWriteLock(
                     tableToken,
                     expectedSeqTxn,
-                    expectedMetadataVersion,
+                    expectedStructureVersion,
                     expectedTableName,
                     sequencer -> commitDirectParquetPartitionsLocked(
                             stagingRoot,
@@ -2673,8 +2754,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                             partCount,
                             symbolNullFlags,
                             expectedSeqTxn,
-                            expectedTxn,
-                            expectedMetadataVersion,
+                            effectiveExpectedTxn,
+                            effectiveExpectedMetaVersion,
                             expectedTableName,
                             expectedSymbolCounts,
                             newSymbolsToAdd,
@@ -2688,8 +2769,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     partCount,
                     symbolNullFlags,
                     expectedSeqTxn,
-                    expectedTxn,
-                    expectedMetadataVersion,
+                    effectiveExpectedTxn,
+                    effectiveExpectedMetaVersion,
                     expectedTableName,
                     expectedSymbolCounts,
                     newSymbolsToAdd,
@@ -2751,15 +2832,128 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         final boolean isAppendPartitionAttached = sizeBefore == 0
                 || txWriter.getNextPartitionTimestamp(txWriter.getMaxTimestamp()) > txWriter.getNextPartitionTimestamp(prevMaxTimestamp);
         if (isAppendPartitionAttached) {
-            freeColumns(true);
-            configureAppendPosition();
+            try {
+                freeColumns(true);
+                configureAppendPosition();
+            } catch (Throwable e) {
+                LOG.critical()
+                        .$("could not reconfigure append position after direct parquet commit published [table=").$(tableToken)
+                        .$(", rows=").$(totalRows)
+                        .$(", error=").$(e)
+                        .I$();
+                distressed = true;
+            }
         }
         if (enrolledAdaptive && !distressed) {
-            completeDurableEpochAfter("direct parquet sink");
+            try {
+                completeDurableEpochAfter("direct parquet sink");
+            } catch (Throwable e) {
+                if (engine.isDataSyncFailureFatal(e)) {
+                    throw e;
+                }
+                // _txn is already published and visible to readers; returning an error here would
+                // prompt callers to retry and double-insert rows. completeDurableEpochAfter() has
+                // already marked durableEpochOwed and durableEpochCompletionRequired on the tracker.
+                LOG.error()
+                        .$("direct parquet commit published rows but post-commit save point failed; do not retry insert [table=").$(tableToken)
+                        .$(", txn=").$(txWriter.getTxn())
+                        .$(", rows=").$(totalRows)
+                        .$(", error=").$(e)
+                        .I$();
+            }
         }
         tableWriterMetrics().addCommittedRows(totalRows);
         checkDebugInvariants("directParquetCommit");
         return totalRows;
+    }
+
+    /**
+     * Pre-scales a single symbol column's hash table capacity if {@code projectedSymbolCount}
+     * exceeds the auto-scaling threshold, keeping bulk symbol registration fast.
+     */
+    public void preScaleSymbolCapacity(int columnIndex, int projectedSymbolCount) {
+        if (!configuration.autoScaleSymbolCapacity()
+                || columnIndex < 0
+                || columnIndex >= metadata.getColumnCount()
+                || !ColumnType.isSymbol(metadata.getColumnType(columnIndex))) {
+            return;
+        }
+        final MapWriter mw = symbolMapWriters.getQuick(columnIndex);
+        if (mw == null) {
+            return;
+        }
+        final int currentCapacity = mw.getSymbolCapacity();
+        if (projectedSymbolCount <= currentCapacity * configuration.autoScaleSymbolCapacityThreshold()) {
+            return;
+        }
+        final boolean isCached = metadata.getColumnMetadata(columnIndex).isSymbolCacheFlag();
+        final int maxCapacity = isCached ? TableUtils.MAX_SYMBOL_CAPACITY_CACHED : TableUtils.MAX_SYMBOL_CAPACITY;
+        if (currentCapacity >= maxCapacity) {
+            return;
+        }
+        final int doubled = currentCapacity <= (maxCapacity >>> 1) ? (currentCapacity << 1) : maxCapacity;
+        final int ceilCount = projectedSymbolCount >= maxCapacity ? maxCapacity : Numbers.ceilPow2(projectedSymbolCount);
+        final int targetCapacity = Math.min(maxCapacity, Math.max(doubled, ceilCount));
+        if (targetCapacity > currentCapacity) {
+            changeSymbolCapacity(
+                    metadata.getColumnName(columnIndex),
+                    targetCapacity,
+                    AllowAllSecurityContext.INSTANCE
+            );
+        }
+    }
+
+    private boolean isDirectParquetCommitPreconditionsMet(
+            LongList partitionMeta,
+            int partCount,
+            long expectedSeqTxn,
+            long expectedTxn,
+            @Nullable IntList expectedSymbolCounts
+    ) {
+        if (!isEligibleForDirectParquetCommit()
+                || txWriter.getSeqTxn() != expectedSeqTxn
+                || txWriter.getTxn() != expectedTxn) {
+            return false;
+        }
+        final int colCount = metadata.getColumnCount();
+        if (expectedSymbolCounts != null) {
+            for (int col = 0; col < colCount; col++) {
+                if (ColumnType.isSymbol(metadata.getColumnType(col))) {
+                    final int expectedSymCount = col < expectedSymbolCounts.size() ? expectedSymbolCounts.getQuick(col) : -1;
+                    if (expectedSymCount < 0 || symbolMapWriters.getQuick(col).getSymbolCount() != expectedSymCount) {
+                        return false;
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < partCount; i++) {
+            final long partTs = partitionMeta.getQuick(i * 5);
+            if (txWriter.getLogicalPartitionFirstIndex(partTs) >= 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void preScaleSymbolCapacitiesForIncoming(@Nullable ObjList<ObjList<String>> newSymbolsToAdd) {
+        if (!configuration.autoScaleSymbolCapacity() || newSymbolsToAdd == null) {
+            return;
+        }
+        final int colCount = Math.min(metadata.getColumnCount(), newSymbolsToAdd.size());
+        for (int col = 0; col < colCount; col++) {
+            if (!ColumnType.isSymbol(metadata.getColumnType(col))) {
+                continue;
+            }
+            final ObjList<String> added = newSymbolsToAdd.getQuick(col);
+            if (added == null || added.size() == 0) {
+                continue;
+            }
+            final MapWriter mw = symbolMapWriters.getQuick(col);
+            if (mw != null) {
+                final long projected = (long) mw.getSymbolCount() + added.size();
+                preScaleSymbolCapacity(col, (int) Math.min(Integer.MAX_VALUE, projected));
+            }
+        }
     }
 
     private long commitDirectParquetPartitionsLocked(
@@ -2779,28 +2973,16 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 || !Chars.equals(tableToken.getTableName(), expectedTableName)) {
             throw TableReferenceOutOfDateException.of(expectedTableName);
         }
-        if (!isEligibleForDirectParquetCommit()
-                || txWriter.getSeqTxn() != expectedSeqTxn
-                || txWriter.getTxn() != expectedTxn) {
+        if (!isDirectParquetCommitPreconditionsMet(
+                partitionMeta,
+                partCount,
+                expectedSeqTxn,
+                expectedTxn,
+                expectedSymbolCounts
+        )) {
             return -1;
         }
         final int colCount = metadata.getColumnCount();
-        if (expectedSymbolCounts != null) {
-            for (int col = 0; col < colCount; col++) {
-                if (ColumnType.isSymbol(metadata.getColumnType(col))) {
-                    final int expectedSymCount = col < expectedSymbolCounts.size() ? expectedSymbolCounts.getQuick(col) : -1;
-                    if (expectedSymCount < 0 || symbolMapWriters.getQuick(col).getSymbolCount() != expectedSymCount) {
-                        return -1;
-                    }
-                }
-            }
-        }
-        for (int i = 0; i < partCount; i++) {
-            final long partTs = partitionMeta.getQuick(i * 5);
-            if (txWriter.getLogicalPartitionFirstIndex(partTs) >= 0) {
-                return -1;
-            }
-        }
 
         final SeqTxnTracker adaptiveTracker = (enrolledAdaptive && defersPartitionMoves())
                 ? engine.getTableSequencerAPI().getTxnTracker(tableToken)
@@ -8445,27 +8627,19 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     // not a random file, we have column by this name
                     int lastDot = Utf8s.lastIndexOfAscii(tmpDirectUtf8StringZ, '.');
                     int len = Utf8s.length(tmpDirectUtf8StringZ);
-                    if (lastDot > 1 && lastDot < len - 1) {
-                        // we are rejecting 'abc', '.abc' and 'abc.', but accepting 'a.xxx'
+                    if (lastDot == firstDot && len == firstDot + 2 && tmpDirectUtf8StringZ.byteAt(lastDot + 1) == 'd') {
+                        // Plain <col>.d file (nameTxn == -1).
+                        if (-1L > attachPinnedColumnNameTxns.getQuick(columnIndex)) {
+                            attachPinnedColumnNameTxns.setQuick(columnIndex, -1L);
+                        }
+                    } else if (lastDot > firstDot + 1 && lastDot < len - 1
+                            && tmpDirectUtf8StringZ.byteAt(lastDot - 1) == 'd'
+                            && tmpDirectUtf8StringZ.byteAt(lastDot - 2) == '.') {
+                        // Versioned <col>.d.<num> file (nameTxn >= 0).
                         try {
                             long nameTxn = Numbers.parseLong(tmpDirectUtf8StringZ, lastDot + 1, len);
-                            if (nameTxn > 0) {
-                                // check that this is xxx.d.234
-                                if (tmpDirectUtf8StringZ.byteAt(lastDot - 1) == 'd') {
-                                    // the newest version of the column wins, whatever the order the directory lists
-                                    // them in
-                                    if (nameTxn > attachPinnedColumnNameTxns.getQuick(columnIndex)) {
-                                        attachPinnedColumnNameTxns.setQuick(columnIndex, nameTxn);
-                                        columnVersionWriter.upsert(
-                                                attachPartitionTimestamp,
-                                                columnIndex,
-                                                nameTxn,
-                                                // column tops will have been already read from the "cv" file, we just need
-                                                // to upsert the nameTxn and keep the columnTop unchanged
-                                                getColumnTop(attachPartitionTimestamp, columnIndex, 0)
-                                        );
-                                    }
-                                }
+                            if (nameTxn >= 0L && nameTxn > attachPinnedColumnNameTxns.getQuick(columnIndex)) {
+                                attachPinnedColumnNameTxns.setQuick(columnIndex, nameTxn);
                             }
                         } catch (NumericException ignore) {
                         }

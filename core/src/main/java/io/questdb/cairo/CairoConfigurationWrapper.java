@@ -1342,6 +1342,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public long getSqlDirectParquetSinkMinInsertRows() {
+        return getDelegate().getSqlDirectParquetSinkMinInsertRows();
+    }
+
+    @Override
     public int getSqlCopyExportQueueCapacity() {
         return getDelegate().getSqlCopyExportQueueCapacity();
     }
@@ -2244,6 +2249,16 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public boolean isSqlJitDebugEnabled() {
         return getDelegate().isSqlJitDebugEnabled();
+    }
+
+    @Override
+    public boolean isSqlCopySimdEnabled() {
+        return getDelegate().isSqlCopySimdEnabled();
+    }
+
+    @Override
+    public boolean isSqlDirectParquetSinkEnabled() {
+        return getDelegate().isSqlDirectParquetSinkEnabled();
     }
 
     @Override

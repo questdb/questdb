@@ -65,6 +65,7 @@ import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.batch.kernel.NativeEncode;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.bind.ArrayBindVariable;
+import io.questdb.griffin.engine.ops.InsertAsSelectOperationImpl;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.log.Log;
@@ -1753,10 +1754,22 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                             final TableWriterAPI borrowed = m.getWriter();
                             final boolean isParked = pendingWriters.get(borrowed.getTableToken()) == borrowed;
                             final long parkedRowCount = isParked ? borrowed.getUncommittedRowCount() : 0;
+                            final InsertAsSelectOperationImpl insertAsSelect = insertOp instanceof InsertAsSelectOperationImpl ias ? ias : null;
+                            if (insertAsSelect != null) {
+                                // Only autocommit statements without a previously parked writer commit immediately
+                                // and benefit from direct-to-Parquet staging; explicit transactions write straight
+                                // into WalWriter so ROLLBACK works and staging is never wasted.
+                                insertAsSelect.setAllowDirectParquetStaging(transactionState == IMPLICIT_TRANSACTION && !isParked);
+                            }
                             try {
                                 sqlAffectedRowCount = m.execute(sqlExecutionContext);
-                                TableWriterAPI writer = m.popWriter();
-                                pendingWriters.put(writer.getTableToken(), writer);
+                                if (insertAsSelect != null && insertAsSelect.hasStagedDirectParquet()) {
+                                    m.commit();
+                                    m.close();
+                                } else {
+                                    TableWriterAPI writer = m.popWriter();
+                                    pendingWriters.put(writer.getTableToken(), writer);
+                                }
                             } catch (Throwable th) {
                                 TableWriterAPI w = m.popWriter();
                                 if (isParked && th instanceof TableReferenceOutOfDateException) {

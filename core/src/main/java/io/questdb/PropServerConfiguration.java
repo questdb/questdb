@@ -612,10 +612,13 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final int sqlCompilerPoolCapacity;
     private final int sqlCopyBufferSize;
     private final int sqlCopyModelPoolCapacity;
+    private final boolean sqlCopySimdEnabled;
     private final int sqlCountDistinctCapacity;
     private final double sqlCountDistinctLoadFactor;
     private final int sqlCreateTableColumnModelPoolCapacity;
     private final long sqlCreateTableModelBatchSize;
+    private final boolean sqlDirectParquetSinkEnabled;
+    private final long sqlDirectParquetSinkMinInsertRows;
     private final int sqlDistinctTimestampKeyCapacity;
     private final double sqlDistinctTimestampLoadFactor;
     private final int sqlExplainModelPoolCapacity;
@@ -2043,6 +2046,12 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.liveViewRefreshMemoryLimitBytes = getLongSize(properties, env, PropertyKey.CAIRO_LIVE_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 0);
             this.sqlCompileViewModelPoolCapacity = getInt(properties, env, PropertyKey.CAIRO_SQL_COMPILE_VIEW_MODEL_POOL_CAPACITY, 8);
             this.sqlCopyBufferSize = getIntSize(properties, env, PropertyKey.CAIRO_SQL_COPY_BUFFER_SIZE, 2 * Numbers.SIZE_1MB);
+            this.sqlCopySimdEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_COPY_SIMD_ENABLED, true);
+            this.sqlDirectParquetSinkEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_DIRECT_PARQUET_SINK_ENABLED, true);
+            this.sqlDirectParquetSinkMinInsertRows = getLong(properties, env, PropertyKey.CAIRO_SQL_DIRECT_PARQUET_SINK_MIN_INSERT_ROWS, 8_192L);
+            if (this.sqlDirectParquetSinkMinInsertRows < 1L) {
+                throw ServerConfigurationException.forInvalidKey(PropertyKey.CAIRO_SQL_DIRECT_PARQUET_SINK_MIN_INSERT_ROWS.getPropertyPath(), "min insert rows must be >= 1");
+            }
             this.columnPurgeQueueCapacity = getQueueCapacity(properties, env, PropertyKey.CAIRO_SQL_COLUMN_PURGE_QUEUE_CAPACITY, 128);
             this.columnPurgeTaskPoolCapacity = getIntSize(properties, env, PropertyKey.CAIRO_SQL_COLUMN_PURGE_TASK_POOL_CAPACITY, 256);
             this.columnPurgeRetryDelayLimit = getMicros(properties, env, PropertyKey.CAIRO_SQL_COLUMN_PURGE_RETRY_DELAY_LIMIT, 60_000_000L);
@@ -6060,6 +6069,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public long getSqlDirectParquetSinkMinInsertRows() {
+            return sqlDirectParquetSinkMinInsertRows;
+        }
+
+        @Override
         public int getSqlCopyExportQueueCapacity() {
             return cairoSqlCopyExportQueueCapacity;
         }
@@ -6953,6 +6967,16 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public boolean isReadOnlyInstance() {
             return isReadOnlyInstance;
+        }
+
+        @Override
+        public boolean isSqlCopySimdEnabled() {
+            return sqlCopySimdEnabled;
+        }
+
+        @Override
+        public boolean isSqlDirectParquetSinkEnabled() {
+            return sqlDirectParquetSinkEnabled;
         }
 
         @Override

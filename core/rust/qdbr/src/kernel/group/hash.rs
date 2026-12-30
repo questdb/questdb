@@ -1548,17 +1548,19 @@ impl GroupDriver {
         if !allocator.has_room(part_distinct::min_switch_room(dist_part)) {
             return Ok(());
         }
+        const L2_DISTINCT_BUDGET: usize = 2 * 1024 * 1024;
         let total_budget = match allocator.query_limit() {
             Some(limit) => limit / 4,
             None => DEFAULT_DRIVERS_TABLE_BUDGET,
         };
-        let driver_distinct_budget =
-            (total_budget / grouping.drivers.max(1)).min(MAX_DRIVER_TABLE_BUDGET);
+        let driver_distinct_budget = (total_budget / grouping.drivers.max(1))
+            .min(MAX_DRIVER_TABLE_BUDGET)
+            .min(L2_DISTINCT_BUDGET);
         if distinct_bytes < driver_distinct_budget {
             let total_pairs = source.count_distinct_pairs(spec, pd, self.tier, &allocator)?;
-            if total_pairs.saturating_mul(5) < self.seen_rows {
-                // Over 80% of rows hit existing `(group_key, value)` pairs: keep per-group sets
-                // inside the driver's budget instead of scattering repeating pairs into partitions.
+            if total_pairs.saturating_mul(16) < self.seen_rows {
+                // Over 93.75% of rows hit existing `(group_key, value)` pairs and the per-group
+                // sets still fit L2: keep them in place instead of scattering into partitions.
                 self.distinct_check_bytes = distinct_bytes
                     .saturating_mul(2)
                     .max(distinct_bytes.saturating_add(part_distinct::SWITCH_HEAP_BYTES))
@@ -2111,7 +2113,10 @@ impl GroupDriver {
                     let skip_rest = if has_query_limit {
                         unique_rows.saturating_mul(2) > input_rows
                     } else {
-                        unique_rows.saturating_mul(4) > input_rows.saturating_mul(3)
+                        // Without a memory limit, only pay for mid-scan compaction when it sheds
+                        // at least 75% duplicate pairs (avoids wasted extra pass on moderate
+                        // repetition queries such as ClickBench Q09/Q10).
+                        unique_rows.saturating_mul(4) > input_rows
                     };
                     if skip_rest {
                         self.part_distinct_compact_at = if has_query_limit {

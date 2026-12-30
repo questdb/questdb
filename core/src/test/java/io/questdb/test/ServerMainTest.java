@@ -1014,6 +1014,9 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     "cairo.sql.column.purge.retry.delay.multiplier\tQDB_CAIRO_SQL_COLUMN_PURGE_RETRY_DELAY_MULTIPLIER\t10.0\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.column.purge.task.pool.capacity\tQDB_CAIRO_SQL_COLUMN_PURGE_TASK_POOL_CAPACITY\t256\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.copy.buffer.size\tQDB_CAIRO_SQL_COPY_BUFFER_SIZE\t2097152\tdefault\tfalse\tfalse\n" +
+                                    "cairo.sql.copy.simd.enabled\tQDB_CAIRO_SQL_COPY_SIMD_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
+                                    "cairo.sql.direct.parquet.sink.enabled\tQDB_CAIRO_SQL_DIRECT_PARQUET_SINK_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
+                                    "cairo.sql.direct.parquet.sink.min.insert.rows\tQDB_CAIRO_SQL_DIRECT_PARQUET_SINK_MIN_INSERT_ROWS\t8192\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.copy.formats.file\tQDB_CAIRO_SQL_COPY_FORMATS_FILE\t/text_loader.json\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.copy.id.supplier\tQDB_CAIRO_SQL_COPY_ID_SUPPLIER\trandom\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.copy.log.retention.days\tQDB_CAIRO_SQL_COPY_LOG_RETENTION_DAYS\t3\tdefault\tfalse\tfalse\n" +

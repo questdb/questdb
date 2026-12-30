@@ -157,8 +157,17 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
         }
     }
 
+    public boolean hasStagedDirectParquet() {
+        return insertMethod.stagedDirectParquet != null;
+    }
+
+    public void setAllowDirectParquetStaging(boolean isAllowed) {
+        insertMethod.isAllowDirectParquetStaging = isAllowed;
+    }
+
     private class InsertSelectMethodImpl implements InsertMethod {
         private final ObjList<ParquetPartitionSink.StagedDirectInsert> stagedDirectHolder = new ObjList<>(1);
+        private boolean isAllowDirectParquetStaging = true;
         private @Nullable ParquetPartitionSink.StagedDirectInsert stagedDirectParquet = null;
         private TableWriterAPI writer = null;
 
@@ -206,9 +215,9 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                             lock.unlock();
                         }
                     }
-                    // Direct publish declined (concurrent WAL txn, overlap, or contention): drain intact buffers
-                    // into walWriter OUTSIDE roleSwitchReadLock, then commit walWriter under the read lock.
-                    staged.cleanupStagingDir();
+                    // Direct publish declined (concurrent WAL txn, overlap, or contention): drain intact
+                    // streamed Parquet files and in-RAM buffers into walWriter OUTSIDE roleSwitchReadLock,
+                    // then commit walWriter under the read lock.
                     if (engine.isReadOnlyMode()) {
                         writer.rollback();
                         throw CairoException.readOnlyAccess();
@@ -249,7 +258,8 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                     if (timestampIndex == -1) {
                         rowCount = SqlCompilerImpl.copyUnordered(executionContext, cursor, factory.getMetadata(), targetColumns, writer, copier);
                     } else {
-                        final long directRows = ParquetPartitionSink.tryStageInsertAsSelect(
+                        final long directRows = isAllowDirectParquetStaging
+                                ? ParquetPartitionSink.tryStageInsertAsSelect(
                                 engine,
                                 executionContext,
                                 tableToken,
@@ -262,7 +272,8 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                                 batchSize,
                                 o3MaxLag,
                                 stagedDirectHolder
-                        );
+                        )
+                                : -1L;
                         if (directRows >= 0) {
                             rowCount = directRows;
                             stagedDirectParquet = stagedDirectHolder.size() > 0 ? stagedDirectHolder.getQuick(0) : null;
@@ -295,6 +306,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                     throw e;
                 }
             } finally {
+                isAllowDirectParquetStaging = true;
                 executionContext.setUseSimpleCircuitBreaker(false);
             }
             return rowCount;

@@ -26,6 +26,7 @@ package io.questdb.cutlass.text;
 
 import io.questdb.MessageBus;
 import io.questdb.Telemetry;
+import io.questdb.cairo.AttachDetachStatus;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
@@ -774,7 +775,24 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
             final CharSequence partitionDirName = partition.name;
             try {
                 final long timestamp = PartitionBy.parsePartitionDirName(partitionDirName, metadata.getTimestampType(), partitionBy);
-                writer.attachPartition(timestamp, partition.importedRows);
+                final AttachDetachStatus status = writer.attachPartition(timestamp, partition.importedRows);
+                if (status != AttachDetachStatus.OK) {
+                    throw TextImportException.instance(CopyImportTask.PHASE_ATTACH_PARTITIONS, "could not attach [partition='")
+                            .put(partitionDirName).put("', status=").put(status.name()).put(']');
+                }
+                // Remove any COPY staging marker file left inside the newly attached partition dir.
+                tmpPath.of(configuration.getDbRoot()).concat(tableToken);
+                TableUtils.setPathForNativePartition(
+                        tmpPath,
+                        metadata.getTimestampType(),
+                        partitionBy,
+                        timestamp,
+                        writer.getPartitionNameTxnByPartitionTimestamp(timestamp)
+                );
+                tmpPath.concat(CopySimdCsvImporter.COPY_STAGED_MARKER_FILE);
+                if (ff.exists(tmpPath.$())) {
+                    ff.removeQuiet(tmpPath.$());
+                }
             } catch (CairoException e) {
                 if (cairoEngine.isDataSyncFailureFatal(e)) {
                     // A failed flush in the attach: the caller stops the engine.
@@ -828,6 +846,10 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                     || cairoEngine.getTableSequencerAPI().getTxnTracker(tableToken).getSeqTxn() != initialSeqTxn);
             if (!isConcurrentWalAdvance) {
                 writer.truncate();
+            } else if (!writer.isDistressed()) {
+                // Pending WAL txns exist, so we cannot truncate symbols; remove all partitions
+                // attached by this failed COPY so no partial imported rows remain.
+                writer.removeAllPartitions();
             }
         }
         closeWriter();
@@ -903,7 +925,7 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
     }
 
     private void convertStagedPartitionsToParquet() throws TextImportException {
-        if (!ParquetPartitionSink.isEnabled()
+        if (!ParquetPartitionSink.isEnabled(configuration)
                 || writer == null
                 || writer.getMetadata().getTableFormat() != TableUtils.TABLE_FORMAT_PARQUET
                 || writer.isDeduplicationEnabled()) {
@@ -1833,6 +1855,14 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
         return ff;
     }
 
+    CharSequence getImportRoot() {
+        return importRoot;
+    }
+
+    Path getInputFilePath() {
+        return inputFilePath;
+    }
+
     int getPartitionBy() {
         return partitionBy;
     }
@@ -1885,6 +1915,10 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
 
     void runSimdPhasePrologue(byte phase) {
         phasePrologue(phase);
+    }
+
+    void prepareWorkDirForSimd() {
+        createWorkDir();
     }
 
     void validateWorkDirForSimd() {

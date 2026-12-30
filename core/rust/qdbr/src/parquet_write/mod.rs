@@ -18,6 +18,7 @@ pub(crate) mod frames;
 mod jni;
 pub mod schema;
 pub mod simd;
+pub(crate) mod spill;
 #[cfg(feature = "jni-exports")]
 pub(crate) mod update;
 mod util;

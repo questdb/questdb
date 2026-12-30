@@ -34,6 +34,7 @@
 
 use std::simd::cmp::SimdPartialEq;
 use std::simd::{u8x32, u8x64};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask, Tier};
 
@@ -891,13 +892,19 @@ pub struct ChunkBoundaryStats {
     pub odd_nl_count: u64,
     /// Whether any `"` byte appeared anywhere in the slice.
     pub had_quotes: bool,
-    /// Whether any bare `\r` (not immediately followed by `\n`) appeared in the slice.
-    pub had_bare_cr: bool,
+    /// Whether any bare `\r` (not immediately followed by `\n`) appeared OUTSIDE quotes
+    /// assuming starting outside quotes (`parity == 0`). Bare `\r` inside quoted fields
+    /// is valid RFC-4180 data and does not set this flag.
+    pub had_bare_cr_even: bool,
+    /// Same as `had_bare_cr_even` assuming starting inside quotes (`parity == 1`).
+    pub had_bare_cr_odd: bool,
     /// Whether a non-RFC-4180 quote (mid-field opening `"` or non-delimiter-terminated closing `"`)
     /// appeared assuming starting outside quotes (`parity == 0`).
     pub had_non_rfc_quote_even: bool,
     /// Same as `had_non_rfc_quote_even` assuming starting inside quotes (`parity == 1`).
     pub had_non_rfc_quote_odd: bool,
+    /// True when the scan exited early because `abort_flag` was tripped.
+    pub aborted: bool,
 }
 
 struct SimdChunkBoundaryTask<'a> {
@@ -906,6 +913,8 @@ struct SimdChunkBoundaryTask<'a> {
     prev_byte: Option<u8>,
     prev_prev_byte: Option<u8>,
     next_byte: Option<u8>,
+    abort_flag: Option<&'a AtomicBool>,
+    is_first_slice: bool,
 }
 
 impl SimdTask for SimdChunkBoundaryTask<'_> {
@@ -932,9 +941,11 @@ impl SimdChunkBoundaryTask<'_> {
         let mut even_nl_count = 0u64;
         let mut odd_nl_count = 0u64;
         let mut had_quotes = false;
-        let mut had_bare_cr = false;
+        let mut had_bare_cr_even = false;
+        let mut had_bare_cr_odd = false;
         let mut had_non_rfc_quote_even = false;
         let mut had_non_rfc_quote_odd = false;
+        let mut aborted = false;
 
         let mut prev_is_soq: u64 = match self.prev_byte {
             None => 1,
@@ -968,7 +979,8 @@ impl SimdChunkBoundaryTask<'_> {
             even_nl_count: &mut u64,
             odd_nl_count: &mut u64,
             had_quotes: &mut bool,
-            had_bare_cr: &mut bool,
+            had_bare_cr_even: &mut bool,
+            had_bare_cr_odd: &mut bool,
             had_non_rfc_quote_even: &mut bool,
             had_non_rfc_quote_odd: &mut bool,
             prev_is_soq: &mut u64,
@@ -986,8 +998,14 @@ impl SimdChunkBoundaryTask<'_> {
             let last_shift = chunk_len - 1;
             let sep_or_quote = delim_mask | nl_mask | cr_mask | quote_mask;
 
+            // A trailing `\r` from the previous chunk is never `"` so its quote state equals
+            // `*in_quote_carry` before this chunk updates `*in_quote_carry`.
             if *prev_ended_with_cr && (nl_mask & 1) == 0 {
-                *had_bare_cr = true;
+                if *in_quote_carry == 0 {
+                    *had_bare_cr_even = true;
+                } else {
+                    *had_bare_cr_odd = true;
+                }
             }
             if *prev_close_even && (sep_or_quote & 1) == 0 {
                 *had_non_rfc_quote_even = true;
@@ -996,11 +1014,9 @@ impl SimdChunkBoundaryTask<'_> {
                 *had_non_rfc_quote_odd = true;
             }
 
-            // Bare CR check for bytes 0..chunk_len-1; last byte carries to next chunk / next_byte.
+            // Bare CR mask for bytes 0..chunk_len-1; last byte carries to next chunk / next_byte.
             let inner_mask = valid_mask >> 1;
-            if (cr_mask & inner_mask & !(nl_mask >> 1)) != 0 {
-                *had_bare_cr = true;
-            }
+            let bare_cr = cr_mask & inner_mask & !(nl_mask >> 1);
             *prev_ended_with_cr = ((cr_mask >> last_shift) & 1) != 0;
 
             // Identify non-blank newlines (a blank line is `\n` preceded by SOF/`\n` or SOF/`\n`+`\r`).
@@ -1012,6 +1028,9 @@ impl SimdChunkBoundaryTask<'_> {
             *prev_was_nl_cr = (nl_then_cr >> last_shift) & 1;
 
             if (quote_mask | *in_quote_carry) == 0 {
+                if bare_cr != 0 {
+                    *had_bare_cr_even = true;
+                }
                 if nl_mask != 0 {
                     if first_even_nl.is_none() {
                         *first_even_nl = Some(offset + nl_mask.trailing_zeros() as usize);
@@ -1025,6 +1044,15 @@ impl SimdChunkBoundaryTask<'_> {
                 let prev_mask = 0u64.wrapping_sub(*in_quote_carry);
                 let in_quote = (prefix_xor(quote_mask) ^ prev_mask) & valid_mask;
                 *in_quote_carry = (in_quote >> last_shift) & 1;
+
+                if bare_cr != 0 {
+                    if (bare_cr & !in_quote) != 0 {
+                        *had_bare_cr_even = true;
+                    }
+                    if (bare_cr & in_quote) != 0 {
+                        *had_bare_cr_odd = true;
+                    }
+                }
 
                 if nl_mask != 0 {
                     let even_nl = nl_mask & !in_quote;
@@ -1069,12 +1097,49 @@ impl SimdChunkBoundaryTask<'_> {
             *prev_is_soq = (sep_or_quote >> last_shift) & 1;
         }
 
+        #[inline(always)]
+        fn should_abort(
+            abort_flag: Option<&AtomicBool>,
+            is_first_slice: bool,
+            had_bare_cr_even: bool,
+            had_bare_cr_odd: bool,
+            had_non_rfc_quote_even: bool,
+            had_non_rfc_quote_odd: bool,
+        ) -> bool {
+            let Some(flag) = abort_flag else {
+                return false;
+            };
+            if flag.load(Ordering::Relaxed) {
+                return true;
+            }
+            let even_bad = had_bare_cr_even || had_non_rfc_quote_even;
+            let odd_bad = had_bare_cr_odd || had_non_rfc_quote_odd;
+            if (is_first_slice && even_bad) || (!is_first_slice && even_bad && odd_bad) {
+                flag.store(true, Ordering::Relaxed);
+                return true;
+            }
+            false
+        }
+
         if use_wide {
             let v_nl = u8x64::splat(b'\n');
             let v_cr = u8x64::splat(b'\r');
             let v_quote = u8x64::splat(b'"');
             let v_delim = u8x64::splat(self.delimiter);
             while offset + 64 <= len {
+                if (offset & 0xFFFF) == 0
+                    && should_abort(
+                        self.abort_flag,
+                        self.is_first_slice,
+                        had_bare_cr_even,
+                        had_bare_cr_odd,
+                        had_non_rfc_quote_even,
+                        had_non_rfc_quote_odd,
+                    )
+                {
+                    aborted = true;
+                    break;
+                }
                 // SAFETY: `offset + 64 <= len`.
                 let chunk = u8x64::from_array(unsafe {
                     ptr.add(offset).cast::<[u8; 64]>().read_unaligned()
@@ -1096,7 +1161,8 @@ impl SimdChunkBoundaryTask<'_> {
                     &mut even_nl_count,
                     &mut odd_nl_count,
                     &mut had_quotes,
-                    &mut had_bare_cr,
+                    &mut had_bare_cr_even,
+                    &mut had_bare_cr_odd,
                     &mut had_non_rfc_quote_even,
                     &mut had_non_rfc_quote_odd,
                     &mut prev_is_soq,
@@ -1108,7 +1174,7 @@ impl SimdChunkBoundaryTask<'_> {
                 );
                 offset += 64;
             }
-            if offset < len {
+            if !aborted && offset < len {
                 let rem = len - offset;
                 // SAFETY: `offset + rem == len`.
                 let chunk = unsafe { simd.first_bytes(ptr.add(offset), rem) };
@@ -1130,7 +1196,8 @@ impl SimdChunkBoundaryTask<'_> {
                     &mut even_nl_count,
                     &mut odd_nl_count,
                     &mut had_quotes,
-                    &mut had_bare_cr,
+                    &mut had_bare_cr_even,
+                    &mut had_bare_cr_odd,
                     &mut had_non_rfc_quote_even,
                     &mut had_non_rfc_quote_odd,
                     &mut prev_is_soq,
@@ -1147,6 +1214,19 @@ impl SimdChunkBoundaryTask<'_> {
             let v_quote = u8x32::splat(b'"');
             let v_delim = u8x32::splat(self.delimiter);
             while offset + 64 <= len {
+                if (offset & 0xFFFF) == 0
+                    && should_abort(
+                        self.abort_flag,
+                        self.is_first_slice,
+                        had_bare_cr_even,
+                        had_bare_cr_odd,
+                        had_non_rfc_quote_even,
+                        had_non_rfc_quote_odd,
+                    )
+                {
+                    aborted = true;
+                    break;
+                }
                 // SAFETY: `offset + 64 <= len`.
                 let lo = u8x32::from_array(unsafe {
                     ptr.add(offset).cast::<[u8; 32]>().read_unaligned()
@@ -1173,7 +1253,8 @@ impl SimdChunkBoundaryTask<'_> {
                     &mut even_nl_count,
                     &mut odd_nl_count,
                     &mut had_quotes,
-                    &mut had_bare_cr,
+                    &mut had_bare_cr_even,
+                    &mut had_bare_cr_odd,
                     &mut had_non_rfc_quote_even,
                     &mut had_non_rfc_quote_odd,
                     &mut prev_is_soq,
@@ -1185,7 +1266,7 @@ impl SimdChunkBoundaryTask<'_> {
                 );
                 offset += 64;
             }
-            if offset < len {
+            if !aborted && offset < len {
                 let rem = len - offset;
                 let mut tail_buf = [0u8; 64];
                 // SAFETY: `offset + rem == len` and `rem < 64`.
@@ -1220,7 +1301,8 @@ impl SimdChunkBoundaryTask<'_> {
                     &mut even_nl_count,
                     &mut odd_nl_count,
                     &mut had_quotes,
-                    &mut had_bare_cr,
+                    &mut had_bare_cr_even,
+                    &mut had_bare_cr_odd,
                     &mut had_non_rfc_quote_even,
                     &mut had_non_rfc_quote_odd,
                     &mut prev_is_soq,
@@ -1233,18 +1315,24 @@ impl SimdChunkBoundaryTask<'_> {
             }
         }
 
-        if prev_ended_with_cr && self.next_byte != Some(b'\n') {
-            had_bare_cr = true;
-        }
-        let next_is_soq = match self.next_byte {
-            None => true,
-            Some(b) => b == self.delimiter || b == b'\n' || b == b'\r' || b == b'"',
-        };
-        if prev_close_even && !next_is_soq {
-            had_non_rfc_quote_even = true;
-        }
-        if prev_close_odd && !next_is_soq {
-            had_non_rfc_quote_odd = true;
+        if !aborted {
+            if prev_ended_with_cr && self.next_byte != Some(b'\n') {
+                if in_quote_carry == 0 {
+                    had_bare_cr_even = true;
+                } else {
+                    had_bare_cr_odd = true;
+                }
+            }
+            let next_is_soq = match self.next_byte {
+                None => true,
+                Some(b) => b == self.delimiter || b == b'\n' || b == b'\r' || b == b'"',
+            };
+            if prev_close_even && !next_is_soq {
+                had_non_rfc_quote_even = true;
+            }
+            if prev_close_odd && !next_is_soq {
+                had_non_rfc_quote_odd = true;
+            }
         }
 
         ChunkBoundaryStats {
@@ -1254,15 +1342,17 @@ impl SimdChunkBoundaryTask<'_> {
             even_nl_count,
             odd_nl_count,
             had_quotes,
-            had_bare_cr,
+            had_bare_cr_even,
+            had_bare_cr_odd,
             had_non_rfc_quote_even,
             had_non_rfc_quote_odd,
+            aborted,
         }
     }
 }
 
 /// Scans `bytes` in one SIMD pass and returns quote parity, first even/odd
-/// newline offsets, non-blank newline counts, bare-CR flag, and non-RFC quote flags.
+/// newline offsets, non-blank newline counts, quote-aware bare-CR flags, and non-RFC quote flags.
 #[inline]
 pub fn scan_chunk_boundary(
     bytes: &[u8],
@@ -1280,6 +1370,36 @@ pub fn scan_chunk_boundary(
             prev_byte,
             prev_prev_byte,
             next_byte,
+            abort_flag: None,
+            is_first_slice: false,
+        },
+    )
+}
+
+/// Cancellable / early-exit variant of [`scan_chunk_boundary`] that polls `abort_flag`
+/// every 64 KiB and trips it as soon as a fatal unquoted bare `\r` or non-RFC quote is observed.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn scan_chunk_boundary_cancellable(
+    bytes: &[u8],
+    delimiter: u8,
+    prev_byte: Option<u8>,
+    prev_prev_byte: Option<u8>,
+    next_byte: Option<u8>,
+    abort_flag: &AtomicBool,
+    is_first_slice: bool,
+    tier: Tier,
+) -> ChunkBoundaryStats {
+    dispatch(
+        tier,
+        SimdChunkBoundaryTask {
+            bytes,
+            delimiter,
+            prev_byte,
+            prev_prev_byte,
+            next_byte,
+            abort_flag: Some(abort_flag),
+            is_first_slice,
         },
     )
 }
@@ -1316,6 +1436,8 @@ pub(super) fn scan_chunk_boundary_narrow_for_test(
             prev_byte,
             prev_prev_byte,
             next_byte,
+            abort_flag: None,
+            is_first_slice: false,
         }),
     )
 }

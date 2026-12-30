@@ -1181,6 +1181,8 @@ public interface CairoConfiguration {
 
     int getSqlCopyQueueCapacity();
 
+    long getSqlDirectParquetSinkMinInsertRows();
+
     int getSqlDistinctTimestampKeyCapacity();
 
     double getSqlDistinctTimestampLoadFactor();
@@ -1872,6 +1874,10 @@ public interface CairoConfiguration {
     boolean isQueryTracingEnabled();
 
     boolean isReadOnlyInstance();
+
+    boolean isSqlCopySimdEnabled();
+
+    boolean isSqlDirectParquetSinkEnabled();
 
     boolean isSqlJitDebugEnabled();
 

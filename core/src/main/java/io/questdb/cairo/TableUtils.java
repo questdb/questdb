@@ -124,6 +124,10 @@ public final class TableUtils {
     public static final String DETACHED_DIR_MARKER = ".detached";
     // A DETACH's temporary name, <partition>.<txn of its commit>.detaching, until the commit is final.
     public static final String DETACHING_DIR_MARKER = ".detaching";
+    public static final String DIRECT_PARQUET_COMMIT_LOCK_REASON = "direct parquet commit";
+    public static final String DIRECT_PARQUET_CTAS_LOCK_REASON = "create as select direct parquet";
+    public static final String DIRECT_PARQUET_INSERT_CHECK_LOCK_REASON = "direct parquet insert check";
+    public static final String DIRECT_PARQUET_SNAPSHOT_LOCK_REASON = "direct parquet snapshot";
     /**
      * Prefix of temporary staging directories created inside a table directory by {@code ParquetPartitionSink}.
      */
@@ -348,6 +352,8 @@ public final class TableUtils {
     static final int TODO_META_INDEX_OFFSET = 48;
     static final byte TODO_RESTORE_META = 2;
     static final byte TODO_TRUNCATE = 1;
+    private static final java.util.Set<String> ACTIVE_DIRECT_PARQUET_STAGING_DIRS =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
     private static final int EMPTY_TABLE_LAG_CHECKSUM = calculateTxnLagChecksum(0, 0, 0, Long.MAX_VALUE, Long.MIN_VALUE, 0);
     // Polynomial multiplier for the _txn and _cv checksums, copied from Hash.hashMem64 so that the on-disk
     // checksum stays stable whatever happens to the std Hash helpers.
@@ -356,8 +362,8 @@ public final class TableUtils {
     private static final long HASH_MEM_M2_POW3 = HASH_MEM_M2_POW2 * HASH_MEM_M2;
     private static final long HASH_MEM_M2_POW4 = HASH_MEM_M2_POW2 * HASH_MEM_M2_POW2;
     private static final Log LOG = LogFactory.getLog(TableUtils.class);
-    private static final int MAX_SYMBOL_CAPACITY = Numbers.ceilPow2(Integer.MAX_VALUE);
-    private static final int MAX_SYMBOL_CAPACITY_CACHED = Numbers.ceilPow2(30_000_000);
+    static final int MAX_SYMBOL_CAPACITY = Numbers.ceilPow2(Integer.MAX_VALUE);
+    static final int MAX_SYMBOL_CAPACITY_CACHED = Numbers.ceilPow2(30_000_000);
     private static final int MIN_SYMBOL_CAPACITY = 2;
     // Bit layout for the packed per-column parquet encoding config (32-bit integer).
     // Must stay in sync with the Rust constants in parquet_write/schema.rs.
@@ -438,9 +444,6 @@ public final class TableUtils {
                 META_FORMAT_MINOR_VERSION_LATEST
         );
     }
-
-    private static final java.util.Set<String> ACTIVE_DIRECT_PARQUET_STAGING_DIRS =
-            java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     public static boolean isActiveDirectParquetStagingDir(Utf8Sequence dirName) {
         return !ACTIVE_DIRECT_PARQUET_STAGING_DIRS.isEmpty()
@@ -2011,7 +2014,13 @@ public final class TableUtils {
                 && !getCommandName(CMD_COMPOSITE_PARTITION_SWAP).equals(lockReason)
                 && !getCommandName(CMD_PARQUET_PARTITION_SWAP).equals(lockReason)
                 // A publisher that finds the writer back in the pool ticks the queue under this reason.
-                && !WriterPool.OWNERSHIP_REASON_ASYNC_COMMAND.equals(lockReason);
+                && !WriterPool.OWNERSHIP_REASON_ASYNC_COMMAND.equals(lockReason)
+                // Direct-to-Parquet bulk ingestion briefly holds the writer for eligibility checks,
+                // symbol snapshots, and atomic partition commits outside the WAL apply loop.
+                && !DIRECT_PARQUET_COMMIT_LOCK_REASON.equals(lockReason)
+                && !DIRECT_PARQUET_SNAPSHOT_LOCK_REASON.equals(lockReason)
+                && !DIRECT_PARQUET_INSERT_CHECK_LOCK_REASON.equals(lockReason)
+                && !DIRECT_PARQUET_CTAS_LOCK_REASON.equals(lockReason);
     }
 
     public static boolean isValidColumnName(CharSequence columnName, int fsFileNameLimit) {

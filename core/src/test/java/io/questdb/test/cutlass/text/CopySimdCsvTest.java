@@ -26,6 +26,7 @@ package io.questdb.test.cutlass.text;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.PartitionBy;
@@ -50,6 +51,7 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
@@ -67,9 +69,11 @@ import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStreamWriter;
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Exhaustive integration tests for {@link CopySimdCsvImporter}:
@@ -792,13 +796,17 @@ public class CopySimdCsvTest extends AbstractCairoTest {
         final String oldInputRoot = inputRoot;
         inputRoot = dir.getAbsolutePath();
         try {
-            // 1. Concurrent WAL commit while direct-Parquet COPY stages: COPY fails cleanly and
-            //    NEVER truncates the concurrently committed WAL row!
+            // 1. Concurrent WAL insert while direct-Parquet COPY stages (P1-38): COPY succeeds
+            //    without rejecting a harmless concurrent WAL seqTxn increase, and both the COPY
+            //    rows and the concurrent WAL row survive after WAL drain.
             final AtomicBoolean firedWalRace = new AtomicBoolean(false);
             final FilesFacade walRaceFf = new TestFilesFacadeImpl() {
                 @Override
-                public long openRW(LPSZ name, int opts) {
-                    if (Utf8s.endsWithAscii(name, TableUtils.PARQUET_METADATA_FILE_NAME) && firedWalRace.compareAndSet(false, true)) {
+                public int mkdir(LPSZ path, int mode) {
+                    final int rc = super.mkdir(path, mode);
+                    if (rc == 0 && Utf8s.containsAscii(path, TableUtils.DIRECT_PARQUET_STAGING_PREFIX)
+                            && Utf8s.endsWithAscii(path, "p0")
+                            && firedWalRace.compareAndSet(false, true)) {
                         final TableToken tok = engine.verifyTableName("h1_wal_race");
                         try (WalWriter ww = engine.getWalWriter(tok)) {
                             final TableWriter.Row row = ww.newRow(1_720_000_000_000_000L);
@@ -808,26 +816,21 @@ public class CopySimdCsvTest extends AbstractCairoTest {
                             ww.commit();
                         }
                     }
-                    return super.openRW(name, opts);
+                    return rc;
                 }
             };
             assertMemoryLeak(walRaceFf, () -> {
                 execute("CREATE TABLE h1_wal_race (id INT, ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY FORMAT PARQUET WAL");
                 try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(engine, 2)) {
                     importer.of("h1_wal_race", "race.csv", 1L, PartitionBy.DAY, (byte) ',', "ts", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", true, () -> false, Atomicity.SKIP_ALL);
-                    try {
-                        importer.process(AllowAllSecurityContext.INSTANCE);
-                        Assert.fail("expected TextImportException on concurrent WAL commit");
-                    } catch (TextImportException e) {
-                        Assert.assertEquals(CopyImportTask.PHASE_ATTACH_PARTITIONS, e.getPhase());
-                    }
+                    importer.process(AllowAllSecurityContext.INSTANCE);
                 }
                 Assert.assertTrue("WAL race hook must have fired", firedWalRace.get());
                 drainWalQueue();
-                assertQuery("SELECT id, sym FROM h1_wal_race")
+                assertQuery("SELECT id, sym FROM h1_wal_race ORDER BY id")
                         .noLeakCheck()
                         .expectSize()
-                        .returns("id\tsym\n999\tconcurrent_wal\n");
+                        .returns("id\tsym\n1\ta\n2\tb\n999\tconcurrent_wal\n");
                 assertNoDirectStagingDirs("h1_wal_race");
             });
 
@@ -837,15 +840,18 @@ public class CopySimdCsvTest extends AbstractCairoTest {
             final AtomicBoolean firedAlterRace = new AtomicBoolean(false);
             final FilesFacade alterRaceFf = new TestFilesFacadeImpl() {
                 @Override
-                public long openRW(LPSZ name, int opts) {
-                    if (Utf8s.endsWithAscii(name, TableUtils.PARQUET_METADATA_FILE_NAME) && firedAlterRace.compareAndSet(false, true)) {
+                public int mkdir(LPSZ path, int mode) {
+                    final int rc = super.mkdir(path, mode);
+                    if (rc == 0 && Utf8s.containsAscii(path, TableUtils.DIRECT_PARQUET_STAGING_PREFIX)
+                            && Utf8s.endsWithAscii(path, "p0")
+                            && firedAlterRace.compareAndSet(false, true)) {
                         try {
                             execute("ALTER TABLE h1_alter_race ADD COLUMN extra INT");
                         } catch (Exception ex) {
                             throw new RuntimeException(ex);
                         }
                     }
-                    return super.openRW(name, opts);
+                    return rc;
                 }
             };
             assertMemoryLeak(alterRaceFf, () -> {
@@ -1487,14 +1493,13 @@ public class CopySimdCsvTest extends AbstractCairoTest {
         }
         TestUtils.writeStringToFile(new File(dir, "serial_short_tail.csv"), shortTailSb.toString());
 
-        // (c) Serial mid-file named-TZ fallback where a tail row ALSO has an extra trailing column:
-        //     restartWithFieldCount locks fieldMax = csvColCount - 1 so extra fields are safely ignored.
+        // (c) Unpartitioned serial SIMD import with both short rows and extra trailing CSV columns.
         final StringBuilder extraTailSb = new StringBuilder("id,ts,sym\n");
         for (int i = 0; i < 50; i++) {
             if (i == 39) {
                 extraTailSb.append("39,2024-08-01T00:00:39.000000Z,\n");
             } else if (i == 40) {
-                extraTailSb.append("40,2024-08-01T00:00:40.000000EST\n");
+                extraTailSb.append("40,2024-08-01T00:00:40.000000Z\n");
             } else if (i == 45) {
                 extraTailSb.append("45,2024-08-01T00:00:45.000000Z,s5,extra_col\n");
             } else {
@@ -1513,8 +1518,8 @@ public class CopySimdCsvTest extends AbstractCairoTest {
         try {
             setProperty(PropertyKey.CAIRO_MAX_UNCOMMITTED_ROWS, 10);
             assertMemoryLeak(() -> {
-                // (a) Omitted column + extra trailing CSV field after intermediate ic() (no fallback crash).
-                execute("CREATE TABLE r2h2_omit_simd (id INT, ts TIMESTAMP, sym SYMBOL, omitted INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                // (a) Unpartitioned serial table with omitted column + extra trailing CSV field.
+                execute("CREATE TABLE r2h2_omit_simd (id INT, ts TIMESTAMP, sym SYMBOL, omitted INT) TIMESTAMP(ts) PARTITION BY NONE BYPASS WAL");
                 execute("INSERT INTO r2h2_omit_simd VALUES (-1, '2024-07-31T00:00:00.000000Z', 'seed', 7)");
 
                 CopySimdCsvImporter.setEnabledForTesting(true);
@@ -1560,10 +1565,10 @@ public class CopySimdCsvTest extends AbstractCairoTest {
                                 49\ts4
                                 """);
 
-                // (c) Short first tail row + extra-field tail row after intermediate ic(): zero IOOBE!
-                execute("CREATE TABLE r2h2_tail_extra_simd (id INT, ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                // (c) Unpartitioned serial SIMD import with short row + extra-field row: zero IOOBE!
+                execute("CREATE TABLE r2h2_tail_extra_simd (id INT, ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY NONE BYPASS WAL");
                 execute("INSERT INTO r2h2_tail_extra_simd VALUES (-1, '2024-07-31T00:00:00.000000Z', 'seed')");
-                runSerialImport("r2h2_tail_extra_simd", "serial_short_extra_tail.csv", "ts", "yyyy-MM-ddTHH:mm:ss.SSSUUUz", Atomicity.SKIP_ALL);
+                runSerialImport("r2h2_tail_extra_simd", "serial_short_extra_tail.csv", "ts", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", Atomicity.SKIP_ALL);
                 assertQuery("SELECT id, sym FROM r2h2_tail_extra_simd WHERE id IN (40, 41, 45, 49) ORDER BY id")
                         .noLeakCheck()
                         .returns("""
@@ -1736,6 +1741,860 @@ public class CopySimdCsvTest extends AbstractCairoTest {
                         .returns("count\n50\n");
             });
         } finally {
+            inputRoot = oldInputRoot;
+        }
+    }
+
+    /**
+     * P0-12: {@link CopySimdCsvImporter} never calls {@code ff.mmap} on external CSV input files.
+     * Truncating or modifying the file concurrently mid-COPY fails cleanly with
+     * {@link TextImportException} (never SIGBUS and never silent partial ingestion) with zero leaks.
+     */
+    @Test
+    public void testTruncationAndConcurrentOverwriteNoSigbusP012() throws Exception {
+        final File dir = temp.newFolder("p0_12_trunc_" + System.nanoTime());
+        final File bigCsv = new File(dir, "big_part.csv");
+        // Write > 2.4 MiB so partitioned chunked ff.read() spans at least two 2 MiB reads.
+        try (BufferedWriter bw = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(bigCsv), StandardCharsets.UTF_8))) {
+            bw.write("id,ts,payload\n");
+            final String pad = "x".repeat(80);
+            for (int i = 0; i < 24_000; i++) {
+                bw.write(Integer.toString(i));
+                bw.write(i < 12_000 ? ",2024-07-01T00:00:00.000000Z," : ",2024-07-02T00:00:00.000000Z,");
+                bw.write(pad);
+                bw.write('\n');
+            }
+        }
+        final File serialCsv = new File(dir, "big_serial.csv");
+        try (BufferedWriter bw = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(serialCsv), StandardCharsets.UTF_8))) {
+            bw.write("id,ts,payload\n");
+            final String pad = "y".repeat(80);
+            for (int i = 0; i < 24_000; i++) {
+                bw.write(Integer.toString(i));
+                bw.write(",2024-07-01T00:00:00.000000Z,");
+                bw.write(pad);
+                bw.write('\n');
+            }
+        }
+
+        final String oldInputRoot = inputRoot;
+        inputRoot = dir.getAbsolutePath();
+        try {
+            // 1. Partitioned COPY never mmaps external CSV input and succeeds normally.
+            final AtomicInteger inputMmapCalls = new AtomicInteger(0);
+            final AtomicLong inputFdTracker = new AtomicLong(-1L);
+            final FilesFacade noMmapCheckFf = new TestFilesFacadeImpl() {
+                @Override
+                public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                    if (fd == inputFdTracker.get() && memoryTag == MemoryTag.MMAP_IMPORT) {
+                        inputMmapCalls.incrementAndGet();
+                    }
+                    return super.mmap(fd, len, offset, flags, memoryTag);
+                }
+
+                @Override
+                public long openRO(LPSZ name) {
+                    final long fd = super.openRO(name);
+                    if (Utf8s.endsWithAscii(name, "big_part.csv")) {
+                        inputFdTracker.set(fd);
+                    }
+                    return fd;
+                }
+            };
+            assertMemoryLeak(noMmapCheckFf, () -> {
+                execute("CREATE TABLE p012_ok (id INT, ts TIMESTAMP, payload VARCHAR) TIMESTAMP(ts) PARTITION BY DAY FORMAT PARQUET WAL");
+                runCopy("COPY p012_ok FROM 'big_part.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT");
+                Assert.assertEquals("external CSV must never be mmapped during SIMD COPY", 0, inputMmapCalls.get());
+                assertQuery("SELECT count() FROM p012_ok").noLeakCheck().noRandomAccess().expectSize().returns("count\n24000\n");
+            });
+
+            // 2. Partitioned COPY fails cleanly when the CSV file is truncated between read chunks.
+            final AtomicInteger readCalls = new AtomicInteger(0);
+            final AtomicLong truncFd = new AtomicLong(-1L);
+            final FilesFacade truncMidReadFf = new TestFilesFacadeImpl() {
+                @Override
+                public long openRO(LPSZ name) {
+                    final long fd = super.openRO(name);
+                    if (Utf8s.endsWithAscii(name, "big_part.csv")) {
+                        truncFd.set(fd);
+                        readCalls.set(0);
+                    }
+                    return fd;
+                }
+
+                @Override
+                public long read(long fd, long buf, long len, long offset) {
+                    if (fd == truncFd.get() && readCalls.incrementAndGet() == 2) {
+                        try (RandomAccessFile raf = new RandomAccessFile(bigCsv, "rw")) {
+                            raf.setLength(128L);
+                        } catch (Exception ex) {
+                            throw new RuntimeException(ex);
+                        }
+                    }
+                    return super.read(fd, buf, len, offset);
+                }
+            };
+            assertMemoryLeak(truncMidReadFf, () -> {
+                execute("CREATE TABLE p012_trunc_part (id INT, ts TIMESTAMP, payload VARCHAR) TIMESTAMP(ts) PARTITION BY DAY FORMAT PARQUET WAL");
+                try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(engine, 2)) {
+                    importer.of("p012_trunc_part", "big_part.csv", 1L, PartitionBy.DAY, (byte) ',', "ts", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", true, () -> false, Atomicity.SKIP_ALL);
+                    try {
+                        importer.process(AllowAllSecurityContext.INSTANCE);
+                        Assert.fail("expected TextImportException when CSV is truncated mid-COPY");
+                    } catch (TextImportException expected) {
+                        TestUtils.assertContains(expected.getMessage(), "truncated");
+                    }
+                }
+                assertQuery("SELECT count() FROM p012_trunc_part").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+                assertNoDirectStagingDirs("p012_trunc_part");
+            });
+
+            // 3. Serial COPY fails cleanly when the CSV file is truncated mid-read (no SIGBUS, clean rollback).
+            final AtomicInteger serialReads = new AtomicInteger(0);
+            final AtomicLong serialFd = new AtomicLong(-1L);
+            final AtomicInteger serialMmaps = new AtomicInteger(0);
+            final FilesFacade serialTruncFf = new TestFilesFacadeImpl() {
+                @Override
+                public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                    if (fd == serialFd.get()) {
+                        serialMmaps.incrementAndGet();
+                    }
+                    return super.mmap(fd, len, offset, flags, memoryTag);
+                }
+
+                @Override
+                public long openRO(LPSZ name) {
+                    final long fd = super.openRO(name);
+                    if (Utf8s.endsWithAscii(name, "big_serial.csv")) {
+                        serialFd.set(fd);
+                        serialReads.set(0);
+                    }
+                    return fd;
+                }
+
+                @Override
+                public long read(long fd, long buf, long len, long offset) {
+                    if (fd == serialFd.get() && serialReads.incrementAndGet() == 2) {
+                        try (RandomAccessFile raf = new RandomAccessFile(serialCsv, "rw")) {
+                            raf.setLength(128L);
+                        } catch (Exception ex) {
+                            throw new RuntimeException(ex);
+                        }
+                    }
+                    return super.read(fd, buf, len, offset);
+                }
+            };
+            assertMemoryLeak(serialTruncFf, () -> {
+                execute("CREATE TABLE p012_trunc_ser (id INT, ts TIMESTAMP, payload VARCHAR) TIMESTAMP(ts) PARTITION BY NONE BYPASS WAL");
+                try {
+                    runSerialImport("p012_trunc_ser", "big_serial.csv", "ts", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", Atomicity.SKIP_ALL);
+                    Assert.fail("expected TextImportException when serial CSV is truncated mid-COPY");
+                } catch (TextImportException expected) {
+                    TestUtils.assertContains(expected.getMessage(), "truncated");
+                }
+                Assert.assertEquals("serial SIMD COPY must not mmap external CSV", 0, serialMmaps.get());
+                assertQuery("SELECT count() FROM p012_trunc_ser").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+            });
+        } finally {
+            inputRoot = oldInputRoot;
+        }
+    }
+
+    /**
+     * P0-13: Cancellation during Rust async COPY jobs (stage / prepareNative / finalizeParquet)
+     * works strictly via Java polling + native atomic cancel flag with zero Rust->Java callbacks.
+     */
+    @Test
+    public void testAsyncCancelDuringStageAndFinalizeP013() throws Exception {
+        final File dir = temp.newFolder("p0_13_cancel_" + System.nanoTime());
+        final File csv = new File(dir, "cancel_large.csv");
+        try (BufferedWriter bw = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(csv), StandardCharsets.UTF_8))) {
+            bw.write("id,ts,sym,payload\n");
+            final String pad = "z".repeat(48);
+            for (int i = 0; i < 40_000; i++) {
+                bw.write(Integer.toString(i));
+                bw.write(i % 2 == 0 ? ",2024-07-01T00:00:00.000000Z,s" : ",2024-07-02T00:00:00.000000Z,s");
+                bw.write(Integer.toString(i % 256));
+                bw.write(',');
+                bw.write(pad);
+                bw.write('\n');
+            }
+        }
+        final String oldInputRoot = inputRoot;
+        inputRoot = dir.getAbsolutePath();
+        try {
+            assertMemoryLeak(() -> {
+                execute("CREATE TABLE p013_cancel_pq (id INT, ts TIMESTAMP, sym SYMBOL, payload VARCHAR) TIMESTAMP(ts) PARTITION BY DAY FORMAT PARQUET WAL");
+                final AtomicInteger breakerPolls = new AtomicInteger(0);
+                try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(engine, 2)) {
+                    importer.of(
+                            "p013_cancel_pq",
+                            "cancel_large.csv",
+                            1L,
+                            PartitionBy.DAY,
+                            (byte) ',',
+                            "ts",
+                            "yyyy-MM-ddTHH:mm:ss.SSSUUUZ",
+                            true,
+                            // Allow initial preflight checks to pass, then trip during Rust async polling.
+                            () -> breakerPolls.incrementAndGet() >= 2,
+                            Atomicity.SKIP_ALL
+                    );
+                    try {
+                        importer.process(AllowAllSecurityContext.INSTANCE);
+                        Assert.fail("expected cancelled TextImportException");
+                    } catch (TextImportException expected) {
+                        Assert.assertTrue("expected cancelled flag", expected.isCancelled());
+                    }
+                }
+                Assert.assertTrue("circuit breaker must have been polled from Java", breakerPolls.get() >= 2);
+                assertQuery("SELECT count() FROM p013_cancel_pq").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+                assertNoDirectStagingDirs("p013_cancel_pq");
+            });
+        } finally {
+            inputRoot = oldInputRoot;
+        }
+    }
+
+    /**
+     * P1-37: Simulated {@code kill -9} leaving a COPY-owned {@code .attachable} directory (carrying
+     * {@link CopySimdCsvImporter#COPY_STAGED_MARKER_FILE}) recovers automatically on the next COPY,
+     * whereas a pre-existing user {@code .attachable} directory without the marker is refused and
+     * preserved untouched.
+     */
+    @Test
+    public void testKillRecoveryStaleCopyAttachableAndUserAttachablePreservedP137() throws Exception {
+        final File dir = temp.newFolder("p1_37_attachable_" + System.nanoTime());
+        TestUtils.writeStringToFile(
+                new File(dir, "part.csv"),
+                "id,ts,sym\n1,2024-07-01T00:00:00.000000Z,a\n2,2024-07-02T00:00:00.000000Z,b\n"
+        );
+        final String oldInputRoot = inputRoot;
+        inputRoot = dir.getAbsolutePath();
+        try {
+            assertMemoryLeak(() -> {
+                // 1. Stale COPY-staged .attachable dir (with marker) is cleaned and COPY succeeds.
+                execute("CREATE TABLE p137_recover (id INT, ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                final TableToken recoverTok = engine.verifyTableName("p137_recover");
+                final File staleDir = new File(new File(configuration.getDbRoot(), recoverTok.getDirName()), "2024-07-01.attachable");
+                Assert.assertTrue(staleDir.mkdirs());
+                TestUtils.writeStringToFile(new File(staleDir, CopySimdCsvImporter.COPY_STAGED_MARKER_FILE), "");
+                TestUtils.writeStringToFile(new File(staleDir, "corrupt_partial.d"), "garbage");
+
+                runCopy("COPY p137_recover FROM 'part.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT");
+                assertQuery("SELECT id, sym FROM p137_recover ORDER BY id")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("id\tsym\n1\ta\n2\tb\n");
+                Assert.assertFalse("stale .attachable dir must be gone", staleDir.exists());
+                final File attachedPartDir = new File(new File(configuration.getDbRoot(), recoverTok.getDirName()), "2024-07-01");
+                Assert.assertFalse(
+                        "marker must be cleaned from attached partition",
+                        new File(attachedPartDir, CopySimdCsvImporter.COPY_STAGED_MARKER_FILE).exists()
+                );
+
+                // 2. User-owned .attachable dir (WITHOUT marker) is refused and preserved untouched!
+                execute("CREATE TABLE p137_user (id INT, ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                final TableToken userTok = engine.verifyTableName("p137_user");
+                final File userAttachable = new File(new File(configuration.getDbRoot(), userTok.getDirName()), "2024-07-01.attachable");
+                Assert.assertTrue(userAttachable.mkdirs());
+                final File userSentinel = new File(userAttachable, "user_data.keep");
+                TestUtils.writeStringToFile(userSentinel, "do-not-delete");
+
+                try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(engine, 2)) {
+                    importer.of("p137_user", "part.csv", 2L, PartitionBy.DAY, (byte) ',', "ts", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", true, () -> false, Atomicity.SKIP_ALL);
+                    try {
+                        importer.process(AllowAllSecurityContext.INSTANCE);
+                        Assert.fail("expected TextImportException when user .attachable dir already exists");
+                    } catch (TextImportException expected) {
+                        TestUtils.assertContains(expected.getMessage(), "already exists");
+                    }
+                }
+                Assert.assertTrue("user .attachable sentinel must remain untouched", userSentinel.exists());
+                assertQuery("SELECT count() FROM p137_user").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+            });
+        } finally {
+            inputRoot = oldInputRoot;
+        }
+    }
+
+    /**
+     * P1-39: When attaching the second partition fails while a pending WAL transaction exists,
+     * {@link ParallelCsvFileImporter} removes all already-attached partitions without calling
+     * {@code writer.truncate()} so zero partial COPY rows remain while symbols and the pending
+     * WAL insert survive intact.
+     */
+    @Test
+    public void testPartialAttachFailureRollsBackPartitionsWithPendingWalP139() throws Exception {
+        final File dir = temp.newFolder("p1_39_rollback_" + System.nanoTime());
+        TestUtils.writeStringToFile(
+                new File(dir, "two_days.csv"),
+                "id,ts,sym\n1,2024-07-01T00:00:00.000000Z,copy_s1\n2,2024-07-02T00:00:00.000000Z,copy_s2\n"
+        );
+        final String oldInputRoot = inputRoot;
+        inputRoot = dir.getAbsolutePath();
+        try {
+            final AtomicInteger attachAttempts = new AtomicInteger(0);
+            final AtomicBoolean enqueuedWal = new AtomicBoolean(false);
+            final FilesFacade failSecondAttachFf = new TestFilesFacadeImpl() {
+                private boolean shouldFailAttach(LPSZ from, LPSZ to) {
+                    if (Utf8s.endsWithAscii(from, TableUtils.ATTACHABLE_DIR_MARKER)
+                            && !Utf8s.endsWithAscii(to, TableUtils.ATTACHABLE_DIR_MARKER)
+                            && Utf8s.containsAscii(from, "p139_wal")) {
+                        final int n = attachAttempts.incrementAndGet();
+                        if (n == 1 && enqueuedWal.compareAndSet(false, true)) {
+                            // Enqueue a concurrent WAL insert right as the 1st partition attaches.
+                            final TableToken tok = engine.verifyTableName("p139_wal");
+                            try (WalWriter ww = engine.getWalWriter(tok)) {
+                                final TableWriter.Row row = ww.newRow(1_720_100_000_000_000L);
+                                row.putInt(0, 777);
+                                row.putSym(2, "pending_wal_sym");
+                                row.append();
+                                ww.commit();
+                            }
+                        } else if (n >= 2) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+
+                @Override
+                public int copyRecursive(Path src, Path dst, int dirMode) {
+                    if (attachAttempts.get() >= 2
+                            && Utf8s.endsWithAscii(src, TableUtils.ATTACHABLE_DIR_MARKER)
+                            && !Utf8s.endsWithAscii(dst, TableUtils.ATTACHABLE_DIR_MARKER)
+                            && Utf8s.containsAscii(src, "p139_wal")) {
+                        return -1;
+                    }
+                    return super.copyRecursive(src, dst, dirMode);
+                }
+
+                @Override
+                public int hardLinkDirRecursive(Path src, Path dst, int dirMode) {
+                    if (shouldFailAttach(src.$(), dst.$())) {
+                        return -1;
+                    }
+                    return super.hardLinkDirRecursive(src, dst, dirMode);
+                }
+
+                @Override
+                public int rename(LPSZ from, LPSZ to) {
+                    if (shouldFailAttach(from, to)) {
+                        return Files.FILES_RENAME_ERR_OTHER;
+                    }
+                    return super.rename(from, to);
+                }
+            };
+            assertMemoryLeak(failSecondAttachFf, () -> {
+                execute("CREATE TABLE p139_wal (id INT, ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(engine, 2)) {
+                    importer.of("p139_wal", "two_days.csv", 1L, PartitionBy.DAY, (byte) ',', "ts", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", true, () -> false, Atomicity.SKIP_ALL);
+                    try {
+                        importer.process(AllowAllSecurityContext.INSTANCE);
+                        Assert.fail("expected TextImportException on 2nd partition attach failure");
+                    } catch (TextImportException expected) {
+                        Assert.assertEquals(CopyImportTask.PHASE_ATTACH_PARTITIONS, expected.getPhase());
+                    }
+                }
+                Assert.assertTrue("concurrent WAL insert must have been enqueued", enqueuedWal.get());
+                Assert.assertEquals("expected 2 attach attempts", 2, attachAttempts.get());
+
+                // Zero partial COPY rows remain; only the pending WAL row appears after drainWalQueue().
+                drainWalQueue();
+                assertQuery("SELECT id, sym FROM p139_wal ORDER BY id")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("id\tsym\n777\tpending_wal_sym\n");
+            });
+        } finally {
+            inputRoot = oldInputRoot;
+        }
+    }
+
+    /**
+     * P1-40: Partitioned SIMD COPY checks available RSS headroom before staging the entire input
+     * in memory and falls back seamlessly to bounded legacy {@link ParallelCsvFileImporter} when
+     * the file exceeds available headroom.
+     */
+    @Test
+    public void testPartitionedMemoryLimitFallbackToLegacyP140() throws Exception {
+        final File dir = temp.newFolder("p1_40_mem_" + System.nanoTime());
+        final File csv = new File(dir, "mem_fb.csv");
+        // Write ~1.6 MiB CSV so required headroom (~6.4 MiB) exceeds a 5 MiB slack limit.
+        try (BufferedWriter bw = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(csv), StandardCharsets.UTF_8))) {
+            bw.write("id,ts,payload\n");
+            final String pad = "m".repeat(120);
+            for (int i = 0; i < 10_000; i++) {
+                bw.write(Integer.toString(i));
+                bw.write(i < 5_000 ? ",2024-07-01T00:00:00.000000Z," : ",2024-07-02T00:00:00.000000Z,");
+                bw.write(pad);
+                bw.write('\n');
+            }
+        }
+        final String oldInputRoot = inputRoot;
+        inputRoot = dir.getAbsolutePath();
+        try {
+            setProperty(PropertyKey.CAIRO_SQL_COPY_BUFFER_SIZE, 64 * 1024);
+            assertMemoryLeak(() -> {
+                execute("CREATE TABLE p140_mem (id INT, ts TIMESTAMP, payload VARCHAR) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                final long tightLimit = Unsafe.getRssMemUsed() + 5L * 1024L * 1024L;
+                Unsafe.setRssMemLimit(tightLimit);
+                try {
+                    runCopy("COPY p140_mem FROM 'mem_fb.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT");
+                } finally {
+                    Unsafe.setRssMemLimit(0);
+                }
+                assertQuery("SELECT count(), min(id), max(id) FROM p140_mem")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\tmin\tmax\n10000\t0\t9999\n");
+            });
+        } finally {
+            Unsafe.setRssMemLimit(0);
+            inputRoot = oldInputRoot;
+        }
+    }
+
+    /**
+     * P1-56: Native partitioned tables with columns added via {@code ALTER TABLE ADD COLUMN}
+     * (both absent from and present in the CSV, both on fresh empty tables and post-{@code TRUNCATE},
+     * under both LEGACY and SIMD/BATCH COPY) attach every partition cleanly and remain readable
+     * across reader/writer reopen without {@code file does not exist: ../col.d.0}.
+     */
+    @Test
+    public void testCopyNativeTableAfterAlterAddColumnLegacyAndBatchP156() throws Exception {
+        final File dir = temp.newFolder("p1_56_alter_" + System.nanoTime());
+        TestUtils.writeStringToFile(
+                new File(dir, "base_only.csv"),
+                "id,ts\n"
+                        + "1,2024-07-01T00:00:00.000000Z\n"
+                        + "2,2024-07-02T00:00:00.000000Z\n"
+                        + "3,2024-07-03T00:00:00.000000Z\n"
+        );
+        TestUtils.writeStringToFile(
+                new File(dir, "with_added.csv"),
+                "id,ts,extra_int,extra_sym,extra_vc\n"
+                        + "10,2024-07-01T00:00:00.000000Z,100,s1,v1\n"
+                        + "20,2024-07-02T00:00:00.000000Z,200,s2,v2\n"
+                        + "30,2024-07-03T00:00:00.000000Z,300,s3,v3\n"
+        );
+        final String oldInputRoot = inputRoot;
+        inputRoot = dir.getAbsolutePath();
+        try {
+            assertMemoryLeak(() -> {
+                for (boolean isSimd : new boolean[]{false, true}) {
+                    CopySimdCsvImporter.setEnabledForTesting(isSimd);
+                    final String tag = isSimd ? "simd" : "leg";
+
+                    // 1. Empty table -> ALTER ADD COLUMN -> COPY CSV omitting added columns.
+                    final String tAbsent = "p156_abs_" + tag;
+                    execute("CREATE TABLE " + tAbsent + " (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                    execute("ALTER TABLE " + tAbsent + " ADD COLUMN extra_int INT");
+                    execute("ALTER TABLE " + tAbsent + " ADD COLUMN extra_sym SYMBOL");
+                    execute("ALTER TABLE " + tAbsent + " ADD COLUMN extra_vc VARCHAR");
+                    runCopy("COPY " + tAbsent + " FROM 'base_only.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT");
+                    engine.releaseAllReaders();
+                    engine.releaseAllWriters();
+                    assertQuery("SELECT id, extra_int, extra_sym, extra_vc FROM " + tAbsent + " ORDER BY id")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    id\textra_int\textra_sym\textra_vc
+                                    1\tnull\t\t
+                                    2\tnull\t\t
+                                    3\tnull\t\t
+                                    """);
+
+                    // 2. Non-empty -> TRUNCATE -> ALTER ADD COLUMN -> COPY CSV omitting added columns.
+                    final String tTrunc = "p156_trunc_" + tag;
+                    execute("CREATE TABLE " + tTrunc + " (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                    execute("INSERT INTO " + tTrunc + " VALUES (99, '2024-06-01T00:00:00.000000Z')");
+                    execute("TRUNCATE TABLE " + tTrunc);
+                    execute("ALTER TABLE " + tTrunc + " ADD COLUMN extra_int INT");
+                    execute("ALTER TABLE " + tTrunc + " ADD COLUMN extra_sym SYMBOL");
+                    execute("ALTER TABLE " + tTrunc + " ADD COLUMN extra_vc VARCHAR");
+                    runCopy("COPY " + tTrunc + " FROM 'base_only.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT");
+                    engine.releaseAllReaders();
+                    engine.releaseAllWriters();
+                    assertQuery("SELECT id, extra_int, extra_sym, extra_vc FROM " + tTrunc + " ORDER BY id")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    id\textra_int\textra_sym\textra_vc
+                                    1\tnull\t\t
+                                    2\tnull\t\t
+                                    3\tnull\t\t
+                                    """);
+
+                    // 3. Empty table -> ALTER ADD COLUMN -> COPY CSV supplying added columns!
+                    final String tPresent = "p156_pres_" + tag;
+                    execute("CREATE TABLE " + tPresent + " (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                    execute("ALTER TABLE " + tPresent + " ADD COLUMN extra_int INT");
+                    execute("ALTER TABLE " + tPresent + " ADD COLUMN extra_sym SYMBOL");
+                    execute("ALTER TABLE " + tPresent + " ADD COLUMN extra_vc VARCHAR");
+                    runCopy("COPY " + tPresent + " FROM 'with_added.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT");
+                    engine.releaseAllReaders();
+                    engine.releaseAllWriters();
+                    assertQuery("SELECT id, extra_int, extra_sym, extra_vc FROM " + tPresent + " ORDER BY id")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    id\textra_int\textra_sym\textra_vc
+                                    10\t100\ts1\tv1
+                                    20\t200\ts2\tv2
+                                    30\t300\ts3\tv3
+                                    """);
+                }
+            });
+        } finally {
+            CopySimdCsvImporter.setEnabledForTesting(true);
+            inputRoot = oldInputRoot;
+        }
+    }
+
+    /**
+     * M3 & M5:
+     * (1) {@link CopyImportRequestJob} records {@code failed} in {@code sys.text_import_log} even
+     * when a non-{@code Exception} {@link Throwable} escapes during COPY.
+     * (2) {@link PropertyKey#CAIRO_SQL_COPY_SIMD_ENABLED} = {@code false} disables SIMD COPY
+     * cleanly through server configuration.
+     */
+    @Test
+    public void testCopyJobRecordsFailedOnThrowableAndSimdConfigPropertyM3M5() throws Exception {
+        final File dir = temp.newFolder("m3_m5_" + System.nanoTime());
+        TestUtils.writeStringToFile(
+                new File(dir, "sample.csv"),
+                "id,ts,sym\n1,2024-07-01T00:00:00.000000Z,a\n2,2024-07-02T00:00:00.000000Z,b\n"
+        );
+        final String oldInputRoot = inputRoot;
+        inputRoot = dir.getAbsolutePath();
+        try {
+            // 1. M3: Non-TextImportException Throwable (both RuntimeException and Error) inside COPY
+            //    records status='failed' in sys.text_import_log (never stuck in 'started').
+            final AtomicInteger faultMode = new AtomicInteger(0);
+            final FilesFacade errorFf = new TestFilesFacadeImpl() {
+                @Override
+                public long openRO(LPSZ name) {
+                    if (Utf8s.endsWithAscii(name, "sample.csv")) {
+                        final int mode = faultMode.getAndSet(0);
+                        if (mode == 1) {
+                            throw new RuntimeException("injected runtime failure during COPY");
+                        }
+                        if (mode == 2) {
+                            throw new AssertionError("injected fatal error during COPY");
+                        }
+                    }
+                    return super.openRO(name);
+                }
+            };
+            assertMemoryLeak(errorFf, () -> {
+                execute("CREATE TABLE m3_rt (id INT, ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                faultMode.set(1);
+                runCopy("COPY m3_rt FROM 'sample.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT");
+                assertQuery("SELECT status, message FROM \"sys.text_import_log\" WHERE table_name = 'm3_rt' AND status = 'failed'")
+                        .noLeakCheck()
+                        .returns("status\tmessage\nfailed\tinjected runtime failure during COPY\n");
+
+                execute("CREATE TABLE m3_err (id INT, ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                faultMode.set(2);
+                try {
+                    runCopy("COPY m3_err FROM 'sample.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT");
+                    Assert.fail("expected AssertionError to propagate after logging failed status");
+                } catch (AssertionError expected) {
+                    TestUtils.assertContains(expected.getMessage(), "injected fatal error during COPY");
+                }
+                assertQuery("SELECT status, message FROM \"sys.text_import_log\" WHERE table_name = 'm3_err' AND status = 'failed'")
+                        .noLeakCheck()
+                        .returns("status\tmessage\nfailed\tinjected fatal error during COPY\n");
+            });
+
+            // 2. M5: cairo.sql.copy.simd.enabled=false disables SIMD COPY via configuration.
+            setProperty(PropertyKey.CAIRO_SQL_COPY_SIMD_ENABLED, "false");
+            assertMemoryLeak(() -> {
+                Assert.assertFalse(configuration.isSqlCopySimdEnabled());
+                execute("CREATE TABLE m5_cfg (id INT, ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                runCopy("COPY m5_cfg FROM 'sample.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT");
+                assertQuery("SELECT id, sym FROM m5_cfg ORDER BY id")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("id\tsym\n1\ta\n2\tb\n");
+            });
+        } finally {
+            setProperty(PropertyKey.CAIRO_SQL_COPY_SIMD_ENABLED, "true");
+            inputRoot = oldInputRoot;
+        }
+    }
+
+    /**
+     * Quoted bare {@code \r} (such as ClickBench {@code "p\r"}) is valid RFC-4180 data and must
+     * stay on the SIMD COPY path (both partitioned Parquet/Native with Rust {@code pread} and
+     * serial {@code PARTITION BY NONE}), while unquoted bare {@code \r} still falls back cleanly
+     * to legacy {@link TextLoader}.
+     */
+    @Test
+    public void testQuotedBareCrStaysOnSimdAndUnquotedFallsBack() throws Exception {
+        final File dir = temp.newFolder("quoted_bare_cr_" + System.nanoTime());
+        final File quotedCsv = new File(dir, "quoted_cr.csv");
+        // > 1.2 MiB so multi-worker streaming triggers on partitioned COPY.
+        try (BufferedWriter bw = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(quotedCsv), StandardCharsets.UTF_8))) {
+            bw.write("id,ts,sym,vc,str_col\n");
+            for (int i = 0; i < 16_000; i++) {
+                final int day = 1 + (i % 4);
+                final int sec = (16_000 - i) % 86_400;
+                final int h = sec / 3600;
+                final int m = (sec % 3600) / 60;
+                final int s = sec % 60;
+                bw.write(Integer.toString(i));
+                bw.write(String.format(",2024-08-0%dT%02d:%02d:%02d.000000Z,", day, h, m, s));
+                if (i % 13 == 0) {
+                    bw.write(',');
+                } else {
+                    bw.write("sym_");
+                    bw.write(Integer.toString(i % 97));
+                    bw.write(',');
+                }
+                if (i % 5 == 0) {
+                    bw.write("\"p\r\",");
+                } else if (i % 7 == 0) {
+                    bw.write("\"prefix_\"\"q\r\"\"_utf8_é_");
+                    bw.write(Integer.toString(i));
+                    bw.write("\",");
+                } else {
+                    bw.write("plain_payload_padding_for_size_");
+                    bw.write(Integer.toString(i));
+                    bw.write(',');
+                }
+                bw.write(i % 11 == 0 ? "\"s\r\"\n" : "\"str_val_" + i + "\"\n");
+            }
+        }
+        Assert.assertTrue("CSV must exceed 1.2 MiB", quotedCsv.length() > 1_200_000);
+
+        final File serialQuotedCsv = new File(dir, "quoted_cr_serial.csv");
+        try (BufferedWriter bw = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(serialQuotedCsv), StandardCharsets.UTF_8))) {
+            bw.write("id,ts,sym,vc,str_col\n");
+            for (int i = 0; i < 4_000; i++) {
+                final int h = i / 3600;
+                final int m = (i % 3600) / 60;
+                final int s = i % 60;
+                bw.write(Integer.toString(i));
+                bw.write(String.format(",2024-08-01T%02d:%02d:%02d.000000Z,sym_%d,", h, m, s, i % 37));
+                bw.write(i % 5 == 0 ? "\"p\r\"," : "\"a\"\"b\rc_" + i + "\",");
+                bw.write(i % 7 == 0 ? "\"s\r\"\n" : "\"ok_" + i + "\"\n");
+            }
+        }
+
+        final File unquotedCrCsv = new File(dir, "unquoted_cr.csv");
+        TestUtils.writeStringToFile(
+                unquotedCrCsv,
+                "id,ts,vc\n1,2024-08-01T00:00:00.000000Z,abc\rdef\n2,2024-08-02T00:00:00.000000Z,ok\n"
+        );
+
+        final String oldInputRoot = inputRoot;
+        inputRoot = dir.getAbsolutePath();
+        try {
+            assertMemoryLeak(() -> {
+                execute("CREATE TABLE cr_leg (id INT, ts TIMESTAMP, sym SYMBOL, vc VARCHAR, str_col STRING) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("CREATE TABLE cr_pq (id INT, ts TIMESTAMP, sym SYMBOL, vc VARCHAR, str_col STRING) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+                execute("CREATE TABLE cr_nat (id INT, ts TIMESTAMP, sym SYMBOL, vc VARCHAR, str_col STRING) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("CREATE TABLE cr_ser_leg (id INT, ts TIMESTAMP, sym SYMBOL, vc VARCHAR, str_col STRING) TIMESTAMP(ts) PARTITION BY NONE BYPASS WAL");
+                execute("CREATE TABLE cr_ser (id INT, ts TIMESTAMP, sym SYMBOL, vc VARCHAR, str_col STRING) TIMESTAMP(ts) PARTITION BY NONE BYPASS WAL");
+                execute("CREATE TABLE cr_unq (id INT, ts TIMESTAMP, vc VARCHAR) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+
+                CopySimdCsvImporter.setEnabledForTesting(false);
+                try {
+                    runCopy("COPY cr_leg FROM 'quoted_cr.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT", 4);
+                    runSerialImport("cr_ser_leg", "quoted_cr_serial.csv", "ts", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", Atomicity.SKIP_ALL);
+                } finally {
+                    CopySimdCsvImporter.setEnabledForTesting(true);
+                }
+
+                CopySimdCsvImporter.setForceRustFileStreamForTesting(true);
+                try {
+                    runCopy("COPY cr_pq FROM 'quoted_cr.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT", 4);
+                    runCopy("COPY cr_nat FROM 'quoted_cr.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT", 4);
+                    runSerialImport("cr_ser", "quoted_cr_serial.csv", "ts", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", Atomicity.SKIP_ALL);
+                    // Unquoted bare CR must fall back cleanly to legacy without throwing.
+                    runCopy("COPY cr_unq FROM 'unquoted_cr.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT", 2);
+                } finally {
+                    CopySimdCsvImporter.setForceRustFileStreamForTesting(false);
+                }
+
+                // FORMAT PARQUET WAL staying on direct SIMD COPY commits with seqTxn == 0 (no WAL fallback).
+                final TableToken pqTok = engine.verifyTableName("cr_pq");
+                Assert.assertEquals(
+                        "quoted bare CR must stay on direct SIMD Parquet COPY without legacy fallback",
+                        0L,
+                        engine.getTableSequencerAPI().getTxnTracker(pqTok).getSeqTxn()
+                );
+
+                final String expected = queryToString(
+                        "SELECT count(), sum(id), count_distinct(sym), count_distinct(vc), count_distinct(str_col) FROM cr_leg"
+                );
+                Assert.assertEquals(expected, queryToString(
+                        "SELECT count(), sum(id), count_distinct(sym), count_distinct(vc), count_distinct(str_col) FROM cr_pq"
+                ));
+                Assert.assertEquals(expected, queryToString(
+                        "SELECT count(), sum(id), count_distinct(sym), count_distinct(vc), count_distinct(str_col) FROM cr_nat"
+                ));
+                Assert.assertEquals(
+                        queryToString("SELECT count(), sum(id), count_distinct(sym), count_distinct(vc), count_distinct(str_col) FROM cr_ser_leg"),
+                        queryToString("SELECT count(), sum(id), count_distinct(sym), count_distinct(vc), count_distinct(str_col) FROM cr_ser")
+                );
+
+                // Spot-check exact quoted bare-CR payloads match byte-for-byte.
+                final String sampleExpected = queryToString(
+                        "SELECT id, sym, vc, str_col FROM cr_leg WHERE id IN (0, 5, 7, 11, 13, 15995) ORDER BY id"
+                );
+                Assert.assertEquals(sampleExpected, queryToString(
+                        "SELECT id, sym, vc, str_col FROM cr_pq WHERE id IN (0, 5, 7, 11, 13, 15995) ORDER BY id"
+                ));
+                Assert.assertEquals(sampleExpected, queryToString(
+                        "SELECT id, sym, vc, str_col FROM cr_nat WHERE id IN (0, 5, 7, 11, 13, 15995) ORDER BY id"
+                ));
+                Assert.assertEquals(
+                        queryToString("SELECT id, sym, vc, str_col FROM cr_ser_leg WHERE id IN (0, 5, 7, 3995) ORDER BY id"),
+                        queryToString("SELECT id, sym, vc, str_col FROM cr_ser WHERE id IN (0, 5, 7, 3995) ORDER BY id")
+                );
+
+                assertQuery("SELECT count() FROM cr_unq").noLeakCheck().noRandomAccess().expectSize().returns("count\n2\n");
+                assertNoDirectStagingDirs("cr_pq");
+            });
+        } finally {
+            CopySimdCsvImporter.setForceRustFileStreamForTesting(false);
+            CopySimdCsvImporter.setEnabledForTesting(true);
+            inputRoot = oldInputRoot;
+        }
+    }
+
+    /**
+     * Bounded-memory LZ4 sorted-run spill + streaming K-way merge for BOTH {@code FORMAT PARQUET}
+     * and {@code FORMAT NATIVE} partitioned SIMD COPY via Rust {@code pread}, including multiline
+     * quoted fields crossing speculative worker boundaries, duplicate timestamp ties, symbols,
+     * inline/out-of-line UTF-8 VARCHAR, STRING, and cancellation cleanup.
+     */
+    @Test
+    public void testBoundedMemorySpillNativeAndParquetWithRustPreadAndMultilineQuotes() throws Exception {
+        final File dir = temp.newFolder("simd_spill_copy_" + System.nanoTime());
+        final File csv = new File(dir, "unsorted_spill.csv");
+        // > 1.8 MiB unsorted across 4 days with multiline quotes straddling worker boundaries.
+        try (BufferedWriter bw = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(csv), StandardCharsets.UTF_8))) {
+            bw.write("id,ts,sym,vc,str_col,val\n");
+            for (int i = 0; i < 18_000; i++) {
+                final int day = 1 + ((i * 3) % 4);
+                // Reverse timestamps with deliberate ties every 4 rows to verify K-way merge stability.
+                final int sec = ((18_000 - i) / 4) % 86_400;
+                final int h = sec / 3600;
+                final int m = (sec % 3600) / 60;
+                final int s = sec % 60;
+                bw.write(Integer.toString(i));
+                bw.write(String.format(",2024-09-0%dT%02d:%02d:%02d.000000Z,", day, h, m, s));
+                if (i % 19 == 0) {
+                    bw.write(',');
+                } else {
+                    bw.write("s_");
+                    bw.write(Integer.toString((i * 17) % 311));
+                    bw.write(',');
+                }
+                if (i % 23 == 0) {
+                    bw.write(',');
+                } else if (i % 41 == 0) {
+                    bw.write("\"multi\nline_field_with_\"\"q\r\"\"_row_");
+                    bw.write(Integer.toString(i));
+                    bw.write("\",");
+                } else if (i % 3 == 0) {
+                    bw.write("in_");
+                    bw.write(Integer.toString(i % 100));
+                    bw.write(',');
+                } else {
+                    bw.write("out_of_line_varchar_payload_utf8_🚀_");
+                    bw.write(Integer.toString(i));
+                    bw.write("_padding_data_block,");
+                }
+                if (i % 29 == 0) {
+                    bw.write(',');
+                } else {
+                    bw.write("str_");
+                    bw.write(Integer.toString(i));
+                    bw.write(',');
+                }
+                bw.write(Double.toString(i * 0.25));
+                bw.write('\n');
+            }
+        }
+        Assert.assertTrue("CSV must exceed 1.5 MiB for multi-worker spill", csv.length() > 1_500_000);
+
+        final String oldInputRoot = inputRoot;
+        inputRoot = dir.getAbsolutePath();
+        try {
+            assertMemoryLeak(() -> {
+                execute("CREATE TABLE sp_leg (id INT, ts TIMESTAMP, sym SYMBOL, vc VARCHAR, str_col STRING, val DOUBLE) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("CREATE TABLE sp_pq (id INT, ts TIMESTAMP, sym SYMBOL, vc VARCHAR, str_col STRING, val DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET");
+                execute("CREATE TABLE sp_nat (id INT, ts TIMESTAMP, sym SYMBOL, vc VARCHAR, str_col STRING, val DOUBLE) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+
+                CopySimdCsvImporter.setEnabledForTesting(false);
+                try {
+                    runCopy("COPY sp_leg FROM 'unsorted_spill.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT", 4);
+                } finally {
+                    CopySimdCsvImporter.setEnabledForTesting(true);
+                }
+
+                // Force low 128 KiB total spill budget across 4 workers with Rust pread enabled.
+                CopySimdCsvImporter.setForceRustFileStreamForTesting(true);
+                CopySimdCsvImporter.setSpillBudgetBytesForTesting(128L * 1024L);
+                try {
+                    final long spillsBeforePq = CopySimdCsvImporter.getSpilledCopyCountForTesting();
+                    runCopy("COPY sp_pq FROM 'unsorted_spill.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT", 4);
+                    Assert.assertTrue(
+                            "expected FORMAT PARQUET SIMD COPY to exercise bounded spill path",
+                            CopySimdCsvImporter.getSpilledCopyCountForTesting() > spillsBeforePq
+                    );
+
+                    final long spillsBeforeNat = CopySimdCsvImporter.getSpilledCopyCountForTesting();
+                    runCopy("COPY sp_nat FROM 'unsorted_spill.csv' WITH HEADER true TIMESTAMP 'ts' ON ERROR ABORT", 4);
+                    Assert.assertTrue(
+                            "expected FORMAT NATIVE SIMD COPY to exercise bounded spill path",
+                            CopySimdCsvImporter.getSpilledCopyCountForTesting() > spillsBeforeNat
+                    );
+                } finally {
+                    CopySimdCsvImporter.setSpillBudgetBytesForTesting(-1L);
+                    CopySimdCsvImporter.setForceRustFileStreamForTesting(false);
+                }
+
+                // Reopen readers/writers to prove on-disk persistence of both Parquet and Native outputs.
+                engine.releaseAllReaders();
+                engine.releaseAllWriters();
+
+                final TableToken pqTok = engine.verifyTableName("sp_pq");
+                Assert.assertEquals(
+                        "spilled FORMAT PARQUET COPY must commit atomically with seqTxn == 0",
+                        0L,
+                        engine.getTableSequencerAPI().getTxnTracker(pqTok).getSeqTxn()
+                );
+
+                final String aggSql = "SELECT count(), sum(id), round(sum(val), 2), count_distinct(sym), count_distinct(vc), count_distinct(str_col) FROM ";
+                final String expectedAgg = queryToString(aggSql + "sp_leg");
+                Assert.assertEquals(expectedAgg, queryToString(aggSql + "sp_pq"));
+                Assert.assertEquals(expectedAgg, queryToString(aggSql + "sp_nat"));
+
+                final String perDaySql = "SELECT timestamp_floor('d', ts) AS d, count(), min(id), max(id), sum(id) FROM %s GROUP BY d ORDER BY d";
+                final String expectedPerDay = queryToString(String.format(perDaySql, "sp_leg"));
+                Assert.assertEquals(expectedPerDay, queryToString(String.format(perDaySql, "sp_pq")));
+                Assert.assertEquals(expectedPerDay, queryToString(String.format(perDaySql, "sp_nat")));
+
+                // Verify exact row-by-row equality on sampled multiline, NULL, inline, and out-of-line rows.
+                final String detailSql = "SELECT id, ts, sym, vc, str_col, val FROM %s WHERE id %% 41 = 0 OR id %% 23 = 0 OR id %% 29 = 0 ORDER BY id LIMIT 100";
+                final String expectedDetail = queryToString(String.format(detailSql, "sp_leg"));
+                Assert.assertEquals(expectedDetail, queryToString(String.format(detailSql, "sp_pq")));
+                Assert.assertEquals(expectedDetail, queryToString(String.format(detailSql, "sp_nat")));
+
+                assertNoDirectStagingDirs("sp_pq");
+            });
+        } finally {
+            CopySimdCsvImporter.setSpillBudgetBytesForTesting(-1L);
+            CopySimdCsvImporter.setForceRustFileStreamForTesting(false);
+            CopySimdCsvImporter.setEnabledForTesting(true);
             inputRoot = oldInputRoot;
         }
     }

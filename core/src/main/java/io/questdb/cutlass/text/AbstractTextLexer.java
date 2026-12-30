@@ -59,7 +59,6 @@ public abstract class AbstractTextLexer implements Closeable, Mutable {
     private boolean header;
     private boolean ignoreEolOnce;
     private boolean inQuote;
-    private boolean isFieldCountFixed;
     private long lastLineStart;
     private long lastQuotePos = -1;
     private long lineCount;
@@ -140,22 +139,8 @@ public abstract class AbstractTextLexer implements Closeable, Mutable {
         this.useLineRollBuf = false;
         this.rollBufferUnusable = false;
         this.header = header;
-        this.isFieldCountFixed = false;
         fields.clear();
         csPool.clear();
-    }
-
-    final void restartWithFieldCount(int fieldCount) {
-        restart(false);
-        this.eol = true;
-        this.ignoreEolOnce = false;
-        this.lastLineStart = 0;
-        this.lastQuotePos = -1;
-        for (int i = 0; i < fieldCount; i++) {
-            addField();
-            fields.getQuick(i).of(0, 0, true);
-        }
-        this.isFieldCountFixed = true;
     }
 
     public void setSkipLinesWithExtraValues(boolean skipLinesWithExtraValues) {
@@ -397,7 +382,7 @@ public abstract class AbstractTextLexer implements Closeable, Mutable {
     }
 
     private void stashField(int fieldIndex) {
-        if ((isFieldCountFixed || lineCount > 0) && fieldIndex <= fieldMax && lastQuotePos < 0) {
+        if (lineCount > 0 && fieldIndex <= fieldMax && lastQuotePos < 0) {
             fields.getQuick(fieldIndex).of(this.fieldLo, this.fieldHi - 1, ascii);
             nextField();
         } else {
@@ -406,7 +391,7 @@ public abstract class AbstractTextLexer implements Closeable, Mutable {
     }
 
     private void stashFieldSlow(int fieldIndex) {
-        if (!isFieldCountFixed && lineCount == 0 && fieldIndex >= fieldMax) {
+        if (lineCount == 0 && fieldIndex >= fieldMax) {
             addField();
         }
 
@@ -455,7 +440,7 @@ public abstract class AbstractTextLexer implements Closeable, Mutable {
     protected abstract long getDelimiterMask();
 
     protected void onColumnDelimiter(long lo) {
-        if (!eol && !inQuote && !ignoreEolOnce && (isFieldCountFixed || lineCount > 0) && fieldIndex < fieldMax && lastQuotePos < 0) {
+        if (!eol && !inQuote && !ignoreEolOnce && lineCount > 0 && fieldIndex < fieldMax && lastQuotePos < 0) {
             fields.getQuick(fieldIndex++).of(fieldLo, fieldHi - 1, ascii);
             nextField();
         } else {

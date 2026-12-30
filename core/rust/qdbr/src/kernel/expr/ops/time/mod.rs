@@ -33,7 +33,7 @@
 //! Every submodule but [`calendar`] is a family of its own.
 
 pub(super) mod arith;
-pub(in crate::kernel) mod buckets;
+pub(crate) mod buckets;
 pub(super) mod formats;
 pub(super) mod intervals;
 pub(super) mod parts;

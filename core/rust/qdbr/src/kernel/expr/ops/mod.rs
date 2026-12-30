@@ -63,7 +63,7 @@ pub(crate) mod sets;
 mod switch;
 mod symbol;
 pub(crate) mod text;
-pub(in crate::kernel) mod time;
+pub(crate) mod time;
 mod wide;
 
 pub(crate) use arith::negates;

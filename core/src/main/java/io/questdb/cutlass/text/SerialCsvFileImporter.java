@@ -132,7 +132,7 @@ public final class SerialCsvFileImporter implements Closeable {
                 textLoader.analyzeAndPrepareTable(buf, buf + n, securityContext);
 
                 final long[] simdStats = new long[3];
-                if (CopySimdCsvImporter.tryProcessSerial(ff, fd, fileLen, textLoader, circuitBreaker, simdStats)) {
+                if (CopySimdCsvImporter.tryProcessSerial(ff, fd, inputFilePath.$(), fileLen, textLoader, circuitBreaker, simdStats)) {
                     updateImportStatus(CopyImportTask.STATUS_FINISHED, simdStats[0], simdStats[1], simdStats[2]);
                 } else {
                     textLoader.setState(TextLoader.LOAD_DATA);

@@ -1268,6 +1268,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public long getSqlDirectParquetSinkMinInsertRows() {
+        return 8_192L;
+    }
+
+    @Override
     public int getSqlCopyExportQueueCapacity() {
         return 32;
     }
@@ -2135,6 +2140,16 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     @Override
     public boolean isReadOnlyInstance() {
         return false;
+    }
+
+    @Override
+    public boolean isSqlCopySimdEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isSqlDirectParquetSinkEnabled() {
+        return true;
     }
 
     @Override
