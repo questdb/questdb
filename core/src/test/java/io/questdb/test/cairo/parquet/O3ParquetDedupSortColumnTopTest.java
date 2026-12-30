@@ -734,7 +734,7 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
             // 1. RG 0 (4 rows, untouched COPY_ROW_GROUP_SLICE): d top = 4 (kept).
             //    RG 1 (4 rows, first MERGE, action.rowGroupIndex = 1): identical UPSERT at 01:20,
             //    disordered (01:00, k=10 / k=5), c and c_zero top = 5, e top = 7 -> fails
-            //    isKeptTopMergeUnchanged, exercising recordFirstMergeSortRowLimit with actionRowLo = 4.
+            //    isKeptTopMergeUnchanged, exercising prepareFirstMergeForKeySortClamp with firstMergeRowOffset = 4.
             //    RG 2 (4 rows, second MERGE): changed UPSERT at 02:00.
             node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4);
             final String t = "t_offset_first_merge";
@@ -858,8 +858,8 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
 
             // 3. Disordered RG 0 with keptTopMergeAction that PASSES isKeptTopMergeUnchanged()
             //    (c top = 1 <= columnTopRowLimit = 2, no higher-top column): the
-            //    !ctx.isUnchangedMergeAction(...) guard at O3PartitionJob:2816 must NOT clamp
-            //    columnTopRowLimit to 0, leaving RG 0 untouched with c top = 1.
+            //    !ctx.isUnchangedMergeAction(firstMergeAction) guard in prepareFirstMergeForKeySortClamp
+            //    must NOT clamp columnTopRowLimit to 0, leaving RG 0 untouched with c top = 1.
             final String t3 = "t_kept_top_unchanged";
             execute("CREATE TABLE " + t3 + " (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("INSERT INTO " + t3 + " VALUES ('2024-01-01T00:00:00.000000Z', 10)");
@@ -1037,8 +1037,8 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
 
     @Test
     public void testUpsertIdenticalFirstMergeFallbackAndCopyMaterializingPreserveValues() throws Exception {
-        // Exercises Call Site 2 (keptTopMergeAction fails isKeptTopMergeUnchanged) and
-        // Call Site 3 (isCopyMaterializing=true frees first merge before openParquetOutput).
+        // Exercises prepareFirstMergeForKeySortClamp for both keptTopMergeAction fallback
+        // (isKeptTopMergeUnchanged == false) and isCopyMaterializing == true (first merge freed).
         for (boolean isCopyMaterializing : new boolean[]{false, true}) {
             assertMemoryLeak(() -> {
                 node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4);
@@ -1094,7 +1094,7 @@ public class O3ParquetDedupSortColumnTopTest extends AbstractCairoTest {
                 }
 
                 // Real c_zero=0 moved to row 0 must stay 0 (not NULL) after ALTER TYPE INT,
-                // proving recordFirstMergeSortRowLimit clamped columnTopRowLimit before writing.
+                // proving prepareFirstMergeForKeySortClamp clamped columnTopRowLimit before writing.
                 execute("ALTER TABLE " + t + " ALTER COLUMN c TYPE INT");
                 execute("ALTER TABLE " + t + " ALTER COLUMN c_zero TYPE INT");
                 drainWalQueue();
