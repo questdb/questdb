@@ -151,6 +151,73 @@ public class DdlListenerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDdlListenerDefaultToLiveSwapFencesDrop() throws Exception {
+        // When GenericDropOperation starts while DefaultDdlListener.INSTANCE is installed (e.g. before a
+        // replica-to-primary promotion) and a live listener is installed before compiler.execute(),
+        // GenericDropOperation must bracket both the drop and onTableOrViewOrMatViewDropped() with
+        // DropStarted/DropFinished on the newly installed live listener.
+        assertMemoryLeak(() -> {
+            final StringSink calls = new StringSink();
+            final DefaultDdlListener liveListener = new DefaultDdlListener() {
+                @Override
+                public void onTableOrViewOrMatViewDropFinished(CharSequence name) {
+                    calls.put("live:finished ").put(name).put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropStarted(CharSequence name) {
+                    calls.put("live:started ").put(name).put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropped(TableToken tableToken) {
+                    calls.put("live:dropped ").put(tableToken.getTableName()).put('\n');
+                }
+            };
+
+            final CairoEngine swapEngine = new CairoEngine(
+                    new DefaultTestCairoConfiguration(temp.newFolder("swap_ddl_listener").getAbsolutePath())
+            ) {
+                private boolean isArmed;
+
+                @Override
+                public DdlListener getDdlListener(String tableName) {
+                    final DdlListener listener = super.getDdlListener(tableName);
+                    if (isArmed && listener == DefaultDdlListener.INSTANCE) {
+                        isArmed = false;
+                        setDdlListener(liveListener);
+                    }
+                    return listener;
+                }
+
+                @Override
+                public void setDdlListener(DdlListener ddlListener) {
+                    super.setDdlListener(ddlListener);
+                    if (ddlListener == DefaultDdlListener.INSTANCE) {
+                        isArmed = true;
+                    }
+                }
+            };
+            try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(swapEngine)) {
+                swapEngine.execute("CREATE TABLE tab_swap (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
+                swapEngine.setDdlListener(DefaultDdlListener.INSTANCE);
+                swapEngine.execute("DROP TABLE tab_swap", ctx);
+            } finally {
+                swapEngine.close();
+            }
+
+            assertEquals(
+                    """
+                            live:started tab_swap
+                            live:dropped tab_swap
+                            live:finished tab_swap
+                            """,
+                    calls
+            );
+        });
+    }
+
+    @Test
     public void testDdlListenerFailureDoesNotHideTheFailureOfCreateTableAsSelect() throws Exception {
         // The drop that undoes a CREATE TABLE AS SELECT whose copy fails adds a failure of the listener to the failure of
         // the copy, which the statement reports, and drops the table all the same. A start of the pair of calls that
@@ -381,16 +448,19 @@ public class DdlListenerTest extends AbstractCairoTest {
 
                 @Override
                 public void onTableOrViewOrMatViewDropFinished(CharSequence name) {
+                    Assert.assertEquals(1, engine.getRoleSwitchReadLockCount());
                     calls.put("finished ").put(name).put('\n');
                 }
 
                 @Override
                 public void onTableOrViewOrMatViewDropStarted(CharSequence name) {
+                    Assert.assertEquals(1, engine.getRoleSwitchReadLockCount());
                     calls.put("started ").put(name).put('\n');
                 }
 
                 @Override
                 public void onTableOrViewOrMatViewDropped(TableToken tableToken) {
+                    Assert.assertEquals(1, engine.getRoleSwitchReadLockCount());
                     calls.put("dropped ").put(tableToken.getTableName()).put('\n');
                 }
             });
@@ -420,6 +490,7 @@ public class DdlListenerTest extends AbstractCairoTest {
                             """,
                     calls
             );
+            Assert.assertEquals(0, engine.getRoleSwitchReadLockCount());
         });
     }
 
@@ -836,73 +907,6 @@ public class DdlListenerTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDdlListenerDefaultToLiveSwapFencesDrop() throws Exception {
-        // When GenericDropOperation starts while DefaultDdlListener.INSTANCE is installed (e.g. before a
-        // replica-to-primary promotion) and a live listener is installed before compiler.execute(),
-        // GenericDropOperation must bracket both the drop and onTableOrViewOrMatViewDropped() with
-        // DropStarted/DropFinished on the newly installed live listener.
-        assertMemoryLeak(() -> {
-            final StringSink calls = new StringSink();
-            final DefaultDdlListener liveListener = new DefaultDdlListener() {
-                @Override
-                public void onTableOrViewOrMatViewDropFinished(CharSequence name) {
-                    calls.put("live:finished ").put(name).put('\n');
-                }
-
-                @Override
-                public void onTableOrViewOrMatViewDropStarted(CharSequence name) {
-                    calls.put("live:started ").put(name).put('\n');
-                }
-
-                @Override
-                public void onTableOrViewOrMatViewDropped(TableToken tableToken) {
-                    calls.put("live:dropped ").put(tableToken.getTableName()).put('\n');
-                }
-            };
-
-            final CairoEngine swapEngine = new CairoEngine(
-                    new DefaultTestCairoConfiguration(temp.newFolder("swap_ddl_listener").getAbsolutePath())
-            ) {
-                private boolean isArmed;
-
-                @Override
-                public DdlListener getDdlListener(String tableName) {
-                    final DdlListener listener = super.getDdlListener(tableName);
-                    if (isArmed && listener == DefaultDdlListener.INSTANCE) {
-                        isArmed = false;
-                        setDdlListener(liveListener);
-                    }
-                    return listener;
-                }
-
-                @Override
-                public void setDdlListener(DdlListener ddlListener) {
-                    super.setDdlListener(ddlListener);
-                    if (ddlListener == DefaultDdlListener.INSTANCE) {
-                        isArmed = true;
-                    }
-                }
-            };
-            try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(swapEngine)) {
-                swapEngine.execute("CREATE TABLE tab_swap (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
-                swapEngine.setDdlListener(DefaultDdlListener.INSTANCE);
-                swapEngine.execute("DROP TABLE tab_swap", ctx);
-            } finally {
-                swapEngine.close();
-            }
-
-            assertEquals(
-                    """
-                            live:started tab_swap
-                            live:dropped tab_swap
-                            live:finished tab_swap
-                            """,
-                    calls
-            );
-        });
-    }
-
-    @Test
     public void testDdlListenerReplacesListenerMidDrop() throws Exception {
         // A DROP statement can run across a listener replacement (for example, a role switch that replaces the
         // engine's DDL listener between onTableOrViewOrMatViewDropStarted() and completion of the drop). The
@@ -1107,6 +1111,69 @@ public class DdlListenerTest extends AbstractCairoTest {
                 );
                 Assert.assertNull(engine.getTableTokenIfExists("x"));
                 drainWalQueue();
+            }
+        });
+    }
+
+    @Test
+    public void testDdlListenerTextImportOverwriteRefusedInReadOnlyMode() throws Exception {
+        // When the engine enters read-only mode (for example on a replica demotion), an overwrite import must
+        // refuse the drop under the role-switch read lock without firing DDL drop callbacks or dropping the table.
+        assertMemoryLeak(() -> {
+            final AtomicBoolean isReadOnly = new AtomicBoolean(false);
+            final StringSink calls = new StringSink();
+            final CairoEngine roEngine = new CairoEngine(
+                    new DefaultTestCairoConfiguration(temp.newFolder("ro_imp_overwrite").getAbsolutePath())
+            ) {
+                @Override
+                public boolean isReadOnlyMode() {
+                    return isReadOnly.get();
+                }
+            };
+            try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(roEngine)) {
+                roEngine.execute("CREATE TABLE imp_ro (x INT)", ctx);
+                roEngine.setDdlListener(new DefaultDdlListener() {
+                    @Override
+                    public void onTableOrViewOrMatViewDropFinished(CharSequence name) {
+                        calls.put("finished ").put(name).put('\n');
+                    }
+
+                    @Override
+                    public void onTableOrViewOrMatViewDropStarted(CharSequence name) {
+                        calls.put("started ").put(name).put('\n');
+                    }
+
+                    @Override
+                    public void onTableOrViewOrMatViewDropped(TableToken tableToken) {
+                        calls.put("dropped ").put(tableToken.getTableName()).put('\n');
+                    }
+                });
+                isReadOnly.set(true);
+
+                final byte[] csv = "a,b\n1,2\n".getBytes(Files.UTF_8);
+                final long buf = Unsafe.malloc(csv.length, MemoryTag.NATIVE_TEXT_PARSER_RSS);
+                try (TextLoader loader = new TextLoader(roEngine)) {
+                    for (int i = 0; i < csv.length; i++) {
+                        Unsafe.putByte(buf + i, csv[i]);
+                    }
+                    loader.setState(TextLoader.ANALYZE_STRUCTURE);
+                    loader.configureDestination(new Utf8String("imp_ro"), true, Atomicity.SKIP_ROW, PartitionBy.NONE, null, null);
+                    loader.configureColumnDelimiter((byte) ',');
+                    loader.setForceHeaders(true);
+                    try {
+                        loader.parse(buf, buf + csv.length, AllowAllSecurityContext.INSTANCE);
+                        Assert.fail("expected read-only refusal");
+                    } catch (CairoException e) {
+                        assertContains(e.getFlyweightMessage(), "read-only");
+                    }
+                } finally {
+                    Unsafe.free(buf, csv.length, MemoryTag.NATIVE_TEXT_PARSER_RSS);
+                }
+                Assert.assertEquals(0, roEngine.getRoleSwitchReadLockCount());
+                Assert.assertEquals(0, calls.length());
+                Assert.assertNotNull(roEngine.getTableTokenIfExists("imp_ro"));
+            } finally {
+                roEngine.close();
             }
         });
     }
