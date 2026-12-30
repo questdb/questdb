@@ -224,19 +224,25 @@ pub struct Span {
 
 impl Span {
     pub fn of(frame: Frame) -> KernelResult<Self> {
-        if frame.lo > 0
-            || frame.hi > 0
-            || frame.hi == UNBOUNDED_PRECEDING
-            || frame.is_excluding_current
-        {
+        if !frame.is_stream() {
             return Err(KernelError::invalid(format!(
                 "a stream with later rows in {frame:?}"
             )));
         }
         Ok(Self {
-            farthest: frame.lo.unsigned_abs(),
-            nearest: frame.hi.unsigned_abs(),
-            is_open: frame.lo == UNBOUNDED_PRECEDING,
+            farthest: if frame.lo.is_unbounded_preceding() {
+                UNBOUNDED_PRECEDING.unsigned_abs()
+            } else if frame.lo.is_preceding() {
+                frame.lo.offset.as_u64()
+            } else {
+                0
+            },
+            nearest: if frame.hi.is_preceding() {
+                frame.hi.offset.as_u64()
+            } else {
+                0
+            },
+            is_open: frame.lo.is_unbounded_preceding(),
         })
     }
 

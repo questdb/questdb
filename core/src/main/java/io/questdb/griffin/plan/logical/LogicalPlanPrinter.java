@@ -38,6 +38,8 @@ import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.function.IntPredicate;
 
 /**
@@ -458,9 +460,15 @@ public final class LogicalPlanPrinter {
             default -> sink.put("range");
         }
         sink.put(" between ");
-        frameBound(spec.getRowsLo(), spec.getRowsLoExprTimeUnit());
-        sink.put(" and ");
-        frameBound(spec.getRowsHi(), spec.getRowsHiExprTimeUnit());
+        if (spec.isPeerRange() || spec.getFramingMode() == WindowExpression.FRAMING_GROUPS || spec.isBatchExtendedFrame()) {
+            frameBound(spec, true);
+            sink.put(" and ");
+            frameBound(spec, false);
+        } else {
+            frameBound(spec.getRowsLo(), spec.getRowsLoExprTimeUnit());
+            sink.put(" and ");
+            frameBound(spec.getRowsHi(), spec.getRowsHiExprTimeUnit());
+        }
         switch (spec.getExclusionKind()) {
             case WindowExpression.EXCLUDE_CURRENT_ROW -> sink.put(" exclude current row");
             case WindowExpression.EXCLUDE_GROUP -> sink.put(" exclude group");
@@ -468,6 +476,71 @@ public final class LogicalPlanPrinter {
             default -> {
             }
         }
+    }
+
+    private void frameBound(WindowSpec spec, boolean isLower) {
+        final byte kind = isLower ? spec.getLoBoundKind() : spec.getHiBoundKind();
+        switch (kind) {
+            case WindowSpec.BOUND_UNBOUNDED_PRECEDING -> sink.put("unbounded preceding");
+            case WindowSpec.BOUND_UNBOUNDED_FOLLOWING -> sink.put("unbounded following");
+            case WindowSpec.BOUND_CURRENT_ROW -> sink.put("current row");
+            case WindowSpec.BOUND_PRECEDING, WindowSpec.BOUND_FOLLOWING -> {
+                if (spec.isPeerRange()) {
+                    final long l0 = isLower ? spec.getRangeLoL0() : spec.getRangeHiL0();
+                    final long l1 = isLower ? spec.getRangeLoL1() : spec.getRangeHiL1();
+                    final long l2 = isLower ? spec.getRangeLoL2() : spec.getRangeHiL2();
+                    final long l3 = isLower ? spec.getRangeLoL3() : spec.getRangeHiL3();
+                    appendRangeMagnitude(spec.getRangeOrderType(), l0, l1, l2, l3);
+                } else {
+                    final long value = isLower ? spec.getRowsLo() : spec.getRowsHi();
+                    final long mag = value == Long.MIN_VALUE ? Long.MAX_VALUE : Math.abs(value);
+                    sink.put(mag);
+                }
+                sink.put(kind == WindowSpec.BOUND_PRECEDING ? " preceding" : " following");
+            }
+            default -> throw new AssertionError("unexpected bound kind: " + kind);
+        }
+    }
+
+    private void appendRangeMagnitude(int orderType, long l0, long l1, long l2, long l3) {
+        switch (ColumnType.tagOf(orderType)) {
+            case ColumnType.FLOAT, ColumnType.DOUBLE -> sink.put(Double.longBitsToDouble(l0));
+            case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64 ->
+                    appendNonNegativeLongDecimal(l0, ColumnType.getDecimalScale(orderType));
+            case ColumnType.DECIMAL128 ->
+                    appendUnsignedDecimal(ColumnType.getDecimalScale(orderType), l0, l1, 0, 0);
+            case ColumnType.DECIMAL256 ->
+                    appendUnsignedDecimal(ColumnType.getDecimalScale(orderType), l0, l1, l2, l3);
+            default -> sink.put(l0);
+        }
+    }
+
+    private void appendNonNegativeLongDecimal(long magnitude, int scale) {
+        if (scale == 0) {
+            sink.put(magnitude);
+            return;
+        }
+        sink.put(BigDecimal.valueOf(magnitude, scale).toPlainString());
+    }
+
+    private void appendUnsignedDecimal(int scale, long l0, long l1, long l2, long l3) {
+        final byte[] bytes = new byte[32];
+        putBigEndianLong(bytes, 0, l3);
+        putBigEndianLong(bytes, 8, l2);
+        putBigEndianLong(bytes, 16, l1);
+        putBigEndianLong(bytes, 24, l0);
+        sink.put(new BigDecimal(new BigInteger(1, bytes), scale).toPlainString());
+    }
+
+    private static void putBigEndianLong(byte[] dst, int offset, long value) {
+        dst[offset] = (byte) (value >>> 56);
+        dst[offset + 1] = (byte) (value >>> 48);
+        dst[offset + 2] = (byte) (value >>> 40);
+        dst[offset + 3] = (byte) (value >>> 32);
+        dst[offset + 4] = (byte) (value >>> 24);
+        dst[offset + 5] = (byte) (value >>> 16);
+        dst[offset + 6] = (byte) (value >>> 8);
+        dst[offset + 7] = (byte) value;
     }
 
     private void frameBound(long value, char timeUnit) {
@@ -1143,6 +1216,10 @@ public final class LogicalPlanPrinter {
             column(spec.getOrderByColumnIds().getQuick(i));
             if (spec.getOrderByDirections().getQuick(i) == SortDirection.DESCENDING) {
                 sink.put(" desc");
+            }
+            final NullPlacement placement = spec.getOrderByNullPlacement(i);
+            if (placement != null) {
+                sink.put(placement == NullPlacement.FIRST ? " nulls first" : " nulls last");
             }
         }
         sink.put(']');

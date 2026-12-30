@@ -76,7 +76,10 @@ use crate::kernel::expr::vector::{Sel, Value};
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::kernel::window::arguments::{Argument, Loaded};
 use crate::kernel::window::failures::Failures;
-use crate::kernel::window::frame::{ArgCache, Frame, UNBOUNDED_PRECEDING};
+use crate::kernel::window::frame::{
+    clamp_holes, ArgCache, Exclusion, Frame, FrameMode, PeerBounds,
+};
+use crate::kernel::window::marks::NONE;
 use crate::kernel::window::memory::{repeat, Buffer, Cells, Order};
 use crate::kernel::window::running::{one_by_one, one_by_one_after, one_by_one_back};
 use crate::kernel::window::tree::{Tree, BLOCK};
@@ -149,6 +152,13 @@ pub trait WindowFold: Fold<State: Send + Sync> {
     /// Takes a row out of a state again; called only when [`WindowFold::HAS_UNDO`] is true.
     #[inline(always)]
     fn undo(self, state: Self::State, _row: Self::Row) -> Self::State {
+        state
+    }
+
+    /// Subtracts `sub` (whose rows are a subset of `state`) from `state`; called only when
+    /// [`WindowFold::HAS_UNDO`] is true.
+    #[inline(always)]
+    fn unmerge(self, state: Self::State, _sub: Self::State) -> Self::State {
         state
     }
 
@@ -474,13 +484,13 @@ impl<F: WindowFold, R: Results<F::Out>> Aggregate<F, R> {
         rows: &Rows,
         tier: Tier,
     ) -> KernelResult<Self> {
-        let grows = frame.is_running() || frame.is_whole() && !frame.is_excluding_current;
-        let has_tree = rows.partitions.has_gap(BLOCK)
+        let grows = frame.is_running() || frame.is_unexcluded_whole();
+        let has_tree = !frame.is_statically_empty()
+            && rows.partitions.has_gap(BLOCK)
             && if grows {
                 rows.partitions.is_split()
             } else {
-                let reach = frame.hi.saturating_sub(frame.lo);
-                frame.is_range || frame.is_whole() || reach > 2 * BLOCK as i64
+                frame.needs_tree((2 * BLOCK) as u64 + 1)
             };
         let tree = match has_tree {
             true => Some(Tree::new(fold, rows.len(), arguments.allocator())?),
@@ -579,6 +589,25 @@ impl<'a, F: WindowFold> Source<'a, F> {
         }
         simd.call(AddEach { source: self, state, positions, loaded })
     }
+
+    /// Merges `right` (accumulated over `right_range`) into `left`, falling back to adding
+    /// `right_range` rows in order when [`WindowFold::merges`] returns `false` (e.g.
+    /// `Least::<false>`).
+    #[inline(always)]
+    fn merge_safe<S: Simd>(
+        self,
+        simd: S,
+        left: F::State,
+        right: F::State,
+        right_range: Range<usize>,
+        loaded: &mut Loaded,
+    ) -> KernelResult<F::State> {
+        if self.fold.merges(left, right) {
+            Ok(self.fold.merge(left, right))
+        } else {
+            self.add_each(simd, left, right_range, loaded)
+        }
+    }
 }
 
 /// Out-of-line SIMD task for [`Source::add`] so every window scan shares one copy per fold.
@@ -648,6 +677,11 @@ pub trait Scan<F: WindowFold> {
     /// Whether it asks for the bounds of the frames.
     const HAS_BOUNDS: bool = false;
 
+    /// Whether it asks for cached per-piece peer group bounds (`EXCLUDE GROUP` / `EXCLUDE TIES`).
+    fn needs_peers(&self) -> bool {
+        false
+    }
+
     /// Writes the results of `run`, a partition's part of `piece`, whose frames have `bounds`.
     #[inline(always)]
     fn run<S: Simd>(
@@ -671,6 +705,23 @@ pub trait Scan<F: WindowFold> {
         cache: Option<&mut ArgCache>,
         out: &mut [F::Out],
     ) -> KernelResult<()>;
+
+    /// As [`Scan::run_cached`], also supplying per-piece peer bounds when [`Scan::needs_peers`]
+    /// is true.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_peers<S: Simd>(
+        &mut self,
+        simd: S,
+        piece: &Range<usize>,
+        run: Run,
+        bounds: (&[usize], &[usize]),
+        _peers: Option<PeerBounds<'_>>,
+        cache: Option<&mut ArgCache>,
+        out: &mut [F::Out],
+    ) -> KernelResult<()> {
+        self.run_cached(simd, piece, run, bounds, cache, out)
+    }
 
     /// Detaches any transient borrows into `ArgCache` at the end of a piece.
     fn end_piece(&mut self) {}
@@ -787,50 +838,171 @@ impl<F: WindowFold> Whole<'_, F> {
     }
 }
 
-/// Frames of the whole partition but the current row: the rows before it, and those after it,
-/// whose states each piece computes from its last row to its first.
+/// Frames of the whole partition with `EXCLUDE CURRENT ROW`, `EXCLUDE GROUP`, or `EXCLUDE TIES`.
 struct Excluding<'a, F: WindowFold> {
     source: Source<'a, F>,
+    exclusion: Exclusion,
     first: usize,
     loaded: Loaded,
+    extra: Loaded,
     before: F::State,
     after: F::Front,
     is_cached: bool,
+    /// Cross-piece peer-group cache when a peer group spans piece boundaries.
+    cached_part: usize,
+    cached_group_lo: usize,
+    cached_left: F::State,
+    cached_right: F::State,
+    cached_group_out: F::Out,
 }
 
 impl<F: WindowFold> Scan<F> for Excluding<'_, F> {
+    fn needs_peers(&self) -> bool {
+        matches!(self.exclusion, Exclusion::Group | Exclusion::Ties)
+    }
+
     #[inline(always)]
     fn run_cached<S: Simd>(
         &mut self,
         simd: S,
         piece: &Range<usize>,
         run: Run,
-        _bounds: (&[usize], &[usize]),
+        bounds: (&[usize], &[usize]),
         cache: Option<&mut ArgCache>,
         out: &mut [F::Out],
     ) -> KernelResult<()> {
-        let Self { source, first, loaded, before, after, is_cached } = self;
+        self.run_with_peers(simd, piece, run, bounds, None, cache, out)
+    }
+
+    #[inline(always)]
+    fn run_with_peers<S: Simd>(
+        &mut self,
+        simd: S,
+        piece: &Range<usize>,
+        run: Run,
+        _bounds: (&[usize], &[usize]),
+        peers: Option<PeerBounds<'_>>,
+        cache: Option<&mut ArgCache>,
+        out: &mut [F::Out],
+    ) -> KernelResult<()> {
+        let Self {
+            source,
+            exclusion,
+            first,
+            loaded,
+            extra,
+            before,
+            after,
+            is_cached,
+            cached_part,
+            cached_group_lo,
+            cached_left,
+            cached_right,
+            cached_group_out,
+        } = self;
         let fold = source.fold;
         if run.lo == run.start {
             *before = fold.empty();
+            *cached_part = NONE;
         } else if run.lo == *first {
-            *before = source.add(simd, fold.empty(), run.start..run.lo, loaded)?;
+            *before = source.add(simd, fold.empty(), run.start..run.lo, extra)?;
         }
-        let state = source.add(simd, fold.empty(), run.hi..run.end, loaded)?;
+        let tail = source.add(simd, fold.empty(), run.hi..run.end, extra)?;
         if !loaded.has(piece) {
             *is_cached = cache.is_some() && !matches!(source.order, Order::Same(_));
             source.load_with(piece, loaded, cache)?;
         }
         let columns = loaded.columns::<F::Row>()?;
-        let first = run.lo - loaded.positions.start;
+        let first_in_loaded = run.lo - loaded.positions.start;
         after.resize_to(out.len() + 1, fold.empty())?;
-        after.set(out.len(), state);
+        after.set(out.len(), tail);
         // SAFETY: the piece is loaded, a value per row.
-        unsafe { fold.back(simd, state, &columns, first, after, out.len()) };
-        for (index, out) in out.iter_mut().enumerate() {
-            *out = fold.finish(fold.merge(*before, after.get(index + 1)));
-            // SAFETY: as above.
-            *before = fold.add(*before, unsafe { F::Row::get(&columns, first + index) });
+        unsafe { fold.back(simd, tail, &columns, first_in_loaded, after, out.len()) };
+
+        match *exclusion {
+            Exclusion::NoOthers | Exclusion::CurrentRow => {
+                for (index, slot) in out.iter_mut().enumerate() {
+                    let right = after.get(index + 1);
+                    let merged = source.merge_safe(
+                        simd,
+                        *before,
+                        right,
+                        run.lo + index + 1..run.end,
+                        extra,
+                    )?;
+                    *slot = fold.finish(merged);
+                    // SAFETY: the piece is loaded, a value per row.
+                    *before = fold.add(*before, unsafe {
+                        F::Row::get(&columns, first_in_loaded + index)
+                    });
+                }
+            }
+            Exclusion::Group | Exclusion::Ties => {
+                let (peer_lo, peer_hi) =
+                    peers.expect("peer bounds required for EXCLUDE GROUP / TIES");
+                let mut idx = 0;
+                while idx < out.len() {
+                    let p_lo = peer_lo[idx];
+                    let p_hi = peer_hi[idx];
+                    let group_end = p_hi.min(run.hi) - run.lo;
+                    let (left, right, group_out) =
+                        if *cached_part == run.start && *cached_group_lo == p_lo {
+                            (
+                                *cached_left,
+                                *cached_right,
+                                (*exclusion == Exclusion::Group).then_some(*cached_group_out),
+                            )
+                        } else {
+                            let left = if p_lo == run.lo + idx {
+                                *before
+                            } else {
+                                source.add(simd, fold.empty(), run.start..p_lo, extra)?
+                            };
+                            let right = if p_hi <= run.hi {
+                                after.get(p_hi - run.lo)
+                            } else {
+                                source.add(simd, fold.empty(), p_hi..run.end, extra)?
+                            };
+                            let group_out = if *exclusion == Exclusion::Group {
+                                let merged =
+                                    source.merge_safe(simd, left, right, p_hi..run.end, extra)?;
+                                Some(fold.finish(merged))
+                            } else {
+                                None
+                            };
+                            if p_hi > run.hi {
+                                *cached_part = run.start;
+                                *cached_group_lo = p_lo;
+                                *cached_left = left;
+                                *cached_right = right;
+                                if let Some(res) = group_out {
+                                    *cached_group_out = res;
+                                }
+                            }
+                            (left, right, group_out)
+                        };
+                    if let Some(res) = group_out {
+                        out[idx..group_end].fill(res);
+                    } else {
+                        // `Exclusion::Ties`: `[run.start, p_lo) + row[k] + [p_hi, run.end)`.
+                        for (k, slot) in out[idx..group_end].iter_mut().enumerate() {
+                            // SAFETY: the piece is loaded, a value per row.
+                            let row = unsafe { F::Row::get(&columns, first_in_loaded + idx + k) };
+                            let with_self = fold.add(left, row);
+                            let merged =
+                                source.merge_safe(simd, with_self, right, p_hi..run.end, extra)?;
+                            *slot = fold.finish(merged);
+                        }
+                    }
+                    for k in idx..group_end {
+                        // SAFETY: the piece is loaded, a value per row.
+                        *before = fold.add(*before, unsafe {
+                            F::Row::get(&columns, first_in_loaded + k)
+                        });
+                    }
+                    idx = group_end;
+                }
+            }
         }
         Ok(())
     }
@@ -839,6 +1011,384 @@ impl<F: WindowFold> Scan<F> for Excluding<'_, F> {
         if self.is_cached {
             self.loaded.detach();
             self.is_cached = false;
+        }
+    }
+}
+
+/// Extends `vec` to at least `len` elements filled with `empty` without closures (safe inside
+/// `#[target_feature]` SIMD tasks).
+#[inline(always)]
+fn grow_states<T: Copy>(vec: &mut AcVec<T>, len: usize, empty: T) -> KernelResult<()> {
+    if vec.len() < len {
+        let extra = len - vec.len();
+        vec.reserve(extra)?;
+        for _ in 0..extra {
+            vec.push(empty)?;
+        }
+    }
+    Ok(())
+}
+
+/// Non-whole sliding frames with exclusions for folds that support [`WindowFold::HAS_UNDO`]
+/// (`CountRows`, `Count<T>`, `DecimalSum<D, P>`), computed via O(N) undo/unmerge.
+struct SlidingUndoExcluded<'a, F: WindowFold> {
+    source: Source<'a, F>,
+    exclusion: Exclusion,
+    frame_slide: Slide<F>,
+    hole_slide: Slide<F>,
+    self_loaded: Loaded,
+    is_self_cached: bool,
+    h_lo: AcVec<usize>,
+    h_hi: AcVec<usize>,
+    frame_states: AcVec<F::State>,
+    hole_states: AcVec<F::State>,
+}
+
+impl<'a, F: WindowFold> SlidingUndoExcluded<'a, F> {
+    fn new(
+        source: Source<'a, F>,
+        exclusion: Exclusion,
+        arguments: &AcVec<Argument>,
+    ) -> KernelResult<Self> {
+        let allocator = arguments.allocator();
+        Ok(Self {
+            source,
+            exclusion,
+            frame_slide: Slide::new_unrestricted(source.fold, arguments)?,
+            hole_slide: Slide::new_unrestricted(source.fold, arguments)?,
+            self_loaded: Loaded::new(arguments, allocator)?,
+            is_self_cached: false,
+            h_lo: AcVec::new_in(allocator.clone()),
+            h_hi: AcVec::new_in(allocator.clone()),
+            frame_states: AcVec::new_in(allocator.clone()),
+            hole_states: AcVec::new_in(allocator.clone()),
+        })
+    }
+}
+
+impl<F: WindowFold> Scan<F> for SlidingUndoExcluded<'_, F> {
+    const HAS_BOUNDS: bool = true;
+
+    fn needs_peers(&self) -> bool {
+        matches!(self.exclusion, Exclusion::Group | Exclusion::Ties)
+    }
+
+    #[inline(always)]
+    fn run_cached<S: Simd>(
+        &mut self,
+        simd: S,
+        piece: &Range<usize>,
+        run: Run,
+        bounds: (&[usize], &[usize]),
+        cache: Option<&mut ArgCache>,
+        out: &mut [F::Out],
+    ) -> KernelResult<()> {
+        self.run_with_peers(simd, piece, run, bounds, None, cache, out)
+    }
+
+    #[inline(always)]
+    fn run_with_peers<S: Simd>(
+        &mut self,
+        simd: S,
+        piece: &Range<usize>,
+        run: Run,
+        bounds: (&[usize], &[usize]),
+        peers: Option<PeerBounds<'_>>,
+        mut cache: Option<&mut ArgCache>,
+        out: &mut [F::Out],
+    ) -> KernelResult<()> {
+        let len = out.len();
+        if len == 0 {
+            return Ok(());
+        }
+        let fold = self.source.fold;
+        if run.lo == run.start {
+            self.frame_slide.begin();
+            self.hole_slide.begin();
+        }
+        grow_states(&mut self.frame_states, len, fold.empty())?;
+        self.frame_slide.run_states_cached(
+            simd,
+            self.source,
+            bounds,
+            cache.as_deref_mut(),
+            &mut self.frame_states[..len],
+        )?;
+        self.frame_slide.end_piece();
+
+        let (from, to) = bounds;
+        match self.exclusion {
+            Exclusion::NoOthers => {
+                for (slot, &s) in out.iter_mut().zip(&self.frame_states[..len]) {
+                    *slot = fold.finish(s);
+                }
+            }
+            Exclusion::CurrentRow => {
+                if !self.self_loaded.has(piece) {
+                    self.is_self_cached =
+                        cache.is_some() && !matches!(self.source.order, Order::Same(_));
+                    self.source.load_with(piece, &mut self.self_loaded, cache)?;
+                }
+                let columns = self.self_loaded.columns::<F::Row>()?;
+                let first = run.lo - self.self_loaded.positions.start;
+                for i in 0..len {
+                    let pos = run.lo + i;
+                    let s = if from[i] <= pos && pos < to[i] {
+                        // SAFETY: `piece` is loaded, one value per row.
+                        fold.undo(self.frame_states[i], unsafe {
+                            F::Row::get(&columns, first + i)
+                        })
+                    } else {
+                        self.frame_states[i]
+                    };
+                    out[i] = fold.finish(s);
+                }
+                if self.is_self_cached {
+                    self.self_loaded.detach();
+                    self.is_self_cached = false;
+                }
+            }
+            Exclusion::Group | Exclusion::Ties => {
+                if self.h_lo.len() < len {
+                    self.h_lo.resize(len, 0)?;
+                }
+                if self.h_hi.len() < len {
+                    self.h_hi.resize(len, 0)?;
+                }
+                grow_states(&mut self.hole_states, len, fold.empty())?;
+                clamp_holes(
+                    run.lo,
+                    self.exclusion,
+                    from,
+                    to,
+                    peers,
+                    &mut self.h_lo[..len],
+                    &mut self.h_hi[..len],
+                );
+                self.hole_slide.run_states_cached(
+                    simd,
+                    self.source,
+                    (&self.h_lo[..len], &self.h_hi[..len]),
+                    cache.as_deref_mut(),
+                    &mut self.hole_states[..len],
+                )?;
+                self.hole_slide.end_piece();
+
+                if self.exclusion == Exclusion::Group {
+                    for i in 0..len {
+                        out[i] =
+                            fold.finish(fold.unmerge(self.frame_states[i], self.hole_states[i]));
+                    }
+                } else {
+                    if !self.self_loaded.has(piece) {
+                        self.is_self_cached =
+                            cache.is_some() && !matches!(self.source.order, Order::Same(_));
+                        self.source.load_with(piece, &mut self.self_loaded, cache)?;
+                    }
+                    let columns = self.self_loaded.columns::<F::Row>()?;
+                    let first = run.lo - self.self_loaded.positions.start;
+                    for i in 0..len {
+                        let pos = run.lo + i;
+                        let mut s = fold.unmerge(self.frame_states[i], self.hole_states[i]);
+                        if from[i] <= pos && pos < to[i] {
+                            // SAFETY: `piece` is loaded, one value per row.
+                            s = fold.add(s, unsafe { F::Row::get(&columns, first + i) });
+                        }
+                        out[i] = fold.finish(s);
+                    }
+                    if self.is_self_cached {
+                        self.self_loaded.detach();
+                        self.is_self_cached = false;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn end_piece(&mut self) {
+        self.frame_slide.end_piece();
+        self.hole_slide.end_piece();
+        if self.is_self_cached {
+            self.self_loaded.detach();
+            self.is_self_cached = false;
+        }
+    }
+}
+
+/// Non-whole sliding frames with exclusions for folds without [`WindowFold::HAS_UNDO`]: evaluates
+/// dual monotone sliding ranges `L = [from, h_lo)` and `R = [h_hi, to)` and merges them (adding
+/// the current row between `L` and `R` for `EXCLUDE TIES`).
+struct SlidingExcluded<'a, F: WindowFold> {
+    source: Source<'a, F>,
+    exclusion: Exclusion,
+    left_slide: Slide<F>,
+    right_slide: Slide<F>,
+    self_loaded: Loaded,
+    extra: Loaded,
+    is_self_cached: bool,
+    h_lo: AcVec<usize>,
+    h_hi: AcVec<usize>,
+    left_states: AcVec<F::State>,
+    right_states: AcVec<F::State>,
+}
+
+impl<'a, F: WindowFold> SlidingExcluded<'a, F> {
+    fn new(
+        source: Source<'a, F>,
+        exclusion: Exclusion,
+        arguments: &AcVec<Argument>,
+    ) -> KernelResult<Self> {
+        let allocator = arguments.allocator();
+        Ok(Self {
+            source,
+            exclusion,
+            left_slide: Slide::new_unrestricted(source.fold, arguments)?,
+            right_slide: Slide::new_unrestricted(source.fold, arguments)?,
+            self_loaded: Loaded::new(arguments, allocator)?,
+            extra: Loaded::new(arguments, allocator)?,
+            is_self_cached: false,
+            h_lo: AcVec::new_in(allocator.clone()),
+            h_hi: AcVec::new_in(allocator.clone()),
+            left_states: AcVec::new_in(allocator.clone()),
+            right_states: AcVec::new_in(allocator.clone()),
+        })
+    }
+}
+
+impl<F: WindowFold> Scan<F> for SlidingExcluded<'_, F> {
+    const HAS_BOUNDS: bool = true;
+
+    fn needs_peers(&self) -> bool {
+        matches!(self.exclusion, Exclusion::Group | Exclusion::Ties)
+    }
+
+    #[inline(always)]
+    fn run_cached<S: Simd>(
+        &mut self,
+        simd: S,
+        piece: &Range<usize>,
+        run: Run,
+        bounds: (&[usize], &[usize]),
+        cache: Option<&mut ArgCache>,
+        out: &mut [F::Out],
+    ) -> KernelResult<()> {
+        self.run_with_peers(simd, piece, run, bounds, None, cache, out)
+    }
+
+    #[inline(always)]
+    fn run_with_peers<S: Simd>(
+        &mut self,
+        simd: S,
+        piece: &Range<usize>,
+        run: Run,
+        bounds: (&[usize], &[usize]),
+        peers: Option<PeerBounds<'_>>,
+        mut cache: Option<&mut ArgCache>,
+        out: &mut [F::Out],
+    ) -> KernelResult<()> {
+        let len = out.len();
+        if len == 0 {
+            return Ok(());
+        }
+        let fold = self.source.fold;
+        if run.lo == run.start {
+            self.left_slide.begin();
+            self.right_slide.begin();
+        }
+        if self.h_lo.len() < len {
+            self.h_lo.resize(len, 0)?;
+        }
+        if self.h_hi.len() < len {
+            self.h_hi.resize(len, 0)?;
+        }
+        grow_states(&mut self.left_states, len, fold.empty())?;
+        grow_states(&mut self.right_states, len, fold.empty())?;
+        let (from, to) = bounds;
+        clamp_holes(
+            run.lo,
+            self.exclusion,
+            from,
+            to,
+            peers,
+            &mut self.h_lo[..len],
+            &mut self.h_hi[..len],
+        );
+        self.left_slide.run_states_cached(
+            simd,
+            self.source,
+            (from, &self.h_lo[..len]),
+            cache.as_deref_mut(),
+            &mut self.left_states[..len],
+        )?;
+        self.left_slide.end_piece();
+
+        self.right_slide.run_states_cached(
+            simd,
+            self.source,
+            (&self.h_hi[..len], to),
+            cache.as_deref_mut(),
+            &mut self.right_states[..len],
+        )?;
+        self.right_slide.end_piece();
+
+        if self.exclusion == Exclusion::Ties {
+            if !self.self_loaded.has(piece) {
+                self.is_self_cached =
+                    cache.is_some() && !matches!(self.source.order, Order::Same(_));
+                self.source.load_with(piece, &mut self.self_loaded, cache)?;
+            }
+            let columns = self.self_loaded.columns::<F::Row>()?;
+            let first = run.lo - self.self_loaded.positions.start;
+            for i in 0..len {
+                let pos = run.lo + i;
+                let mut s = self.left_states[i];
+                if from[i] <= pos && pos < to[i] {
+                    // SAFETY: `piece` is loaded, one value per row.
+                    s = fold.add(s, unsafe { F::Row::get(&columns, first + i) });
+                }
+                let merged = self.source.merge_safe(
+                    simd,
+                    s,
+                    self.right_states[i],
+                    self.h_hi[i]..to[i],
+                    &mut self.extra,
+                )?;
+                out[i] = if from[i] == run.start {
+                    fold.finish(merged)
+                } else {
+                    fold.finish_later(merged)
+                };
+            }
+            if self.is_self_cached {
+                self.self_loaded.detach();
+                self.is_self_cached = false;
+            }
+        } else {
+            for i in 0..len {
+                let merged = self.source.merge_safe(
+                    simd,
+                    self.left_states[i],
+                    self.right_states[i],
+                    self.h_hi[i]..to[i],
+                    &mut self.extra,
+                )?;
+                out[i] = if from[i] == run.start {
+                    fold.finish(merged)
+                } else {
+                    fold.finish_later(merged)
+                };
+            }
+        }
+        Ok(())
+    }
+
+    fn end_piece(&mut self) {
+        self.left_slide.end_piece();
+        self.right_slide.end_piece();
+        if self.is_self_cached {
+            self.self_loaded.detach();
+            self.is_self_cached = false;
         }
     }
 }
@@ -1082,8 +1632,26 @@ impl<F: WindowFold> Slide<F> {
     pub fn new(fold: F, frame: Frame, arguments: &AcVec<Argument>) -> KernelResult<Self> {
         let allocator = arguments.allocator();
         Ok(Self {
-            is_open: frame.lo == UNBOUNDED_PRECEDING,
-            is_uneven: frame.is_range,
+            is_open: frame.lo.is_unbounded_preceding() && frame.exclusion == Exclusion::NoOthers,
+            is_uneven: frame.mode != FrameMode::Rows,
+            front: F::Front::new_in(allocator.clone()),
+            start: 0,
+            after: 0,
+            state: fold.empty(),
+            end: 0,
+            leaving: Loaded::new(arguments, allocator)?,
+            joining: Loaded::new(arguments, allocator)?,
+            is_joining_cached: false,
+        })
+    }
+
+    /// Creates a `Slide` without open-frame or even-step assumptions (for clamped exclusion
+    /// sub-ranges whose bounds can jump unevenly).
+    fn new_unrestricted(fold: F, arguments: &AcVec<Argument>) -> KernelResult<Self> {
+        let allocator = arguments.allocator();
+        Ok(Self {
+            is_open: false,
+            is_uneven: true,
             front: F::Front::new_in(allocator.clone()),
             start: 0,
             after: 0,
@@ -1227,7 +1795,8 @@ impl<F: WindowFold> Slide<F> {
             let loaded = self.joining.positions.clone();
             // the frames with a state in the front, if they are steady
             let steady = done..out.len().min(done + self.after - from[done]);
-            let is_steady = from[done] > start
+            let is_steady = steady.len() > 1
+                && from[done] > start
                 && to[steady.end - 1] <= loaded.end
                 && self.is_steady(&from[steady.clone()])
                 && self.is_steady(&to[steady.clone()]);
@@ -1323,7 +1892,9 @@ impl<F: WindowFold> Slide<F> {
         let mut done = 0;
         while done < out.len() {
             let (next_from, next_to) = (from[done], to[done]);
-            let is_far = next_to > self.end + SPAN || next_from > self.start + SPAN;
+            let is_far = next_to > self.end + SPAN
+                || next_from > self.start + SPAN
+                || (DOES_UNDO && next_from > self.end);
             if self.after == 0 || is_far {
                 let (state, first) = match self.after != 0 && next_from == self.start {
                     // the state already has the rows before
@@ -1353,6 +1924,7 @@ impl<F: WindowFold> Slide<F> {
             let (leaving, joining) = (leaving.positions.clone(), self.joining.positions.clone());
             let (mut state, mut start, mut end) = (self.state, self.start, self.end);
             let is_steady = DOES_UNDO
+                && out.len() - done > 1
                 && done >= later
                 && last_from <= leaving.end
                 && last_to <= joining.end
@@ -1403,6 +1975,139 @@ impl<F: WindowFold> Slide<F> {
                 start += len;
                 end += len;
                 done = out.len();
+            }
+            (self.state, self.start, self.end) = (state, start, end);
+        }
+        Ok(())
+    }
+
+    /// Computes raw [`Fold::State`] values for each monotone range `(from[i], to[i])` into
+    /// `out`, used by [`SlidingUndoExcluded`] and [`SlidingExcluded`].
+    #[inline(always)]
+    fn run_states_cached<S: Simd>(
+        &mut self,
+        simd: S,
+        source: Source<F>,
+        bounds: (&[usize], &[usize]),
+        cache: Option<&mut ArgCache>,
+        out: &mut [F::State],
+    ) -> KernelResult<()> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        if const { F::HAS_UNDO } {
+            self.undo_states(simd, source, bounds, cache, out)
+        } else {
+            self.stack_states(simd, source, bounds, cache, out)
+        }
+    }
+
+    /// Two-stack sliding state computation writing raw `F::State` values.
+    #[inline(always)]
+    fn stack_states<S: Simd>(
+        &mut self,
+        simd: S,
+        source: Source<F>,
+        (from, to): (&[usize], &[usize]),
+        cache: Option<&mut ArgCache>,
+        out: &mut [F::State],
+    ) -> KernelResult<()> {
+        let fold = source.fold;
+        self.load_short_cached(source, from, to, cache)?;
+        let last = to[to.len() - 1];
+        let mut done = 0;
+        while done < out.len() {
+            if from[done] >= self.after || to[done] > self.end + SPAN {
+                self.turn(simd, source, from[done]..to[done])?;
+            }
+            if !self.joining.has(&(self.end..to[done])) {
+                let next = self.end..last.min(self.end + SPAN);
+                source.load(&next, &mut self.joining)?;
+            }
+            let columns = self.joining.columns::<F::Row>()?;
+            let loaded = self.joining.positions.clone();
+            let (mut state, mut end) = (self.state, self.end);
+            while done < out.len() {
+                let (f, t) = (from[done], to[done]);
+                if f >= self.after || t > loaded.end {
+                    break;
+                }
+                while end < t {
+                    // SAFETY: rows up to `t` are loaded, one value per row.
+                    state = fold.add(state, unsafe { F::Row::get(&columns, end - loaded.start) });
+                    end += 1;
+                }
+                out[done] = fold.merge(self.front.get(f - self.start), state);
+                done += 1;
+            }
+            (self.state, self.end) = (state, end);
+        }
+        Ok(())
+    }
+
+    /// Undo-based sliding state computation writing raw `F::State` values.
+    #[inline(always)]
+    fn undo_states<S: Simd>(
+        &mut self,
+        simd: S,
+        source: Source<F>,
+        (from, to): (&[usize], &[usize]),
+        cache: Option<&mut ArgCache>,
+        out: &mut [F::State],
+    ) -> KernelResult<()> {
+        let fold = source.fold;
+        let is_short = self.load_short_cached(source, from, to, cache)?;
+        let (last_from, last_to) = (from[from.len() - 1], to[to.len() - 1]);
+        let mut done = 0;
+        while done < out.len() {
+            let (next_from, next_to) = (from[done], to[done]);
+            let is_far =
+                next_to > self.end + SPAN || next_from > self.start + SPAN || next_from > self.end;
+            if self.after == 0 || is_far {
+                let (state, first) = match self.after != 0 && next_from == self.start {
+                    true => (self.state, self.end),
+                    false => (fold.empty(), next_from),
+                };
+                self.state = source.add(simd, state, first..next_to, &mut self.leaving)?;
+                (self.start, self.end, self.after) = (next_from, next_to, usize::MAX);
+            }
+            if !self.joining.has(&(self.end..next_to)) {
+                let next = self.end..last_to.min(self.end + SPAN);
+                source.load(&next, &mut self.joining)?;
+            }
+            if !is_short && !self.leaving.has(&(self.start..next_from)) {
+                let next = self.start..last_from.min(self.start + SPAN);
+                source.load(&next, &mut self.leaving)?;
+            }
+            let leaving = if is_short {
+                &self.joining
+            } else {
+                &self.leaving
+            };
+            let (old, new) = (
+                leaving.columns::<F::Row>()?,
+                self.joining.columns::<F::Row>()?,
+            );
+            let (leaving, joining) = (leaving.positions.clone(), self.joining.positions.clone());
+            let (mut state, mut start, mut end) = (self.state, self.start, self.end);
+            while done < out.len() {
+                let (f, t) = (from[done], to[done]);
+                if f > leaving.end || t > joining.end {
+                    break;
+                }
+                while end < t {
+                    // SAFETY: rows up to `t` are loaded, one value per row.
+                    state = fold.add(state, unsafe { F::Row::get(&new, end - joining.start) });
+                    end += 1;
+                }
+                while start < f {
+                    // SAFETY: rows up to `f` are loaded, one value per row.
+                    let row = unsafe { F::Row::get(&old, start - leaving.start) };
+                    state = fold.undo(state, row);
+                    start += 1;
+                }
+                out[done] = state;
+                done += 1;
             }
             (self.state, self.start, self.end) = (state, start, end);
         }
@@ -1469,6 +2174,7 @@ struct Next<'a, F: WindowFold, P> {
     scan: &'a mut P,
     piece: &'a Range<usize>,
     bounds: (&'a [usize], &'a [usize]),
+    peers: Option<PeerBounds<'a>>,
     cache: &'a mut ArgCache,
     out: &'a mut [F::Out],
 }
@@ -1478,19 +2184,33 @@ impl<F: WindowFold, P: Scan<F>> SimdTask for Next<'_, F, P> {
 
     #[inline(always)]
     fn run<S: Simd>(self, simd: S) -> KernelResult<()> {
-        let Self { rows, scan, piece, bounds: (from, to), cache, out } = self;
-        rows.partitions.for_each_run(
-            piece.clone(),
-            #[inline(always)]
-            |run| {
-                let at = run.lo - piece.start..run.hi - piece.start;
-                let bounds = match P::HAS_BOUNDS {
-                    true => (&from[at.clone()], &to[at.clone()]),
-                    false => (from, to),
-                };
-                scan.run_cached(simd, piece, run, bounds, Some(&mut *cache), &mut out[at])
-            },
-        )
+        let Self {
+            rows,
+            scan,
+            piece,
+            bounds: (from, to),
+            peers,
+            cache,
+            out,
+        } = self;
+        for run in rows.partitions.runs(piece.clone()) {
+            let at = run.lo - piece.start..run.hi - piece.start;
+            let bounds = match P::HAS_BOUNDS {
+                true => (&from[at.clone()], &to[at.clone()]),
+                false => (from, to),
+            };
+            let run_peers = peers.map(|(p_lo, p_hi)| (&p_lo[at.clone()], &p_hi[at.clone()]));
+            scan.run_with_peers(
+                simd,
+                piece,
+                run,
+                bounds,
+                run_peers,
+                Some(&mut *cache),
+                &mut out[at],
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -1508,9 +2228,14 @@ impl<F: WindowFold, R: Results<F::Out>> Aggregate<F, R> {
     fn pass<'a, P: Scan<F> + 'a>(&'a self, rows: &'a Rows<'a>, mut scan: P) -> Pass<'a> {
         let mut buffer = Buffer::new(self.arguments.allocator().clone());
         Box::new(move |piece, frames| {
-            // SAFETY: `new` asked for timestamps.
-            let (bounds, cache) =
-                unsafe { frames.of_with_args(P::HAS_BOUNDS.then_some(self.frame), piece) }?;
+            // SAFETY: `new` asked for readable sort/timestamp values.
+            let (bounds, peers, cache) = unsafe {
+                frames.of_full(
+                    P::HAS_BOUNDS.then_some(self.frame),
+                    scan.needs_peers(),
+                    piece,
+                )
+            }?;
             let (scan, buffer) = (&mut scan, &mut buffer);
             // SAFETY: `Aggregate::new` asked for a cell per result, and a position is in one task.
             let res = unsafe {
@@ -1520,7 +2245,12 @@ impl<F: WindowFold, R: Results<F::Out>> Aggregate<F, R> {
                     rows.order,
                     piece.clone(),
                     buffer,
-                    |out| dispatch(self.tier, Next { rows, scan, piece, bounds, cache, out }),
+                    |out| {
+                        dispatch(
+                            self.tier,
+                            Next { rows, scan, piece, bounds, peers, cache, out },
+                        )
+                    },
                 )
             };
             scan.end_piece();
@@ -1577,20 +2307,36 @@ impl<F: WindowFold, R: Results<F::Out>> Function for Aggregate<F, R> {
                 Running { source, first, loaded, state, is_cached: false },
             )
         } else if !frame.is_whole() {
-            let slide = Slide::new(fold, frame, &self.arguments)?;
-            self.pass(rows, Sliding { source, slide })
-        } else if frame.is_excluding_current {
+            if frame.exclusion == Exclusion::NoOthers {
+                let slide = Slide::new(fold, frame, &self.arguments)?;
+                self.pass(rows, Sliding { source, slide })
+            } else if const { F::HAS_UNDO } {
+                let scan = SlidingUndoExcluded::new(source, frame.exclusion, &self.arguments)?;
+                self.pass(rows, scan)
+            } else {
+                let scan = SlidingExcluded::new(source, frame.exclusion, &self.arguments)?;
+                self.pass(rows, scan)
+            }
+        } else if frame.exclusion != Exclusion::NoOthers {
             let after = F::Front::new_in(self.arguments.allocator().clone());
             let before = fold.empty();
+            let extra = self.loaded()?;
             self.pass(
                 rows,
                 Excluding {
                     source,
+                    exclusion: frame.exclusion,
                     first,
                     loaded,
+                    extra,
                     before,
                     after,
                     is_cached: false,
+                    cached_part: NONE,
+                    cached_group_lo: 0,
+                    cached_left: fold.empty(),
+                    cached_right: fold.empty(),
+                    cached_group_out: Default::default(),
                 },
             )
         } else {
@@ -1648,7 +2394,7 @@ impl<F: Counted, R: Results<F::Out>> Function for AggregateOfSums<F, R> {
 
     fn evaluate<'a>(&'a self, rows: &'a Rows<'a>, task: usize) -> KernelResult<Option<Pass<'a>>> {
         let Aggregate { fold, frame, arguments, .. } = &self.0;
-        if frame.is_running() || frame.is_whole() {
+        if frame.is_running() || frame.is_whole() || frame.exclusion != Exclusion::NoOthers {
             return self.0.evaluate(rows, task);
         }
         let (source, slide) = (self.0.source(rows), Slide::new(*fold, *frame, arguments)?);

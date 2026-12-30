@@ -79,20 +79,20 @@ fn ref_range_bounds(
     for i in 0..n {
         let pos = part_start + i;
         let now = times[pos];
-        from[i] = if frame.lo == UNBOUNDED_PRECEDING {
+        from[i] = if frame.lo.is_unbounded_preceding() {
             part_start
         } else {
-            let d = -frame.lo;
+            let d = frame.lo.offset.as_u64() as i64;
             let mut p = part_start;
             while p <= pos && edge_left(times[p], now, d) {
                 p += 1;
             }
             p
         };
-        to[i] = if frame.hi == 0 {
+        to[i] = if frame.hi.is_current_row() {
             pos + 1
         } else {
-            let d = -(frame.hi + 1);
+            let d = (frame.hi.offset.as_u64() as i64) - 1;
             let mut p = part_start;
             while p <= pos && edge_left(times[p], now, d) {
                 p += 1;
@@ -183,26 +183,26 @@ fn range_frame_simd_and_c7_direction_nulls_and_extremes() {
             "desc_nulls_first",
             vec![i64::MIN, i64::MIN, 300, 200, 100, 100, 50, 0],
             true,
-            Frame::new(true, -100, 0, false).unwrap(),
+            Frame::from_legacy(true, -100, 0, false).unwrap(),
         ),
         (
             "desc_nulls_first_hi_neg",
             vec![i64::MIN, i64::MIN, 300, 250, 200, 100],
             true,
-            Frame::new(true, -100, -50, false).unwrap(),
+            Frame::from_legacy(true, -100, -50, false).unwrap(),
         ),
         // S8 [C7]: ASC NULLS LAST
         (
             "asc_nulls_last",
             vec![100, 200, 250, 300, i64::MIN, i64::MIN],
             false,
-            Frame::new(true, -100, 0, false).unwrap(),
+            Frame::from_legacy(true, -100, 0, false).unwrap(),
         ),
         (
             "asc_nulls_last_hi_neg",
             vec![100, 150, 200, 300, i64::MIN, i64::MIN],
             false,
-            Frame::new(true, -100, -50, false).unwrap(),
+            Frame::from_legacy(true, -100, -50, false).unwrap(),
         ),
         // S8 [C7]: ASC NULLS FIRST near i64::MIN + 1 (underflow + exact i64::MIN boundary!)
         (
@@ -220,13 +220,13 @@ fn range_frame_simd_and_c7_direction_nulls_and_extremes() {
                 i64::MAX,
             ],
             false,
-            Frame::new(true, -5, 0, false).unwrap(),
+            Frame::from_legacy(true, -5, 0, false).unwrap(),
         ),
         (
             "asc_nulls_first_max_distance",
             vec![i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX],
             false,
-            Frame::new(true, -(i64::MAX), 0, false).unwrap(),
+            Frame::from_legacy(true, -(i64::MAX), 0, false).unwrap(),
         ),
         // S8 [C7]: DESC NULLS LAST near i64::MAX (overflow + max distance!)
         (
@@ -243,44 +243,44 @@ fn range_frame_simd_and_c7_direction_nulls_and_extremes() {
                 i64::MIN,
             ],
             true,
-            Frame::new(true, -5, 0, false).unwrap(),
+            Frame::from_legacy(true, -5, 0, false).unwrap(),
         ),
         (
             "desc_nulls_last_max_distance",
             vec![i64::MAX, 1, 0, -1, i64::MIN + 1, i64::MIN],
             true,
-            Frame::new(true, -(i64::MAX), 0, false).unwrap(),
+            Frame::from_legacy(true, -(i64::MAX), 0, false).unwrap(),
         ),
         // Pillar 2 SIMD paths: regular starting at next==0, bursts of 4, 16, 200, huge jumps > 1000.
         (
             "regular_asc_long",
             (0..600i64).map(|i| i * 10).collect(),
             false,
-            Frame::new(true, -60, 0, false).unwrap(),
+            Frame::from_legacy(true, -60, 0, false).unwrap(),
         ),
         (
             "regular_desc_long",
             (0..600i64).rev().map(|i| i * 10).collect(),
             true,
-            Frame::new(true, -60, 0, false).unwrap(),
+            Frame::from_legacy(true, -60, 0, false).unwrap(),
         ),
         (
             "ties4_asc",
             (0..600i64).map(|i| (i / 4) * 10).collect(),
             false,
-            Frame::new(true, -25, 0, false).unwrap(),
+            Frame::from_legacy(true, -25, 0, false).unwrap(),
         ),
         (
             "ties16_desc",
             (0..600i64).rev().map(|i| (i / 16) * 10).collect(),
             true,
-            Frame::new(true, -25, 0, false).unwrap(),
+            Frame::from_legacy(true, -25, 0, false).unwrap(),
         ),
         (
             "ties200_asc",
             (0..600i64).map(|i| (i / 200) * 100).collect(),
             false,
-            Frame::new(true, -50, 0, false).unwrap(),
+            Frame::from_legacy(true, -50, 0, false).unwrap(),
         ),
         (
             "noisy_and_huge_jumps",
@@ -296,7 +296,7 @@ fn range_frame_simd_and_c7_direction_nulls_and_extremes() {
                 })
                 .collect(),
             false,
-            Frame::new(true, -60, -10, false).unwrap(),
+            Frame::from_legacy(true, -60, -10, false).unwrap(),
         ),
     ];
 
@@ -315,6 +315,7 @@ fn range_frame_simd_and_c7_direction_nulls_and_extremes() {
                     peers: None,
                     times: Some(cells),
                     is_time_descending: explicit_dir,
+                    range: None,
                     failed: None,
                     is_output_staged: false,
                 };
@@ -375,12 +376,12 @@ fn values_ignore_nulls_whole_and_sliding_byte_lut() {
 
     let frames = [
         Frame::WHOLE,
-        Frame::new(false, UNBOUNDED_PRECEDING, UNBOUNDED_FOLLOWING, true).unwrap(),
+        Frame::from_legacy(false, UNBOUNDED_PRECEDING, UNBOUNDED_FOLLOWING, true).unwrap(),
         Frame::RUNNING,
-        Frame::new(false, -100, 0, false).unwrap(),
-        Frame::new(false, -100, -5, false).unwrap(),
-        Frame::new(true, -30, 0, false).unwrap(),
-        Frame::new(true, -30, -10, false).unwrap(),
+        Frame::from_legacy(false, -100, 0, false).unwrap(),
+        Frame::from_legacy(false, -100, -5, false).unwrap(),
+        Frame::from_legacy(true, -30, 0, false).unwrap(),
+        Frame::from_legacy(true, -30, -10, false).unwrap(),
     ];
 
     for kind in [Kind::Same, Kind::Narrow] {
@@ -394,6 +395,7 @@ fn values_ignore_nulls_whole_and_sliding_byte_lut() {
             peers: None,
             times: Some(time_cells),
             is_time_descending: Some(false),
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -458,6 +460,7 @@ fn s8_fixes_c1_c2_h6_m6_l2_l4() {
             peers: None,
             times: None,
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -601,6 +604,7 @@ fn s8_fixes_c1_c2_h6_m6_l2_l4() {
             peers: None,
             times: None,
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -637,6 +641,7 @@ fn s8_fixes_c1_c2_h6_m6_l2_l4() {
             peers: None,
             times: Some(time_cells),
             is_time_descending: Some(false),
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -677,6 +682,7 @@ fn s8_fixes_c1_c2_h6_m6_l2_l4() {
             peers: None,
             times: None,
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -714,6 +720,7 @@ fn s8_fixes_c1_c2_h6_m6_l2_l4() {
             peers: None,
             times: None,
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -849,6 +856,7 @@ fn review_a_h1_percentile_type_validation_and_a_h2_moving_alpha_gt_1() {
             peers: None,
             times: None,
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -1047,6 +1055,7 @@ fn review_a_h1_percentile_type_validation_and_a_h2_moving_alpha_gt_1() {
             peers: None,
             times: None,
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -1122,6 +1131,7 @@ fn review_a_h1_percentile_type_validation_and_a_h2_moving_alpha_gt_1() {
                 peers: None,
                 times: None,
                 is_time_descending: None,
+                range: None,
                 failed: None,
                 is_output_staged: false,
             };
@@ -1191,6 +1201,7 @@ fn review_a_h1_percentile_type_validation_and_a_h2_moving_alpha_gt_1() {
             peers: None,
             times: None,
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -1373,7 +1384,7 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
         let p2: Vec<i64> = vec![i64::MIN; 24];
         let lengths = [p0.len(), p1.len(), p2.len()];
         let times: Vec<i64> = p0.into_iter().chain(p1).chain(p2).collect();
-        let frame = Frame::new(true, -25, 0, false).unwrap();
+        let frame = Frame::from_legacy(true, -25, 0, false).unwrap();
         let mut layout = Layout::new(Kind::Same, &lengths, &mut rng, allocator.clone());
         let partitions = layout.marks(&layout.starts);
         let time_cells = layout.store(0, &times);
@@ -1383,6 +1394,7 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
             peers: None,
             times: Some(time_cells),
             is_time_descending: Some(false),
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -1432,14 +1444,16 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
                 } else {
                     (0..sz as i64).map(|i| (i / 2) * 10).collect()
                 };
-                assert!(Frame::new(true, -5, -10, false).is_err());
+                assert!(Frame::from_legacy(true, -5, -10, false)
+                    .unwrap()
+                    .is_statically_empty());
                 for f in [
-                    Frame::new(true, 0, 0, false).unwrap(),
-                    Frame::new(true, -1, -1, false).unwrap(), // empty on stride-10 ts (RANGE 1 PRECEDING EXCLUDE CURRENT ROW)
-                    Frame::new(true, -25, 0, false).unwrap(),
-                    Frame::new(true, -i64::MAX, 0, false).unwrap(),
-                    Frame::new(true, -15, -12, false).unwrap(), // empty frames (from == to) on stride-10 ts
-                    Frame::new(true, -25, -1, false).unwrap(), // RANGE 25 PRECEDING EXCLUDE CURRENT ROW
+                    Frame::from_legacy(true, 0, 0, false).unwrap(),
+                    Frame::from_legacy(true, -1, -1, false).unwrap(), // empty on stride-10 ts (RANGE 1 PRECEDING EXCLUDE CURRENT ROW)
+                    Frame::from_legacy(true, -25, 0, false).unwrap(),
+                    Frame::from_legacy(true, -i64::MAX, 0, false).unwrap(),
+                    Frame::from_legacy(true, -15, -12, false).unwrap(), // empty frames (from == to) on stride-10 ts
+                    Frame::from_legacy(true, -25, -1, false).unwrap(), // RANGE 25 PRECEDING EXCLUDE CURRENT ROW
                 ] {
                     let lens = if sz == 0 { vec![] } else { vec![sz] };
                     let mut layout = Layout::new(Kind::Same, &lens, &mut rng, allocator.clone());
@@ -1451,6 +1465,7 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
                         peers: None,
                         times: Some(tc),
                         is_time_descending: Some(is_desc),
+                        range: None,
                         failed: None,
                         is_output_staged: false,
                     };
@@ -1503,11 +1518,12 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
                     peers: None,
                     times: None,
                     is_time_descending: None,
+                    range: None,
                     failed: None,
                     is_output_staged: false,
                 };
                 // Test BOTH PRECEDING and FOLLOWING (hi > 0)!
-                let f = Frame::new(false, -3, 5, false).unwrap();
+                let f = Frame::from_legacy(false, -3, 5, false).unwrap();
                 let mut func = unsafe {
                     Values::new(
                         Pick::Last(f),
@@ -1562,10 +1578,11 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
                     peers: None,
                     times: None,
                     is_time_descending: None,
+                    range: None,
                     failed: None,
                     is_output_staged: false,
                 };
-                let f = Frame::new(false, 0, 7, false).unwrap();
+                let f = Frame::from_legacy(false, 0, 7, false).unwrap();
                 let mut func = unsafe {
                     Values::new(
                         Pick::Nth(0, f),
@@ -1606,6 +1623,7 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
                 peers: None,
                 times: None,
                 is_time_descending: None,
+                range: None,
                 failed: None,
                 is_output_staged: false,
             };
@@ -1641,6 +1659,7 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
                 peers: None,
                 times: None,
                 is_time_descending: None,
+                range: None,
                 failed: None,
                 is_output_staged: false,
             };
@@ -1682,6 +1701,7 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
                 peers: None,
                 times: None,
                 is_time_descending: None,
+                range: None,
                 failed: None,
                 is_output_staged: false,
             };
@@ -1722,6 +1742,7 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
                 peers: None,
                 times: None,
                 is_time_descending: None,
+                range: None,
                 failed: None,
                 is_output_staged: false,
             };
@@ -1777,6 +1798,7 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
                 peers: None,
                 times: None,
                 is_time_descending: None,
+                range: None,
                 failed: Some(&failed),
                 is_output_staged: false,
             };
@@ -1817,6 +1839,7 @@ fn review_b_level2_marks_frame_edges_and_values_types() {
                 peers: None,
                 times: None,
                 is_time_descending: None,
+                range: None,
                 failed: None,
                 is_output_staged: false,
             };
@@ -1955,19 +1978,25 @@ fn c1_window_stream_vs_stored_range_null_time_parity() {
     ];
 
     let frames = [
-        ("10_to_curr", Frame::new(true, -10, 0, false).unwrap()),
+        (
+            "10_to_curr",
+            Frame::from_legacy(true, -10, 0, false).unwrap(),
+        ),
         (
             "unbounded_to_5_pre",
-            Frame::new(true, UNBOUNDED_PRECEDING, -5, false).unwrap(),
+            Frame::from_legacy(true, UNBOUNDED_PRECEDING, -5, false).unwrap(),
         ),
-        ("10_to_5_pre", Frame::new(true, -10, -5, false).unwrap()),
+        (
+            "10_to_5_pre",
+            Frame::from_legacy(true, -10, -5, false).unwrap(),
+        ),
         (
             "max_dist_to_curr",
-            Frame::new(true, i64::MIN + 1, 0, false).unwrap(),
+            Frame::from_legacy(true, i64::MIN + 1, 0, false).unwrap(),
         ),
         (
             "unbounded_to_max_pre",
-            Frame::new(true, UNBOUNDED_PRECEDING, i64::MIN + 1, false).unwrap(),
+            Frame::from_legacy(true, UNBOUNDED_PRECEDING, i64::MIN + 1, false).unwrap(),
         ),
     ];
 
@@ -2054,6 +2083,7 @@ fn c1_window_stream_vs_stored_range_null_time_parity() {
                     peers: None,
                     times: Some(time_cells),
                     is_time_descending: Some(*is_desc),
+                    range: None,
                     failed: None,
                     is_output_staged: false,
                 };
@@ -2162,6 +2192,7 @@ fn m2_count_char_excludes_zero_nulls_everywhere() {
             peers: None,
             times: None,
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -2274,16 +2305,16 @@ fn m3_m4_hostile_input_validation_and_explicit_tier_threading() {
     let mut rng = StdRng::seed_from_u64(0xC3_0003);
 
     // [M3a] Frame::new rejects hi == UNBOUNDED_PRECEDING and lo == UNBOUNDED_FOLLOWING.
-    assert!(Frame::new(false, UNBOUNDED_PRECEDING, UNBOUNDED_PRECEDING, false).is_err());
-    assert!(Frame::new(true, UNBOUNDED_PRECEDING, UNBOUNDED_PRECEDING, false).is_err());
-    assert!(Frame::new(false, UNBOUNDED_FOLLOWING, UNBOUNDED_FOLLOWING, false).is_err());
-    assert!(Frame::new(true, UNBOUNDED_FOLLOWING, UNBOUNDED_FOLLOWING, false).is_err());
+    assert!(Frame::from_legacy(false, UNBOUNDED_PRECEDING, UNBOUNDED_PRECEDING, false).is_err());
+    assert!(Frame::from_legacy(true, UNBOUNDED_PRECEDING, UNBOUNDED_PRECEDING, false).is_err());
+    assert!(Frame::from_legacy(false, UNBOUNDED_FOLLOWING, UNBOUNDED_FOLLOWING, false).is_err());
+    assert!(Frame::from_legacy(true, UNBOUNDED_FOLLOWING, UNBOUNDED_FOLLOWING, false).is_err());
     // Valid boundary frames still succeed.
-    assert!(Frame::new(false, UNBOUNDED_PRECEDING, UNBOUNDED_FOLLOWING, false).is_ok());
-    assert!(Frame::new(true, UNBOUNDED_PRECEDING, -1, false).is_ok());
-    assert!(Frame::new(true, i64::MIN + 1, i64::MIN + 1, false).is_ok());
+    assert!(Frame::from_legacy(false, UNBOUNDED_PRECEDING, UNBOUNDED_FOLLOWING, false).is_ok());
+    assert!(Frame::from_legacy(true, UNBOUNDED_PRECEDING, -1, false).is_ok());
+    assert!(Frame::from_legacy(true, i64::MIN + 1, i64::MIN + 1, false).is_ok());
 
-    // [M3b] Values::new rejects Pick::Nth(n > 0, _) with is_ignoring_nulls == true.
+    // [M3b] Values::new supports Pick::Nth(n > 0, _) with is_ignoring_nulls == true.
     let vals = [1i64, i64::MIN, 3, 4];
     let mut layout = Layout::new(Kind::Same, &[vals.len()], &mut rng, allocator.clone());
     let partitions = layout.marks(&layout.starts);
@@ -2294,37 +2325,46 @@ fn m3_m4_hostile_input_validation_and_explicit_tier_threading() {
         peers: None,
         times: None,
         is_time_descending: None,
+        range: None,
         failed: None,
         is_output_staged: false,
     };
-    assert!(unsafe {
-        Values::new(
-            Pick::Nth(1, Frame::RUNNING),
-            true,
-            Missing::Null,
-            SqlType::LONG,
-            cells,
-            layout.cells::<i64>(1),
-            &rows,
-            Tier::detect(),
-            &allocator,
-        )
+    {
+        let mut nth_fn = unsafe {
+            Values::new(
+                Pick::Nth(1, Frame::RUNNING),
+                true,
+                Missing::Null,
+                SqlType::LONG,
+                cells,
+                layout.cells::<i64>(1),
+                &rows,
+                Tier::detect(),
+                &allocator,
+            )
+        }
+        .unwrap();
+        run(&mut nth_fn, &rows, &mut rng);
+        assert_eq!(layout.load::<i64>(1), vec![i64::MIN, i64::MIN, 3, 3]);
     }
-    .is_err());
-    assert!(unsafe {
-        Values::new(
-            Pick::Nth(2, Frame::WHOLE),
-            true,
-            Missing::Null,
-            SqlType::LONG,
-            cells,
-            layout.cells::<i64>(1),
-            &rows,
-            Tier::detect(),
-            &allocator,
-        )
+    {
+        let mut whole_nth = unsafe {
+            Values::new(
+                Pick::Nth(2, Frame::WHOLE),
+                true,
+                Missing::Null,
+                SqlType::LONG,
+                cells,
+                layout.cells::<i64>(1),
+                &rows,
+                Tier::detect(),
+                &allocator,
+            )
+        }
+        .unwrap();
+        run(&mut whole_nth, &rows, &mut rng);
+        assert_eq!(layout.load::<i64>(1), vec![4, 4, 4, 4]);
     }
-    .is_err());
     // Pick::Nth(0, _) with IGNORE NULLS and Pick::Nth(1, _) without IGNORE NULLS still succeed.
     assert!(unsafe {
         Values::new(
@@ -2447,7 +2487,7 @@ fn l3_decimal8_and_decimal16_ignore_nulls_end_to_end() {
 
     for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
         // DECIMAL8: last_value IGNORE NULLS over ROWS BETWEEN 5 PRECEDING AND CURRENT ROW
-        let frame = Frame::new(false, -5, 0, false).unwrap();
+        let frame = Frame::from_legacy(false, -5, 0, false).unwrap();
         let mut layout = Layout::new(Kind::Same, &[n], &mut rng, allocator.clone());
         let partitions = layout.marks(&layout.starts);
         let cells = layout.store(0, &d8_vals);
@@ -2457,6 +2497,7 @@ fn l3_decimal8_and_decimal16_ignore_nulls_end_to_end() {
             peers: None,
             times: None,
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -2489,7 +2530,7 @@ fn l3_decimal8_and_decimal16_ignore_nulls_end_to_end() {
         drop((func, partitions, layout));
 
         // DECIMAL16: first_value IGNORE NULLS over ROWS BETWEEN 7 PRECEDING AND CURRENT ROW
-        let frame16 = Frame::new(false, -7, 0, false).unwrap();
+        let frame16 = Frame::from_legacy(false, -7, 0, false).unwrap();
         let mut layout = Layout::new(Kind::Same, &[n], &mut rng, allocator.clone());
         let partitions = layout.marks(&layout.starts);
         let cells = layout.store(0, &d16_vals);
@@ -2499,6 +2540,7 @@ fn l3_decimal8_and_decimal16_ignore_nulls_end_to_end() {
             peers: None,
             times: None,
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };

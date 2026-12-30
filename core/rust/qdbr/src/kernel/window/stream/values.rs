@@ -34,7 +34,7 @@ use crate::kernel::expr::vector::Value;
 use crate::kernel::simd::{dispatch, Tier};
 use crate::kernel::sort::run::Loop;
 use crate::kernel::window::failures::Failures;
-use crate::kernel::window::frame::{has_time_entered, has_time_left, Frame};
+use crate::kernel::window::frame::{has_time_entered, has_time_left, Frame, FrameMode};
 use crate::kernel::window::memory::{with_width, Buffer, Cells, Order};
 use crate::kernel::window::stream::frames::Span;
 use crate::kernel::window::stream::near::MOST_BYTES;
@@ -169,7 +169,7 @@ impl Earlier {
         let no_value = || KernelError::invalid("no window function takes values of the type");
         let width = ty.fixed_width().ok_or_else(no_value)?;
         let frame = match pick {
-            Pick::Nth(_, frame) | Pick::Last(frame) if !frame.is_whole() => frame,
+            Pick::Nth(_, frame) | Pick::Last(frame) if !frame.is_unexcluded_whole() => frame,
             _ => Frame::RUNNING,
         };
         let is_running = frame.is_running();
@@ -194,12 +194,14 @@ impl Earlier {
             }
             Pick::Nth(number, _) if is_running => Keep::Nth(number as u64),
             Pick::Last(_) if is_ignoring_nulls && is_running => Keep::Last,
-            Pick::Last(_) if !is_ignoring_nulls && frame.hi == 0 => Keep::Own,
+            Pick::Last(_) if !is_ignoring_nulls && frame.hi.is_current_row() => Keep::Own,
             // the row it ends at is in the frame, unless the partition has none there
-            Pick::Last(_) if !is_ignoring_nulls && !frame.is_range => {
+            Pick::Last(_) if !is_ignoring_nulls && frame.mode == FrameMode::Rows => {
                 last(Place::Before(span.nearest))
             }
-            Pick::Nth(number, _) if !is_ignoring_nulls && !frame.is_range && !span.is_open => {
+            Pick::Nth(number, _)
+                if !is_ignoring_nulls && frame.mode == FrameMode::Rows && !span.is_open =>
+            {
                 last(Place::InFrame { span, number: number as u64 })
             }
             Pick::Nth(..) | Pick::Last(_) => Keep::Frame,
@@ -208,7 +210,7 @@ impl Earlier {
             keep,
             pick,
             span,
-            is_range: frame.is_range,
+            is_range: frame.mode == FrameMode::LegacyTimeRange,
             ty,
             width,
             null: null_bytes(ty).ok_or_else(no_value)?,
@@ -241,6 +243,7 @@ impl Earlier {
         }
         match self.ty.tag() {
             tag::DOUBLE => mark!(f64),
+            tag::FLOAT => mark!(f32),
             tag::INT | tag::SYMBOL | tag::DECIMAL32 => mark!(i32),
             tag::LONG | tag::DATE | tag::TIMESTAMP | tag::DECIMAL64 => mark!(i64),
             tag::DECIMAL8 => mark!(i8),

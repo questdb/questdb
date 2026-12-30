@@ -87,7 +87,7 @@ public class PercentileContDoubleWindowFunctionFactory extends AbstractWindowFun
 
         windowContext.validate(position, false);
 
-        if (windowContext.getRowsHi() < windowContext.getRowsLo()) {
+        if (!windowContext.isBatchExtendedFrame() && windowContext.getRowsHi() < windowContext.getRowsLo()) {
             return 0;
         }
         if (!windowContext.isDefaultFrame() || windowContext.isOrdered()) {

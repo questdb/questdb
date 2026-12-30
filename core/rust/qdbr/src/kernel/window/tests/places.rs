@@ -86,6 +86,7 @@ impl Window {
             peers: is_ordered.then_some(&self.peers),
             times: Some(self.layout.cells::<i64>(3)),
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         }

@@ -26,6 +26,7 @@ package io.questdb.griffin;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.model.OrderDirection;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.WindowExpression;
 import io.questdb.log.Log;
@@ -889,6 +890,8 @@ public class ExpressionParser {
                 if (loKind == WindowExpression.FOLLOWING) {
                     throw SqlException.$(windowCol.getRowsHiKindPos(), "frame starting from FOLLOWING must end with FOLLOWING");
                 }
+            } else if (loKind == WindowExpression.FOLLOWING && hiKind != WindowExpression.FOLLOWING) {
+                throw SqlException.$(windowCol.getRowsHiKindPos(), "frame starting from FOLLOWING must end with FOLLOWING");
             }
 
         } else {
@@ -2764,7 +2767,21 @@ public class ExpressionParser {
                 } else if (tok != null && SqlKeywords.isAscKeyword(tok)) {
                     tok = SqlUtil.fetchNext(lexer);
                 }
-                windowCol.addOrderBy(orderExpr, direction);
+                int nullsPos = 0;
+                if (tok != null && SqlKeywords.isNullsWord(tok)) {
+                    nullsPos = lexer.lastTokenPosition();
+                    tok = SqlUtil.fetchNext(lexer);
+                    if (tok != null && SqlKeywords.isFirstKeyword(tok)) {
+                        direction |= OrderDirection.NULLS_FIRST;
+                    } else if (tok != null && SqlKeywords.isLastKeyword(tok)) {
+                        direction |= OrderDirection.NULLS_LAST;
+                    } else {
+                        final int pos = tok == null ? lexer.getPosition() : lexer.lastTokenPosition();
+                        throw SqlException.$(pos, "'first' or 'last' expected");
+                    }
+                    tok = SqlUtil.fetchNext(lexer);
+                }
+                windowCol.addOrderBy(orderExpr, direction, nullsPos);
 
                 if (tok == null) {
                     throw SqlException.$(lexer.lastTokenPosition(), "')' expected to close window specification");
@@ -2783,6 +2800,7 @@ public class ExpressionParser {
                     throw SqlException.$(frameModePos, "CUMULATIVE requires an ORDER BY clause");
                 }
                 windowCol.setFramingMode(WindowExpression.FRAMING_ROWS);
+                windowCol.setFrameModePos(frameModePos);
                 windowCol.setRowsLoKind(WindowExpression.PRECEDING, frameModePos);
                 windowCol.setRowsHiKind(WindowExpression.CURRENT, frameModePos);
                 tok = SqlUtil.fetchNext(lexer);
@@ -2799,15 +2817,17 @@ public class ExpressionParser {
                     throw SqlException.$(frameModePos, "'rows', 'range', 'groups', 'cumulative' or ')' expected");
                 }
 
-                // GROUPS mode requires ORDER BY
-                if (framingMode == WindowExpression.FRAMING_GROUPS && windowCol.getOrderBy().size() == 0) {
+                // GROUPS mode requires ORDER BY (deferred to WindowBinder when inheriting from a base window)
+                if (framingMode == WindowExpression.FRAMING_GROUPS && !windowCol.hasBaseWindow() && windowCol.getOrderBy().size() == 0) {
                     throw SqlException.$(frameModePos, "GROUPS mode requires an ORDER BY clause");
                 }
                 windowCol.setFramingMode(framingMode);
+                windowCol.setFrameModePos(frameModePos);
                 tok = parseWindowFrameClause(lexer, windowCol, sqlParserCallback, decls);
 
                 // RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column
-                if (framingMode == WindowExpression.FRAMING_RANGE && windowCol.getOrderBy().size() != 1 && hasOffset(windowCol)) {
+                // (deferred to WindowBinder when inheriting from a base window)
+                if (framingMode == WindowExpression.FRAMING_RANGE && !windowCol.hasBaseWindow() && windowCol.getOrderBy().size() != 1 && hasOffset(windowCol)) {
                     throw SqlException.$(frameModePos, "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column");
                 }
             }

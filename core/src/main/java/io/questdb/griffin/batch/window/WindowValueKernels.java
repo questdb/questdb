@@ -25,6 +25,7 @@
 package io.questdb.griffin.batch.window;
 
 import io.questdb.griffin.batch.BatchOperator;
+import io.questdb.griffin.batch.kernel.NativeWindow;
 import io.questdb.cairo.ColumnType;
 import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
@@ -55,7 +56,10 @@ final class WindowValueKernels {
      * LAST_VALUE reads the row itself whenever its frame includes that row and respects NULLs.
      */
     static boolean isCurrentLastValue(WindowFrame frame) {
-        return frame.hi == 0 && !frame.isEmpty() && !frame.isExcludingCurrent && !frame.isIgnoreNulls;
+        return !frame.isGroups() && !frame.isGenericRange()
+                && frame.exclusion == NativeWindow.EXCLUSION_NO_OTHERS
+                && frame.hiKind == NativeWindow.BOUND_CURRENT_ROW
+                && frame.hi == 0 && !frame.isEmpty() && !frame.isExcludingCurrent && !frame.isIgnoreNulls;
     }
 
     /**
@@ -64,7 +68,23 @@ final class WindowValueKernels {
      * partition; and first_value() of the whole partition, the partition's first row.
      */
     static boolean isStreamable(int kind, WindowFrame frame) {
-        return frame.isEmpty() || !frame.isExcludingCurrent && (frame.hi <= 0 || kind == FIRST && !frame.isIgnoreNulls && frame.isWhole());
+        if (frame.isEmpty()) {
+            return true;
+        }
+        if (kind == NTH && frame.isIgnoreNulls) {
+            return false;
+        }
+        if (frame.isGroups() || frame.isGenericRange()
+                || frame.exclusion != NativeWindow.EXCLUSION_NO_OTHERS || frame.isExcludingCurrent) {
+            return false;
+        }
+        if (kind == FIRST && !frame.isIgnoreNulls && frame.isUnexcludedWhole()) {
+            return true;
+        }
+        return frame.loKind != NativeWindow.BOUND_FOLLOWING
+                && frame.hiKind != NativeWindow.BOUND_FOLLOWING
+                && frame.hiKind != NativeWindow.BOUND_UNBOUNDED_FOLLOWING
+                && frame.hi <= 0;
     }
 
     /**

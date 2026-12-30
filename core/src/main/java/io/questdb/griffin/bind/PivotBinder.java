@@ -576,9 +576,17 @@ final class PivotBinder implements Mutable {
             if (!(ctx.functionBinder.bind(order, scope, alias, executionContext) instanceof ColumnExpression column)) {
                 throw SqlException.invalidColumn(order.position, order.token);
             }
-            spec.addOrderBy(column.getColumnId(), SqlBinder.sortDirection(syntax.getOrderByDirection().getQuick(k)),
-                    scope.getColumnName(scope.getColumnIndexById(column.getColumnId())), order.position);
+            final int colIdx = scope.getColumnIndexById(column.getColumnId());
+            final int modelDir = syntax.getOrderByDirection().getQuick(k);
+            spec.addOrderBy(
+                    column.getColumnId(),
+                    SqlBinder.sortDirection(modelDir),
+                    WindowBinder.orderNullPlacement(scope.getColumnType(colIdx), modelDir),
+                    scope.getColumnName(colIdx),
+                    order.position
+            );
         }
+        windowBinder.bindRangeFrameBounds(syntax, spec, scope, scope.getTimestampIndex() >= 0, executionContext);
         final FunctionExpression function = windowBinder.bindWindowFunction(node, spec, scope, input, executionContext);
         final int columnId = ctx.planNodes.nextColumnId();
         final CharacterStoreEntry entry = ctx.characterStore.newEntry();

@@ -37,12 +37,13 @@ use crate::kernel::row_store::{Field, RowLayout};
 use crate::kernel::simd::Tier;
 use crate::kernel::sort::keys::{flags, KeyDesc, SortKeys, GROWING};
 use crate::kernel::window::create::{create_total, Call, Family};
-use crate::kernel::window::frame::{Frame, UNBOUNDED_PRECEDING};
+use crate::kernel::window::frame::{Exclusion, Frame, FrameMode};
 use crate::kernel::window::least::TOLERANCE;
 use crate::kernel::window::marks::bits_of;
 use crate::kernel::window::memory::{with_width, Cells, Order as RowOrder};
 use crate::kernel::window::operator::reorder::SortKey;
 use crate::kernel::window::stream::States;
+use crate::kernel::window::RangeColumn;
 use alloc_checked::claim::Claim;
 use std::ops::Range;
 
@@ -250,12 +251,27 @@ impl WindowSpec {
                 let kept = kept.get(column as usize);
                 types.push(kept.ok_or_else(|| not_kept("a call"))?.ty)?;
             }
+            let frame = if call.frame.needs_range_column() {
+                let order_keys = orders[call.order as usize].keys;
+                let [key] = order_keys else {
+                    return Err(KernelError::invalid(
+                        "RANGE frame with offset requires a single ORDER BY expression",
+                    ));
+                };
+                let key_ty = kept
+                    .get(key.column as usize)
+                    .ok_or_else(|| not_kept("an ORDER BY"))?
+                    .ty;
+                call.frame.validate_for_type(Some(key_ty))?
+            } else {
+                call.frame
+            };
             let own_call = OwnCall {
                 family: call.family,
                 args: copied(call.args, allocator)?,
                 types,
                 result: call.result,
-                frame: call.frame,
+                frame,
                 is_partitioned: !keys.is_empty(),
                 is_ignoring_nulls: call.is_ignoring_nulls,
                 params: copied(call.params, allocator)?,
@@ -407,12 +423,17 @@ impl WindowSpec {
         }
         let mut own_orders = AcVec::new_in(allocator.clone());
         for (at, order) in orders.iter().enumerate() {
-            let mut calls = calls.iter().filter(|call| call.order as usize == at);
+            let mut order_calls = own_calls.iter().filter(|call| call.order == at);
             // no total depends on the order, and nothing compares the rows of an input that has
-            // it but to find peers
+            // it except to find peers or evaluate SQL RANGE value offsets
             let delivered = effective_delivered[at];
             let is_sorted = is_total || (delivered >= 0 && delivered as usize == order.keys.len());
-            let is_compared = !is_sorted || calls.any(|call| call.family.has_peers());
+            let is_compared = !is_sorted
+                || order_calls.any(|call| {
+                    call.family.has_peers()
+                        || call.frame.needs_peers()
+                        || call.frame.needs_range_column()
+                });
             for key in order.keys {
                 if kept.get(key.column as usize).is_none()
                     || is_compared && !read(&mut reads, key.column as u32, Read::Always)
@@ -565,6 +586,42 @@ impl WindowSpec {
             .map(|key| (key.flags & flags::DESC) != 0)
     }
 
+    /// Returns the single ORDER BY column backing SQL:2011 value-offset `RANGE` frames over
+    /// `order`, or `None` when no call on `order` needs one.
+    pub(super) fn range_column(
+        &self,
+        order: usize,
+        cells: impl Fn(usize) -> KernelResult<Cells>,
+    ) -> KernelResult<Option<RangeColumn>> {
+        let needs = self
+            .calls
+            .iter()
+            .any(|call| call.order == order && call.frame.needs_range_column());
+        if !needs {
+            return Ok(None);
+        }
+        let [key] = &self.orders[order].keys[..] else {
+            return Err(KernelError::invalid(
+                "RANGE frame with offset requires a single ORDER BY expression",
+            ));
+        };
+        let field = self.field_of_kept(key.column as usize)?;
+        let ty = self.layout.field(field)?.ty;
+        let is_desc = (key.flags & flags::DESC) != 0;
+        let has_null_order = (key.flags & flags::HAS_NULL_ORDER) != 0;
+        let is_nulls_first = if has_null_order {
+            (key.flags & flags::NULLS_FIRST) != 0
+        } else {
+            !is_desc
+        };
+        Ok(Some(RangeColumn {
+            cells: cells(field)?,
+            ty,
+            is_desc,
+            is_nulls_first,
+        }))
+    }
+
     pub(super) fn call(&self, index: usize) -> Call<'_> {
         self.calls[index].call()
     }
@@ -608,7 +665,13 @@ impl WindowSpec {
     /// frames only grow.
     pub(super) fn has_sliding_frames(&self) -> bool {
         let mut frames = self.calls.iter().map(|call| call.frame);
-        frames.any(|frame| frame.lo != UNBOUNDED_PRECEDING && !frame.is_current_row())
+        frames.any(|frame| {
+            (!frame.lo.is_unbounded_preceding()
+                || !matches!(frame.exclusion, Exclusion::NoOthers)
+                || matches!(frame.mode, FrameMode::Groups | FrameMode::Range))
+                && !frame.is_current_row()
+                && !frame.is_statically_empty()
+        })
     }
 
     /// Whether the windows over `order` have an ORDER BY.
@@ -617,9 +680,10 @@ impl WindowSpec {
     }
 
     /// Whether a call over `order` asks for peers.
-    pub(super) fn has_peers(&self, order: usize) -> bool {
+    pub(crate) fn has_peers(&self, order: usize) -> bool {
         let mut calls = self.calls.iter().filter(|call| call.order == order);
-        self.has_order(order) && calls.any(|call| call.family.has_peers())
+        self.has_order(order)
+            && calls.any(|call| call.family.has_peers() || call.frame.needs_peers())
     }
 
     /// The values of the ORDER BY of `order`, and how they compare.
@@ -748,9 +812,19 @@ macro_rules! with_key {
                 let $is_same = is_near;
                 $body
             }
+            tag::DOUBLE => {
+                type $T = f64;
+                let $is_same = |a: f64, b: f64| (!a.is_finite() && !b.is_finite()) || a == b;
+                $body
+            }
             tag::FLOAT if !$key.is_exact => {
                 type $T = f32;
                 let $is_same = |a: f32, b: f32| is_near(a as f64, b as f64);
+                $body
+            }
+            tag::FLOAT => {
+                type $T = f32;
+                let $is_same = |a: f32, b: f32| (!a.is_finite() && !b.is_finite()) || a == b;
                 $body
             }
             _ => with_width!($key.width, $T => {

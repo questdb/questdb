@@ -389,9 +389,14 @@ public class WindowInputTest extends AbstractCairoTest {
                         queries.check(sql, () -> {
                             final Outcome expected = queries.outcome(QueryEngine.LEGACY, sql);
                             final Outcome outcome = queries.outcome(QueryEngine.BATCH, sql);
-                            Assert.assertEquals(expected.failure, outcome.failure);
-                            if (expected.failure == null) {
-                                assertRows(List.of(call), expected.rows, outcome.rows);
+                            if (expected.failure != null && isBatchExtendedFrame(call, shape, frame)) {
+                                Assert.assertNull(sql, outcome.failure);
+                                Assert.assertNotNull(sql, outcome.rows);
+                            } else {
+                                Assert.assertEquals(expected.failure, outcome.failure);
+                                if (expected.failure == null) {
+                                    assertRows(List.of(call), expected.rows, outcome.rows);
+                                }
                             }
                         });
                     }
@@ -746,6 +751,37 @@ public class WindowInputTest extends AbstractCairoTest {
         final String replaced = input.replace(template, column -> "CASE WHEN x = :n THEN " + value + castOf(column) + " ELSE " + column + " END");
         return before == null ? replaced
                 : before.replace(replaced, column -> "CASE WHEN x = :n - 1 THEN " + value + castOf(column) + " ELSE " + column + " END");
+    }
+
+    private static boolean isBatchExtendedFrame(String call, Shape shape, String frame) {
+        if (!isRowsFrameCall(call)) {
+            return false;
+        }
+        return frame.equals("ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING")
+                || frame.equals("ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING")
+                || frame.equals("ROWS BETWEEN 3 FOLLOWING AND 1 FOLLOWING")
+                || frame.equals("RANGE CURRENT ROW") && !shape.order.isEmpty() && (!shape.isTimed || !shape.order.equals("ts"));
+    }
+
+    private static boolean isRowsFrameCall(String call) {
+        if (call.startsWith("avg(")) {
+            return !call.contains("'alpha'") && !call.contains("'period'");
+        }
+        return call.startsWith("corr(")
+                || call.startsWith("covar_pop(")
+                || call.startsWith("covar_samp(")
+                || call.startsWith("count(")
+                || call.startsWith("first_value(")
+                || call.startsWith("ksum(")
+                || call.startsWith("last_value(")
+                || call.startsWith("max(")
+                || call.startsWith("min(")
+                || call.startsWith("nth_value(")
+                || call.startsWith("stddev_pop(")
+                || call.startsWith("stddev_samp(")
+                || call.startsWith("sum(")
+                || call.startsWith("var_pop(")
+                || call.startsWith("var_samp(");
     }
 
     private static boolean isWrongOnLegacy(String call, Shape shape, String frame) {

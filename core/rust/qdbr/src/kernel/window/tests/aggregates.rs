@@ -236,7 +236,7 @@ impl Case<'_> {
         let mut layout = Layout::new(KINDS[*round % 3], &lengths, rng, allocator.clone());
         let frame = match *round / 3 % 4 {
             0 => Frame::RUNNING,
-            1 => Frame::new(
+            1 => Frame::from_legacy(
                 false,
                 UNBOUNDED_PRECEDING,
                 UNBOUNDED_FOLLOWING,
@@ -265,6 +265,7 @@ impl Case<'_> {
             peers: None,
             times: Some(time_cells),
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -797,6 +798,7 @@ fn rows_that_fail_together_share_their_error() {
         peers: None,
         times: None,
         is_time_descending: None,
+        range: None,
         failed: None,
         is_output_staged: false,
     };
@@ -807,7 +809,7 @@ fn rows_that_fail_together_share_their_error() {
     let mut aggregate = unsafe {
         Aggregate::new(
             DecimalSum::<Decimal256, Mean>::default(),
-            Frame::new(false, UNBOUNDED_PRECEDING, UNBOUNDED_FOLLOWING, false).unwrap(),
+            Frame::from_legacy(false, UNBOUNDED_PRECEDING, UNBOUNDED_FOLLOWING, false).unwrap(),
             arguments,
             layout.cells::<Decimal256>(2),
             Finished::sum::<Decimal256>(ty, 42, &allocator).unwrap(),
@@ -894,6 +896,7 @@ fn decimal_sliding_undo_recovers_after_overflow_and_streams_across_batches() {
             peers: None,
             times: None,
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -909,7 +912,7 @@ fn decimal_sliding_undo_recovers_after_overflow_and_streams_across_batches() {
         let mut agg = unsafe {
             Aggregate::new(
                 DecimalSum::<Decimal256, Mean>::default(),
-                Frame::new(false, -2, 0, false).unwrap(),
+                Frame::from_legacy(false, -2, 0, false).unwrap(),
                 arguments,
                 layout.cells::<Decimal256>(2),
                 results,
@@ -1034,6 +1037,7 @@ fn decimal_sliding_undo_recovers_after_overflow_and_streams_across_batches() {
                 peers: None,
                 times: None,
                 is_time_descending: None,
+                range: None,
                 failed: None,
                 is_output_staged: false,
             };
@@ -1048,7 +1052,7 @@ fn decimal_sliding_undo_recovers_after_overflow_and_streams_across_batches() {
             let mut agg = unsafe {
                 Aggregate::new(
                     DecimalSum::<Decimal256, Mean>::default(),
-                    Frame::new(false, -5, 0, false).unwrap(),
+                    Frame::from_legacy(false, -5, 0, false).unwrap(),
                     arguments,
                     layout.cells::<Decimal256>(2),
                     results,
@@ -1147,7 +1151,7 @@ fn decimal_sliding_undo_recovers_after_overflow_and_streams_across_batches() {
             family: Family::Sum,
             args: &[0],
             result: d128_ty,
-            frame: Frame::new(false, -19, 0, false).unwrap(),
+            frame: Frame::from_legacy(false, -19, 0, false).unwrap(),
             is_ignoring_nulls: false,
             params: &[],
             position: 0,
@@ -1157,7 +1161,7 @@ fn decimal_sliding_undo_recovers_after_overflow_and_streams_across_batches() {
             family: Family::Sum,
             args: &[1],
             result: d256_ty,
-            frame: Frame::new(false, -19, 0, false).unwrap(),
+            frame: Frame::from_legacy(false, -19, 0, false).unwrap(),
             is_ignoring_nulls: false,
             params: &[],
             position: 0,

@@ -861,7 +861,7 @@ final class OrderPlanning implements OptimiserPass {
             final ObjList<WindowSpec> specs = window.getSpecs();
             for (int i = 0, n = specs.size(); i < n; i++) {
                 final WindowSpec spec = specs.getQuick(i);
-                if (spec.getOrderByColumnIds().size() != 1) {
+                if (spec.getOrderByColumnIds().size() != 1 || spec.hasNullPlacement()) {
                     inputOrderColumnId = -1;
                     break;
                 }

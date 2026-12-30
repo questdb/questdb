@@ -126,7 +126,9 @@ final class WindowTopN implements OptimiserPass {
                 || a.getPartitionBy().size() != b.getPartitionBy().size()
                 || a.getAnchorKind() != b.getAnchorKind()
                 || a.getNullsDescPos() != 0
-                || b.getNullsDescPos() != 0) {
+                || b.getNullsDescPos() != 0
+                || a.hasNullPlacement()
+                || b.hasNullPlacement()) {
             return false;
         }
         for (int i = 0, n = a.getOrderByColumnIds().size(); i < n; i++) {
@@ -452,7 +454,8 @@ final class WindowTopN implements OptimiserPass {
     private LogicalPlan rewritePartitionedLatestBy(FilterPlan filter, WindowPlan window, WindowSpec spec) {
         if (spec.getOrderByColumnIds().size() != 1
                 || spec.getOrderByDirections().getQuick(0) != SortDirection.DESCENDING
-                || spec.getNullsDescPos() != 0) {
+                || spec.getNullsDescPos() != 0
+                || spec.hasNullPlacement()) {
             return filter;
         }
         final int tsColId = spec.getOrderByColumnIds().getQuick(0);

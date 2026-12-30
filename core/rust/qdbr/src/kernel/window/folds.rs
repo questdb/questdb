@@ -60,6 +60,11 @@ impl WindowFold for CountRows {
     }
 
     #[inline(always)]
+    fn unmerge(self, state: i64, sub: i64) -> i64 {
+        state - sub
+    }
+
+    #[inline(always)]
     unsafe fn running<S: IsaSimd>(
         self,
         _simd: S,
@@ -180,6 +185,11 @@ impl<T: CountLanes> WindowFold for Count<T> {
     #[inline(always)]
     fn undo(self, count: i64, value: T) -> i64 {
         count - !value.is_null() as i64
+    }
+
+    #[inline(always)]
+    fn unmerge(self, state: i64, sub: i64) -> i64 {
+        state - sub
     }
 
     #[inline(always)]

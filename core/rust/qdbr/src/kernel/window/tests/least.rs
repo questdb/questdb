@@ -81,7 +81,7 @@ fn least_values() {
         let results = window.layout.cells::<f64>(2);
         let frame = match rng.random_range(0..4) {
             0 => Frame::RUNNING,
-            1 => Frame::new(
+            1 => Frame::from_legacy(
                 false,
                 UNBOUNDED_PRECEDING,
                 UNBOUNDED_FOLLOWING,
@@ -119,11 +119,12 @@ fn least_values() {
                 let values = rows.iter().map(|&row| values[row]);
                 values.filter(|value| value.is_finite()).collect::<Vec<_>>()
             };
-            let expected = if frame.is_excluding_current {
+            let expected = if frame.exclusion == crate::kernel::window::frame::Exclusion::CurrentRow
+            {
                 let (before, after) = rows.split_at(rows.partition_point(|&row| row < position));
                 let after = kept(finite(after).into_iter().rev());
                 kept(kept(finite(before).into_iter()).into_iter().chain(after))
-            } else if frame.lo == UNBOUNDED_PRECEDING {
+            } else if frame.lo.is_unbounded_preceding() {
                 kept(finite(&rows).into_iter())
             } else {
                 front(finite(&rows).into_iter())

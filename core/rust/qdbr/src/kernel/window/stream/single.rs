@@ -51,7 +51,7 @@ use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
 use crate::kernel::window::aggregate::{Follow, Results, WindowFold};
 use crate::kernel::window::arguments::Argument;
 use crate::kernel::window::failures::Failures;
-use crate::kernel::window::frame::{count_rows, Frame, RangeEdges, NULL_TIME};
+use crate::kernel::window::frame::{count_rows, Frame, FrameMode, LegacyRangeEdges, NULL_TIME};
 use crate::kernel::window::memory::{with_width, Buffer, Cells, Order};
 use crate::kernel::window::stream::frames::{InTime, SlidCore, Span};
 use crate::kernel::window::stream::{Batch, States, Step};
@@ -60,7 +60,7 @@ use std::marker::PhantomData;
 
 /// Trailing timestamp and frame-length state for an unpartitioned RANGE frame running in `Single`.
 struct RangeState {
-    edges: RangeEdges,
+    edges: LegacyRangeEdges,
     times: Tail,
     first_non_null: Option<i64>,
     is_descending: Option<bool>,
@@ -74,7 +74,7 @@ struct RangeState {
 impl RangeState {
     fn new(frame: Frame, allocator: &QdbAllocator) -> KernelResult<Self> {
         Ok(Self {
-            edges: RangeEdges::new(frame, Cells::NONE, allocator)?,
+            edges: LegacyRangeEdges::new(frame, Cells::NONE, allocator)?,
             times: Tail::new(size_of::<i64>(), allocator),
             first_non_null: None,
             is_descending: None,
@@ -337,7 +337,7 @@ impl<F: WindowFold, R, S: Follow<F>> Single<F, R, S> {
         results: R,
         tier: Tier,
     ) -> KernelResult<Self> {
-        if frame.is_range {
+        if frame.mode != FrameMode::Rows {
             return Err(KernelError::invalid("a RANGE frame in Single"));
         }
         Ok(Self {
@@ -391,7 +391,7 @@ impl<F: WindowFold, R, P: Follow<F>> AdaptiveRange<F, R, P> {
         tier: Tier,
         allocator: &QdbAllocator,
     ) -> KernelResult<Self> {
-        if !frame.is_range || span.is_open {
+        if frame.mode != FrameMode::LegacyTimeRange || span.is_open {
             return Err(KernelError::invalid(
                 "AdaptiveRange requires a bounded RANGE frame",
             ));

@@ -430,6 +430,7 @@ fn f3_least_double_bit_exact_all_tiers() {
                     peers: None,
                     times: None,
                     is_time_descending: None,
+                    range: None,
                     failed: None,
                     is_output_staged: false,
                 };
@@ -458,7 +459,7 @@ fn f3_least_double_bit_exact_all_tiers() {
                 let mut f_s10 = unsafe {
                     Aggregate::new(
                         Least::<true>,
-                        Frame::new(false, -9, 0, false).unwrap(),
+                        Frame::from_legacy(false, -9, 0, false).unwrap(),
                         make_args(),
                         Cells::column(out_s10.as_mut_ptr() as u64, 8),
                         Plain,
@@ -470,7 +471,7 @@ fn f3_least_double_bit_exact_all_tiers() {
                 let mut f_s65 = unsafe {
                     Aggregate::new(
                         Least::<true>,
-                        Frame::new(false, -64, 0, false).unwrap(),
+                        Frame::from_legacy(false, -64, 0, false).unwrap(),
                         make_args(),
                         Cells::column(out_s65.as_mut_ptr() as u64, 8),
                         Plain,
@@ -558,10 +559,10 @@ fn f5_vectorized_sliding_statistics_all_tiers() {
     }
     let times: Vec<i64> = (0..n).map(|i| (i as i64) * 10 + (i as i64 % 3)).collect();
     let frames = [
-        Frame::new(false, -15, 0, false).unwrap(),
-        Frame::new(false, -1, 0, false).unwrap(),
-        Frame::new(false, -2, -2, false).unwrap(),
-        Frame::new(true, -50, 0, false).unwrap(),
+        Frame::from_legacy(false, -15, 0, false).unwrap(),
+        Frame::from_legacy(false, -1, 0, false).unwrap(),
+        Frame::from_legacy(false, -2, -2, false).unwrap(),
+        Frame::from_legacy(true, -50, 0, false).unwrap(),
     ];
 
     let partitions = marks(n, &[0, 75, 150, 225], &allocator);
@@ -571,6 +572,7 @@ fn f5_vectorized_sliding_statistics_all_tiers() {
         peers: None,
         times: Some(Cells::column(times.as_ptr() as u64, 8)),
         is_time_descending: Some(false),
+        range: None,
         failed: None,
         is_output_staged: false,
     };
@@ -652,6 +654,7 @@ fn f5_vectorized_sliding_statistics_all_tiers() {
             peers: None,
             times: None,
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -676,15 +679,15 @@ fn f5_vectorized_sliding_statistics_all_tiers() {
         ];
         // Frame counts 10, 49, 98, 103 (includes 49/98/103 where `1.0 / c` rounds down).
         let const_frames = [
-            Frame::new(false, -9, 0, false).unwrap(),
-            Frame::new(false, -48, 0, false).unwrap(),
-            Frame::new(false, -97, 0, false).unwrap(),
-            Frame::new(false, -102, 0, false).unwrap(),
+            Frame::from_legacy(false, -9, 0, false).unwrap(),
+            Frame::from_legacy(false, -48, 0, false).unwrap(),
+            Frame::from_legacy(false, -97, 0, false).unwrap(),
+            Frame::from_legacy(false, -102, 0, false).unwrap(),
         ];
 
         for &(ds_name, ref ds_x, ref ds_y) in &datasets {
             for &frame in &const_frames {
-                let width = (-frame.lo) as usize;
+                let width = frame.lo.offset.as_u64() as usize;
                 let steady_start = width;
                 for (family, two_args) in [
                     (Family::VarPop, false),
@@ -911,7 +914,7 @@ fn f9_vectorized_undo_count_and_decimal_all_tiers() {
     let allocator = tas.allocator();
 
     let n = 500usize;
-    let frame = Frame::new(false, -31, 0, false).unwrap();
+    let frame = Frame::from_legacy(false, -31, 0, false).unwrap();
     let partitions = marks(n, &[0, 100, 101, 250], &allocator);
     let rows = Rows {
         order: Order::Same(n),
@@ -919,6 +922,7 @@ fn f9_vectorized_undo_count_and_decimal_all_tiers() {
         peers: None,
         times: None,
         is_time_descending: None,
+        range: None,
         failed: None,
         is_output_staged: false,
     };
@@ -1168,19 +1172,19 @@ fn f10_adaptive_range_stream_handoff_and_edge_cases() {
         (
             "short_handoff",
             (0..n).map(|i| (i as i64) * 10).collect(),
-            Frame::new(true, -20, 0, false).unwrap(),
+            Frame::from_legacy(true, -20, 0, false).unwrap(),
             Some(false),
         ),
         (
             "long_single",
             (0..n).map(|i| (i as i64) * 10).collect(),
-            Frame::new(true, -400, 0, false).unwrap(),
+            Frame::from_legacy(true, -400, 0, false).unwrap(),
             Some(false),
         ),
         (
             "huge_handoff",
             (0..huge_n).map(|i| i as i64).collect(),
-            Frame::new(true, -(4 * PIECE as i64), 0, false).unwrap(),
+            Frame::from_legacy(true, -(4 * PIECE as i64), 0, false).unwrap(),
             Some(false),
         ),
         (
@@ -1194,7 +1198,7 @@ fn f10_adaptive_range_stream_handoff_and_edge_cases() {
                     }
                 })
                 .collect(),
-            Frame::new(true, -15, 0, false).unwrap(),
+            Frame::from_legacy(true, -15, 0, false).unwrap(),
             Some(true),
         ),
         (
@@ -1202,7 +1206,7 @@ fn f10_adaptive_range_stream_handoff_and_edge_cases() {
             (0..n)
                 .map(|i| if i < 25 { NULL_TIME } else { (i as i64) * 5 })
                 .collect(),
-            Frame::new(true, -15, 0, false).unwrap(),
+            Frame::from_legacy(true, -15, 0, false).unwrap(),
             Some(false),
         ),
         (
@@ -1216,13 +1220,13 @@ fn f10_adaptive_range_stream_handoff_and_edge_cases() {
                     }
                 })
                 .collect(),
-            Frame::new(true, -10, 0, false).unwrap(),
+            Frame::from_legacy(true, -10, 0, false).unwrap(),
             Some(true),
         ),
         (
             "hi_neg_nan_inf",
             (0..n).map(|i| (i as i64) * 10).collect(),
-            Frame::new(true, -30, -10, false).unwrap(),
+            Frame::from_legacy(true, -30, -10, false).unwrap(),
             Some(false),
         ),
     ];
@@ -1256,6 +1260,7 @@ fn f10_adaptive_range_stream_handoff_and_edge_cases() {
             peers: None,
             times: Some(Cells::column(times.as_ptr() as u64, 8)),
             is_time_descending: *is_desc,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -1463,14 +1468,16 @@ fn f4_shared_sliding_and_single_doubles_exact_parity() {
     // 1) Stored window: test both delivered (Order::Same) and sorted (Order::Narrow -> ArgCache!)
     //    and both ROWS (30 rows & > BLOCK rows for Tree) and RANGE frames!
     let frames = [
-        Frame::new(false, -29, 0, false).unwrap(),
-        Frame::new(false, -150, 0, false).unwrap(),
-        Frame::new(true, -120, 0, false).unwrap(),
+        Frame::from_legacy(false, -29, 0, false).unwrap(),
+        Frame::from_legacy(false, -150, 0, false).unwrap(),
+        Frame::from_legacy(true, -120, 0, false).unwrap(),
     ];
     for &frame in &frames {
         for &is_partitioned in &[false, true] {
             for &is_sorted_order in &[false, true] {
-                if frame.is_range && is_sorted_order {
+                if frame.mode == crate::kernel::window::frame::FrameMode::LegacyTimeRange
+                    && is_sorted_order
+                {
                     continue; // RANGE requires timestamp order
                 }
                 let kept = [
@@ -1506,7 +1513,9 @@ fn f4_shared_sliding_and_single_doubles_exact_parity() {
                 } else {
                     &[]
                 };
-                let time_col = frame.is_range.then_some(1u32);
+                let time_col = (frame.mode
+                    == crate::kernel::window::frame::FrameMode::LegacyTimeRange)
+                    .then_some(1u32);
 
                 // Combined execution (triggers SharedSlidingDoubles + ArgCache!)
                 let calls: Vec<CallOver> = families
@@ -1593,7 +1602,7 @@ fn f4_shared_sliding_and_single_doubles_exact_parity() {
 
     // 2) Unpartitioned stream: bol4 (avg + stddev_samp + min + max) + sum + count(x) on ROWS 29 PRECEDING
     //    (exercises SharedSingleDoubles in Lane::new and Lane::run + clear!)
-    let stream_frame = Frame::new(false, -29, 0, false).unwrap();
+    let stream_frame = Frame::from_legacy(false, -29, 0, false).unwrap();
     let stream_kept = [Kept { column: 0, ty: SqlType::DOUBLE, is_output: false }];
     let stream_order = SpecOrder {
         keys: &[],
@@ -1793,7 +1802,7 @@ fn f8_narrow_radix_scatter_below_and_above_threshold() {
             delivered_keys: 0,
             has_exact_peers: false,
         };
-        let frame = Frame::new(false, -7, 0, false).unwrap();
+        let frame = Frame::from_legacy(false, -7, 0, false).unwrap();
         let calls = [
             CallOver {
                 family: Family::FirstValue,
@@ -1952,7 +1961,7 @@ fn f8_narrow_radix_scatter_below_and_above_threshold() {
         family: Family::Sum,
         args: &[1],
         result: dec256_ty,
-        frame: Frame::new(false, -1, 0, false).unwrap(),
+        frame: Frame::from_legacy(false, -1, 0, false).unwrap(),
         is_ignoring_nulls: false,
         params: &[],
         position: 17,
@@ -2061,7 +2070,7 @@ fn f1_counted_sort_partition_counts_skew_and_spills() {
                 delivered_keys: 1,
                 has_exact_peers: false,
             };
-            let frame = Frame::new(false, -5, 0, false).unwrap();
+            let frame = Frame::from_legacy(false, -5, 0, false).unwrap();
             let calls = [
                 CallOver {
                     family: Family::Avg,
@@ -2324,7 +2333,7 @@ fn f1_counted_sort_key_types_range_and_variable_args() {
             delivered_keys: 1,
             has_exact_peers: false,
         };
-        let range_frame = Frame::new(true, -500, 0, false).unwrap();
+        let range_frame = Frame::from_legacy(true, -500, 0, false).unwrap();
         let calls = [
             CallOver {
                 family: Family::Avg,
@@ -2495,7 +2504,7 @@ fn f1_counted_sort_errors_and_oom_zero_leaks() {
             family: Family::Sum,
             args: &[1],
             result: dec256_ty,
-            frame: Frame::new(false, -1, 0, false).unwrap(),
+            frame: Frame::from_legacy(false, -1, 0, false).unwrap(),
             is_ignoring_nulls: false,
             params: &[],
             position: 9,
@@ -2593,7 +2602,7 @@ fn f1_counted_sort_errors_and_oom_zero_leaks() {
                 family: Family::Avg,
                 args: &[1],
                 result: SqlType::DOUBLE,
-                frame: Frame::new(false, -15, 0, false).unwrap(),
+                frame: Frame::from_legacy(false, -15, 0, false).unwrap(),
                 is_ignoring_nulls: false,
                 params: &[],
                 position: 0,
@@ -2760,10 +2769,11 @@ fn simd_narrow_extremes_and_steady_rows_values() {
         peers: None,
         times: None,
         is_time_descending: None,
+        range: None,
         failed: None,
         is_output_staged: false,
     };
-    let frame = Frame::new(false, -17, 0, false).unwrap();
+    let frame = Frame::from_legacy(false, -17, 0, false).unwrap();
 
     macro_rules! check_narrow {
         ($ty:ty, $vals:expr) => {{
@@ -2924,13 +2934,13 @@ fn simd_narrow_extremes_and_steady_rows_values() {
 
     let vals: Vec<i64> = (0..n).map(|i| (i as i64) * 100 + 7).collect();
     let picks = [
-        Pick::Nth(0, Frame::new(false, -9, 0, false).unwrap()),
-        Pick::Nth(0, Frame::new(false, -5, 4, false).unwrap()),
-        Pick::Nth(3, Frame::new(false, -10, 2, false).unwrap()),
-        Pick::Nth(7, Frame::new(false, -3, 10, false).unwrap()),
-        Pick::Nth(20, Frame::new(false, -3, 5, false).unwrap()),
-        Pick::Last(Frame::new(false, -5, 6, false).unwrap()),
-        Pick::Last(Frame::new(false, 0, 5, false).unwrap()),
+        Pick::Nth(0, Frame::from_legacy(false, -9, 0, false).unwrap()),
+        Pick::Nth(0, Frame::from_legacy(false, -5, 4, false).unwrap()),
+        Pick::Nth(3, Frame::from_legacy(false, -10, 2, false).unwrap()),
+        Pick::Nth(7, Frame::from_legacy(false, -3, 10, false).unwrap()),
+        Pick::Nth(20, Frame::from_legacy(false, -3, 5, false).unwrap()),
+        Pick::Last(Frame::from_legacy(false, -5, 6, false).unwrap()),
+        Pick::Last(Frame::from_legacy(false, 0, 5, false).unwrap()),
     ];
     for &pick in &picks {
         let expected: Vec<i64> = (0..n)
@@ -2942,8 +2952,16 @@ fn simd_narrow_extremes_and_steady_rows_values() {
                     Pick::Last(f) => (f, None),
                     _ => unreachable!(),
                 };
-                let lo = (p as i64 + frame.lo).clamp(s as i64, e as i64) as usize;
-                let hi = (p as i64 + frame.hi + 1).clamp(s as i64, e as i64) as usize;
+                let signed_off = |b: crate::kernel::window::frame::Bound| match b.kind {
+                    crate::kernel::window::frame::BoundKind::Preceding => {
+                        -(b.offset.as_u64() as i64)
+                    }
+                    crate::kernel::window::frame::BoundKind::CurrentRow => 0,
+                    crate::kernel::window::frame::BoundKind::Following => b.offset.as_u64() as i64,
+                    _ => unreachable!(),
+                };
+                let lo = (p as i64 + signed_off(frame.lo)).clamp(s as i64, e as i64) as usize;
+                let hi = (p as i64 + signed_off(frame.hi) + 1).clamp(s as i64, e as i64) as usize;
                 match idx {
                     Some(k) => {
                         let pos = lo.saturating_add(k);
@@ -3525,7 +3543,7 @@ fn f8_narrow_radix_scatter_all_consumers_and_tiers() {
             family: Family::Avg,
             args: &[1],
             result: SqlType::DOUBLE,
-            frame: Frame::new(false, -7, 0, false).unwrap(),
+            frame: Frame::from_legacy(false, -7, 0, false).unwrap(),
             is_ignoring_nulls: false,
             params: &[],
             position: 0,
@@ -3637,8 +3655,9 @@ fn f8_narrow_radix_scatter_all_consumers_and_tiers() {
             f64::to_bits(0.25) as i64,
             f64::to_bits(0.75) as i64,
         ];
-        let sliding_frame = Frame::new(false, -15, 0, false).unwrap();
-        let excl_frame = Frame::new(false, UNBOUNDED_PRECEDING, UNBOUNDED_FOLLOWING, true).unwrap();
+        let sliding_frame = Frame::from_legacy(false, -15, 0, false).unwrap();
+        let excl_frame =
+            Frame::from_legacy(false, UNBOUNDED_PRECEDING, UNBOUNDED_FOLLOWING, true).unwrap();
         let uniform_params = [50i64, 100_000];
         let bucket_params = [20i64, 100_000, 0];
         let sdt_params = [f64::to_bits(2.5) as i64];

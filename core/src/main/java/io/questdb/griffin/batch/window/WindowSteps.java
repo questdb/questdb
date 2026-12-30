@@ -302,8 +302,11 @@ public final class WindowSteps {
 
         // adds call index to a step with the keys, or to any when they are null; a stream knows the peers of one order alone
         private void addToStep(int index, @Nullable IntList keys, IntList arguments) {
-            final IntList order = BatchWindowCompiler.orderColumns(plan.getSpecs().getQuick(index), input);
-            final IntList peers = isStreamed && BatchWindowCompiler.readsPeers(calls.getQuick(index)) ? order : null;
+            final WindowSpec spec = plan.getSpecs().getQuick(index);
+            final IntList order = BatchWindowCompiler.orderColumns(spec, input);
+            final int timestampType = base.getTimestampIndex() < 0 ? ColumnType.UNDEFINED : base.getTimestampType();
+            final WindowFrame frame = WindowFrame.of(calls.getQuick(index), spec, timestampType);
+            final IntList peers = isStreamed && BatchWindowCompiler.readsPeers(calls.getQuick(index), frame) ? order : null;
             WindowStep.Slots step = null;
             for (int s = 0, n = steps.size(); s < n && step == null; s++) {
                 final WindowStep.Slots other = steps.getQuick(s);

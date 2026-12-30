@@ -149,6 +149,7 @@ fn check_parallel_percentile_f64<const IS_CONT: bool>(
         peers: None,
         times: None,
         is_time_descending: None,
+        range: None,
         failed: None,
         is_output_staged: false,
     };
@@ -280,6 +281,7 @@ fn check_parallel_percentile_i64(
         peers: None,
         times: None,
         is_time_descending: None,
+        range: None,
         failed: None,
         is_output_staged: false,
     };
@@ -748,6 +750,7 @@ fn parallel_whole_partition_spanning_direct_and_deferred_union() {
             peers: None,
             times: None,
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -933,6 +936,7 @@ fn parallel_whole_partition_spanning_direct_and_deferred_union() {
                 peers: None,
                 times: None,
                 is_time_descending: None,
+                range: None,
                 failed: None,
                 is_output_staged: false,
             };
@@ -1004,6 +1008,7 @@ fn parallel_whole_partition_spanning_direct_and_deferred_union() {
                 peers: None,
                 times: None,
                 is_time_descending: None,
+                range: None,
                 failed: None,
                 is_output_staged: false,
             };
@@ -1054,6 +1059,7 @@ fn parallel_whole_partition_spanning_direct_and_deferred_union() {
             peers: None,
             times: None,
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -1118,6 +1124,7 @@ fn parallel_percentile_and_whole_partition_oom_zero_leaks() {
                 peers: None,
                 times: None,
                 is_time_descending: None,
+                range: None,
                 failed: None,
                 is_output_staged: false,
             };
@@ -1154,6 +1161,7 @@ fn parallel_percentile_and_whole_partition_oom_zero_leaks() {
             peers: None,
             times: None,
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -1390,6 +1398,7 @@ fn parallel_percentile_multi_round_refine_and_union_oom_and_errors() {
             peers: None,
             times: None,
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -1426,6 +1435,7 @@ fn parallel_percentile_multi_round_refine_and_union_oom_and_errors() {
             peers: None,
             times: None,
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -1465,6 +1475,7 @@ fn parallel_percentile_multi_round_refine_and_union_oom_and_errors() {
             peers: None,
             times: None,
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -1525,6 +1536,7 @@ fn parallel_percentile_multi_round_refine_and_union_oom_and_errors() {
             peers: None,
             times: None,
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -1615,6 +1627,7 @@ fn narrow_range_and_multi_level_multi_percentile_refined_gathers() {
                     peers: None,
                     times: None,
                     is_time_descending: None,
+                    range: None,
                     failed: None,
                     is_output_staged: false,
                 };

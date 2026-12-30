@@ -58,24 +58,38 @@ import static java.lang.foreign.ValueLayout.JAVA_LONG;
  */
 public final class NativeWindow {
     // a call: ints, the code of its function (see familyOf) and the type of its result; the kept columns that it reads,
-    // ints; its constants, longs; its frame, the bounds as rows or as units of the designated timestamp, from
-    // Long.MIN_VALUE for UNBOUNDED PRECEDING to Long.MAX_VALUE for UNBOUNDED FOLLOWING; whether the frame counts time;
-    // whether a frame that is the whole partition leaves out the current row; IGNORE NULLS; the order it runs in; and
+    // ints; its constants, longs; its frame, lo and hi as 256-bit little-endian unsigned magnitudes (4 longs each);
+    // frame mode, lo bound kind, hi bound kind and exclusion mode as bytes; IGNORE NULLS; the order it runs in; and
     // where an error of the call points at in the query
+    public static final byte BOUND_CURRENT_ROW = 2;
+    public static final byte BOUND_FOLLOWING = 3;
+    public static final byte BOUND_PRECEDING = 1;
+    public static final byte BOUND_UNBOUNDED_FOLLOWING = 4;
+    public static final byte BOUND_UNBOUNDED_PRECEDING = 0;
     public static final int CALL_ARGS_OFFSET = 8;
     public static final int CALL_ARG_COUNT_OFFSET = 16;
+    public static final int CALL_EXCLUSION_OFFSET = 107;
     public static final int CALL_FAMILY_OFFSET = 0;
-    public static final int CALL_HI_OFFSET = 48;
-    public static final int CALL_IS_EXCLUDING_CURRENT_OFFSET = 60;
-    public static final int CALL_IS_IGNORING_NULLS_OFFSET = 64;
-    public static final int CALL_IS_RANGE_OFFSET = 56;
+    public static final int CALL_FRAME_MODE_OFFSET = 104;
+    public static final int CALL_HI_KIND_OFFSET = 106;
+    public static final int CALL_HI_OFFSET = 72;
+    public static final int CALL_IS_IGNORING_NULLS_OFFSET = 108;
+    public static final int CALL_LO_KIND_OFFSET = 105;
     public static final int CALL_LO_OFFSET = 40;
-    public static final int CALL_ORDER_OFFSET = 68;
+    public static final int CALL_ORDER_OFFSET = 112;
     public static final int CALL_PARAMS_OFFSET = 24;
     public static final int CALL_PARAM_COUNT_OFFSET = 32;
-    public static final int CALL_POSITION_OFFSET = 72;
+    public static final int CALL_POSITION_OFFSET = 116;
     public static final int CALL_RESULT_OFFSET = 4;
-    public static final int CALL_SIZE = 80;
+    public static final int CALL_SIZE = 120;
+    public static final byte EXCLUSION_CURRENT_ROW = 1;
+    public static final byte EXCLUSION_GROUP = 2;
+    public static final byte EXCLUSION_NO_OTHERS = 0;
+    public static final byte EXCLUSION_TIES = 3;
+    public static final byte FRAME_MODE_GROUPS = 2;
+    public static final byte FRAME_MODE_LEGACY_TIME_RANGE = 3;
+    public static final byte FRAME_MODE_RANGE = 1;
+    public static final byte FRAME_MODE_ROWS = 0;
     // a batch: the descriptors of its columns; its rows; the place of the first one in the order of the input, from which
     // those of the others count up, where no other batch has one; and a byte for each column that is not 0 when its values
     // stay until the execution ends, so that nobody copies them, or 0 when none do

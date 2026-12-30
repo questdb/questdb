@@ -376,8 +376,9 @@ impl Case<'_> {
 
 /// The frames that SQL has for `family`.
 fn frames(family: Family) -> Vec<Frame> {
-    let frame =
-        |is_range, lo, hi, is_excluding| Frame::new(is_range, lo, hi, is_excluding).unwrap();
+    let frame = |is_range, lo, hi, is_excluding| {
+        Frame::from_legacy(is_range, lo, hi, is_excluding).unwrap()
+    };
     let whole = frame(false, UNBOUNDED_PRECEDING, UNBOUNDED_FOLLOWING, false);
     match family {
         Family::Avg
@@ -427,7 +428,7 @@ fn frames(family: Family) -> Vec<Frame> {
 
 fn has_null_modes(family: Family) -> bool {
     use Family::*;
-    matches!(family, FirstValue | LastValue | Lag | Lead)
+    matches!(family, FirstValue | LastValue | NthValue | Lag | Lead)
 }
 
 /// Runs `test` with a call of every family, whose types and frame are random: with the
@@ -800,6 +801,7 @@ fn totals_have_the_results_of_whole_partitions() {
             peers: None,
             times: None,
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -877,6 +879,7 @@ fn a_total_that_fails_does_so_in_each_row_of_its_partition() {
             peers: None,
             times: None,
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -1198,13 +1201,14 @@ fn the_sign_of_a_zero_sum_depends_on_where_it_starts() {
         };
         run(&mut *function.unwrap(), &rows, rng);
         let Frame { lo, hi, .. } = call.frame;
-        let is_sliding = lo != UNBOUNDED_PRECEDING && hi == 0;
+        let is_sliding = !lo.is_unbounded_preceding() && hi.is_current_row();
         for (position, sum) in window.layout.load::<f64>(2).into_iter().enumerate() {
             let rows = frame_rows(&window.layout, &window.times, call.frame, position);
             assert_eq!(rows.is_empty(), sum.is_nan());
             let has_first = rows.first() == Some(&window.layout.partition(position).0);
             let is_first = call.frame.is_whole() || is_sliding && has_first;
-            let is_copy = (lo, hi) == (0, 0) && !call.frame.is_range;
+            let is_copy = call.frame.is_current_row()
+                && call.frame.mode == crate::kernel::window::frame::FrameMode::Rows;
             let is_negative = is_first && call.is_partitioned || is_copy;
             assert!(rows.is_empty() || sum == 0.0 && sum.is_sign_negative() == is_negative);
         }
@@ -1229,7 +1233,7 @@ fn an_infinity_shows_in_frames_that_give_a_row_its_own_value() {
         ];
         let family = families[rng.random_range(0..5)];
         let lo = [0, -1, -3, UNBOUNDED_PRECEDING][rng.random_range(0..4)];
-        let frame = Frame::new(rng.random(), lo, 0, false).unwrap();
+        let frame = Frame::from_legacy(rng.random(), lo, 0, false).unwrap();
         let is_first = family == Family::FirstValue;
         let call = Call {
             family,
@@ -1255,14 +1259,16 @@ fn an_infinity_shows_in_frames_that_give_a_row_its_own_value() {
         };
         run(&mut *function.unwrap(), &rows, rng);
         let of_row = window.layout.load::<f64>(0);
-        let is_copy = lo == 0 && !frame.is_range;
+        let is_copy = lo == 0 && frame.mode == crate::kernel::window::frame::FrameMode::Rows;
         for (position, result) in window.layout.load::<f64>(2).into_iter().enumerate() {
             let rows = frame_rows(&window.layout, &window.times, frame, position);
             let mut finite = rows
                 .iter()
                 .map(|&row| of_row[row])
                 .filter(|value| value.is_finite());
-            let is_new = frame.is_range && call.is_partitioned && rows[0] == position;
+            let is_new = frame.mode == crate::kernel::window::frame::FrameMode::LegacyTimeRange
+                && call.is_partitioned
+                && rows[0] == position;
             let is_new = is_new && position == window.layout.partition(position).0;
             let expected = match finite.next() {
                 _ if is_copy => of_row[position],
@@ -1323,6 +1329,7 @@ fn whole_partition_writes_contiguous_values_of_every_width() {
         peers: None,
         times: None,
         is_time_descending: None,
+        range: None,
         failed: None,
         is_output_staged: false,
     };

@@ -56,7 +56,8 @@ public final class WindowPlan extends UnaryPlan {
      * window without an ORDER BY, which no other RANGE bound allows.
      */
     public static boolean readsDesignatedTimestamp(FunctionExpression call, WindowSpec spec) {
-        if (spec.getFramingMode() == WindowExpression.FRAMING_RANGE && spec.getRowsLo() == 0 && spec.getOrderByColumnIds().size() == 0) {
+        if (spec.getFramingMode() == WindowExpression.FRAMING_RANGE && !spec.isPeerRange()
+                && spec.getRowsLo() == 0 && spec.getOrderByColumnIds().size() == 0) {
             return true;
         }
         final WindowLowering.Family family = call.getOverload().getWindowLowering();

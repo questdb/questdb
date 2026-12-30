@@ -32,7 +32,9 @@ use crate::kernel::expr::vector::Value;
 use crate::kernel::row_store::FailedCells;
 use crate::kernel::simd::Tier;
 use crate::kernel::test_seed;
-use crate::kernel::window::frame::{Frame, UNBOUNDED_FOLLOWING, UNBOUNDED_PRECEDING};
+use crate::kernel::window::frame::{
+    BoundKind, Exclusion, Frame, FrameMode, UNBOUNDED_FOLLOWING, UNBOUNDED_PRECEDING,
+};
 use crate::kernel::window::marks::{bits_of, Marks};
 use crate::kernel::window::memory::{Cells, Order};
 use crate::kernel::window::{evaluate, tasks_of, Function, Rows};
@@ -50,6 +52,7 @@ mod percentile;
 mod pillar2_and_s8;
 mod places;
 mod single;
+mod sql_frames;
 pub(super) mod subsample;
 mod wave5b;
 
@@ -233,7 +236,7 @@ fn frame(rng: &mut StdRng) -> Frame {
         _ => bound(rng).max(lo),
     };
     let is_whole = lo == UNBOUNDED_PRECEDING && hi == UNBOUNDED_FOLLOWING;
-    Frame::new(is_range, lo, hi, is_whole && rng.random()).unwrap()
+    Frame::from_legacy(is_range, lo, hi, is_whole && rng.random()).unwrap()
 }
 
 /// The positions of the rows in the frame of `position`.
@@ -241,16 +244,44 @@ fn frame_rows(layout: &Layout, times: &[i64], frame: Frame, position: usize) -> 
     let (start, end) = layout.partition(position);
     let holds = |other: usize| {
         let rows = other as i128 - position as i128;
-        if frame.is_excluding_current && rows == 0 {
+        if frame.exclusion == Exclusion::CurrentRow && rows == 0 {
             return false;
         }
-        if !frame.is_range {
-            return rows >= frame.lo as i128 && rows <= frame.hi as i128;
+        match frame.mode {
+            FrameMode::Rows => {
+                let lo_ok = match frame.lo.kind {
+                    BoundKind::UnboundedPreceding => true,
+                    BoundKind::Preceding => rows >= -(frame.lo.offset.as_u64() as i128),
+                    BoundKind::CurrentRow => rows >= 0,
+                    BoundKind::Following => rows >= frame.lo.offset.as_u64() as i128,
+                    BoundKind::UnboundedFollowing => false,
+                };
+                let hi_ok = match frame.hi.kind {
+                    BoundKind::UnboundedPreceding => false,
+                    BoundKind::Preceding => rows <= -(frame.hi.offset.as_u64() as i128),
+                    BoundKind::CurrentRow => rows <= 0,
+                    BoundKind::Following => rows <= frame.hi.offset.as_u64() as i128,
+                    BoundKind::UnboundedFollowing => true,
+                };
+                lo_ok && hi_ok
+            }
+            FrameMode::LegacyTimeRange => {
+                let time = times[position].abs_diff(times[other]);
+                let lo_ok = match frame.lo.kind {
+                    BoundKind::UnboundedPreceding => true,
+                    BoundKind::Preceding => time <= frame.lo.offset.as_u64(),
+                    BoundKind::CurrentRow => time == 0,
+                    _ => false,
+                };
+                let hi_ok = match frame.hi.kind {
+                    BoundKind::CurrentRow => true,
+                    BoundKind::Preceding => time >= frame.hi.offset.as_u64(),
+                    _ => false,
+                };
+                rows <= 0 && lo_ok && hi_ok
+            }
+            _ => unreachable!("frame_rows handles Rows and LegacyTimeRange"),
         }
-        let time = times[position].abs_diff(times[other]);
-        rows <= 0
-            && (frame.lo == UNBOUNDED_PRECEDING || time <= frame.lo.unsigned_abs())
-            && (frame.hi == 0 || time >= frame.hi.unsigned_abs())
     };
     (start..end).filter(|&other| holds(other)).collect()
 }

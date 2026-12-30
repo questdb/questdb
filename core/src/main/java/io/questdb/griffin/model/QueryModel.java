@@ -1378,9 +1378,7 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
                                 sink.putAscii(", ");
                             }
                             orderBy.getQuick(k).toSink(sink);
-                            if (ac.getOrderByDirection().getQuick(k) == 1) {
-                                sink.putAscii(" desc");
-                            }
+                            putOrderDirection(sink, ac.getOrderByDirection().getQuick(k));
                         }
                     }
 

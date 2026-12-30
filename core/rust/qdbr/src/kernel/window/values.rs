@@ -46,7 +46,9 @@ use crate::kernel::row_store::FailedCells;
 use crate::kernel::simd::{dispatch, Simd as IsaSimd, SimdTask, Tier};
 use crate::kernel::sort::run::Loop;
 use crate::kernel::window::failures::Failures;
-use crate::kernel::window::frame::{Frame, UNBOUNDED_PRECEDING};
+use crate::kernel::window::frame::{
+    clamp_holes, BoundKind, Exclusion, Frame, FrameMode, PeerBounds,
+};
 use crate::kernel::window::marks::{bits_of, Marks, NONE, SUMMARY_WORDS, TASK_WORDS};
 use crate::kernel::window::memory::{with_row_of, with_width, Buffer, Cells};
 use crate::kernel::window::{task_positions, Function, Pass, Rows, Run};
@@ -112,17 +114,31 @@ pub enum Pick {
 }
 
 /// Steady `ROWS` fast-copy descriptor for `first_value`/`nth_value`/`last_value` without
-/// `IGNORE NULLS` or `EXCLUDE CURRENT ROW`.
+/// `IGNORE NULLS` or exclusions.
 #[derive(Copy, Clone)]
 enum SteadyRows {
-    /// `Pick::Nth(number, frame)` with `lo <= 0`, `hi >= 0`, `lo <= hi`.
+    /// `Pick::Nth(number, frame)` with `lo <= 0` (`Preceding(d_lo)` / `CurrentRow`),
+    /// `hi >= 0` (`CurrentRow` / `Following(d_hi)` / `UnboundedFollowing`).
     Nth {
         number: usize,
         d_lo: usize,
-        d_hi: usize,
+        /// `None` for `UNBOUNDED FOLLOWING`, `Some(d)` for `CURRENT ROW` (`0`) / `d FOLLOWING`.
+        d_hi: Option<usize>,
     },
-    /// `Pick::Last(frame)` with `hi > 0`, `lo <= hi`.
-    Last { lo: i64, d_hi: usize },
+    /// `Pick::Nth(number, frame)` with `lo = f_lo FOLLOWING`, `hi = Following(d_hi)` or
+    /// `UnboundedFollowing`.
+    NthFollowing {
+        number: usize,
+        f_lo: usize,
+        d_hi: Option<usize>,
+    },
+    /// `Pick::Last(frame)` with `hi = Following(d_hi)` or `UnboundedFollowing`.
+    Last {
+        /// `Some(f_lo)` when `lo = f_lo FOLLOWING`, else `None` (`lo <= 0`).
+        f_lo: Option<usize>,
+        /// `None` for `UNBOUNDED FOLLOWING`, `Some(d_hi)` for `d_hi FOLLOWING`.
+        d_hi: Option<usize>,
+    },
 }
 /// What a row gets when no other row has a value for it, unless it has a default.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -136,13 +152,21 @@ pub enum Missing {
 
 impl Pick {
     /// What a row without another row gets: its own value from `first_value() IGNORE NULLS`
-    /// over a frame with a bounded start that ends at it.
+    /// over a non-excluded `ROWS` or legacy `RANGE` frame with a bounded backward start ending
+    /// at the current row; `Missing::Null` for all other frames (including exclusions, `GROUPS`,
+    /// SQL:2011 `RANGE`, and `lo > 0`).
     pub fn missing(self, is_ignoring_nulls: bool, is_partitioned: bool) -> Missing {
         match self {
             Pick::Nth(0, frame)
-                if is_ignoring_nulls && frame.lo != UNBOUNDED_PRECEDING && frame.hi == 0 =>
+                if is_ignoring_nulls
+                    && frame.exclusion == Exclusion::NoOthers
+                    && matches!(frame.mode, FrameMode::Rows | FrameMode::LegacyTimeRange)
+                    && !frame.is_statically_empty()
+                    && !frame.lo.is_unbounded_preceding()
+                    && !frame.lo.is_following()
+                    && frame.hi.is_current_row() =>
             {
-                match frame.is_range && is_partitioned {
+                match frame.mode == FrameMode::LegacyTimeRange && is_partitioned {
                     true => Missing::OwnAfterFirst,
                     false => Missing::Own,
                 }
@@ -192,11 +216,6 @@ impl Values {
         allocator: &QdbAllocator,
     ) -> KernelResult<Self> {
         let no_value = || KernelError::invalid("no window function takes values of the type");
-        if is_ignoring_nulls && matches!(pick, Pick::Nth(n, _) if n > 0) {
-            return Err(KernelError::invalid(
-                "nth_value does not support IGNORE NULLS",
-            ));
-        }
         // the current row's own value counts, NULL or not
         let is_ignoring_nulls =
             is_ignoring_nulls && !matches!(pick, Pick::Before(0) | Pick::After(0));
@@ -207,14 +226,15 @@ impl Values {
                 Pick::Before(offset) => Pick::Before(near(offset)),
                 Pick::After(offset) => Pick::After(near(offset)),
                 // the frame has the row it ends at, unless that is before the partition
-                Pick::Last(frame) if !frame.is_range && frame.hi < 0 => {
-                    let offset = usize::try_from(frame.hi.unsigned_abs());
-                    let offset = near(offset.unwrap_or(usize::MAX));
-                    if is_ignoring_nulls {
-                        pick
-                    } else {
-                        Pick::Before(offset)
-                    }
+                Pick::Last(frame)
+                    if !is_ignoring_nulls
+                        && frame.mode == FrameMode::Rows
+                        && frame.exclusion == Exclusion::NoOthers
+                        && !frame.is_statically_empty()
+                        && frame.hi.is_preceding() =>
+                {
+                    let offset = usize::try_from(frame.hi.offset.as_u64()).unwrap_or(usize::MAX);
+                    Pick::Before(near(offset))
                 }
                 pick => pick,
             },
@@ -249,7 +269,14 @@ impl Values {
             _ if self.present.is_some() => None,
             Pick::Before(rows) => Some(-(rows as isize)),
             Pick::After(rows) => Some(rows as isize),
-            Pick::Last(frame) if frame.hi == 0 => Some(0),
+            Pick::Last(frame)
+                if frame.exclusion == Exclusion::NoOthers
+                    && matches!(frame.mode, FrameMode::Rows | FrameMode::LegacyTimeRange)
+                    && !frame.is_statically_empty()
+                    && frame.hi.is_current_row() =>
+            {
+                Some(0)
+            }
             _ => None,
         }
     }
@@ -263,31 +290,51 @@ impl Values {
         }
         match self.pick {
             Pick::Nth(number, frame)
-                if !frame.is_range
-                    && !frame.is_excluding_current
-                    && frame.lo != UNBOUNDED_PRECEDING
-                    && frame.lo <= 0
-                    && frame.hi >= 0 =>
+                if frame.mode == FrameMode::Rows
+                    && frame.exclusion == Exclusion::NoOthers
+                    && !frame.is_statically_empty() =>
             {
-                let d_lo = usize::try_from(frame.lo.unsigned_abs()).ok()?;
-                let d_hi = usize::try_from(frame.hi).ok()?;
-                Some(SteadyRows::Nth { number, d_lo, d_hi })
+                let d_hi = match frame.hi.kind {
+                    BoundKind::CurrentRow => Some(0usize),
+                    BoundKind::Following => Some(usize::try_from(frame.hi.offset.as_u64()).ok()?),
+                    BoundKind::UnboundedFollowing => None,
+                    _ => return None,
+                };
+                match frame.lo.kind {
+                    BoundKind::Preceding => {
+                        let d_lo = usize::try_from(frame.lo.offset.as_u64()).ok()?;
+                        Some(SteadyRows::Nth { number, d_lo, d_hi })
+                    }
+                    BoundKind::CurrentRow => Some(SteadyRows::Nth { number, d_lo: 0, d_hi }),
+                    BoundKind::Following => {
+                        let f_lo = usize::try_from(frame.lo.offset.as_u64()).ok()?;
+                        Some(SteadyRows::NthFollowing { number, f_lo, d_hi })
+                    }
+                    _ => None,
+                }
             }
             Pick::Last(frame)
-                if !frame.is_range
-                    && !frame.is_excluding_current
-                    && frame.hi > 0
-                    && frame.lo <= frame.hi =>
+                if frame.mode == FrameMode::Rows
+                    && frame.exclusion == Exclusion::NoOthers
+                    && !frame.is_statically_empty() =>
             {
-                let d_hi = usize::try_from(frame.hi).ok()?;
-                Some(SteadyRows::Last { lo: frame.lo, d_hi })
+                let d_hi = match frame.hi.kind {
+                    BoundKind::Following => Some(usize::try_from(frame.hi.offset.as_u64()).ok()?),
+                    BoundKind::UnboundedFollowing => None,
+                    _ => return None,
+                };
+                let f_lo = match frame.lo.kind {
+                    BoundKind::Following => Some(usize::try_from(frame.lo.offset.as_u64()).ok()?),
+                    _ => None,
+                };
+                Some(SteadyRows::Last { f_lo, d_hi })
             }
             _ => None,
         }
     }
 
-    /// Writes `first_value`/`nth_value`/`last_value` over steady bounded `ROWS` frames via
-    /// contiguous slice copies and fills instead of per-row bounds and branches.
+    /// Writes `first_value`/`nth_value`/`last_value` over steady `ROWS` frames via contiguous
+    /// slice copies and fills instead of per-row bounds and branches.
     #[inline(always)]
     fn write_steady_rows<T: Value>(
         &self,
@@ -326,7 +373,10 @@ impl Values {
                             if let Some(nth) =
                                 run.start.checked_add(number).filter(|&n| n < run.end)
                             {
-                                let valid_start = nth.saturating_sub(d_hi).clamp(run.lo, clamp_end);
+                                let valid_start = match d_hi {
+                                    Some(dh) => nth.saturating_sub(dh).clamp(run.lo, clamp_end),
+                                    None => run.lo,
+                                };
                                 fill_missing(
                                     &mut pre_dst[..valid_start - run.lo],
                                     run.start,
@@ -343,7 +393,9 @@ impl Values {
                         }
                         if clamp_end < run.hi {
                             let body_dst = &mut dst[clamp_end - run.lo..];
-                            if number > d_lo.saturating_add(d_hi) {
+                            let exceeds_width =
+                                d_hi.is_some_and(|dh| number > d_lo.saturating_add(dh));
+                            if exceeds_width {
                                 fill_missing(body_dst, run.start, clamp_end..run.hi);
                             } else if number <= d_lo {
                                 let shift_back = d_lo - number;
@@ -372,19 +424,44 @@ impl Values {
                             }
                         }
                     }
-                    SteadyRows::Last { lo, d_hi } => {
-                        let valid_end = if lo <= 0 {
-                            run.hi
+                    SteadyRows::NthFollowing { number, f_lo, d_hi } => {
+                        let exceeds_width = d_hi.is_some_and(|dh| number > dh - f_lo);
+                        if exceeds_width {
+                            fill_missing(dst, run.start, run.lo..run.hi);
                         } else {
-                            let skip = usize::try_from(lo).unwrap_or(usize::MAX);
-                            run.end.saturating_sub(skip).clamp(run.lo, run.hi)
+                            let shift_fwd = f_lo.saturating_add(number);
+                            let copy_end = run.end.saturating_sub(shift_fwd).clamp(run.lo, run.hi);
+                            if run.lo < copy_end {
+                                let src = (run.lo + shift_fwd)..(copy_end + shift_fwd);
+                                // SAFETY: `new` asked for readable values.
+                                let vals =
+                                    unsafe { self.values.values::<T>(rows.order, src, buffer) }?;
+                                dst[..copy_end - run.lo].copy_from_slice(vals);
+                            }
+                            fill_missing(
+                                &mut dst[copy_end - run.lo..],
+                                run.start,
+                                copy_end..run.hi,
+                            );
+                        }
+                    }
+                    SteadyRows::Last { f_lo, d_hi } => {
+                        let valid_end = match f_lo {
+                            Some(skip) => run.end.saturating_sub(skip).clamp(run.lo, run.hi),
+                            None => run.hi,
                         };
-                        let copy_end = run.end.saturating_sub(d_hi).clamp(run.lo, valid_end);
-                        if run.lo < copy_end {
-                            let src = (run.lo + d_hi)..(copy_end + d_hi);
-                            // SAFETY: `new` asked for readable values.
-                            let vals = unsafe { self.values.values::<T>(rows.order, src, buffer) }?;
-                            dst[..copy_end - run.lo].copy_from_slice(vals);
+                        let copy_end = match d_hi {
+                            Some(dh) => run.end.saturating_sub(dh).clamp(run.lo, valid_end),
+                            None => run.lo,
+                        };
+                        if let Some(dh) = d_hi {
+                            if run.lo < copy_end {
+                                let src = (run.lo + dh)..(copy_end + dh);
+                                // SAFETY: `new` asked for readable values.
+                                let vals =
+                                    unsafe { self.values.values::<T>(rows.order, src, buffer) }?;
+                                dst[..copy_end - run.lo].copy_from_slice(vals);
+                            }
                         }
                         if copy_end < valid_end {
                             // SAFETY: `valid_end > copy_end >= run.lo >= run.start`, so `run.end > 0`.
@@ -399,14 +476,14 @@ impl Values {
         )
     }
 
-    /// Returns `Some((is_last, is_excluding_current))` for `first_value`/`last_value IGNORE NULLS`
-    /// over `Frame::WHOLE`, which resolves in O(1) per partition without building frame bounds.
+    /// Returns `Some((is_last, exclusion))` for `first_value`/`last_value IGNORE NULLS` over
+    /// `Frame::WHOLE`, which resolves in O(1) per partition without building frame bounds.
     #[inline(always)]
-    fn whole_ignoring_nulls(&self) -> Option<(bool, bool)> {
+    fn whole_ignoring_nulls(&self) -> Option<(bool, Exclusion)> {
         self.present.as_ref()?;
         match self.pick {
-            Pick::Nth(0, frame) if frame.is_whole() => Some((false, frame.is_excluding_current)),
-            Pick::Last(frame) if frame.is_whole() => Some((true, frame.is_excluding_current)),
+            Pick::Nth(0, frame) if frame.is_whole() => Some((false, frame.exclusion)),
+            Pick::Last(frame) if frame.is_whole() => Some((true, frame.exclusion)),
             _ => None,
         }
     }
@@ -466,14 +543,15 @@ impl Values {
         )
     }
 
-    /// O(1)-per-partition fill for `first_value` / `last_value IGNORE NULLS` over `Frame::WHOLE`.
+    /// O(1)-per-partition fill for `first_value` / `last_value IGNORE NULLS` over `Frame::WHOLE`
+    /// across all four SQL:2011 exclusion modes.
     #[inline(always)]
     fn write_whole_ignoring_nulls<T: Value>(
         &self,
         rows: &Rows,
         piece: &Range<usize>,
         is_last: bool,
-        is_excl: bool,
+        exclusion: Exclusion,
         out: &mut [T],
     ) -> KernelResult<()> {
         let Some(present) = &self.present else {
@@ -510,28 +588,130 @@ impl Values {
                 // SAFETY: `new` guarantees readable values for all rows.
                 let val1: T = unsafe { self.values.read(rows.order.row(first1)) };
                 dst.fill(val1);
-                if is_excl && (run.lo..run.hi).contains(&first1) {
-                    let first2 = if is_last {
-                        present.last_before(first1)
-                    } else {
-                        present.next(first1 + 1)
-                    };
-                    let valid2 = first2 != NONE && first2 >= run.start && first2 < run.end;
-                    let src2 = if valid2 { first2 } else { NONE };
-                    dst[first1 - run.lo] = if valid2 {
-                        // SAFETY: `new` guarantees readable values for all rows.
-                        unsafe { self.values.read(rows.order.row(first2)) }
-                    } else {
-                        self.missing(rows, run.start, first1)
-                    };
-                    if rows.failed.is_some() {
-                        self.fail(
-                            rows,
-                            (run.lo..run.hi).map(|p| (p, if p == first1 { src2 } else { first1 })),
-                        )?;
+                match exclusion {
+                    Exclusion::NoOthers => {
+                        if rows.failed.is_some() {
+                            self.fail(rows, (run.lo..run.hi).map(|p| (p, first1)))?;
+                        }
                     }
-                } else if rows.failed.is_some() {
-                    self.fail(rows, (run.lo..run.hi).map(|p| (p, first1)))?;
+                    Exclusion::CurrentRow => {
+                        if (run.lo..run.hi).contains(&first1) {
+                            let first2 = if is_last {
+                                present.last_before(first1)
+                            } else {
+                                present.next(first1 + 1)
+                            };
+                            let valid2 = first2 != NONE && first2 >= run.start && first2 < run.end;
+                            let src2 = if valid2 { first2 } else { NONE };
+                            dst[first1 - run.lo] = if valid2 {
+                                // SAFETY: `new` guarantees readable values for all rows.
+                                unsafe { self.values.read(rows.order.row(first2)) }
+                            } else {
+                                self.missing(rows, run.start, first1)
+                            };
+                            if rows.failed.is_some() {
+                                self.fail(
+                                    rows,
+                                    (run.lo..run.hi)
+                                        .map(|p| (p, if p == first1 { src2 } else { first1 })),
+                                )?;
+                            }
+                        } else if rows.failed.is_some() {
+                            self.fail(rows, (run.lo..run.hi).map(|p| (p, first1)))?;
+                        }
+                    }
+                    Exclusion::Group | Exclusion::Ties => {
+                        let (p_lo1, p_hi1) = match rows.peers {
+                            Some(peers) => {
+                                let lo = peers.last_before(first1 + 1);
+                                let p_lo = if lo == NONE || lo < run.start {
+                                    run.start
+                                } else {
+                                    lo
+                                };
+                                let p_hi = peers.next(first1 + 1).min(run.end);
+                                (p_lo, p_hi)
+                            }
+                            None => (run.start, run.end),
+                        };
+                        let patch_lo = p_lo1.max(run.lo);
+                        let patch_hi = p_hi1.min(run.hi);
+                        if patch_lo < patch_hi {
+                            let first2 = if is_last {
+                                present.last_before(p_lo1)
+                            } else {
+                                present.next(p_hi1)
+                            };
+                            let valid2 = first2 != NONE && first2 >= run.start && first2 < run.end;
+                            let src2 = if valid2 { first2 } else { NONE };
+                            if exclusion == Exclusion::Group {
+                                if valid2 {
+                                    // SAFETY: `new` guarantees readable values for all rows.
+                                    let val2: T =
+                                        unsafe { self.values.read(rows.order.row(first2)) };
+                                    dst[patch_lo - run.lo..patch_hi - run.lo].fill(val2);
+                                } else if is_plain_null {
+                                    dst[patch_lo - run.lo..patch_hi - run.lo].fill(null_val);
+                                } else {
+                                    for p in patch_lo..patch_hi {
+                                        dst[p - run.lo] = self.missing(rows, run.start, p);
+                                    }
+                                }
+                                if rows.failed.is_some() {
+                                    self.fail(
+                                        rows,
+                                        (run.lo..run.hi).map(|p| {
+                                            (
+                                                p,
+                                                if p >= p_lo1 && p < p_hi1 {
+                                                    src2
+                                                } else {
+                                                    first1
+                                                },
+                                            )
+                                        }),
+                                    )?;
+                                }
+                            } else {
+                                // `Exclusion::Ties`: for `p in [p_lo1, p_hi1)`, rows before `p_lo1`
+                                // (for first_value) or after `p_hi1` (for last_value) are all NULL,
+                                // so row `p` takes itself if non-NULL, else `first2`.
+                                let val2 = valid2.then(|| {
+                                    // SAFETY: `new` guarantees readable values for all rows.
+                                    unsafe { self.values.read::<T>(rows.order.row(first2)) }
+                                });
+                                for p in patch_lo..patch_hi {
+                                    dst[p - run.lo] = if present.is_marked(p) {
+                                        // SAFETY: `new` guarantees readable values for all rows.
+                                        unsafe { self.values.read(rows.order.row(p)) }
+                                    } else if let Some(v2) = val2 {
+                                        v2
+                                    } else {
+                                        self.missing(rows, run.start, p)
+                                    };
+                                }
+                                if rows.failed.is_some() {
+                                    self.fail(
+                                        rows,
+                                        (run.lo..run.hi).map(|p| {
+                                            let src = if p >= p_lo1 && p < p_hi1 {
+                                                if present.is_marked(p) {
+                                                    p
+                                                } else {
+                                                    src2
+                                                }
+                                            } else {
+                                                first1
+                                            };
+                                            (p, src)
+                                        }),
+                                    )?;
+                                }
+                            }
+                        } else if rows.failed.is_some() {
+                            self.fail(rows, (run.lo..run.hi).map(|p| (p, first1)))?;
+                        }
+                    }
                 }
                 Ok(())
             },
@@ -546,6 +726,7 @@ impl Values {
         rows: &Rows,
         piece: &Range<usize>,
         bounds: (&[usize], &[usize]),
+        peers: Option<PeerBounds<'_>>,
         finder: &mut Finder,
     ) -> KernelResult<()> {
         finder.start(self, piece)?;
@@ -554,7 +735,8 @@ impl Values {
             #[inline(always)]
             |run| {
                 let at = run.lo - piece.start..run.hi - piece.start;
-                finder.find(self, run, at, bounds);
+                let run_peers = peers.map(|(p_lo, p_hi)| (&p_lo[at.clone()], &p_hi[at.clone()]));
+                finder.find(self, run, at, bounds, run_peers);
                 Ok(())
             },
         )?;
@@ -590,8 +772,9 @@ impl Values {
                         }
                         return Ok(());
                     }
-                    if let Some((is_last, is_excl)) = self.whole_ignoring_nulls() {
-                        return self.write_whole_ignoring_nulls(rows, piece, is_last, is_excl, out);
+                    if let Some((is_last, exclusion)) = self.whole_ignoring_nulls() {
+                        return self
+                            .write_whole_ignoring_nulls(rows, piece, is_last, exclusion, out);
                     }
                     if rows.failed.is_none() {
                         if let Some(steady) = self.steady_rows() {
@@ -703,6 +886,7 @@ impl Values {
     fn mark<S: IsaSimd>(&self, simd: S, rows: &Rows, task: usize) -> KernelResult<()> {
         match self.ty.tag() {
             tag::DOUBLE => self.mark_simd::<f64, S>(simd, rows, task),
+            tag::FLOAT => self.mark_as::<f32>(rows, task),
             tag::INT | tag::SYMBOL | tag::DECIMAL32 => self.mark_simd::<i32, S>(simd, rows, task),
             tag::LONG | tag::DATE | tag::TIMESTAMP | tag::DECIMAL64 => {
                 self.mark_simd::<i64, S>(simd, rows, task)
@@ -843,20 +1027,18 @@ impl Function for Values {
         let mut finder = Finder::new(&self.allocator);
         let mut buffer = Buffer::new(self.allocator.clone());
         Ok(Some(Box::new(move |piece, frames| {
-            let bounds = match self.pick {
-                Pick::Nth(_, frame) | Pick::Last(frame)
-                    if self.shift().is_none()
-                        && self.whole_ignoring_nulls().is_none()
-                        && (rows.failed.is_some() || self.steady_rows().is_none()) =>
-                {
-                    // SAFETY: `new` asked for timestamps.
-                    unsafe { frames.of(frame, piece) }?
-                }
-                _ => (&[][..], &[][..]),
-            };
             let is_general = self.shift().is_none()
                 && self.whole_ignoring_nulls().is_none()
                 && (rows.failed.is_some() || self.steady_rows().is_none());
+            let (frame_opt, needs_peers) = match self.pick {
+                Pick::Nth(_, frame) | Pick::Last(frame) if is_general => (
+                    Some(frame),
+                    matches!(frame.exclusion, Exclusion::Group | Exclusion::Ties),
+                ),
+                _ => (None, false),
+            };
+            // SAFETY: `new` asked for readable sort/timestamp values.
+            let (bounds, peers, _) = unsafe { frames.of_full(frame_opt, needs_peers, piece) }?;
             let (finder, buffer) = (&mut finder, &mut buffer);
             dispatch(
                 self.tier,
@@ -864,7 +1046,7 @@ impl Function for Values {
                     #[inline(always)]
                     || {
                         if is_general && !piece.is_empty() {
-                            self.find_piece(rows, piece, bounds, finder)?;
+                            self.find_piece(rows, piece, bounds, peers, finder)?;
                         }
                         with_width!(self.width, T => {
                             self.write::<T>(rows, piece, finder, buffer)
@@ -884,6 +1066,9 @@ impl Function for Values {
 struct Finder {
     /// By row of the piece, or [`NONE`].
     sources: AcVec<usize>,
+    /// Reusable clamped exclusion hole bounds per piece.
+    h_lo: AcVec<usize>,
+    h_hi: AcVec<usize>,
     /// For an offset with IGNORE NULLS: the positions of the values that the rows of the piece may
     /// take, of which the first has `before` values before it.
     taken: AcVec<usize>,
@@ -896,6 +1081,8 @@ impl Finder {
     fn new(allocator: &QdbAllocator) -> Self {
         Self {
             sources: AcVec::new_in(allocator.clone()),
+            h_lo: AcVec::new_in(allocator.clone()),
+            h_hi: AcVec::new_in(allocator.clone()),
             taken: AcVec::new_in(allocator.clone()),
             before: 0,
             values: Buffer::new(allocator.clone()),
@@ -906,6 +1093,17 @@ impl Finder {
     #[inline(always)]
     fn start(&mut self, values: &Values, piece: &Range<usize>) -> KernelResult<()> {
         self.sources.resize(piece.len(), NONE)?;
+        if matches!(
+            values.pick,
+            Pick::Nth(_, f) | Pick::Last(f) if f.exclusion != Exclusion::NoOthers
+        ) {
+            if self.h_lo.len() < piece.len() {
+                self.h_lo.resize(piece.len(), 0)?;
+            }
+            if self.h_hi.len() < piece.len() {
+                self.h_hi.resize(piece.len(), 0)?;
+            }
+        }
         let Some(present) = &values.present else {
             return Ok(());
         };
@@ -935,6 +1133,7 @@ impl Finder {
         run: Run,
         at: Range<usize>,
         (from, to): (&[usize], &[usize]),
+        peers: Option<PeerBounds<'_>>,
     ) {
         let (pick, present) = (values.pick, values.present.as_ref());
         let positions = run.lo..run.hi;
@@ -968,81 +1167,408 @@ impl Finder {
             (Pick::Before(_) | Pick::After(_), None) => return sources.fill(NONE),
         };
         let (from, to) = (&from[at.clone()], &to[at]);
-        let is_excluded = |source, position| frame.is_excluding_current && source == position;
-        match (pick, present) {
-            (Pick::Nth(number, _), None) => {
-                for (((position, &from), &to), source) in positions.zip(from).zip(to).zip(sources) {
-                    let nth = from.saturating_add(number);
-                    let is_behind = frame.is_excluding_current && nth >= position;
-                    let nth = nth.saturating_add(is_behind as usize);
-                    *source = if nth < to { nth } else { NONE };
+        if frame.exclusion == Exclusion::NoOthers {
+            match (pick, present) {
+                (Pick::Nth(number, _), None) => {
+                    for ((&f, &t), source) in from.iter().zip(to).zip(sources) {
+                        let nth = f.saturating_add(number);
+                        *source = if nth < t { nth } else { NONE };
+                    }
+                }
+                (_, None) => {
+                    for ((&f, &t), source) in from.iter().zip(to).zip(sources) {
+                        *source = if t > f { t - 1 } else { NONE };
+                    }
+                }
+                (Pick::Nth(0, _), Some(present)) => {
+                    find_first_ignore_nulls(present, frame, run, from, to, sources);
+                }
+                (Pick::Nth(number, _), Some(present)) => {
+                    find_nth_ignore_nulls(present, frame, run, number, from, to, sources);
+                }
+                (_, Some(present)) => {
+                    find_last_ignore_nulls(present, frame, from, to, sources);
                 }
             }
-            (_, None) if !frame.is_excluding_current => {
-                for (((_, &from), &to), source) in positions.zip(from).zip(to).zip(sources) {
-                    *source = if to > from { to - 1 } else { NONE };
+            return;
+        }
+
+        // General excluded frames (`CurrentRow`, `Group`, `Ties`): split into monotone
+        // `L = [from, h_lo)`, optional `M = {pos}` (for `Ties` when `from <= pos < to`), and
+        // `R = [h_hi, to)`.
+        let len = sources.len();
+        let h_lo = &mut self.h_lo[..len];
+        let h_hi = &mut self.h_hi[..len];
+        clamp_holes(run.lo, frame.exclusion, from, to, peers, h_lo, h_hi);
+        let is_ties = frame.exclusion == Exclusion::Ties;
+        match (pick, present) {
+            (Pick::Nth(number, _), None) => {
+                for i in 0..len {
+                    let pos = run.lo + i;
+                    let (f, t, hl, hh) = (from[i], to[i], h_lo[i], h_hi[i]);
+                    let l_len = hl - f;
+                    let m_len = usize::from(is_ties && f <= pos && pos < t);
+                    let r_len = t - hh;
+                    sources[i] = if number < l_len {
+                        f + number
+                    } else if number < l_len + m_len {
+                        pos
+                    } else {
+                        let rem = number - l_len - m_len;
+                        if rem < r_len {
+                            hh + rem
+                        } else {
+                            NONE
+                        }
+                    };
                 }
             }
             (_, None) => {
-                for (((position, &from), &to), source) in positions.zip(from).zip(to).zip(sources) {
-                    let is_last_excluded = to > from && to - 1 == position;
-                    let to = to - is_last_excluded as usize;
-                    *source = if to > from { to - 1 } else { NONE };
-                }
-            }
-            (Pick::Nth(n, _), Some(present)) if !frame.is_excluding_current => {
-                debug_assert_eq!(n, 0);
-                find_first_ignore_nulls(present, frame, run, from, to, sources);
-            }
-            (Pick::Nth(n, _), Some(present)) => {
-                debug_assert_eq!(n, 0);
-                // Fallback when `is_excluding_current` is set on a non-WHOLE frame (defensive).
-                let mut start = from[from.len() - 1];
-                let mut first = present.next(start);
-                for (((position, &from), &to), source) in
-                    positions.zip(from).zip(to).zip(sources).rev()
-                {
-                    while start > from {
-                        start -= 1;
-                        first = select_unpredictable(present.is_marked(start), start, first);
-                    }
-                    let first = if is_excluded(first, position) {
-                        present.next(position + 1)
-                    } else {
-                        first
-                    };
-                    *source = if first < to { first } else { NONE };
-                }
-            }
-            (_, Some(present)) if !frame.is_excluding_current => {
-                find_last_ignore_nulls(present, frame, from, to, sources);
-            }
-            (_, Some(present)) => {
-                // Fallback when `is_excluding_current` is set on a non-WHOLE frame (defensive).
-                let mut end = to[0];
-                let mut last = present.last_before(end);
-                for (((position, &from), &to), source) in positions.zip(from).zip(to).zip(sources) {
-                    while end < to {
-                        last = select_unpredictable(present.is_marked(end), end, last);
-                        end += 1;
-                    }
-                    let last = if is_excluded(last, position) {
-                        present.last_before(position)
-                    } else {
-                        last
-                    };
-                    *source = if last != NONE && last >= from {
-                        last
+                for i in 0..len {
+                    let pos = run.lo + i;
+                    let (f, t, hl, hh) = (from[i], to[i], h_lo[i], h_hi[i]);
+                    sources[i] = if t > hh {
+                        t - 1
+                    } else if is_ties && f <= pos && pos < t {
+                        pos
+                    } else if hl > f {
+                        hl - 1
                     } else {
                         NONE
                     };
+                }
+            }
+            (Pick::Nth(0, _), Some(present)) => {
+                let mut l_from = usize::MAX;
+                let mut l_next = NONE;
+                let mut r_from = usize::MAX;
+                let mut r_next = NONE;
+                for i in 0..len {
+                    let pos = run.lo + i;
+                    let (f, t, hl, hh) = (from[i], to[i], h_lo[i], h_hi[i]);
+                    if hl > f {
+                        if f < l_from || f > l_next {
+                            l_from = f;
+                            l_next = present.next(f);
+                        }
+                        if l_next < hl {
+                            sources[i] = l_next;
+                            continue;
+                        }
+                    }
+                    if is_ties && f <= pos && pos < t && present.is_marked(pos) {
+                        sources[i] = pos;
+                        continue;
+                    }
+                    if t > hh {
+                        if hh < r_from || hh > r_next {
+                            r_from = hh;
+                            r_next = present.next(hh);
+                        }
+                        if r_next < t {
+                            sources[i] = r_next;
+                            continue;
+                        }
+                    }
+                    sources[i] = NONE;
+                }
+            }
+            (Pick::Nth(number, _), Some(present)) => {
+                find_nth_excluded_ignore_nulls(
+                    present, run, number, is_ties, from, to, h_lo, h_hi, sources,
+                );
+            }
+            (_, Some(present)) => {
+                let mut r_cache = LastCache::new(present);
+                let mut l_cache = LastCache::new(present);
+                for i in 0..len {
+                    let pos = run.lo + i;
+                    let (f, t, hl, hh) = (from[i], to[i], h_lo[i], h_hi[i]);
+                    if t > hh {
+                        let c = r_cache.query(t);
+                        if c != NONE && c >= hh {
+                            sources[i] = c;
+                            continue;
+                        }
+                    }
+                    if is_ties && f <= pos && pos < t && present.is_marked(pos) {
+                        sources[i] = pos;
+                        continue;
+                    }
+                    if hl > f {
+                        let c = l_cache.query(hl);
+                        if c != NONE && c >= f {
+                            sources[i] = c;
+                            continue;
+                        }
+                    }
+                    sources[i] = NONE;
                 }
             }
         }
     }
 }
 
-/// Fast `FIRST_VALUE IGNORE NULLS` over sliding frames (`!frame.is_excluding_current`).
+/// Monotone incremental `Marks::count_before` cursor for O(1) amortized prefix-count queries.
+struct CountCache<'a> {
+    present: &'a Marks,
+    pos: usize,
+    count: usize,
+}
+
+impl<'a> CountCache<'a> {
+    #[inline(always)]
+    fn new(present: &'a Marks) -> Self {
+        Self { present, pos: usize::MAX, count: 0 }
+    }
+
+    #[inline(always)]
+    fn query(&mut self, target: usize) -> usize {
+        if target == self.pos {
+            return self.count;
+        }
+        if self.pos == usize::MAX || target < self.pos || target - self.pos > 256 {
+            self.count = self.present.count_before(target);
+            self.pos = target;
+            return self.count;
+        }
+        let p = self.pos;
+        let mut acc = self.count;
+        let w0 = p / 64;
+        let w1 = target / 64;
+        if w0 == w1 {
+            let mask = ((1u64 << (target - p)) - 1) << (p % 64);
+            acc += (self.present.word(w0) & mask).count_ones() as usize;
+        } else {
+            acc += (self.present.word(w0) >> (p % 64)).count_ones() as usize;
+            let mut w = w0 + 1;
+            while w < w1 {
+                acc += self.present.word(w).count_ones() as usize;
+                w += 1;
+            }
+            let rem = target % 64;
+            if rem > 0 {
+                let mask = (1u64 << rem) - 1;
+                acc += (self.present.word(w1) & mask).count_ones() as usize;
+            }
+        }
+        self.pos = target;
+        self.count = acc;
+        acc
+    }
+}
+
+/// Monotone cached `Marks::position_of` helper: reuses duplicate rank lookups and steps in O(1)
+/// via `Marks::next` when rank increments by 1.
+struct RankCache<'a> {
+    present: &'a Marks,
+    rank: usize,
+    pos: usize,
+}
+
+impl<'a> RankCache<'a> {
+    #[inline(always)]
+    fn new(present: &'a Marks) -> Self {
+        Self { present, rank: usize::MAX, pos: NONE }
+    }
+
+    #[inline(always)]
+    fn position_of(&mut self, target_rank: usize) -> usize {
+        if target_rank == self.rank {
+            return self.pos;
+        }
+        let pos = if self.rank != usize::MAX && target_rank == self.rank + 1 {
+            if self.pos == NONE {
+                NONE
+            } else {
+                self.present.next(self.pos + 1)
+            }
+        } else {
+            self.present.position_of(target_rank)
+        };
+        self.rank = target_rank;
+        self.pos = pos;
+        pos
+    }
+}
+
+/// `NTH_VALUE(v, n) IGNORE NULLS` (`n >= 2`, 0-based `number >= 1`) over non-excluded frames.
+#[inline(always)]
+fn find_nth_ignore_nulls(
+    present: &Marks,
+    frame: Frame,
+    run: Run,
+    number: usize,
+    from: &[usize],
+    to: &[usize],
+    sources: &mut [usize],
+) {
+    let len = from.len();
+    if len == 0 {
+        return;
+    }
+    if frame.lo.is_unbounded_preceding() {
+        let base = present.count_before(run.start);
+        let nth = match base.checked_add(number) {
+            Some(rank) => present.position_of(rank),
+            None => NONE,
+        };
+        if nth == NONE {
+            sources.fill(NONE);
+            return;
+        }
+        let nth_v = Simd::<usize, 8>::splat(nth);
+        let none_v = Simd::<usize, 8>::splat(NONE);
+        let mut j = 0;
+        while j + 8 <= len {
+            let to_v = Simd::<usize, 8>::from_slice(&to[j..j + 8]);
+            nth_v
+                .simd_lt(to_v)
+                .select(nth_v, none_v)
+                .copy_to_slice(&mut sources[j..j + 8]);
+            j += 8;
+        }
+        while j < len {
+            sources[j] = select_unpredictable(nth < to[j], nth, NONE);
+            j += 1;
+        }
+        return;
+    }
+
+    let mut count_f = CountCache::new(present);
+    let mut rank_f = RankCache::new(present);
+    for i in 0..len {
+        let (f, t) = (from[i], to[i]);
+        if f >= t {
+            sources[i] = NONE;
+            continue;
+        }
+        let c_f = count_f.query(f);
+        let cand = match c_f.checked_add(number) {
+            Some(rank) => rank_f.position_of(rank),
+            None => NONE,
+        };
+        sources[i] = select_unpredictable(cand != NONE && cand < t, cand, NONE);
+    }
+}
+
+/// `NTH_VALUE(v, n) IGNORE NULLS` (`n >= 2`, 0-based `number >= 1`) over excluded frames
+/// (`EXCLUDE CURRENT ROW`, `EXCLUDE GROUP`, `EXCLUDE TIES`).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn find_nth_excluded_ignore_nulls(
+    present: &Marks,
+    run: Run,
+    number: usize,
+    is_ties: bool,
+    from: &[usize],
+    to: &[usize],
+    h_lo: &[usize],
+    h_hi: &[usize],
+    sources: &mut [usize],
+) {
+    let mut count_f = CountCache::new(present);
+    let mut count_hl = CountCache::new(present);
+    let mut count_hh = CountCache::new(present);
+    let mut rank_l = RankCache::new(present);
+    let mut rank_r = RankCache::new(present);
+    for i in 0..sources.len() {
+        let pos = run.lo + i;
+        let (f, t, hl, hh) = (from[i], to[i], h_lo[i], h_hi[i]);
+        if f >= t {
+            sources[i] = NONE;
+            continue;
+        }
+        let l_cnt = if hl > f {
+            let c_f = count_f.query(f);
+            let c_hl = count_hl.query(hl);
+            let cnt = c_hl - c_f;
+            if number < cnt {
+                sources[i] = rank_l.position_of(c_f + number);
+                continue;
+            }
+            cnt
+        } else {
+            0
+        };
+        let rem = number - l_cnt;
+        let m_cnt = usize::from(is_ties && f <= pos && pos < t && present.is_marked(pos));
+        if rem < m_cnt {
+            sources[i] = pos;
+            continue;
+        }
+        let rem2 = rem - m_cnt;
+        if t > hh {
+            let c_hh = count_hh.query(hh);
+            let cand = match c_hh.checked_add(rem2) {
+                Some(rank) => rank_r.position_of(rank),
+                None => NONE,
+            };
+            sources[i] = if cand != NONE && cand < t { cand } else { NONE };
+        } else {
+            sources[i] = NONE;
+        }
+    }
+}
+
+/// Monotone word-cached `Marks::last_before` query helper.
+struct LastCache<'a> {
+    present: &'a Marks,
+    word_idx: usize,
+    word: u64,
+    word_prev_last: usize,
+    prev_to: usize,
+    prev_last: usize,
+}
+
+impl<'a> LastCache<'a> {
+    #[inline(always)]
+    fn new(present: &'a Marks) -> Self {
+        Self {
+            present,
+            word_idx: usize::MAX,
+            word: 0,
+            word_prev_last: NONE,
+            prev_to: usize::MAX,
+            prev_last: NONE,
+        }
+    }
+
+    #[inline(always)]
+    fn query(&mut self, t: usize) -> usize {
+        if t == self.prev_to {
+            return self.prev_last;
+        }
+        self.prev_to = t;
+        if t == 0 {
+            self.prev_last = NONE;
+            return NONE;
+        }
+        let pos = t - 1;
+        let w = pos / 64;
+        let bit = pos % 64;
+        if w == self.word_idx {
+            let masked = self.word & (!0u64 >> (63 - bit));
+            self.prev_last = if masked != 0 {
+                w * 64 + (63 - masked.leading_zeros() as usize)
+            } else {
+                self.word_prev_last
+            };
+        } else {
+            self.prev_last = self.present.last_before(t);
+            self.word_idx = w;
+            self.word = self.present.word(w);
+            self.word_prev_last = if self.prev_last != NONE && self.prev_last / 64 < w {
+                self.prev_last
+            } else {
+                self.present.last_before(w * 64)
+            };
+        }
+        self.prev_last
+    }
+}
+
+/// Fast `FIRST_VALUE IGNORE NULLS` over sliding frames (`Exclusion::NoOthers`).
 #[inline(always)]
 fn find_first_ignore_nulls(
     present: &Marks,
@@ -1058,7 +1584,7 @@ fn find_first_ignore_nulls(
     }
 
     // Running frames (`UNBOUNDED PRECEDING`): `from[i] == run.start` for every row -> 1 O(1) lookup!
-    if frame.lo == UNBOUNDED_PRECEDING {
+    if frame.lo.is_unbounded_preceding() {
         let first = present.next(run.start);
         if first == NONE {
             sources.fill(NONE);
@@ -1092,7 +1618,7 @@ fn find_first_ignore_nulls(
         let f0 = from[j];
         let f7 = from[j + 7];
         if f0 == f7 {
-            // Constant `from` across all 8 rows (partition-start clamp or RANGE tie burst).
+            // Constant `from` across all 8 rows (partition-start clamp or RANGE/GROUPS tie burst).
             if f0 < cached_from || f0 > cached_next {
                 cached_from = f0;
                 cached_next = present.next(f0);
@@ -1108,7 +1634,7 @@ fn find_first_ignore_nulls(
                     .copy_to_slice(&mut sources[j..j + 8]);
             }
         } else {
-            let is_contiguous = (!frame.is_range && f0 > run.start && f7 == f0 + 7)
+            let is_contiguous = (frame.mode == FrameMode::Rows && f0 > run.start && f7 == f0 + 7)
                 || (f7 == f0 + 7
                     && Simd::<usize, 8>::from_slice(&from[j..j + 8])
                         .simd_eq(Simd::splat(f0) + IOTA8)
@@ -1140,7 +1666,7 @@ fn find_first_ignore_nulls(
                     .select(cand.cast::<usize>(), none_v)
                     .copy_to_slice(&mut sources[j..j + 8]);
             } else {
-                // Path 2: Irregular RANGE chunk -> monotone O(1) cached `Marks::next`.
+                // Path 2: Irregular RANGE/GROUPS chunk -> monotone O(1) cached `Marks::next`.
                 for k in 0..8 {
                     let f = from[j + k];
                     if f < cached_from || f > cached_next {
@@ -1166,7 +1692,7 @@ fn find_first_ignore_nulls(
     }
 }
 
-/// Fast `LAST_VALUE IGNORE NULLS` over sliding frames (`!frame.is_excluding_current`).
+/// Fast `LAST_VALUE IGNORE NULLS` over sliding frames (`Exclusion::NoOthers`).
 #[inline(always)]
 fn find_last_ignore_nulls(
     present: &Marks,
@@ -1183,8 +1709,13 @@ fn find_last_ignore_nulls(
     let none_v = Simd::<usize, 8>::splat(NONE);
     let zero_v = Simd::<i64, 8>::splat(0);
 
-    // Fast path for all frames ending at current row (`hi == 0` -> `to[j] = to[0] + j` always!).
-    if frame.hi == 0 {
+    // Fast path for non-empty ROWS / legacy RANGE frames ending at the physical current row
+    // (`to[j] = to[0] + j` with `to[0] >= 1`).
+    if matches!(frame.mode, FrameMode::Rows | FrameMode::LegacyTimeRange)
+        && frame.hi.is_current_row()
+        && !frame.is_statically_empty()
+        && to[0] > 0
+    {
         let mut prev_last = match present.last_before(to[0] - 1) {
             NONE => -1i64,
             pos => pos as i64,
@@ -1219,57 +1750,8 @@ fn find_last_ignore_nulls(
         return;
     }
 
-    // General sliding frames (`hi != 0`): chunk-level contiguous Byte-LUT + monotone word cache.
-    struct LastCache<'a> {
-        present: &'a Marks,
-        word_idx: usize,
-        word: u64,
-        word_prev_last: usize,
-        prev_to: usize,
-        prev_last: usize,
-    }
-    impl<'a> LastCache<'a> {
-        #[inline(always)]
-        fn query(&mut self, t: usize) -> usize {
-            if t == self.prev_to {
-                return self.prev_last;
-            }
-            self.prev_to = t;
-            if t == 0 {
-                self.prev_last = NONE;
-                return NONE;
-            }
-            let pos = t - 1;
-            let w = pos / 64;
-            let bit = pos % 64;
-            if w == self.word_idx {
-                let masked = self.word & (!0u64 >> (63 - bit));
-                self.prev_last = if masked != 0 {
-                    w * 64 + (63 - masked.leading_zeros() as usize)
-                } else {
-                    self.word_prev_last
-                };
-            } else {
-                self.prev_last = self.present.last_before(t);
-                self.word_idx = w;
-                self.word = self.present.word(w);
-                self.word_prev_last = if self.prev_last != NONE && self.prev_last / 64 < w {
-                    self.prev_last
-                } else {
-                    self.present.last_before(w * 64)
-                };
-            }
-            self.prev_last
-        }
-    }
-    let mut cache = LastCache {
-        present,
-        word_idx: usize::MAX,
-        word: 0,
-        word_prev_last: NONE,
-        prev_to: usize::MAX,
-        prev_last: NONE,
-    };
+    // General sliding frames: chunk-level contiguous Byte-LUT + monotone word cache.
+    let mut cache = LastCache::new(present);
 
     let mut j = 0;
     while j + 8 <= len {
@@ -1406,12 +1888,7 @@ mod tests {
             };
 
             for &(frame_hi, win) in &[(0i64, 1usize), (0, 5), (0, 20), (0, 140), (3, 7), (-2, 10)] {
-                let frame = Frame {
-                    is_range: false,
-                    lo: -(win as i64),
-                    hi: frame_hi,
-                    is_excluding_current: false,
-                };
+                let frame = Frame::from_legacy(false, -(win as i64), frame_hi, false).unwrap();
                 for count in [0, 1, 7, 8, 9, 16, 31, 64, 73, len] {
                     let from: Vec<usize> = (0..count).map(|i| i.saturating_sub(win)).collect();
                     let to: Vec<usize> = (0..count)

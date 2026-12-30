@@ -434,7 +434,7 @@ fn a_lane_fails_the_morsel_that_it_ran() {
     let mut rng = StdRng::seed_from_u64(test_seed());
     let mut case = many_partitions(&mut rng);
     // several lanes from the start
-    case.frame = Frame::new(false, -3, 0, false).unwrap();
+    case.frame = Frame::from_legacy(false, -3, 0, false).unwrap();
     let plan = TestAllocatorState::new();
     let spec = case.spec(1, &plan.allocator());
     let tas = TestAllocatorState::new().with_memory_tracker();
@@ -582,7 +582,7 @@ fn a_small_stream_takes_no_memory_the_second_time() {
     // the rows of a frame lie in memory of the function, in the state, or nowhere
     for lo in [-40, -3, UNBOUNDED_PRECEDING] {
         let mut case = many_partitions(&mut rng);
-        case.frame = Frame::new(false, lo, 0, false).unwrap();
+        case.frame = Frame::from_legacy(false, lo, 0, false).unwrap();
         let others = TestAllocatorState::new();
         let (spec, mut output) = (
             case.spec(1, &others.allocator()),

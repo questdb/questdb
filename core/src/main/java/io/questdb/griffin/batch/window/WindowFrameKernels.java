@@ -27,6 +27,7 @@ package io.questdb.griffin.batch.window;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.batch.agg.AggregateArguments;
+import io.questdb.griffin.batch.kernel.NativeWindow;
 import io.questdb.griffin.engine.functions.window.AbstractBivariateStatWindowFunctionFactory;
 import io.questdb.griffin.engine.functions.window.AbstractStdDevDoubleWindowFunctionFactory;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;
@@ -111,7 +112,17 @@ final class WindowFrameKernels {
      * streams it, but a frame of the whole partition. The kernels here take no other frame.
      */
     static boolean isStreamable(WindowFrame frame) {
-        return frame.isEmpty() || !frame.isWhole() && frame.hi <= 0;
+        if (frame.isEmpty()) {
+            return true;
+        }
+        if (frame.isGroups() || frame.isGenericRange() || frame.exclusion != NativeWindow.EXCLUSION_NO_OTHERS) {
+            return false;
+        }
+        return !frame.isWhole()
+                && frame.loKind != NativeWindow.BOUND_FOLLOWING
+                && frame.hiKind != NativeWindow.BOUND_FOLLOWING
+                && frame.hiKind != NativeWindow.BOUND_UNBOUNDED_FOLLOWING
+                && frame.hi <= 0;
     }
 
     private static int shapeOf(WindowFrame frame) {

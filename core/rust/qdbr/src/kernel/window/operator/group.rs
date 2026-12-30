@@ -717,6 +717,9 @@ impl Group {
                 .spec
                 .times(|field| context.storage.cells(context.spec, field))?,
             is_time_descending: context.spec.is_time_descending(self.order),
+            range: context.spec.range_column(self.order, |field| {
+                context.storage.cells(context.spec, field)
+            })?,
             failed: Some(context.failed).filter(|failed| !failed.is_empty()),
             is_output_staged: self.radix.is_some(),
         })

@@ -65,10 +65,12 @@ fn calls() -> [CallDesc; 2] {
         arg_count: 1,
         params: OFFSET.as_ptr(),
         param_count: 1,
-        lo: i64::MIN,
-        hi: 0,
-        is_range: 0,
-        is_excluding_current: 0,
+        lo: [0; 4],
+        hi: [0; 4],
+        frame_mode: 0, // Rows
+        lo_kind: 0,    // UnboundedPreceding
+        hi_kind: 2,    // CurrentRow
+        exclusion: 0,  // NoOthers
         is_ignoring_nulls: 0,
         order: 0,
         position: 21,
@@ -79,7 +81,8 @@ fn calls() -> [CallDesc; 2] {
         args: &raw const ARGS[1],
         params: null(),
         param_count: 0,
-        lo: -2,
+        lo: [2, 0, 0, 0],
+        lo_kind: 1, // Preceding
         ..lag
     };
     [lag, max]
@@ -336,7 +339,9 @@ fn descriptions_that_are_wrong_are_errors() {
         check(&|desc| desc.calls = calls.as_ptr(), message);
     };
     wrong(&|call| call.family = 99, "no window function 99");
-    wrong(&|call| call.lo = 1, "no such frame");
+    wrong(&|call| call.lo_kind = 4, "invalid frame bounds");
+    wrong(&|call| call.frame_mode = 9, "invalid frame mode");
+    wrong(&|call| call.exclusion = 9, "invalid frame exclusion");
     wrong(&|call| call.order = -1, "order must not be negative");
     assert_eq!(qdb_window_create_spec(null(), allocator), FAILED_CALL);
     assert_eq!(qdb_window_is_stream(null()), FAILED_CALL);

@@ -162,6 +162,7 @@ public final class WindowAccumulatorGroup {
         return a.getFramingMode() == b.getFramingMode() && a.getExclusionKind() == b.getExclusionKind()
                 && a.isIgnoreNulls() == b.isIgnoreNulls() && a.isSubsampleKeepFlag() == b.isSubsampleKeepFlag()
                 && a.getOrderByColumnIds().equals(b.getOrderByColumnIds()) && a.getOrderByDirections().equals(b.getOrderByDirections())
+                && a.hasSameOrderNullPlacements(b)
                 && sameKeys(a.getPartitionBy(), b.getPartitionBy()) && sameAnchor(a, b);
     }
 

@@ -427,6 +427,14 @@ impl<D: DecimalUndo, P: Purpose<D::Total>> WindowFold for DecimalSum<D, P> {
     }
 
     #[inline(always)]
+    fn unmerge(self, state: Self::State, sub: Self::State) -> Self::State {
+        DecimalMean {
+            sum: state.sum.minus(sub.sum),
+            count: state.count - sub.count,
+        }
+    }
+
+    #[inline(always)]
     unsafe fn undo_steady<S: IsaSimd>(
         self,
         simd: S,

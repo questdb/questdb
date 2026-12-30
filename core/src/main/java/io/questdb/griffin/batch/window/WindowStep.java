@@ -26,6 +26,7 @@ package io.questdb.griffin.batch.window;
 
 import io.questdb.griffin.batch.DriverSegment;
 import io.questdb.griffin.batch.ExecutionScope;
+import io.questdb.griffin.batch.kernel.NativeWindow;
 import io.questdb.griffin.batch.scan.LateColumns;
 import io.questdb.griffin.batch.scan.LateReadRows;
 import io.questdb.cairo.ColumnType;
@@ -45,6 +46,7 @@ import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.NullPlacement;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.ProjectPlan;
@@ -219,11 +221,13 @@ public final class WindowStep {
                 final WindowSpec spec = specs.getQuick(i);
                 final WindowFrame frame = WindowFrame.of(call, spec, base.getTimestampType());
                 final LongList constants = BatchWindowCompiler.nativeParameters(call, spec, schema, base, scope);
-                if (frame.isCountingTime() || BatchWindowCompiler.isDecaying(call, constants)) {
+                if (frame.isLegacyDesignatedTimeRange() || BatchWindowCompiler.isDecaying(call, constants)) {
                     lowered.setTime(timestamp, input.getColumnType(timestamp));
                 }
-                // LEGACY compares the bytes of the keys when it streams one partition
-                final boolean hasExactPeers = isLegacyStreamed && spec.getPartitionBy().size() == 0;
+                // LEGACY compares the bytes of the keys when it streams one partition; SQL:2011 peer-aware
+                // frames (GROUPS, RANGE, EXCLUDE GROUP, EXCLUDE TIES) always require exact peer equality.
+                final boolean hasExactPeers = isLegacyStreamed && spec.getPartitionBy().size() == 0
+                        || frame.readsPeers();
                 final int deliveredKeys = deliveredKeys(inputPlan, spec);
                 lowered.addCall(call, spec, frame, typed(arguments.getQuick(i)), constants,
                         BatchWindowCompiler.subsampleParameters(call, schema, base, scope), typed(orders.getQuick(i)), deliveredKeys, hasExactPeers);
@@ -318,7 +322,9 @@ public final class WindowStep {
             final FunctionExpression call = calls.getQuick(i);
             final WindowSpec spec = specs.getQuick(i);
             final WindowFrame frame = WindowFrame.of(call, spec, base.getTimestampType());
-            if (frame.isCountingTime() || frame.isIgnoreNulls
+            if (frame.isLegacyDesignatedTimeRange() || frame.isGenericRange() || frame.isGroups()
+                    || frame.exclusion != NativeWindow.EXCLUSION_NO_OTHERS || frame.isIgnoreNulls
+                    || frame.loKind == NativeWindow.BOUND_FOLLOWING || frame.hiKind == NativeWindow.BOUND_FOLLOWING
                     || (frame.lo != Long.MIN_VALUE && (frame.lo < frame.hi || frame.hi < 0))) {
                 return true;
             }
@@ -509,10 +515,10 @@ public final class WindowStep {
 
         // 1) Multi-key order delivered by an upstream SortPlan through order-preserving nodes (only direct column
         //    references in ProjectPlan so exact tie boundaries are preserved for multi-key prefixes).
-        int fromSort = deliveredFromSort(input, colIds, dirs);
+        int fromSort = deliveredFromSort(input, colIds, dirs, spec);
 
         // 2) Multi-key stored order from the underlying table scan (handles both forward and reverse scan directions).
-        int fromStorage = deliveredFromStorage(input, colIds, dirs);
+        int fromStorage = deliveredFromStorage(input, colIds, dirs, spec);
 
         int best = Math.abs(fromSort) >= Math.abs(fromStorage) ? fromSort : fromStorage;
         if (best != 0) {
@@ -521,6 +527,9 @@ public final class WindowStep {
 
         // 3) Single-key order proved by PhysicalProperties.orderOf (e.g., designated timestamp, stream GROUP BY,
         //    SAMPLE BY, UNION ALL merge, monotone projection).
+        if (spec.getOrderByNullPlacement(0) != null) {
+            return 0;
+        }
         final int firstIndex = input.getOutput().getColumnIndexById(colIds.getQuick(0));
         if (firstIndex >= 0) {
             final PhysicalProperties.ScanDirection order = PhysicalProperties.orderOf(input, firstIndex);
@@ -533,7 +542,7 @@ public final class WindowStep {
         return 0;
     }
 
-    private static int deliveredFromSort(LogicalPlan input, IntList specColIds, ObjList<SortDirection> specDirs) {
+    private static int deliveredFromSort(LogicalPlan input, IntList specColIds, ObjList<SortDirection> specDirs, WindowSpec spec) {
         final int keyCount = specColIds.size();
         final IntList mapped = new IntList(keyCount);
         for (int i = 0; i < keyCount; i++) {
@@ -548,10 +557,16 @@ public final class WindowStep {
                 int sign = 0;
                 int matched = 0;
                 for (int i = 0; i < max; i++) {
-                    if (sort.getNullPlacement(i) != null || mapped.getQuick(i) < 0 || sortCols.getQuick(i) != mapped.getQuick(i)) {
+                    if (mapped.getQuick(i) < 0 || sortCols.getQuick(i) != mapped.getQuick(i)) {
                         break;
                     }
                     final int s = specDirs.getQuick(i) == sortDirs.getQuick(i) ? 1 : -1;
+                    final NullPlacement sortNulls = sort.getNullPlacement(i);
+                    final NullPlacement specNulls = spec.getOrderByNullPlacement(i);
+                    final NullPlacement expectedSortNulls = s < 0 && specNulls != null ? specNulls.reverse() : specNulls;
+                    if (sortNulls != expectedSortNulls) {
+                        break;
+                    }
                     if (i == 0) {
                         sign = s;
                     } else if (s != sign) {
@@ -592,7 +607,7 @@ public final class WindowStep {
         return 0;
     }
 
-    private static int deliveredFromStorage(LogicalPlan input, IntList specColIds, ObjList<SortDirection> specDirs) {
+    private static int deliveredFromStorage(LogicalPlan input, IntList specColIds, ObjList<SortDirection> specDirs, WindowSpec spec) {
         final ScanPlan scan = StorageOrderProof.orderBase(input);
         if (scan == null) {
             return 0;
@@ -607,6 +622,9 @@ public final class WindowStep {
         final ObjList<SortDirection> prefixDirs = new ObjList<>(keyCount);
         int fwd = 0;
         for (int k = 1; k <= keyCount; k++) {
+            if (spec.getOrderByNullPlacement(k - 1) != null) {
+                break;
+            }
             prefixIds.add(specColIds.getQuick(k - 1));
             prefixDirs.add(specDirs.getQuick(k - 1));
             if (StorageOrderProof.isStoredOrder(input, scan, prefixIds, prefixDirs, isBackward)) {
@@ -622,6 +640,9 @@ public final class WindowStep {
         prefixDirs.clear();
         int rev = 0;
         for (int k = 1; k <= keyCount; k++) {
+            if (spec.getOrderByNullPlacement(k - 1) != null) {
+                break;
+            }
             prefixIds.add(specColIds.getQuick(k - 1));
             prefixDirs.add(specDirs.getQuick(k - 1) == SortDirection.ASCENDING ? SortDirection.DESCENDING : SortDirection.ASCENDING);
             if (StorageOrderProof.isStoredOrder(input, scan, prefixIds, prefixDirs, isBackward)) {

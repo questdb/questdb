@@ -1268,13 +1268,22 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             WindowContext windowContext,
             CairoConfiguration config
     ) throws SqlException {
-        final boolean isFollowingRows = factory instanceof AbstractWindowFunctionFactory.RowsFrames
+        final boolean isBatchExtended = factory instanceof AbstractWindowFunctionFactory.RowsFrames
+                && windowContext.isBatchExtendedFrame();
+        final boolean isFollowingRows = !isBatchExtended
+                && factory instanceof AbstractWindowFunctionFactory.RowsFrames
                 && FollowingRowsFrame.isFollowingRows(windowContext);
-        if (isFollowingRows) {
+        if (isBatchExtended) {
+            windowContext.enterBatchExtendedFrame();
+        } else if (isFollowingRows) {
             windowContext.shiftFrame(FollowingRowsFrame.shiftedRowsLo(windowContext));
         }
         try {
             final int flags = factory.bindWindow(position, args, argPositions, windowContext, config, this);
+            if (isBatchExtended) {
+                return (flags | BoundExpression.MULTI_PASS)
+                        & ~(BoundExpression.ROW_SELECTING | BoundExpression.DESIGNATED_TIMESTAMP);
+            }
             return isFollowingRows ? (flags | BoundExpression.MULTI_PASS) & ~BoundExpression.ROW_SELECTING : flags;
         } catch (SqlException | ImplicitCastException e) {
             throw e;
@@ -1285,7 +1294,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             LOG.error().$("exception in function factory: ").$(e).$();
             throw SqlException.factoryFailure(position, e);
         } finally {
-            if (isFollowingRows) {
+            if (isBatchExtended || isFollowingRows) {
                 windowContext.restoreFrame();
             }
         }

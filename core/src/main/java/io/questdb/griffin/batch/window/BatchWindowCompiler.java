@@ -29,6 +29,7 @@ import io.questdb.griffin.batch.ExecutionScope;
 import io.questdb.griffin.batch.agg.AggregateArguments;
 import io.questdb.griffin.batch.agg.AggregateCall;
 import io.questdb.griffin.batch.agg.BatchAggregateCompiler;
+import io.questdb.griffin.batch.kernel.NativeWindow;
 import io.questdb.griffin.batch.plan.BatchOperatorLowering;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
@@ -74,13 +75,19 @@ public final class BatchWindowCompiler {
     /** The partition expressions this ordinary window's bound SQL function visits. */
     static ObjList<BoundExpression> partitionInputs(FunctionExpression call, WindowSpec spec) {
         final ObjList<BoundExpression> keys = spec.getPartitionBy();
-        if (keys.size() == 0 || spec.getExclusionKind() != WindowExpression.EXCLUDE_NO_OTHERS || spec.getRowsHi() != 0) {
+        if (keys.size() == 0
+                || spec.getExclusionKind() != WindowExpression.EXCLUDE_NO_OTHERS
+                || spec.isPeerRange()
+                || spec.getFramingMode() == WindowExpression.FRAMING_GROUPS
+                || spec.getHiBoundKind() == WindowSpec.BOUND_FOLLOWING
+                || spec.getHiBoundKind() == WindowSpec.BOUND_UNBOUNDED_FOLLOWING
+                || spec.getRowsHi() != 0) {
             return keys;
         }
         final WindowLowering.Family family = call.getOverload().getWindowLowering();
         if (family == WindowLowering.Family.LAST_VALUE && !spec.isIgnoreNulls() && spec.getOrderByColumnIds().size() > 0
-                && spec.getRowsLo() <= 0) {
-            // The inclusive LAST getter takes its value directly from the current record, including at RANGE peers.
+                && spec.getLoBoundKind() != WindowSpec.BOUND_FOLLOWING && spec.getRowsLo() <= 0) {
+            // The inclusive LAST getter takes its value directly from the current record, including at legacy RANGE.
             return NO_PARTITION_KEYS;
         }
         if (spec.getFramingMode() != WindowExpression.FRAMING_ROWS || spec.getRowsLo() != 0 || family == null) {
@@ -106,7 +113,11 @@ public final class BatchWindowCompiler {
     public static boolean hasSlidingFrame(WindowPlan plan) {
         for (int i = 0, n = plan.getSpecs().size(); i < n; i++) {
             final WindowFrame frame = shapeOf(plan.getFunctions().getQuick(i), plan.getSpecs().getQuick(i));
-            if (frame.lo != Long.MIN_VALUE && frame.lo < frame.hi) {
+            if (frame.isGenericRange() || frame.isGroups() || frame.exclusion != NativeWindow.EXCLUSION_NO_OTHERS) {
+                return true;
+            }
+            if (frame.loKind != NativeWindow.BOUND_UNBOUNDED_PRECEDING
+                    && (frame.loKind != frame.hiKind || frame.lo < frame.hi)) {
                 return true;
             }
         }
@@ -450,6 +461,13 @@ public final class BatchWindowCompiler {
             case CUME_DIST, DENSE_RANK, PERCENT_RANK, RANK -> true;
             case null, default -> false;
         };
+    }
+
+    /**
+     * Whether the result of {@code call} over {@code frame} depends on peer group boundaries of the ORDER BY keys.
+     */
+    static boolean readsPeers(FunctionExpression call, WindowFrame frame) {
+        return readsPeers(call) || frame.readsPeers();
     }
 
     /**

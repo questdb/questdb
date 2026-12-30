@@ -105,7 +105,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        windowContext.validate(position, supportNullsDesc());
+        windowContext.validate(position, supportNullsDesc() || windowContext.isBatchEngine());
         NthValueWindowFunctionFactoryHelper.validateN(args.getQuick(1), argPositions.getQuick(1));
         if (windowContext.getRowsHi() < windowContext.getRowsLo()) {
             return 0;
@@ -114,7 +114,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         if (!ColumnType.isDecimalType(tag)) {
             throw SqlException.$(argPositions.getQuick(0), "nth_value is not yet implemented for ").put(ColumnType.nameOf(tag));
         }
-        return NthValueWindowFunctionFactoryHelper.bindWindowBody(position, windowContext);
+        final int flags = NthValueWindowFunctionFactoryHelper.bindWindowBody(position, windowContext);
+        return windowContext.isBatchEngine() && windowContext.isIgnoreNulls() ? flags | BoundExpression.MULTI_PASS : flags;
     }
 
     @Override

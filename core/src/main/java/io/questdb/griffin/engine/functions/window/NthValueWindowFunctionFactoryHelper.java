@@ -100,12 +100,13 @@ public class NthValueWindowFunctionFactoryHelper {
             WindowContext windowContext,
             boolean supportNullsDesc
     ) throws SqlException {
-        windowContext.validate(position, supportNullsDesc);
+        windowContext.validate(position, supportNullsDesc || windowContext.isBatchEngine());
         validateN(args.getQuick(1), argPositions.getQuick(1));
         if (windowContext.getRowsHi() < windowContext.getRowsLo()) {
             return 0;
         }
-        return bindWindowBody(position, windowContext);
+        final int flags = bindWindowBody(position, windowContext);
+        return windowContext.isBatchEngine() && windowContext.isIgnoreNulls() ? flags | BoundExpression.MULTI_PASS : flags;
     }
 
     static int bindWindowBody(int position, WindowContext windowContext) throws SqlException {

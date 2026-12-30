@@ -83,6 +83,8 @@ impl Simd for Avx512 {
     const HAS_FMA: bool = true;
     const COMPARES_WORDS: bool = true;
     const HAS_I64_ORDER: bool = true;
+    const HAS_I32_ORDER: bool = true;
+    const HAS_F64_ORDER: bool = true;
     const HAS_SHUFFLE: bool = true;
     const HAS_LONG_CONVERSIONS: bool = true;
     const REG_BITSET_MAX_BITS: usize = 1024;

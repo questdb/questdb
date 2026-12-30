@@ -197,6 +197,12 @@ pub trait Simd: Bytes {
     /// which SSE2 lacks.
     const HAS_I64_ORDER: bool;
 
+    /// Whether the tier has an instruction that orders vectors of 32-bit integers.
+    const HAS_I32_ORDER: bool;
+
+    /// Whether the tier has an instruction that orders vectors of IEEE-754 floating-point values.
+    const HAS_F64_ORDER: bool;
+
     /// Whether the tier has an instruction for [`Simd::shuffle`], which SSE2 lacks.
     const HAS_SHUFFLE: bool;
 

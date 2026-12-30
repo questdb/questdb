@@ -99,7 +99,7 @@ fn frames_hold_the_rows_that_a_scan_finds() {
         let mut layout = Layout::new(KINDS[round % 3], &lengths, &mut rng, state.allocator());
         let times = times(&layout, &mut rng);
         let frame = frame(&mut rng);
-        if frame.is_excluding_current {
+        if frame.exclusion != crate::kernel::window::frame::Exclusion::NoOthers {
             continue;
         }
         let cells = layout.store(0, &times);
@@ -110,6 +110,7 @@ fn frames_hold_the_rows_that_a_scan_finds() {
             peers: None,
             times: Some(cells),
             is_time_descending: None,
+            range: None,
             failed: None,
             is_output_staged: false,
         };
@@ -134,14 +135,54 @@ fn frames_hold_the_rows_that_a_scan_finds() {
 
 #[test]
 fn frames_that_do_not_exist_fail() {
+    use crate::kernel::window::frame::{Bound, BoundKind, BoundOffset, Exclusion, FrameMode};
     let (first, last) = (UNBOUNDED_PRECEDING, UNBOUNDED_FOLLOWING);
-    assert!(Frame::new(false, 1, 2, false).is_err());
-    assert!(Frame::new(false, -1, -2, false).is_err());
-    assert!(Frame::new(true, -2, -3, false).is_err());
-    assert!(Frame::new(true, first, 1, false).is_err());
-    assert!(Frame::new(false, first, 0, true).is_err());
-    assert_eq!(Frame::new(false, first, last, false).unwrap(), Frame::WHOLE);
-    assert_eq!(Frame::new(true, first, 0, false).unwrap(), Frame::RUNNING);
+    // Invalid bounds rejected under both legacy and SQL:2011 constructors.
+    assert!(Frame::from_legacy(true, first, 1, false).is_err());
+    assert!(Frame::new(
+        FrameMode::Rows,
+        Bound::UNBOUNDED_FOLLOWING,
+        Bound::UNBOUNDED_FOLLOWING,
+        Exclusion::NoOthers,
+    )
+    .is_err());
+    assert!(Frame::new(
+        FrameMode::Rows,
+        Bound::UNBOUNDED_PRECEDING,
+        Bound::UNBOUNDED_PRECEDING,
+        Exclusion::NoOthers,
+    )
+    .is_err());
+    assert!(Frame::new(
+        FrameMode::Rows,
+        Bound {
+            kind: BoundKind::CurrentRow,
+            offset: BoundOffset::u64(1),
+        },
+        Bound::CURRENT_ROW,
+        Exclusion::NoOthers,
+    )
+    .is_err());
+    // Valid SQL:2011 frames: positive ROWS bounds, inverted empty frames, and excluded RUNNING.
+    assert!(Frame::from_legacy(false, 1, 2, false).is_ok());
+    assert!(Frame::from_legacy(false, -1, -2, false)
+        .unwrap()
+        .is_statically_empty());
+    assert!(Frame::from_legacy(true, -2, -3, false)
+        .unwrap()
+        .is_statically_empty());
+    assert_eq!(
+        Frame::from_legacy(false, first, 0, true).unwrap(),
+        Frame::from_legacy(false, first, -1, false).unwrap()
+    );
+    assert_eq!(
+        Frame::from_legacy(false, first, last, false).unwrap(),
+        Frame::WHOLE
+    );
+    assert_eq!(
+        Frame::from_legacy(true, first, 0, false).unwrap(),
+        Frame::RUNNING
+    );
     let state = TestAllocatorState::new();
     let layout = Layout {
         kind: Kind::Same,
@@ -159,12 +200,15 @@ fn frames_that_do_not_exist_fail() {
         peers: None,
         times: None,
         is_time_descending: None,
+        range: None,
         failed: None,
         is_output_staged: false,
     };
     let mut frames = Frames::new(&rows, Tier::detect(), &layout.allocator);
     // SAFETY: there is no row.
-    assert!(unsafe { frames.of(Frame::new(true, -5, 0, false).unwrap(), &(0..0)) }.is_err());
+    assert!(
+        unsafe { frames.of(Frame::from_legacy(true, -5, 0, false).unwrap(), &(0..0)) }.is_err()
+    );
 }
 
 #[test]

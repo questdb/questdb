@@ -43,7 +43,7 @@ use crate::kernel::window::folds::{
     finish_power_states, finish_power_totals, OfSquares, PowerState, PowerSums, RawSquares,
     StddevPop, StddevSamp, Totals, VarPop, VarSamp,
 };
-use crate::kernel::window::frame::{count_rows, ArgCache, Frame, UNBOUNDED_PRECEDING};
+use crate::kernel::window::frame::{count_rows, ArgCache, BoundKind, Exclusion, Frame, FrameMode};
 use crate::kernel::window::memory::{Buffer, Cells, Order};
 use crate::kernel::window::stream::single::Tail;
 use crate::kernel::window::sums::{finish_finite_sums, PlainSum, RawFiniteSum, SumState};
@@ -70,7 +70,12 @@ impl DoubleOp {
     /// Returns the shared op for `call` if it is a bounded sliding DOUBLE `sum`/`avg`/`var`/`stddev`.
     pub(crate) fn from_call(call: &Call) -> Option<Self> {
         let frame = call.frame;
-        if frame.is_running() || frame.is_whole() || frame.is_current_row() {
+        if frame.is_running()
+            || frame.is_whole()
+            || frame.is_current_row()
+            || frame.is_statically_empty()
+            || frame.exclusion != Exclusion::NoOthers
+        {
             return None;
         }
         if call.args.len() != 1
@@ -80,7 +85,7 @@ impl DoubleOp {
             return None;
         }
         let starting_zero = || {
-            let is_sliding_to_0 = frame.lo != UNBOUNDED_PRECEDING && frame.hi == 0;
+            let is_sliding_to_0 = !frame.lo.is_unbounded_preceding() && frame.hi.is_current_row();
             let start = if call.is_partitioned && is_sliding_to_0 {
                 -0.0
             } else {
@@ -735,9 +740,7 @@ impl SharedSlidingDoubles {
             ops.push(m.op)?;
             results.push(m.results)?;
         }
-        let reach = frame.hi.saturating_sub(frame.lo);
-        let has_tree =
-            rows.partitions.has_gap(BLOCK) && (frame.is_range || reach > 2 * BLOCK as i64);
+        let has_tree = rows.partitions.has_gap(BLOCK) && frame.needs_tree((2 * BLOCK) as u64 + 1);
         let tree = if has_tree {
             if has_squares {
                 Some(SharedTree::Squares(Tree::new(
@@ -995,10 +998,12 @@ unsafe impl Send for SharedSingleDoubles {}
 
 impl SharedSingleDoubles {
     pub(crate) fn is_eligible(frame: Frame) -> bool {
-        !frame.is_range
-            && frame.lo != UNBOUNDED_PRECEDING
-            && frame.hi <= 0
-            && (16..=2 * PIECE as u64).contains(&frame.lo.unsigned_abs())
+        frame.mode == FrameMode::Rows
+            && frame.exclusion == Exclusion::NoOthers
+            && !frame.is_statically_empty()
+            && frame.lo.is_preceding()
+            && matches!(frame.hi.kind, BoundKind::Preceding | BoundKind::CurrentRow)
+            && (16..=2 * PIECE as u64).contains(&frame.lo.offset.as_u64())
     }
 
     pub(crate) fn new(

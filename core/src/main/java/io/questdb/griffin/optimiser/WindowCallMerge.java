@@ -34,6 +34,7 @@ import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.NullPlacement;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.ProjectPlan;
@@ -225,8 +226,22 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
     private int hashCall(FunctionExpression call, WindowSpec spec, LogicalPlan scope) {
         int hash = LogicalPlans.hashOf(call);
         hash = 31 * hash + spec.getFramingMode();
+        hash = 31 * hash + spec.getLoBoundKind();
+        hash = 31 * hash + spec.getHiBoundKind();
+        hash = 31 * hash + (spec.isPeerRange() ? 1 : 0);
+        hash = 31 * hash + spec.getRangeOrderType();
         hash = 31 * hash + Long.hashCode(spec.getRowsLo());
         hash = 31 * hash + Long.hashCode(spec.getRowsHi());
+        if (spec.isPeerRange()) {
+            hash = 31 * hash + Long.hashCode(spec.getRangeLoL0());
+            hash = 31 * hash + Long.hashCode(spec.getRangeLoL1());
+            hash = 31 * hash + Long.hashCode(spec.getRangeLoL2());
+            hash = 31 * hash + Long.hashCode(spec.getRangeLoL3());
+            hash = 31 * hash + Long.hashCode(spec.getRangeHiL0());
+            hash = 31 * hash + Long.hashCode(spec.getRangeHiL1());
+            hash = 31 * hash + Long.hashCode(spec.getRangeHiL2());
+            hash = 31 * hash + Long.hashCode(spec.getRangeHiL3());
+        }
         hash = 31 * hash + spec.getRowsLoExprTimeUnit();
         hash = 31 * hash + spec.getRowsHiExprTimeUnit();
         hash = 31 * hash + spec.getExclusionKind();
@@ -238,6 +253,8 @@ final class WindowCallMerge implements OptimiserPass, PlanExpressionVisitor, Exp
         for (int i = 0, n = spec.getOrderByDirections().size(); i < n; i++) {
             hash = 31 * hash + hashColumn(spec.getOrderByColumnIds().getQuick(i), scope);
             hash = 31 * hash + spec.getOrderByDirections().getQuick(i).ordinal();
+            final NullPlacement np = spec.getOrderByNullPlacement(i);
+            hash = 31 * hash + (np == null ? 0 : np.ordinal() + 1);
         }
         for (int i = 0, n = spec.getPartitionBy().size(); i < n; i++) {
             hash = 31 * hash + LogicalPlans.hashOf(spec.getPartitionBy().getQuick(i));

@@ -37,6 +37,13 @@ public interface WindowContext {
      */
     long MAX_ROWS_FRAME_BOUND = Integer.MAX_VALUE - 1;
 
+    /**
+     * Presents {@code ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW} with {@code EXCLUDE NO OTHERS}
+     * until {@link #restoreFrame()}: allows a {@code RowsFrames} factory to validate its arguments and
+     * null handling on a batch-only extended frame without triggering legacy frame rejections.
+     */
+    void enterBatchExtendedFrame();
+
     int getExclusionKind();
 
     int getExclusionKindPos();
@@ -79,6 +86,17 @@ public interface WindowContext {
     int getTimestampIndex();
 
     int getTimestampType();
+
+    /**
+     * Whether this window binds for the Batch Query Engine (excluding Live Views).
+     */
+    boolean isBatchEngine();
+
+    /**
+     * Whether this window context carries a batch-only extended frame (GROUPS, FOLLOWING start or
+     * bounded-start UNBOUNDED FOLLOWING, EXCLUDE GROUP/TIES, or SQL:2011 peer-aware RANGE).
+     */
+    boolean isBatchExtendedFrame();
 
     boolean isDefaultFrame();
 
@@ -129,6 +147,10 @@ public interface WindowContext {
      * Restores the frame and the partition {@link #shiftFrame(long)} replaced.
      */
     void restoreFrame();
+
+    void setBatchEngine(boolean isBatchEngine);
+
+    void setBatchExtendedFrame(boolean isBatchExtendedFrame);
 
     /**
      * Presents {@code ROWS BETWEEN -rowsLo PRECEDING AND CURRENT ROW}, {@code Long.MIN_VALUE} for UNBOUNDED

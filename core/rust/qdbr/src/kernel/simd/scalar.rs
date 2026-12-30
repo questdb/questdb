@@ -39,6 +39,8 @@ impl Simd for Scalar {
     const HAS_FMA: bool = false;
     const COMPARES_WORDS: bool = false;
     const HAS_I64_ORDER: bool = false;
+    const HAS_I32_ORDER: bool = false;
+    const HAS_F64_ORDER: bool = false;
     const HAS_SHUFFLE: bool = false;
     const HAS_LONG_CONVERSIONS: bool = true;
 

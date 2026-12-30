@@ -419,7 +419,7 @@ public final class PhysicalProperties {
     public static boolean isTimestampKeyOrdered(LogicalPlan input, WindowSpec spec, boolean isBatchEngine, OrderProof proof) {
         final IntList order = spec.getOrderByColumnIds();
         final int timestampIndex = timestampIndex(input);
-        if (order.size() != 1 || input.getOutput().getColumnIndexById(order.getQuick(0)) != timestampIndex) {
+        if (order.size() != 1 || spec.hasNullPlacement() || input.getOutput().getColumnIndexById(order.getQuick(0)) != timestampIndex) {
             return false;
         }
         final int mark = proof.mark();
@@ -443,8 +443,11 @@ public final class PhysicalProperties {
      */
     public static boolean isWindowOrdered(LogicalPlan input, WindowSpec spec, OrderProof proof) {
         final int keyCount = spec.getOrderByColumnIds().size();
+        if (keyCount == 0 || spec.hasNullPlacement()) {
+            return false;
+        }
         final int mark = proof.mark();
-        return keyCount > 0 && proof.holds(deliveredKeys(input, spec.getOrderByColumnIds(), spec.getOrderByDirections(), proof) == keyCount, mark);
+        return proof.holds(deliveredKeys(input, spec.getOrderByColumnIds(), spec.getOrderByDirections(), proof) == keyCount, mark);
     }
 
     /**

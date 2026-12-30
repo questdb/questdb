@@ -51,7 +51,7 @@ use crate::kernel::window::folds::{
     Corr, CovarPop, CovarSamp, OfAll, OfPairs, OfSquares, Powers, StddevPop, StddevSamp, VarPop,
     VarSamp,
 };
-use crate::kernel::window::frame::{Frame, UNBOUNDED_PRECEDING};
+use crate::kernel::window::frame::{Exclusion, Frame, FrameMode};
 use crate::kernel::window::least::{Least, LeastOfOthers};
 use crate::kernel::window::memory::{Buffer, Cells};
 use crate::kernel::window::moving::{Alpha, MovingAverage, MovingStep};
@@ -186,7 +186,7 @@ impl Call<'_> {
     /// [`least`](crate::kernel::window::least), and percentiles and the states of a GROUP BY that
     /// grow with their groups keep values.
     pub fn is_total(&self, tier: Tier, allocator: &QdbAllocator) -> KernelResult<bool> {
-        if !self.is_partitioned || self.frame != Frame::WHOLE {
+        if !self.is_partitioned || !self.frame.is_unexcluded_whole() {
             return Ok(false);
         }
         Ok(match self.family {
@@ -213,7 +213,7 @@ impl Call<'_> {
             params: &self.params[1..],
             allocator,
         };
-        if call.reads_tokens() || call.merges_in_order() || self.frame != Frame::WHOLE {
+        if call.reads_tokens() || call.merges_in_order() || !self.frame.is_unexcluded_whole() {
             return Err(KernelError::invalid(
                 "a GROUP BY over a frame, or one that reads the order of the rows",
             ));
@@ -229,12 +229,17 @@ impl Call<'_> {
             // the default
             Family::Lag | Family::Lead if argument == 1 => true,
             // it counts the values up to the one that it takes
-            Family::Lag | Family::Lead
+            Family::Lag | Family::Lead | Family::NthValue
                 if self.is_ignoring_nulls && self.params.first() > Some(&1) =>
             {
                 false
             }
-            Family::FirstValue | Family::NthValue if self.frame.lo == UNBOUNDED_PRECEDING => true,
+            Family::FirstValue | Family::NthValue
+                if self.frame.lo.is_unbounded_preceding()
+                    && self.frame.exclusion == Exclusion::NoOthers =>
+            {
+                true
+            }
             // a stream keeps the values for later rows, and not which of them failed
             Family::FirstValue | Family::LastValue | Family::NthValue => !self.is_stream(true),
             Family::Lag | Family::Lead => !self.is_stream(true),
@@ -257,8 +262,8 @@ impl Call<'_> {
             Family::MultiPercentileCont | Family::MultiPercentileDisc => false,
             Family::Cadence | Family::Uniform => false,
             Family::Lttb | Family::M4 | Family::MinMax | Family::Sdt => false,
-            Family::FirstValue if frame == Frame::WHOLE => !self.is_ignoring_nulls,
-            _ => frame.hi <= 0 && !frame.is_excluding_current,
+            Family::FirstValue if frame.is_unexcluded_whole() => !self.is_ignoring_nulls,
+            _ => frame.is_stream(),
         }
     }
 
@@ -276,7 +281,7 @@ impl Call<'_> {
         if family.has_peers() {
             return true;
         }
-        if frame != Frame::WHOLE {
+        if !frame.is_unexcluded_whole() {
             return false;
         }
         match family {
@@ -509,7 +514,7 @@ impl OverStream<'_> {
     fn is_single<F: WindowFold>(&self, frame: Frame, span: Span) -> bool {
         !self.is_partitioned
             && F::SLIDES_BY_PIECE
-            && !frame.is_range
+            && frame.mode == FrameMode::Rows
             && !span.is_open
             && (16..=2 * PIECE as u64).contains(&span.farthest)
     }
@@ -517,7 +522,10 @@ impl OverStream<'_> {
     /// Whether `frame` of `F` starts in piece-by-piece `Single` and switches adaptively to `Slid`
     /// based on observed RANGE frame length.
     fn is_adaptive_range<F: WindowFold>(&self, frame: Frame, span: Span) -> bool {
-        !self.is_partitioned && F::SLIDES_BY_PIECE && frame.is_range && !span.is_open
+        !self.is_partitioned
+            && F::SLIDES_BY_PIECE
+            && frame.mode == FrameMode::LegacyTimeRange
+            && !span.is_open
     }
 }
 
@@ -552,7 +560,7 @@ impl Target for OverStream<'_> {
             )?;
             return Ok(Box::new(adaptive));
         }
-        Ok(match frame.is_range {
+        Ok(match frame.mode == FrameMode::LegacyTimeRange {
             true => Box::new(Slid::<_, _, InTime>::new(
                 fold, span, widths, results, allocator,
             )?),
@@ -595,7 +603,7 @@ impl Target for OverStream<'_> {
                 )?;
                 return Ok(Box::new(adaptive));
             }
-            if !frame.is_range && Near::<Apart<F>, ()>::holds(span) {
+            if frame.mode == FrameMode::Rows && Near::<Apart<F>, ()>::holds(span) {
                 let near = Near::new(Apart(fold), span, widths, Plain, self.allocator)?;
                 return Ok(Box::new(near));
             }
@@ -854,8 +862,13 @@ impl<T: Target> Creation<'_, T> {
                     _ => Err(self.unsupported()),
                 },
                 Family::Min => match self.arg(0)?.tag() {
-                    tag::DOUBLE if frame.is_excluding_current => self.least_of_others(),
-                    tag::DOUBLE if frame.lo == UNBOUNDED_PRECEDING => {
+                    tag::DOUBLE if frame.is_whole() && frame.exclusion == Exclusion::CurrentRow => {
+                        self.least_of_others()
+                    }
+                    tag::DOUBLE
+                        if frame.lo.is_unbounded_preceding()
+                            && frame.exclusion == Exclusion::NoOthers =>
+                    {
                         self.aggregate(Least::<false>, 1)
                     }
                     tag::DOUBLE => self.aggregate(Least::<true>, 1),
@@ -885,9 +898,6 @@ impl<T: Target> Creation<'_, T> {
                 Family::LastValue => self.value(Pick::Last(frame)),
                 Family::NthValue => match self.param(0)? {
                     0 => Err(KernelError::invalid("nth_value() counts from 1")),
-                    2.. if self.call.is_ignoring_nulls => {
-                        Err(KernelError::invalid("nth_value() has no IGNORE NULLS"))
-                    }
                     number => self.value(Pick::Nth(number - 1, frame)),
                 },
                 Family::Lag => self.value(Pick::Before(self.param(0)?)),
@@ -1065,7 +1075,9 @@ impl<T: Target> Creation<'_, T> {
     /// first row of its partition leaves. Both only with a PARTITION BY.
     fn starting<F>(&self, sum: F) -> StartingAt<F> {
         let Call { frame, is_partitioned, .. } = self.call;
-        let is_sliding = frame.lo != UNBOUNDED_PRECEDING && frame.hi == 0;
+        let is_sliding = !frame.lo.is_unbounded_preceding()
+            && frame.hi.is_current_row()
+            && frame.exclusion == Exclusion::NoOthers;
         let is_first = is_partitioned && (frame.is_whole() || is_sliding);
         let start = if is_first { -0.0 } else { 0.0 };
         StartingAt { start, later: 0.0, sum }
@@ -1160,7 +1172,8 @@ impl<T: Target> Creation<'_, T> {
             ..
         } = *self;
         let ty = self.arg(0)?;
-        let is_sliding = frame.lo != UNBOUNDED_PRECEDING;
+        let is_sliding =
+            !frame.lo.is_unbounded_preceding() || frame.exclusion != Exclusion::NoOthers;
         let results = Finished::mean::<D>(ty, result, is_sliding, position, allocator)?;
         // SAFETY: forwarded to the caller.
         unsafe { self.aggregate_into(DecimalSum::<D, Mean>::default(), 1, results) }
@@ -1216,7 +1229,7 @@ impl<T: Target> Creation<'_, T> {
             .first()
             .and_then(|&code| i32::try_from(code).ok())
             .and_then(groups::Function::of_code);
-        if self.call.frame == Frame::WHOLE {
+        if self.call.frame.is_unexcluded_whole() {
             match func {
                 Some(groups::Function::PercentileCont)
                     if self.arg(0).is_ok_and(|ty| ty.tag() == tag::DOUBLE) =>
@@ -1257,6 +1270,11 @@ impl<T: Target> Creation<'_, T> {
         params: &[i64],
         expect_list: Option<bool>,
     ) -> Created<T> {
+        if !self.call.frame.is_unexcluded_whole() {
+            return Err(KernelError::invalid(
+                "percentile window functions only support whole partition frames",
+            ));
+        }
         let percentiles = Percentiles::new(params, self.call.result, self.allocator)?;
         if let Some(expected) = expect_list {
             if percentiles.list.is_some() != expected {

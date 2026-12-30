@@ -98,9 +98,9 @@ fn cost<const SLIDES_BY_PIECE: bool, const SLOT: usize>(
     let mut step =
         unsafe { target.aggregate(Largest::<SLIDES_BY_PIECE, SLOT>, frame, &[8], Plain) }.unwrap();
     let is_single = SLIDES_BY_PIECE
-        && !frame.is_range
-        && frame.lo != UNBOUNDED_PRECEDING
-        && (16..=2 * PIECE as u64).contains(&frame.lo.unsigned_abs());
+        && frame.mode == crate::kernel::window::frame::FrameMode::Rows
+        && !frame.lo.is_unbounded_preceding()
+        && (16..=2 * PIECE as u64).contains(&frame.lo.offset.as_u64());
     assert_eq!(step.state_size() == 0, is_single, "{frame:?}");
     let mut partition_state = vec![0u64; step.state_size().div_ceil(8)];
     let states = if step.state_size() == 0 {
@@ -160,12 +160,12 @@ fn check_all_frames<const SLIDES_BY_PIECE: bool, const SLOT: usize>() {
         let lo = -(reach as i64);
         let first = |row: usize| row.saturating_sub(reach);
         for is_range in [false, true] {
-            let frame = Frame::new(is_range, lo, 0, false).unwrap();
+            let frame = Frame::from_legacy(is_range, lo, 0, false).unwrap();
             costs.push((
                 frame,
                 cost::<SLIDES_BY_PIECE, SLOT>(frame, &regular, |row| Some(first(row))),
             ));
-            let frame = Frame::new(is_range, lo, -7, false).unwrap();
+            let frame = Frame::from_legacy(is_range, lo, -7, false).unwrap();
             let before = |row| (row >= 7).then(|| first(row));
             costs.push((
                 frame,
@@ -174,19 +174,19 @@ fn check_all_frames<const SLIDES_BY_PIECE: bool, const SLOT: usize>() {
         }
         let steps = reach / TIES + 1;
         let first = |row: usize| (row / TIES).saturating_sub(steps) * TIES;
-        let frame = Frame::new(true, -(steps as i64), 0, false).unwrap();
+        let frame = Frame::from_legacy(true, -(steps as i64), 0, false).unwrap();
         costs.push((
             frame,
             cost::<SLIDES_BY_PIECE, SLOT>(frame, &in_steps, |row| Some(first(row))),
         ));
-        let frame = Frame::new(true, -(steps as i64), -1, false).unwrap();
+        let frame = Frame::from_legacy(true, -(steps as i64), -1, false).unwrap();
         let before = |row| (row >= TIES).then(|| first(row));
         costs.push((
             frame,
             cost::<SLIDES_BY_PIECE, SLOT>(frame, &in_steps, before),
         ));
     }
-    let open = Frame::new(true, UNBOUNDED_PRECEDING, -1, false).unwrap();
+    let open = Frame::from_legacy(true, UNBOUNDED_PRECEDING, -1, false).unwrap();
     let before = |row| (row >= TIES).then_some(0);
     costs.push((open, cost::<SLIDES_BY_PIECE, SLOT>(open, &in_steps, before)));
     for (frame, [added, merged]) in costs {
@@ -224,7 +224,7 @@ fn an_open_range_frame_with_many_rows_joining_at_once() {
         times.push(plateau);
     }
     times.push(plateau + 10_000);
-    let open = Frame::new(true, UNBOUNDED_PRECEDING, -100, false).unwrap();
+    let open = Frame::from_legacy(true, UNBOUNDED_PRECEDING, -100, false).unwrap();
     let first = |row: usize| -> Option<usize> {
         if row == 0 {
             None
@@ -250,6 +250,7 @@ fn an_open_range_frame_with_many_rows_joining_at_once() {
         peers: None,
         times: Some(Cells::column(times.as_ptr() as u64, 8)),
         is_time_descending: None,
+        range: None,
         failed: None,
         is_output_staged: false,
     };

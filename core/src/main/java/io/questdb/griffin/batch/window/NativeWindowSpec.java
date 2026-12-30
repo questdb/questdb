@@ -33,6 +33,7 @@ import io.questdb.griffin.WindowLowering;
 import io.questdb.griffin.batch.kernel.NativeSort;
 import io.questdb.griffin.batch.kernel.NativeWindow;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.NullPlacement;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.IntList;
@@ -57,14 +58,17 @@ import org.jetbrains.annotations.Nullable;
 public final class NativeWindowSpec implements QuietCloseable {
     private static final int CALL_ARGS = 2;
     private static final int CALL_ARG_COUNT = 3;
+    private static final int CALL_EXCLUSION = 7;
     private static final int CALL_FAMILY = 0;
-    private static final int CALL_INTS = 9;
-    private static final int CALL_IS_EXCLUDING_CURRENT = 5;
-    private static final int CALL_IS_IGNORING_NULLS = 6;
-    private static final int CALL_IS_RANGE = 4;
-    private static final int CALL_ORDER = 7;
-    private static final int CALL_POSITION = 8;
+    private static final int CALL_FRAME_MODE = 4;
+    private static final int CALL_HI_KIND = 6;
+    private static final int CALL_INTS = 11;
+    private static final int CALL_IS_IGNORING_NULLS = 8;
+    private static final int CALL_LO_KIND = 5;
+    private static final int CALL_ORDER = 9;
+    private static final int CALL_POSITION = 10;
     private static final int CALL_RESULT = 1;
+    private static final int FRAME_LONGS = 8;
     // the family of the aggregates of a GROUP BY, see create.rs
     private static final String GROUP = "GROUP";
     // the family that checks the total bytes of string_agg() results, see create.rs
@@ -127,13 +131,22 @@ public final class NativeWindowSpec implements QuietCloseable {
         calls.add(call.getDataType());
         calls.add(firstArg);
         calls.add(args.size() - firstArg);
-        calls.add(frame.isCountingTime() ? 1 : 0);
-        calls.add(frame.isExcludingCurrent ? 1 : 0);
+        calls.add(frame.frameMode);
+        calls.add(frame.loKind);
+        calls.add(frame.hiKind);
+        calls.add(frame.exclusion);
         calls.add(frame.isIgnoreNulls ? 1 : 0);
-        calls.add(isSorted || BatchWindowCompiler.readsPeers(call) ? order(spec, orderBy, effectiveDelivered, isReversed, hasExactPeers) : INPUT_ORDER);
+        calls.add(isSorted || BatchWindowCompiler.readsPeers(call, frame) || frame.isGenericRange()
+                ? order(spec, orderBy, effectiveDelivered, isReversed, hasExactPeers) : INPUT_ORDER);
         calls.add(BatchWindowCompiler.errorPosition(call));
-        frames.add(frame.lo);
-        frames.add(frame.hi);
+        frames.add(frame.loL0);
+        frames.add(frame.loL1);
+        frames.add(frame.loL2);
+        frames.add(frame.loL3);
+        frames.add(frame.hiL0);
+        frames.add(frame.hiL1);
+        frames.add(frame.hiL2);
+        frames.add(frame.hiL3);
         parameters.add(constants);
         readCount = getKeptCount();
     }
@@ -158,13 +171,16 @@ public final class NativeWindowSpec implements QuietCloseable {
         calls.add(ColumnType.LONG);
         calls.add(firstArg);
         calls.add(1);
-        calls.add(0);
-        calls.add(0);
+        calls.add(NativeWindow.FRAME_MODE_ROWS);
+        calls.add(NativeWindow.BOUND_UNBOUNDED_PRECEDING);
+        calls.add(NativeWindow.BOUND_CURRENT_ROW);
+        calls.add(NativeWindow.EXCLUSION_NO_OTHERS);
         calls.add(0);
         calls.add(INPUT_ORDER);
         calls.add(position);
-        frames.add(Long.MIN_VALUE);
-        frames.add(0);
+        for (int k = 0; k < FRAME_LONGS; k++) {
+            frames.add(0);
+        }
         final LongList constants = new LongList(1);
         constants.add(maxBytes);
         parameters.add(constants);
@@ -272,10 +288,19 @@ public final class NativeWindowSpec implements QuietCloseable {
                 for (int p = 0, n = constants.size(); p < n; p++, params += Long.BYTES) {
                     Unsafe.putLong(params, constants.getQuick(p));
                 }
-                Unsafe.putLong(call + NativeWindow.CALL_LO_OFFSET, frames.getQuick(2 * i));
-                Unsafe.putLong(call + NativeWindow.CALL_HI_OFFSET, frames.getQuick(2 * i + 1));
-                Unsafe.putInt(call + NativeWindow.CALL_IS_RANGE_OFFSET, calls.getQuick(ints + CALL_IS_RANGE));
-                Unsafe.putInt(call + NativeWindow.CALL_IS_EXCLUDING_CURRENT_OFFSET, calls.getQuick(ints + CALL_IS_EXCLUDING_CURRENT));
+                final int frameBase = i * FRAME_LONGS;
+                Unsafe.putLong(call + NativeWindow.CALL_LO_OFFSET, frames.getQuick(frameBase));
+                Unsafe.putLong(call + NativeWindow.CALL_LO_OFFSET + Long.BYTES, frames.getQuick(frameBase + 1));
+                Unsafe.putLong(call + NativeWindow.CALL_LO_OFFSET + 2 * Long.BYTES, frames.getQuick(frameBase + 2));
+                Unsafe.putLong(call + NativeWindow.CALL_LO_OFFSET + 3 * Long.BYTES, frames.getQuick(frameBase + 3));
+                Unsafe.putLong(call + NativeWindow.CALL_HI_OFFSET, frames.getQuick(frameBase + 4));
+                Unsafe.putLong(call + NativeWindow.CALL_HI_OFFSET + Long.BYTES, frames.getQuick(frameBase + 5));
+                Unsafe.putLong(call + NativeWindow.CALL_HI_OFFSET + 2 * Long.BYTES, frames.getQuick(frameBase + 6));
+                Unsafe.putLong(call + NativeWindow.CALL_HI_OFFSET + 3 * Long.BYTES, frames.getQuick(frameBase + 7));
+                Unsafe.putByte(call + NativeWindow.CALL_FRAME_MODE_OFFSET, (byte) calls.getQuick(ints + CALL_FRAME_MODE));
+                Unsafe.putByte(call + NativeWindow.CALL_LO_KIND_OFFSET, (byte) calls.getQuick(ints + CALL_LO_KIND));
+                Unsafe.putByte(call + NativeWindow.CALL_HI_KIND_OFFSET, (byte) calls.getQuick(ints + CALL_HI_KIND));
+                Unsafe.putByte(call + NativeWindow.CALL_EXCLUSION_OFFSET, (byte) calls.getQuick(ints + CALL_EXCLUSION));
                 Unsafe.putInt(call + NativeWindow.CALL_IS_IGNORING_NULLS_OFFSET, calls.getQuick(ints + CALL_IS_IGNORING_NULLS));
                 Unsafe.putInt(call + NativeWindow.CALL_ORDER_OFFSET, order == INPUT_ORDER ? inputOrder : order);
                 Unsafe.putInt(call + NativeWindow.CALL_POSITION_OFFSET, calls.getQuick(ints + CALL_POSITION));
@@ -412,7 +437,7 @@ public final class NativeWindowSpec implements QuietCloseable {
 
     private static WindowLowering.Family mirror(WindowLowering.Family family, WindowFrame frame, LongList constants) {
         return switch (family) {
-            case LAST_VALUE -> frame.isWhole() ? WindowLowering.Family.FIRST_VALUE : family;
+            case LAST_VALUE -> frame.isUnexcludedWhole() ? WindowLowering.Family.FIRST_VALUE : family;
             case LEAD -> constants.getQuick(0) > 0 ? WindowLowering.Family.LAG : family;
             default -> family;
         };
@@ -449,8 +474,14 @@ public final class NativeWindowSpec implements QuietCloseable {
         for (int i = 0; i < count; i++) {
             final int type = orderBy.getQuick(2 * i + 1);
             final boolean isDescending = (spec.getOrderByDirections().getQuick(i) == SortDirection.DESCENDING) != isReversed;
+            int flags = (isDescending ? NativeSort.KEY_IS_DESC : 0) | (ColumnType.isSymbol(type) ? NativeSort.KEY_IS_RANKED : 0);
+            final NullPlacement nullPlacement = spec.getOrderByNullPlacement(i);
+            if (nullPlacement != null) {
+                final NullPlacement effective = isReversed ? nullPlacement.reverse() : nullPlacement;
+                flags |= NativeSort.KEY_HAS_NULL_ORDER | (effective == NullPlacement.FIRST ? NativeSort.KEY_IS_NULLS_FIRST : 0);
+            }
             orderKeys.add(keep(orderBy.getQuick(2 * i), type));
-            orderKeys.add((isDescending ? NativeSort.KEY_IS_DESC : 0) | (ColumnType.isSymbol(type) ? NativeSort.KEY_IS_RANKED : 0));
+            orderKeys.add(flags);
         }
         final int isExact = hasExactPeers ? 1 : 0;
         for (int i = 0, n = orders.size(); i < n; i += ORDER_INTS) {

@@ -792,16 +792,20 @@ fn a_stream_tells_the_peers_of_every_type() {
                 .collect(),
         ),
     ];
+    let float_number = |ty: SqlType, cell: &Cell| {
+        let bytes = &cell.as_ref().unwrap()[..];
+        match ty.tag() {
+            tag::DOUBLE => f64::from_le_bytes(bytes.try_into().unwrap()),
+            _ => f32::from_le_bytes(bytes.try_into().unwrap()) as f64,
+        }
+    };
     let is_near = |ty: SqlType, a: &Cell, b: &Cell| {
-        let number = |cell: &Cell| {
-            let bytes = &cell.as_ref().unwrap()[..];
-            match ty.tag() {
-                tag::DOUBLE => f64::from_le_bytes(bytes.try_into().unwrap()),
-                _ => f32::from_le_bytes(bytes.try_into().unwrap()) as f64,
-            }
-        };
-        let (a, b) = (number(a), number(b));
+        let (a, b) = (float_number(ty, a), float_number(ty, b));
         !a.is_finite() && !b.is_finite() || (a - b).abs() <= 1e-10
+    };
+    let is_exact_float = |ty: SqlType, a: &Cell, b: &Cell| {
+        let (a, b) = (float_number(ty, a), float_number(ty, b));
+        (!a.is_finite() && !b.is_finite()) || a == b
     };
     for (ty, values) in keys {
         for (distinct, has_exact_peers) in [(1, false), (1, true), (5, false), (5, true)] {
@@ -852,6 +856,7 @@ fn a_stream_tells_the_peers_of_every_type() {
                 *count += 1;
                 let is_peer = match ty {
                     T::DOUBLE | T::FLOAT if !has_exact_peers => is_near(ty, before, key),
+                    T::DOUBLE | T::FLOAT => is_exact_float(ty, before, key),
                     _ => before == key,
                 };
                 if !is_peer {
@@ -885,7 +890,7 @@ fn a_stream_starts_a_frame_with_the_first_value() {
             family: Family::Sum,
             args: &[1],
             result: SqlType::DOUBLE,
-            frame: Frame { lo: -2, ..Frame::RUNNING },
+            frame: Frame::from_legacy(false, -2, 0, false).unwrap(),
             is_ignoring_nulls: false,
             params: &[],
             position: 0,
@@ -3099,9 +3104,9 @@ fn t213c_shared_sort_guards_tie_sensitive_calls_and_matches_unshared() {
     let ema_p = [0.5f64.to_bits() as i64, 0];
     let sdt_p = [0.5f64.to_bits() as i64];
     let sub_p = [10i64, i64::MAX, 0];
-    let rows_frame = Frame::new(false, -3, 0, false).unwrap();
-    let range_frame = Frame::new(true, -10, 0, false).unwrap();
-    let excl_frame = Frame::new(false, i64::MIN, i64::MAX, true).unwrap();
+    let rows_frame = Frame::from_legacy(false, -3, 0, false).unwrap();
+    let range_frame = Frame::from_legacy(true, -10, 0, false).unwrap();
+    let excl_frame = Frame::from_legacy(false, i64::MIN, i64::MAX, true).unwrap();
     let unsharable: &[CallOver] = &[
         CallOver {
             family: Family::RowNumber,
@@ -3675,7 +3680,7 @@ fn shared_row_batch_zero_copy_when_dense_and_copies_when_sparse() {
         family: Family::RowNumber,
         args: &[],
         result: SqlType::LONG,
-        frame: Frame::new(false, i64::MIN, 0, false).unwrap(),
+        frame: Frame::from_legacy(false, i64::MIN, 0, false).unwrap(),
         is_ignoring_nulls: false,
         params: &[],
         position: 0,

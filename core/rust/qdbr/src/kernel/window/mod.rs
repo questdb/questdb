@@ -182,6 +182,7 @@ mod tests;
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::KernelResult;
+use crate::kernel::expr::types::SqlType;
 use crate::kernel::row_store::FailedCells;
 use crate::kernel::simd::Tier;
 use failures::Failures;
@@ -232,6 +233,17 @@ pub struct Run {
     pub hi: usize,
 }
 
+/// The single ORDER BY column backing a SQL:2011 value-offset `RANGE` frame.
+#[derive(Copy, Clone, Debug)]
+pub struct RangeColumn {
+    pub cells: Cells,
+    pub ty: SqlType,
+    pub is_desc: bool,
+    /// Effective NULL placement in the sorted order: `true` if NULLs appear at `[run.start, ...)`,
+    /// `false` if NULLs appear at `(..., run.end)`.
+    pub is_nulls_first: bool,
+}
+
 /// The rows of a window in its order.
 #[derive(Copy, Clone)]
 pub struct Rows<'a> {
@@ -240,11 +252,14 @@ pub struct Rows<'a> {
     pub partitions: &'a Marks,
     /// The first position of each group of peers, for the functions that ask for them.
     pub peers: Option<&'a Marks>,
-    /// The designated timestamps, for frames that count time.
+    /// The designated timestamps, for legacy RANGE frames and time-based functions.
     pub times: Option<Cells>,
     /// Explicit timestamp sort direction (`Some(true)` for DESC, `Some(false)` for ASC) from the
     /// window's `Order` spec, or `None` when not specified (direct kernel tests).
     pub is_time_descending: Option<bool>,
+    /// The single ORDER BY column when any call on this order uses a SQL:2011 value-offset
+    /// `RANGE` frame.
+    pub range: Option<RangeColumn>,
     /// The values that failed, for a call that [takes](create::Call::takes) them, if there
     /// are any, see [`Cells::error`].
     pub failed: Option<&'a FailedCells>,

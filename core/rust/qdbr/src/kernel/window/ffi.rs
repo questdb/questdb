@@ -57,7 +57,7 @@ use crate::kernel::progress::Progress;
 use crate::kernel::row_store::RowBatch;
 use crate::kernel::sort::keys::KeyDesc;
 use crate::kernel::window::create::Family;
-use crate::kernel::window::frame::Frame;
+use crate::kernel::window::frame::{Bound, BoundKind, BoundOffset, Exclusion, Frame, FrameMode};
 use crate::kernel::window::operator::{
     CallOver, Kept, Order, WindowDriver, WindowExecution, WindowInput, WindowReader, WindowSpec,
     WindowStream, FAR_BYTES,
@@ -101,10 +101,21 @@ pub struct CallDesc {
     pub arg_count: i64,
     pub params: *const i64,
     pub param_count: i64,
-    pub lo: i64,
-    pub hi: i64,
-    pub is_range: i32,
-    pub is_excluding_current: i32,
+    /// Non-negative 256-bit little-endian magnitude of the frame start offset (`[0; 4]` for
+    /// UNBOUNDED / CURRENT ROW).
+    pub lo: [u64; 4],
+    /// Non-negative 256-bit little-endian magnitude of the frame end offset (`[0; 4]` for
+    /// UNBOUNDED / CURRENT ROW).
+    pub hi: [u64; 4],
+    /// Framing mode (`0 = Rows`, `1 = Range`, `2 = Groups`, `3 = LegacyTimeRange`).
+    pub frame_mode: u8,
+    /// Frame start bound kind (`0 = UnboundedPreceding`, `1 = Preceding`, `2 = CurrentRow`,
+    /// `3 = Following`, `4 = UnboundedFollowing`).
+    pub lo_kind: u8,
+    /// Frame end bound kind (same discriminant encoding as `lo_kind`).
+    pub hi_kind: u8,
+    /// Exclusion mode (`0 = NoOthers`, `1 = CurrentRow`, `2 = Group`, `3 = Ties`).
+    pub exclusion: u8,
     pub is_ignoring_nulls: i32,
     /// The place of the ORDER BY in the list of those.
     pub order: i32,
@@ -115,7 +126,7 @@ pub struct CallDesc {
 // NativeWindow.java writes or reads it at these places.
 assert_layout!(
     CallDesc,
-    80,
+    120,
     family = 0,
     result = 4,
     args = 8,
@@ -123,12 +134,14 @@ assert_layout!(
     params = 24,
     param_count = 32,
     lo = 40,
-    hi = 48,
-    is_range = 56,
-    is_excluding_current = 60,
-    is_ignoring_nulls = 64,
-    order = 68,
-    position = 72
+    hi = 72,
+    frame_mode = 104,
+    lo_kind = 105,
+    hi_kind = 106,
+    exclusion = 107,
+    is_ignoring_nulls = 108,
+    order = 112,
+    position = 116
 );
 
 /// A column that the rows keep, see [`Kept`].
@@ -234,13 +247,24 @@ unsafe fn spec_of(desc: &SpecDesc, allocator: &QdbAllocator) -> KernelResult<Win
         let code = desc.family;
         let family = Family::of_code(code)
             .ok_or_else(|| KernelError::invalid(format!("no window function {code}")))?;
-        let is_excluding_current = desc.is_excluding_current != 0;
+        let frame = Frame::new(
+            FrameMode::from_u8(desc.frame_mode)?,
+            Bound {
+                kind: BoundKind::from_u8(desc.lo_kind)?,
+                offset: BoundOffset { words: desc.lo },
+            },
+            Bound {
+                kind: BoundKind::from_u8(desc.hi_kind)?,
+                offset: BoundOffset { words: desc.hi },
+            },
+            Exclusion::from_u8(desc.exclusion)?,
+        )?;
         Ok(CallOver {
             family,
             // SAFETY: as above, here and below.
             args: unsafe { values_at(desc.args, desc.arg_count, "argument") }?,
             result: SqlType::of(desc.result),
-            frame: Frame::new(desc.is_range != 0, desc.lo, desc.hi, is_excluding_current)?,
+            frame,
             is_ignoring_nulls: desc.is_ignoring_nulls != 0,
             params: unsafe { values_at(desc.params, desc.param_count, "parameter") }?,
             position: desc.position,

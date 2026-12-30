@@ -1731,29 +1731,67 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
             execute("CREATE TABLE st (ts TIMESTAMP, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO st VALUES (1, 1), (2, 2), (3, 3)");
             final String frameEnd = "frame end supports _number_ PRECEDING and CURRENT ROW only";
-            final String[][] failures = {
+            final String[][] legacyOnlyFailures = {
                     {"SELECT sum(v) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM st", "FOLLOWING", frameEnd},
                     {"SELECT avg(v) OVER (ORDER BY ts RANGE BETWEEN 1 SECOND PRECEDING AND 1 SECOND FOLLOWING) FROM st", "FOLLOWING", frameEnd},
                     {"SELECT min(v) OVER (ORDER BY ts GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM st", "FOLLOWING", frameEnd},
-                    {"SELECT percentile_cont(v, 0.5) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM st", "FOLLOWING", frameEnd},
                     {"SELECT max(v) OVER (ORDER BY ts ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) FROM st", "FOLLOWING",
                             "frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only"},
                     {"SELECT count(v) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING) FROM st", "FOLLOWING",
-                            "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING"},
+                            "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING"}
+            };
+            final String[][] bothEngineFailures = {
+                    {"SELECT percentile_cont(v, 0.5) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM st", "FOLLOWING", frameEnd},
                     // fails building the function for the frame that ends at the current row, after the partition map
                     {"SELECT sum(v) IGNORE NULLS OVER (PARTITION BY v ORDER BY ts ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM st", "IGNORE",
                             "RESPECT/IGNORE NULLS is not supported for current window function"}
             };
-            for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
-                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-                sqlExecutionContext.setQueryEngine(queryEngine);
-                try {
-                    for (String[] failure : failures) {
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            try {
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                for (String[] failure : legacyOnlyFailures) {
+                    assertExceptionNoLeakCheck(failure[0], failure[0].indexOf(failure[1]), failure[2]);
+                }
+                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    for (String[] failure : bothEngineFailures) {
                         assertExceptionNoLeakCheck(failure[0], failure[0].indexOf(failure[1]), failure[2]);
                     }
-                } finally {
-                    sqlExecutionContext.setQueryEngine(previousEngine);
                 }
+                // Batch supports the extended SQL:2011 frames that Legacy continues to reject
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                assertQuery(legacyOnlyFailures[0][0]).noLeakCheck().noRandomAccess().sizeMayVary().returns("""
+                        sum
+                        2.0
+                        4.0
+                        2.0
+                        """);
+                assertQuery(legacyOnlyFailures[1][0]).noLeakCheck().noRandomAccess().sizeMayVary().returns("""
+                        avg
+                        2.0
+                        2.0
+                        2.0
+                        """);
+                assertQuery(legacyOnlyFailures[2][0]).noLeakCheck().noRandomAccess().sizeMayVary().returns("""
+                        min
+                        1.0
+                        1.0
+                        2.0
+                        """);
+                assertQuery(legacyOnlyFailures[3][0]).noLeakCheck().noRandomAccess().sizeMayVary().returns("""
+                        max
+                        3.0
+                        3.0
+                        null
+                        """);
+                assertQuery(legacyOnlyFailures[4][0]).noLeakCheck().noRandomAccess().sizeMayVary().returns("""
+                        count
+                        3
+                        3
+                        2
+                        """);
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
             // a live view refreshes incrementally, which a frame that waits for later rows cannot
             execute("CREATE TABLE lt (ts TIMESTAMP, g SYMBOL, a INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -2085,9 +2123,13 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
                 context.setQueryEngine(selected);
                 assertWindowSums(db, context, sql, new double[][]{{10, 30}, {30, 35}, {35, 25}});
                 assertWindowSums(db, context, grouped, new double[][]{{2}, {10}, {2}, {7}, {6}, {-3}, {4}, {Double.NaN}});
-                final SqlException e = Assert.assertThrows(SqlException.class, () -> db.select(excluded, context));
-                TestUtils.assertContains(e.getFlyweightMessage(), "frame end supports _number_ PRECEDING and CURRENT ROW only");
-                Assert.assertEquals(excluded.indexOf("following"), e.getPosition());
+                if (selected == QueryEngine.LEGACY) {
+                    final SqlException e = Assert.assertThrows(SqlException.class, () -> db.select(excluded, context));
+                    TestUtils.assertContains(e.getFlyweightMessage(), "frame end supports _number_ PRECEDING and CURRENT ROW only");
+                    Assert.assertEquals(excluded.indexOf("following"), e.getPosition());
+                } else {
+                    assertWindowSums(db, context, excluded, new double[][]{{2}, {Double.NaN}, {Double.NaN}, {7}, {6}, {Double.NaN}, {Double.NaN}, {Double.NaN}});
+                }
             }
         });
     }
@@ -2725,23 +2767,34 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
         assertMemoryLeak(() -> {
             createAllTypes(5_000, "DAY");
             // the second window fails to build after the first one and its partition keys are built
-            for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
-                final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
-                sqlExecutionContext.setQueryEngine(queryEngine);
-                try {
-                    assertException(
-                            "SELECT row_number() OVER (PARTITION BY a_symbol ORDER BY ts), sum(a_int) OVER (PARTITION BY a_symbol ORDER BY a_int RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM all_types",
-                            110,
-                            "RANGE is supported only for queries ordered by designated timestamp"
-                    );
-                    assertException(
-                            "SELECT rank() OVER (ORDER BY a_int), avg(a_double) OVER (ORDER BY ts RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING) FROM all_types",
-                            111,
-                            "frame end supports _number_ PRECEDING and CURRENT ROW only"
-                    );
-                } finally {
-                    sqlExecutionContext.setQueryEngine(previousEngine);
-                }
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            try {
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                assertException(
+                        "SELECT row_number() OVER (PARTITION BY a_symbol ORDER BY ts), sum(a_int) OVER (PARTITION BY a_symbol ORDER BY a_int RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM all_types",
+                        110,
+                        "RANGE is supported only for queries ordered by designated timestamp"
+                );
+                assertException(
+                        "SELECT rank() OVER (ORDER BY a_int), avg(a_double) OVER (ORDER BY ts RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING) FROM all_types",
+                        111,
+                        "frame end supports _number_ PRECEDING and CURRENT ROW only"
+                );
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                final String badRangeType = "SELECT row_number() OVER (PARTITION BY a_symbol ORDER BY ts), sum(a_int) OVER (PARTITION BY a_symbol ORDER BY a_string RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM all_types";
+                assertException(
+                        badRangeType,
+                        badRangeType.indexOf("a_string"),
+                        "RANGE with offset PRECEDING/FOLLOWING is not supported for ORDER BY type: STRING"
+                );
+                final String badPercentileFrame = "SELECT rank() OVER (ORDER BY a_int), percentile_cont(a_double, 0.5) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM all_types";
+                assertException(
+                        badPercentileFrame,
+                        badPercentileFrame.indexOf("FOLLOWING"),
+                        "frame end supports _number_ PRECEDING and CURRENT ROW only"
+                );
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
             }
             // a sum over DECIMAL(76, 6) overflows at execution, while streaming and while computing retained rows
             final QueryEngine previousEngine2 = sqlExecutionContext.getQueryEngine();

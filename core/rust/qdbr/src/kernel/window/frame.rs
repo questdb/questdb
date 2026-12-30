@@ -22,113 +22,749 @@
  *
  ******************************************************************************/
 
-//! The rows of a frame, by position.
-//!
-//! The bounds of ROWS are sums and comparisons, for as many rows at once as a vector has room.
-//! For those of RANGE an [`Edge`] moves on over the timestamps, 8 rows at a time through a
-//! tiered SIMD dispatcher with `start` addition fused directly into the vector store and no
-//! bitwise-NOT inversions for descending timestamps:
-//!
-//! 0. all 8 current timestamps equal (`nows[0] == nows[7]`): single gallop/scan + 1 splat store;
-//! 1. no row leaves across all 8 lanes: 1 splat store;
-//! 2. exact 1-to-1 advancement (works from `next == 0` too): 2 vector compares + fused store;
-//! 3. +/-1 jitter advancement: 2 extra vector compares + fused store;
-//! 4. lane-0 gallop followed by tie-skipping SIMD block counting (4/8 identical timestamps in 1
-//!    vector compare).
-//!
-//! `NULL_TIME` (`i64::MIN`) peers stay strictly isolated from non-NULL numeric ranges under both
-//! `NULLS FIRST` and `NULLS LAST`, and every bound check is overflow/underflow-safe across the
-//! full `i64` range (`i64::MIN + 1`..=`i64::MAX`).
+//! Window frames (`ROWS`, `GROUPS`, SQL:2011 `RANGE`, QuestDB legacy time `RANGE`), exclusion
+//! clauses (`EXCLUDE NO OTHERS`, `EXCLUDE CURRENT ROW`, `EXCLUDE GROUP`, `EXCLUDE TIES`), and
+//! shared per-piece frame bound and peer-group caches.
+
+mod groups;
+mod legacy;
+mod sql_range;
+
+pub(crate) use groups::{fill_peer_hi, fill_peer_lo, GroupsEdges};
+pub(crate) use legacy::{has_time_entered, has_time_left, LegacyRangeEdges};
+pub(crate) use sql_range::{is_supported_range_type, SqlRangeEdges};
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
+use crate::kernel::expr::ops::decimal::wide::U256;
+use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::simd::{dispatch, Simd as IsaSimd, SimdTask, Tier};
 use crate::kernel::window::memory::{Cells, Order, Stretch};
 use crate::kernel::window::{Rows, Run, PIECE};
+use std::cmp::Ordering;
 use std::ops::Range;
-use std::simd::cmp::SimdPartialOrd;
-use std::simd::num::SimdInt;
-use std::simd::{Mask, Simd};
+use std::simd::cmp::SimdOrd;
+use std::simd::num::SimdUint;
+use std::simd::u64x8;
 
-/// The bound of a frame that starts at the first row of the partition, or ends at the last.
+/// Legacy sentinel for `UNBOUNDED PRECEDING` in `i64` helpers and tests.
 pub const UNBOUNDED_PRECEDING: i64 = i64::MIN;
+/// Legacy sentinel for `UNBOUNDED FOLLOWING` in `i64` helpers and tests.
 pub const UNBOUNDED_FOLLOWING: i64 = i64::MAX;
 
 /// QuestDB's sentinel for SQL NULL in `TIMESTAMP`, `DATE`, and `LONG` columns.
 pub(super) const NULL_TIME: i64 = i64::MIN;
 
-/// The frame of a window function: `lo` and `hi` say how far its first and last row are
-/// from the current one, before it when negative. `lo` is the smaller one: the planner knows the
-/// results over frames without rows. ROWS counts rows, RANGE the units of the
-/// designated timestamp, which orders the window. A RANGE frame ends at the current row or
-/// before it.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// The most values an edge copies at once when `order` is not contiguous.
+pub(super) const SPAN: usize = 4 * PIECE;
+/// The 64-bit rows an edge moves on together.
+pub(super) const LANES: usize = 8;
+/// The maximum steps the SIMD tie-skipping block loop counts per chunk.
+pub(super) const CLOSE: usize = 64;
+
+/// Framing unit of a window specification.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum FrameMode {
+    /// Physical row offsets (`ROWS`).
+    Rows = 0,
+    /// SQL:2011 peer-aware value-range framing (`RANGE`).
+    Range = 1,
+    /// SQL:2011 peer-group counting (`GROUPS`).
+    Groups = 2,
+    /// QuestDB legacy designated-timestamp row-ending `RANGE` (backward-only).
+    LegacyTimeRange = 3,
+}
+
+impl FrameMode {
+    pub fn from_u8(code: u8) -> KernelResult<Self> {
+        match code {
+            0 => Ok(Self::Rows),
+            1 => Ok(Self::Range),
+            2 => Ok(Self::Groups),
+            3 => Ok(Self::LegacyTimeRange),
+            _ => Err(KernelError::invalid(format!("invalid frame mode: {code}"))),
+        }
+    }
+}
+
+/// Kind of a window frame boundary.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum BoundKind {
+    UnboundedPreceding = 0,
+    Preceding = 1,
+    CurrentRow = 2,
+    Following = 3,
+    UnboundedFollowing = 4,
+}
+
+impl BoundKind {
+    pub fn from_u8(code: u8) -> KernelResult<Self> {
+        match code {
+            0 => Ok(Self::UnboundedPreceding),
+            1 => Ok(Self::Preceding),
+            2 => Ok(Self::CurrentRow),
+            3 => Ok(Self::Following),
+            4 => Ok(Self::UnboundedFollowing),
+            _ => Err(KernelError::invalid(format!(
+                "invalid frame bound kind: {code}"
+            ))),
+        }
+    }
+}
+
+/// SQL:2011 window frame exclusion clause.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Exclusion {
+    NoOthers = 0,
+    CurrentRow = 1,
+    Group = 2,
+    Ties = 3,
+}
+
+impl Exclusion {
+    pub fn from_u8(code: u8) -> KernelResult<Self> {
+        match code {
+            0 => Ok(Self::NoOthers),
+            1 => Ok(Self::CurrentRow),
+            2 => Ok(Self::Group),
+            3 => Ok(Self::Ties),
+            _ => Err(KernelError::invalid(format!(
+                "invalid frame exclusion: {code}"
+            ))),
+        }
+    }
+}
+
+/// Non-negative 256-bit little-endian frame bound offset magnitude.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct BoundOffset {
+    pub words: [u64; 4],
+}
+
+impl BoundOffset {
+    pub const ZERO: Self = Self { words: [0; 4] };
+
+    #[inline(always)]
+    pub const fn u64(v: u64) -> Self {
+        Self { words: [v, 0, 0, 0] }
+    }
+
+    #[inline(always)]
+    pub const fn u128(v: u128) -> Self {
+        Self { words: [v as u64, (v >> 64) as u64, 0, 0] }
+    }
+
+    #[inline(always)]
+    pub const fn u256(v: U256) -> Self {
+        Self {
+            words: [
+                v.lo as u64,
+                (v.lo >> 64) as u64,
+                v.hi as u64,
+                (v.hi >> 64) as u64,
+            ],
+        }
+    }
+
+    #[inline(always)]
+    pub fn f64(v: f64) -> Self {
+        let bits = if v == 0.0 { 0u64 } else { v.to_bits() };
+        Self::u64(bits)
+    }
+
+    #[inline(always)]
+    pub const fn is_zero(self) -> bool {
+        (self.words[0] | self.words[1] | self.words[2] | self.words[3]) == 0
+    }
+
+    #[inline(always)]
+    pub const fn has_high_words(self) -> bool {
+        (self.words[1] | self.words[2] | self.words[3]) != 0
+    }
+
+    #[inline(always)]
+    pub const fn as_u64(self) -> u64 {
+        self.words[0]
+    }
+
+    #[inline(always)]
+    pub const fn as_u128(self) -> u128 {
+        self.words[0] as u128 | ((self.words[1] as u128) << 64)
+    }
+
+    #[inline(always)]
+    pub const fn as_u256(self) -> U256 {
+        U256 {
+            lo: self.as_u128(),
+            hi: self.words[2] as u128 | ((self.words[3] as u128) << 64),
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_f64(self) -> f64 {
+        f64::from_bits(self.words[0])
+    }
+
+    #[inline(always)]
+    pub const fn cmp_u256(self, other: Self) -> Ordering {
+        let mut i = 4;
+        while i > 0 {
+            i -= 1;
+            if self.words[i] < other.words[i] {
+                return Ordering::Less;
+            }
+            if self.words[i] > other.words[i] {
+                return Ordering::Greater;
+            }
+        }
+        Ordering::Equal
+    }
+}
+
+/// One end (`lo` or `hi`) of a window [`Frame`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Bound {
+    pub kind: BoundKind,
+    pub offset: BoundOffset,
+}
+
+impl Bound {
+    pub const UNBOUNDED_PRECEDING: Self = Self {
+        kind: BoundKind::UnboundedPreceding,
+        offset: BoundOffset::ZERO,
+    };
+    pub const CURRENT_ROW: Self = Self {
+        kind: BoundKind::CurrentRow,
+        offset: BoundOffset::ZERO,
+    };
+    pub const UNBOUNDED_FOLLOWING: Self = Self {
+        kind: BoundKind::UnboundedFollowing,
+        offset: BoundOffset::ZERO,
+    };
+
+    #[inline(always)]
+    pub const fn preceding(offset: u64) -> Self {
+        Self {
+            kind: BoundKind::Preceding,
+            offset: BoundOffset::u64(offset),
+        }
+    }
+
+    #[inline(always)]
+    pub const fn following(offset: u64) -> Self {
+        Self {
+            kind: BoundKind::Following,
+            offset: BoundOffset::u64(offset),
+        }
+    }
+
+    #[inline(always)]
+    pub const fn preceding_offset(offset: BoundOffset) -> Self {
+        Self { kind: BoundKind::Preceding, offset }
+    }
+
+    #[inline(always)]
+    pub const fn following_offset(offset: BoundOffset) -> Self {
+        Self { kind: BoundKind::Following, offset }
+    }
+
+    #[inline(always)]
+    pub const fn is_unbounded_preceding(self) -> bool {
+        matches!(self.kind, BoundKind::UnboundedPreceding)
+    }
+
+    #[inline(always)]
+    pub const fn is_unbounded_following(self) -> bool {
+        matches!(self.kind, BoundKind::UnboundedFollowing)
+    }
+
+    #[inline(always)]
+    pub const fn is_current_row(self) -> bool {
+        matches!(self.kind, BoundKind::CurrentRow)
+    }
+
+    #[inline(always)]
+    pub const fn is_preceding(self) -> bool {
+        matches!(self.kind, BoundKind::Preceding)
+    }
+
+    #[inline(always)]
+    pub const fn is_following(self) -> bool {
+        matches!(self.kind, BoundKind::Following)
+    }
+
+    #[inline(always)]
+    pub const fn is_bounded(self) -> bool {
+        matches!(self.kind, BoundKind::Preceding | BoundKind::Following)
+    }
+}
+
+/// Full SQL:2011 window frame specification (plus QuestDB legacy time `RANGE`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Frame {
-    pub is_range: bool,
-    pub lo: i64,
-    pub hi: i64,
-    /// Whether a frame of the whole partition leaves the current row out. Any other frame
-    /// says so by a `hi` of -1.
-    pub is_excluding_current: bool,
+    pub mode: FrameMode,
+    pub lo: Bound,
+    pub hi: Bound,
+    pub exclusion: Exclusion,
 }
 
 impl Frame {
+    /// Whole partition with no rows excluded.
     pub const WHOLE: Self = Self {
-        is_range: false,
-        lo: UNBOUNDED_PRECEDING,
-        hi: UNBOUNDED_FOLLOWING,
-        is_excluding_current: false,
+        mode: FrameMode::Rows,
+        lo: Bound::UNBOUNDED_PRECEDING,
+        hi: Bound::UNBOUNDED_FOLLOWING,
+        exclusion: Exclusion::NoOthers,
     };
-    /// From the first row of the partition to the current one.
+
+    /// Physical running frame from the first row of the partition through the current row.
     pub const RUNNING: Self = Self {
-        is_range: false,
-        lo: UNBOUNDED_PRECEDING,
-        hi: 0,
-        is_excluding_current: false,
+        mode: FrameMode::Rows,
+        lo: Bound::UNBOUNDED_PRECEDING,
+        hi: Bound::CURRENT_ROW,
+        exclusion: Exclusion::NoOthers,
     };
 
-    pub fn new(is_range: bool, lo: i64, hi: i64, is_excluding_current: bool) -> KernelResult<Self> {
-        let frame = Self { is_range, lo, hi, is_excluding_current };
-        let is_whole = lo == UNBOUNDED_PRECEDING && hi == UNBOUNDED_FOLLOWING;
-        if lo > 0
-            || hi < lo
-            || hi == UNBOUNDED_PRECEDING
-            || lo == UNBOUNDED_FOLLOWING
-            || is_range && hi > 0
-            || is_excluding_current && !is_whole
-        {
-            return Err(KernelError::invalid(format!("no such frame: {frame:?}")));
+    /// Validates and canonicalizes a window frame.
+    pub fn new(
+        mut mode: FrameMode,
+        mut lo: Bound,
+        mut hi: Bound,
+        mut exclusion: Exclusion,
+    ) -> KernelResult<Self> {
+        if lo.is_unbounded_following() || hi.is_unbounded_preceding() {
+            return Err(KernelError::invalid(format!(
+                "invalid frame bounds: {mode:?} {lo:?}..{hi:?}"
+            )));
         }
-        // without a distance to count, both modes end at the current row
-        let counts_time = is_range && (lo != UNBOUNDED_PRECEDING || hi != 0);
-        Ok(Self { is_range: counts_time, ..frame })
+        if (!lo.is_bounded() && !lo.offset.is_zero()) || (!hi.is_bounded() && !hi.offset.is_zero())
+        {
+            return Err(KernelError::invalid(
+                "non-zero offset on UNBOUNDED or CURRENT ROW frame bound",
+            ));
+        }
+        if mode != FrameMode::Range && (lo.offset.has_high_words() || hi.offset.has_high_words()) {
+            return Err(KernelError::invalid(
+                "frame offset exceeds 64 bits for non-RANGE frame mode",
+            ));
+        }
+        if mode == FrameMode::LegacyTimeRange
+            && (lo.is_following()
+                || hi.is_following()
+                || (hi.is_unbounded_following() && !lo.is_unbounded_preceding()))
+        {
+            return Err(KernelError::invalid(format!(
+                "invalid legacy RANGE frame: {lo:?}..{hi:?}"
+            )));
+        }
+
+        // Canonicalize zero offsets (`0 PRECEDING` / `0 FOLLOWING`) to `CURRENT ROW`.
+        if lo.is_bounded() && lo.offset.is_zero() {
+            lo = Bound::CURRENT_ROW;
+        }
+        if hi.is_bounded() && hi.offset.is_zero() {
+            hi = Bound::CURRENT_ROW;
+        }
+
+        // `UNBOUNDED PRECEDING .. UNBOUNDED FOLLOWING` spans the entire partition in every mode.
+        if lo.is_unbounded_preceding() && hi.is_unbounded_following() {
+            mode = FrameMode::Rows;
+            return Ok(Self { mode, lo, hi, exclusion });
+        }
+
+        match mode {
+            FrameMode::Rows => {
+                if exclusion == Exclusion::CurrentRow {
+                    if hi.is_current_row()
+                        && matches!(
+                            lo.kind,
+                            BoundKind::UnboundedPreceding
+                                | BoundKind::Preceding
+                                | BoundKind::CurrentRow
+                        )
+                    {
+                        hi = Bound::preceding(1);
+                        exclusion = Exclusion::NoOthers;
+                    } else if lo.is_current_row()
+                        && matches!(
+                            hi.kind,
+                            BoundKind::CurrentRow
+                                | BoundKind::Following
+                                | BoundKind::UnboundedFollowing
+                        )
+                    {
+                        lo = Bound::following(1);
+                        exclusion = Exclusion::NoOthers;
+                    } else if hi.is_preceding() || lo.is_following() {
+                        exclusion = Exclusion::NoOthers;
+                    }
+                }
+            }
+            FrameMode::LegacyTimeRange => {
+                if exclusion == Exclusion::CurrentRow {
+                    if hi.is_current_row() {
+                        hi = Bound::preceding(1);
+                        exclusion = Exclusion::NoOthers;
+                    } else if hi.is_preceding() {
+                        exclusion = Exclusion::NoOthers;
+                    }
+                }
+                // Without a distance to count, legacy `RANGE UNBOUNDED PRECEDING .. CURRENT ROW`
+                // ends at the current physical row.
+                if lo.is_unbounded_preceding()
+                    && hi.is_current_row()
+                    && exclusion == Exclusion::NoOthers
+                {
+                    mode = FrameMode::Rows;
+                }
+            }
+            FrameMode::Groups => {
+                if hi.is_preceding() || lo.is_following() {
+                    // The current peer group lies strictly outside `[lo, hi]`.
+                    exclusion = Exclusion::NoOthers;
+                } else if exclusion == Exclusion::Group {
+                    if hi.is_current_row()
+                        && matches!(
+                            lo.kind,
+                            BoundKind::UnboundedPreceding
+                                | BoundKind::Preceding
+                                | BoundKind::CurrentRow
+                        )
+                    {
+                        hi = Bound::preceding(1);
+                        exclusion = Exclusion::NoOthers;
+                    } else if lo.is_current_row()
+                        && matches!(
+                            hi.kind,
+                            BoundKind::CurrentRow
+                                | BoundKind::Following
+                                | BoundKind::UnboundedFollowing
+                        )
+                    {
+                        lo = Bound::following(1);
+                        exclusion = Exclusion::NoOthers;
+                    }
+                }
+            }
+            FrameMode::Range => {
+                // Keep exclusions on `RANGE` even when `hi == Preceding(_)` or `lo == Following(_)`
+                // because NULL rows still match `[n_start, n_end)` and can be excluded!
+            }
+        }
+
+        Ok(Self { mode, lo, hi, exclusion })
     }
 
-    pub fn is_whole(&self) -> bool {
-        self.lo == UNBOUNDED_PRECEDING && self.hi == UNBOUNDED_FOLLOWING
+    /// Validates `RANGE` value-offset encodings against the single ORDER BY column's `SqlType`
+    /// and canonicalizes `-0.0` float/double offsets to `CURRENT ROW`.
+    pub fn validate_for_type(self, ty: Option<SqlType>) -> KernelResult<Self> {
+        if !self.has_value_offset() {
+            return Ok(self);
+        }
+        let ty = ty.ok_or_else(|| {
+            KernelError::invalid("RANGE frame with offset requires a single ORDER BY expression")
+        })?;
+        if !is_supported_range_type(ty) {
+            return Err(KernelError::invalid(format!(
+                "RANGE frame offset is not supported for ORDER BY type {ty}"
+            )));
+        }
+        let lo = validate_range_bound(self.lo, ty)?;
+        let hi = validate_range_bound(self.hi, ty)?;
+        Self::new(self.mode, lo, hi, self.exclusion)
     }
 
-    /// Whether every row has a frame of its own row alone, which RANGE never says: it has the
-    /// rows before with the same timestamp, too.
-    pub fn is_current_row(&self) -> bool {
-        !self.is_range && self.lo == 0 && self.hi == 0
+    /// Convenience constructor for `ROWS` frames.
+    pub fn rows(lo: Bound, hi: Bound, exclusion: Exclusion) -> KernelResult<Self> {
+        Self::new(FrameMode::Rows, lo, hi, exclusion)
     }
 
-    /// Whether the frame is that of [`Frame::RUNNING`].
-    pub fn is_running(&self) -> bool {
-        self.lo == UNBOUNDED_PRECEDING && self.hi == 0
+    /// Convenience constructor for `GROUPS` frames.
+    pub fn groups(lo: Bound, hi: Bound, exclusion: Exclusion) -> KernelResult<Self> {
+        Self::new(FrameMode::Groups, lo, hi, exclusion)
+    }
+
+    /// Convenience constructor for SQL:2011 `RANGE` frames.
+    pub fn range(lo: Bound, hi: Bound, exclusion: Exclusion) -> KernelResult<Self> {
+        Self::new(FrameMode::Range, lo, hi, exclusion)
+    }
+
+    /// Convenience constructor for legacy QuestDB designated-timestamp `RANGE` frames.
+    pub fn legacy_range(lo: Bound, hi: Bound, exclusion: Exclusion) -> KernelResult<Self> {
+        Self::new(FrameMode::LegacyTimeRange, lo, hi, exclusion)
+    }
+
+    /// Builds a `Frame` from the legacy `(is_range, lo, hi, is_excluding_current)` encoding.
+    pub fn from_legacy(
+        is_range: bool,
+        lo: i64,
+        hi: i64,
+        is_excluding_current: bool,
+    ) -> KernelResult<Self> {
+        let decode = |v: i64| match v {
+            UNBOUNDED_PRECEDING => Bound::UNBOUNDED_PRECEDING,
+            UNBOUNDED_FOLLOWING => Bound::UNBOUNDED_FOLLOWING,
+            0 => Bound::CURRENT_ROW,
+            n if n < 0 => Bound::preceding(n.unsigned_abs()),
+            n => Bound::following(n as u64),
+        };
+        let mode = if is_range {
+            FrameMode::LegacyTimeRange
+        } else {
+            FrameMode::Rows
+        };
+        let exclusion = if is_excluding_current {
+            Exclusion::CurrentRow
+        } else {
+            Exclusion::NoOthers
+        };
+        Self::new(mode, decode(lo), decode(hi), exclusion)
+    }
+
+    /// Whether the base frame spans the entire partition (before any exclusion clause).
+    #[inline(always)]
+    pub const fn is_whole(&self) -> bool {
+        self.lo.is_unbounded_preceding() && self.hi.is_unbounded_following()
+    }
+
+    /// Whether the frame spans the entire partition with no rows excluded.
+    #[inline(always)]
+    pub const fn is_unexcluded_whole(&self) -> bool {
+        self.is_whole() && matches!(self.exclusion, Exclusion::NoOthers)
+    }
+
+    /// Whether the frame is [`Frame::RUNNING`] (`ROWS UNBOUNDED PRECEDING .. CURRENT ROW`,
+    /// `EXCLUDE NO OTHERS`).
+    #[inline(always)]
+    pub const fn is_running(&self) -> bool {
+        matches!(self.mode, FrameMode::Rows)
+            && self.lo.is_unbounded_preceding()
+            && self.hi.is_current_row()
+            && matches!(self.exclusion, Exclusion::NoOthers)
+    }
+
+    /// Whether every row's frame consists solely of the current physical row itself.
+    #[inline(always)]
+    pub const fn is_current_row(&self) -> bool {
+        matches!(self.mode, FrameMode::Rows)
+            && self.lo.is_current_row()
+            && self.hi.is_current_row()
+            && matches!(self.exclusion, Exclusion::NoOthers)
+    }
+
+    /// Whether this frame is a SQL:2011 `RANGE` frame with at least one `PRECEDING`/`FOLLOWING`
+    /// value offset.
+    #[inline(always)]
+    pub const fn has_value_offset(&self) -> bool {
+        matches!(self.mode, FrameMode::Range) && (self.lo.is_bounded() || self.hi.is_bounded())
+    }
+
+    /// Whether the frame is guaranteed empty for every row regardless of data.
+    #[inline(always)]
+    pub const fn is_statically_empty(&self) -> bool {
+        if self.lo.is_current_row()
+            && self.hi.is_current_row()
+            && matches!(self.exclusion, Exclusion::Group)
+        {
+            return true;
+        }
+        match self.mode {
+            FrameMode::Rows | FrameMode::Groups | FrameMode::LegacyTimeRange => {
+                match (self.lo.kind, self.hi.kind) {
+                    (BoundKind::Preceding, BoundKind::Preceding) => {
+                        self.lo.offset.as_u64() < self.hi.offset.as_u64()
+                    }
+                    (BoundKind::CurrentRow, BoundKind::Preceding)
+                    | (BoundKind::Following, BoundKind::Preceding)
+                    | (BoundKind::Following, BoundKind::CurrentRow) => true,
+                    (BoundKind::Following, BoundKind::Following) => {
+                        self.lo.offset.as_u64() > self.hi.offset.as_u64()
+                    }
+                    _ => false,
+                }
+            }
+            // In SQL:2011 `RANGE`, inverted numeric bounds can still match NULL peers.
+            FrameMode::Range => false,
+        }
+    }
+
+    /// Whether computing this frame or its exclusion hole requires `Rows::peers`.
+    #[inline(always)]
+    pub const fn needs_peers(&self) -> bool {
+        matches!(self.mode, FrameMode::Groups)
+            || (matches!(self.mode, FrameMode::Range) && !self.has_value_offset())
+            || matches!(self.exclusion, Exclusion::Group | Exclusion::Ties)
+    }
+
+    /// Whether computing this frame requires the single ORDER BY `Rows::range` column.
+    #[inline(always)]
+    pub const fn needs_range_column(&self) -> bool {
+        self.has_value_offset()
+    }
+
+    /// Whether computing this frame requires `Rows::times` (legacy designated timestamp).
+    #[inline(always)]
+    pub const fn needs_times(&self) -> bool {
+        matches!(self.mode, FrameMode::LegacyTimeRange)
+    }
+
+    /// Whether this frame can execute in single-pass streaming mode (`stream/`).
+    #[inline(always)]
+    pub const fn is_stream(&self) -> bool {
+        if !matches!(self.exclusion, Exclusion::NoOthers) || self.is_statically_empty() {
+            return false;
+        }
+        match self.mode {
+            FrameMode::Rows | FrameMode::LegacyTimeRange => {
+                let lo_ok = match self.lo.kind {
+                    BoundKind::UnboundedPreceding | BoundKind::CurrentRow => true,
+                    BoundKind::Preceding => self.lo.offset.as_u64() <= i64::MAX as u64,
+                    _ => false,
+                };
+                let hi_ok = match self.hi.kind {
+                    BoundKind::CurrentRow => true,
+                    BoundKind::Preceding => self.hi.offset.as_u64() <= i64::MAX as u64,
+                    _ => false,
+                };
+                lo_ok && hi_ok
+            }
+            FrameMode::Range | FrameMode::Groups => false,
+        }
+    }
+
+    /// Signed `i64` representation of `lo` for backward-only `stream/` code where
+    /// [`Frame::is_stream`] holds (`UNBOUNDED_PRECEDING` = `i64::MIN`, `0` = `CURRENT ROW`,
+    /// negative = `PRECEDING`).
+    #[inline(always)]
+    pub const fn stream_lo(&self) -> i64 {
+        match self.lo.kind {
+            BoundKind::UnboundedPreceding => UNBOUNDED_PRECEDING,
+            BoundKind::CurrentRow => 0,
+            BoundKind::Preceding => -(self.lo.offset.as_u64() as i64),
+            _ => 0,
+        }
+    }
+
+    /// Signed `i64` representation of `hi` for backward-only `stream/` code where
+    /// [`Frame::is_stream`] holds (`0` = `CURRENT ROW`, negative = `PRECEDING`).
+    #[inline(always)]
+    pub const fn stream_hi(&self) -> i64 {
+        match self.hi.kind {
+            BoundKind::CurrentRow => 0,
+            BoundKind::Preceding => -(self.hi.offset.as_u64() as i64),
+            _ => 0,
+        }
+    }
+
+    /// Whether evaluating this frame for an aggregate without `HAS_UNDO` should build a segment
+    /// `Tree` so jumps and wide frames stay O(log N) instead of O(N).
+    #[inline(always)]
+    pub const fn needs_tree(&self, max_linear_rows: u64) -> bool {
+        if !matches!(self.exclusion, Exclusion::NoOthers) {
+            return true;
+        }
+        match self.mode {
+            FrameMode::Rows => match (self.lo.kind, self.hi.kind) {
+                (BoundKind::UnboundedPreceding, _) | (_, BoundKind::UnboundedFollowing) => true,
+                (BoundKind::Preceding, BoundKind::Preceding) => {
+                    self.lo
+                        .offset
+                        .as_u64()
+                        .saturating_sub(self.hi.offset.as_u64())
+                        >= max_linear_rows
+                }
+                (BoundKind::Preceding, BoundKind::CurrentRow) => {
+                    self.lo.offset.as_u64() >= max_linear_rows
+                }
+                (BoundKind::Preceding, BoundKind::Following) => {
+                    self.lo
+                        .offset
+                        .as_u64()
+                        .saturating_add(self.hi.offset.as_u64())
+                        >= max_linear_rows
+                }
+                (BoundKind::CurrentRow, BoundKind::Following) => {
+                    self.hi.offset.as_u64() >= max_linear_rows
+                }
+                (BoundKind::Following, BoundKind::Following) => {
+                    self.hi
+                        .offset
+                        .as_u64()
+                        .saturating_sub(self.lo.offset.as_u64())
+                        >= max_linear_rows
+                }
+                _ => false,
+            },
+            FrameMode::Range | FrameMode::Groups | FrameMode::LegacyTimeRange => true,
+        }
+    }
+
+    /// Returns a key identifying the base frame bounds `(mode, lo, hi)` independent of `exclusion`
+    /// so functions sharing the same base frame reuse one `Bounds` calculation per piece.
+    #[inline(always)]
+    const fn bounds_key(self) -> (FrameMode, Bound, Bound) {
+        (self.mode, self.lo, self.hi)
     }
 }
 
-/// The most timestamps that an edge copies at once when `order` is not contiguous.
-const SPAN: usize = 4 * PIECE;
-/// The rows that an edge moves on together.
-const LANES: usize = 8;
-/// The timestamps that the SIMD tie-skipping block loop counts at most per 8-row chunk.
-const CLOSE: usize = 64;
-
-type Times = Simd<i64, LANES>;
-type TimeMask = Mask<i64, LANES>;
+fn validate_range_bound(bound: Bound, ty: SqlType) -> KernelResult<Bound> {
+    if !bound.is_bounded() {
+        return Ok(bound);
+    }
+    let off = bound.offset;
+    match ty.tag() {
+        tag::BYTE
+        | tag::SHORT
+        | tag::INT
+        | tag::LONG
+        | tag::DATE
+        | tag::TIMESTAMP
+        | tag::DECIMAL8
+        | tag::DECIMAL16
+        | tag::DECIMAL32
+        | tag::DECIMAL64 => {
+            if off.has_high_words() {
+                return Err(KernelError::invalid(format!(
+                    "RANGE frame offset exceeds 64 bits for type {ty}"
+                )));
+            }
+            Ok(bound)
+        }
+        tag::DECIMAL128 => {
+            if (off.words[2] | off.words[3]) != 0 {
+                return Err(KernelError::invalid(
+                    "RANGE frame offset exceeds 128 bits for DECIMAL128",
+                ));
+            }
+            Ok(bound)
+        }
+        tag::DECIMAL256 => Ok(bound),
+        tag::FLOAT | tag::DOUBLE => {
+            if off.has_high_words() {
+                return Err(KernelError::invalid(format!(
+                    "RANGE frame {ty} offset has non-zero upper words"
+                )));
+            }
+            let v = off.as_f64();
+            if v.is_nan() || v < 0.0 {
+                return Err(KernelError::invalid(format!(
+                    "RANGE frame {ty} offset must be non-NaN and non-negative"
+                )));
+            }
+            if v == 0.0 {
+                Ok(Bound::CURRENT_ROW)
+            } else {
+                Ok(Bound { kind: bound.kind, offset: BoundOffset::f64(v) })
+            }
+        }
+        _ => Err(KernelError::invalid(format!(
+            "RANGE frame offset is not supported for ORDER BY type {ty}"
+        ))),
+    }
+}
 
 /// Shared loaded argument stretches across multiple functions evaluating the same piece.
 pub struct ArgCache {
@@ -183,18 +819,71 @@ impl ArgCache {
     }
 }
 
-/// The frames that the functions over an order have, for one piece after another of a task.
-pub struct Frames<'a> {
+/// Per-piece cached peer group bounds `[peer_lo[i], peer_hi[i])`.
+struct PeerCache {
+    piece: Range<usize>,
+    lo: AcVec<usize>,
+    hi: AcVec<usize>,
+}
+
+impl PeerCache {
+    fn new(allocator: &QdbAllocator) -> Self {
+        Self {
+            piece: 0..0,
+            lo: AcVec::new_in(allocator.clone()),
+            hi: AcVec::new_in(allocator.clone()),
+        }
+    }
+
+    fn ensure(&mut self, rows: &Rows, piece: &Range<usize>, tier: Tier) -> KernelResult<()> {
+        if self.piece == *piece && !piece.is_empty() {
+            return Ok(());
+        }
+        self.piece = piece.clone();
+        self.lo.resize(piece.len(), 0)?;
+        self.hi.resize(piece.len(), 0)?;
+        if !piece.is_empty() {
+            dispatch(tier, FillPeers { cache: self, rows });
+        }
+        Ok(())
+    }
+}
+
+struct FillPeers<'a> {
+    cache: &'a mut PeerCache,
     rows: &'a Rows<'a>,
-    tier: Tier,
-    /// The bounds of each frame that differs from the others.
-    bounds: AcVec<Bounds>,
-    /// Loaded argument stretches shared across functions on the same piece.
-    args: ArgCache,
+}
+
+impl SimdTask for FillPeers<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<S: IsaSimd>(self, _simd: S) {
+        let PeerCache { piece, lo, hi } = self.cache;
+        for run in self.rows.partitions.runs(piece.clone()) {
+            let at = run.lo - piece.start..run.hi - piece.start;
+            fill_peer_lo(self.rows.peers, run, &mut lo[at.clone()]);
+            fill_peer_hi(self.rows.peers, run, &mut hi[at]);
+        }
+    }
 }
 
 /// Frame bounds slice pair `(from, to)`.
 pub type FrameBounds<'a> = (&'a [usize], &'a [usize]);
+/// Peer group bounds slice pair `(peer_lo, peer_hi)`.
+pub type PeerBounds<'a> = (&'a [usize], &'a [usize]);
+
+/// The frames that the functions over an order have, for one piece after another of a task.
+pub struct Frames<'a> {
+    rows: &'a Rows<'a>,
+    tier: Tier,
+    /// The bounds of each distinct base frame `(mode, lo, hi)`.
+    bounds: AcVec<Bounds>,
+    /// Cached per-piece peer group bounds `[peer_lo, peer_hi)` shared across functions.
+    peers: PeerCache,
+    /// Loaded argument stretches shared across functions on the same piece.
+    args: ArgCache,
+}
 
 impl<'a> Frames<'a> {
     pub fn new(rows: &'a Rows<'a>, tier: Tier, allocator: &QdbAllocator) -> Self {
@@ -202,16 +891,16 @@ impl<'a> Frames<'a> {
             rows,
             tier,
             bounds: AcVec::new_in(allocator.clone()),
+            peers: PeerCache::new(allocator),
             args: ArgCache::new(allocator),
         }
     }
 
     /// The first position of the frame of each position of `piece`, and the one after its last.
-    /// Both only grow within a partition, and are equal when no row is in the frame. The calls
-    /// for a frame take all pieces of a task one after another.
+    /// Both only grow within a partition, and are equal when no row is in the frame.
     ///
     /// # Safety
-    /// Every row has a readable timestamp, for a frame that counts time.
+    /// Every row has a readable sort/timestamp value when `frame` requires one.
     pub unsafe fn of(
         &mut self,
         frame: Frame,
@@ -222,23 +911,50 @@ impl<'a> Frames<'a> {
         Ok(bounds)
     }
 
+    /// Returns cached per-piece peer group bounds `(peer_lo, peer_hi)`.
+    pub fn peers_of(&mut self, piece: &Range<usize>) -> KernelResult<PeerBounds<'_>> {
+        self.peers.ensure(self.rows, piece, self.tier)?;
+        Ok((&self.peers.lo, &self.peers.hi))
+    }
+
     /// Computes or reuses frame bounds when `frame` is `Some`, and returns both the bounds and
     /// the shared per-piece argument cache.
     ///
     /// # Safety
-    /// Every row has a readable timestamp when `frame` is `Some` and counts time.
+    /// Every row has a readable sort/timestamp value when `frame` requires one.
     pub unsafe fn of_with_args(
         &mut self,
         frame: Option<Frame>,
         piece: &Range<usize>,
     ) -> KernelResult<(FrameBounds<'_>, &mut ArgCache)> {
+        // SAFETY: forwarded to the caller.
+        let (bounds, _, args) = unsafe { self.of_full(frame, false, piece) }?;
+        Ok((bounds, args))
+    }
+
+    /// Computes or reuses frame bounds (when `frame` is `Some`) and peer group bounds (when
+    /// `needs_peers` is `true`), returning `(frame_bounds, peer_bounds, args)`.
+    ///
+    /// # Safety
+    /// Every row has a readable sort/timestamp value when `frame` requires one.
+    pub unsafe fn of_full(
+        &mut self,
+        frame: Option<Frame>,
+        needs_peers: bool,
+        piece: &Range<usize>,
+    ) -> KernelResult<(FrameBounds<'_>, Option<PeerBounds<'_>>, &mut ArgCache)> {
+        if needs_peers {
+            self.peers.ensure(self.rows, piece, self.tier)?;
+        }
+        let peer_slice = needs_peers.then_some((&self.peers.lo[..], &self.peers.hi[..]));
         let Some(frame) = frame else {
-            return Ok(((&[][..], &[][..]), &mut self.args));
+            return Ok(((&[][..], &[][..]), peer_slice, &mut self.args));
         };
-        let known = self.bounds.iter().position(|bounds| {
-            let other = bounds.frame;
-            (other.is_range, other.lo, other.hi) == (frame.is_range, frame.lo, frame.hi)
-        });
+        let key = frame.bounds_key();
+        let known = self
+            .bounds
+            .iter()
+            .position(|bounds| bounds.frame.bounds_key() == key);
         let index = match known {
             Some(index) => index,
             None => {
@@ -251,11 +967,161 @@ impl<'a> Frames<'a> {
         let bounds = &mut self.bounds[index];
         if bounds.piece != *piece {
             bounds.piece = piece.clone();
-            // SAFETY: forwarded to the caller.
-            dispatch(self.tier, Fill { bounds, rows: self.rows })?;
+            if let EdgeKind::SqlRange(ref mut range) = bounds.edges {
+                bounds.from.resize(piece.len(), 0)?;
+                bounds.to.resize(piece.len(), 0)?;
+                for run in self.rows.partitions.runs(piece.clone()) {
+                    let at = run.lo - piece.start..run.hi - piece.start;
+                    // SAFETY: forwarded to the caller.
+                    unsafe {
+                        range.fill(
+                            self.tier,
+                            self.rows.order,
+                            run,
+                            &mut bounds.from[at.clone()],
+                            &mut bounds.to[at],
+                        )
+                    }?;
+                }
+            } else {
+                // SAFETY: forwarded to the caller.
+                dispatch(self.tier, Fill { bounds, rows: self.rows })?;
+            }
         }
-        Ok(((&bounds.from, &bounds.to), &mut self.args))
+        Ok(((&bounds.from, &bounds.to), peer_slice, &mut self.args))
     }
+}
+
+/// Computes clamped exclusion holes `(h_lo[i], h_hi[i])` inside `[from[i], to[i])` in 8-lane SIMD
+/// so that `L = [from[i], h_lo[i])` and `R = [h_hi[i], to[i])` are disjoint monotone ranges.
+///
+/// For `Exclusion::Ties`, callers also include the current position `pos = piece_start + i`
+/// whenever `from[i] <= pos && pos < to[i]`.
+#[inline(always)]
+pub(crate) fn clamp_holes(
+    piece_start: usize,
+    exclusion: Exclusion,
+    from: &[usize],
+    to: &[usize],
+    peers: Option<PeerBounds<'_>>,
+    h_lo: &mut [usize],
+    h_hi: &mut [usize],
+) {
+    let len = from.len();
+    debug_assert_eq!(to.len(), len);
+    debug_assert_eq!(h_lo.len(), len);
+    debug_assert_eq!(h_hi.len(), len);
+    match exclusion {
+        Exclusion::NoOthers => {
+            h_lo.copy_from_slice(to);
+            h_hi.copy_from_slice(to);
+        }
+        Exclusion::CurrentRow => {
+            const IOTA: u64x8 = u64x8::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
+            const ONE: u64x8 = u64x8::splat(1);
+            let mut i = 0;
+            while i + 8 <= len {
+                let f = u64x8::from_array([
+                    from[i] as u64,
+                    from[i + 1] as u64,
+                    from[i + 2] as u64,
+                    from[i + 3] as u64,
+                    from[i + 4] as u64,
+                    from[i + 5] as u64,
+                    from[i + 6] as u64,
+                    from[i + 7] as u64,
+                ]);
+                let t = u64x8::from_array([
+                    to[i] as u64,
+                    to[i + 1] as u64,
+                    to[i + 2] as u64,
+                    to[i + 3] as u64,
+                    to[i + 4] as u64,
+                    to[i + 5] as u64,
+                    to[i + 6] as u64,
+                    to[i + 7] as u64,
+                ]);
+                let pos = u64x8::splat((piece_start + i) as u64) + IOTA;
+                let lo = pos.simd_clamp(f, t).cast::<usize>().to_array();
+                let hi = (pos + ONE).simd_clamp(f, t).cast::<usize>().to_array();
+                h_lo[i..i + 8].copy_from_slice(&lo);
+                h_hi[i..i + 8].copy_from_slice(&hi);
+                i += 8;
+            }
+            while i < len {
+                let pos = piece_start + i;
+                let (f, t) = (from[i], to[i]);
+                h_lo[i] = pos.clamp(f, t);
+                h_hi[i] = (pos + 1).clamp(f, t);
+                i += 1;
+            }
+        }
+        Exclusion::Group | Exclusion::Ties => {
+            let (p_lo, p_hi) = peers.expect("peer bounds required for EXCLUDE GROUP / TIES");
+            let mut i = 0;
+            while i + 8 <= len {
+                let f = u64x8::from_array([
+                    from[i] as u64,
+                    from[i + 1] as u64,
+                    from[i + 2] as u64,
+                    from[i + 3] as u64,
+                    from[i + 4] as u64,
+                    from[i + 5] as u64,
+                    from[i + 6] as u64,
+                    from[i + 7] as u64,
+                ]);
+                let t = u64x8::from_array([
+                    to[i] as u64,
+                    to[i + 1] as u64,
+                    to[i + 2] as u64,
+                    to[i + 3] as u64,
+                    to[i + 4] as u64,
+                    to[i + 5] as u64,
+                    to[i + 6] as u64,
+                    to[i + 7] as u64,
+                ]);
+                let raw_lo = u64x8::from_array([
+                    p_lo[i] as u64,
+                    p_lo[i + 1] as u64,
+                    p_lo[i + 2] as u64,
+                    p_lo[i + 3] as u64,
+                    p_lo[i + 4] as u64,
+                    p_lo[i + 5] as u64,
+                    p_lo[i + 6] as u64,
+                    p_lo[i + 7] as u64,
+                ]);
+                let raw_hi = u64x8::from_array([
+                    p_hi[i] as u64,
+                    p_hi[i + 1] as u64,
+                    p_hi[i + 2] as u64,
+                    p_hi[i + 3] as u64,
+                    p_hi[i + 4] as u64,
+                    p_hi[i + 5] as u64,
+                    p_hi[i + 6] as u64,
+                    p_hi[i + 7] as u64,
+                ]);
+                let lo = raw_lo.simd_clamp(f, t).cast::<usize>().to_array();
+                let hi = raw_hi.simd_clamp(f, t).cast::<usize>().to_array();
+                h_lo[i..i + 8].copy_from_slice(&lo);
+                h_hi[i..i + 8].copy_from_slice(&hi);
+                i += 8;
+            }
+            while i < len {
+                let (f, t) = (from[i], to[i]);
+                h_lo[i] = p_lo[i].clamp(f, t);
+                h_hi[i] = p_hi[i].clamp(f, t);
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Strategy backing one cached [`Bounds`] entry.
+enum EdgeKind {
+    Rows,
+    Groups(GroupsEdges),
+    LegacyRange(LegacyRangeEdges),
+    SqlRange(Box<SqlRangeEdges, QdbAllocator>),
 }
 
 /// The bounds of a frame for the positions of `piece`.
@@ -264,24 +1130,39 @@ struct Bounds {
     piece: Range<usize>,
     from: AcVec<usize>,
     to: AcVec<usize>,
-    range: Option<RangeEdges>,
+    edges: EdgeKind,
 }
 
 impl Bounds {
     fn new(frame: Frame, rows: &Rows, allocator: &QdbAllocator) -> KernelResult<Self> {
-        let range = match (frame.is_range, rows.times) {
-            (false, _) => None,
-            (true, None) => {
-                return Err(KernelError::invalid("a RANGE frame without timestamps"));
+        let edges = match frame.mode {
+            FrameMode::Rows => EdgeKind::Rows,
+            FrameMode::Groups => EdgeKind::Groups(GroupsEdges::new(allocator)?),
+            FrameMode::Range if !frame.has_value_offset() => {
+                EdgeKind::Groups(GroupsEdges::new(allocator)?)
             }
-            (true, Some(times)) => Some(RangeEdges::new(frame, times, allocator)?),
+            FrameMode::Range => {
+                let col = rows.range.ok_or_else(|| {
+                    KernelError::invalid("a SQL RANGE frame with offset without a range column")
+                })?;
+                EdgeKind::SqlRange(Box::try_new_in(
+                    SqlRangeEdges::new(frame, col, allocator)?,
+                    allocator.clone(),
+                )?)
+            }
+            FrameMode::LegacyTimeRange => {
+                let times = rows
+                    .times
+                    .ok_or_else(|| KernelError::invalid("a RANGE frame without timestamps"))?;
+                EdgeKind::LegacyRange(LegacyRangeEdges::new(frame, times, allocator)?)
+            }
         };
         Ok(Self {
             frame,
             piece: 0..0,
             from: AcVec::new_in(allocator.clone()),
             to: AcVec::new_in(allocator.clone()),
-            range,
+            edges,
         })
     }
 }
@@ -297,19 +1178,31 @@ impl SimdTask for Fill<'_> {
 
     #[inline(always)]
     fn run<S: IsaSimd>(self, simd: S) -> KernelResult<()> {
-        let Bounds { frame, piece, from, to, range } = self.bounds;
+        let Bounds { frame, piece, from, to, edges } = self.bounds;
         from.resize(piece.len(), 0)?;
         to.resize(piece.len(), 0)?;
-        if let Some(range) = range {
-            // SAFETY: [`Frames::of`] asks for the timestamps.
+        if frame.is_statically_empty() {
+            for run in self.rows.partitions.runs(piece.clone()) {
+                let at = run.lo - piece.start..run.hi - piece.start;
+                from[at.clone()].fill(run.start);
+                to[at].fill(run.start);
+            }
+            return Ok(());
+        }
+        if let EdgeKind::LegacyRange(range) = edges {
+            // SAFETY: `Frames::of` asks for readable timestamps.
             unsafe { range.load(self.rows.order, piece) }?;
         }
         for run in self.rows.partitions.runs(piece.clone()) {
             let at = run.lo - piece.start..run.hi - piece.start;
             let (from, to) = (&mut from[at.clone()], &mut to[at]);
-            match range {
-                // SAFETY: as above.
-                Some(range) => unsafe {
+            match edges {
+                EdgeKind::Rows => count_rows(*frame, run, from, to),
+                EdgeKind::Groups(groups) => {
+                    groups.fill(simd, *frame, self.rows.peers, run, from, to)?
+                }
+                // SAFETY: `Frames::of` asks for readable timestamps.
+                EdgeKind::LegacyRange(range) => unsafe {
                     range.fill(
                         simd,
                         self.rows.order,
@@ -319,725 +1212,43 @@ impl SimdTask for Fill<'_> {
                         to,
                     )
                 }?,
-                None => count_rows(*frame, run, from, to),
+                EdgeKind::SqlRange(_) => unreachable!("SqlRange dispatched directly in of_full"),
             }
         }
         Ok(())
     }
 }
 
-/// Writes the bounds of a ROWS frame.
+/// Writes the bounds of a `ROWS` frame without integer overflow across arbitrary `u64` offsets,
+/// guaranteeing `run.start <= from[i] <= to[i] <= run.end`.
 #[inline(always)]
 pub(super) fn count_rows(frame: Frame, run: Run, from: &mut [usize], to: &mut [usize]) {
-    let (start, end) = (run.start as i64, run.end as i64);
-    // no farther than the partition is long: additions that do not overflow, which vectors do
-    let rows = end - start;
-    let lo = frame.lo.max(-rows);
-    let after = frame.hi.saturating_add(1).clamp(-rows, rows);
-    for ((position, from), to) in (run.lo as i64..run.hi as i64).zip(from).zip(to) {
-        *from = (position + lo).max(start) as usize;
-        *to = (position + after).max(start).min(end) as usize;
+    if frame.is_statically_empty() {
+        from.fill(run.start);
+        to.fill(run.start);
+        return;
     }
-}
-
-/// The bounds of a RANGE frame.
-pub(super) struct RangeEdges {
-    /// Where the rows start that are near enough, unless all are.
-    first: Option<Edge>,
-    /// Where those start that are too near, unless none is.
-    after: Option<Edge>,
-    /// The timestamps of the piece, and of the rows from the first bound on if they are few.
-    near: Stretch,
-}
-
-/// The first row of a partition that is no farther than `distance` from the current one, which
-/// moves on with it.
-struct Edge {
-    distance: i64,
-    /// Its position for the row before, which none of a task has at first.
-    next: Option<usize>,
-    /// The timestamps from there on, when the current row is far.
-    times: Stretch,
-}
-
-impl RangeEdges {
-    pub(super) fn new(frame: Frame, times: Cells, allocator: &QdbAllocator) -> KernelResult<Self> {
-        let edge = |distance| -> KernelResult<Edge> {
-            Ok(Edge {
-                distance,
-                next: None,
-                times: Stretch::new(times, allocator)?,
-            })
-        };
-        Ok(Self {
-            first: match frame.lo {
-                UNBOUNDED_PRECEDING => None,
-                lo => Some(edge(-lo)?),
-            },
-            after: match frame.hi {
-                0 => None,
-                hi => Some(edge(-(hi + 1))?),
-            },
-            near: Stretch::new(times, allocator)?,
-        })
-    }
-
-    /// Updates the backing timestamp cells while preserving edge cursor positions across stream
-    /// batches.
-    pub(super) fn set_times(&mut self, times: Cells) {
-        self.near.set_cells(times);
-        if let Some(edge) = &mut self.first {
-            edge.times.set_cells(times);
-        }
-        if let Some(edge) = &mut self.after {
-            edge.times.set_cells(times);
-        }
-    }
-
-    /// Resets edge cursors and cached stretches for a new partition or stream.
-    pub(super) fn clear(&mut self) {
-        self.near.positions = 0..0;
-        if let Some(edge) = &mut self.first {
-            edge.next = None;
-            edge.times.positions = 0..0;
-        }
-        if let Some(edge) = &mut self.after {
-            edge.next = None;
-            edge.times.positions = 0..0;
-        }
-    }
-
-    /// Earliest position that future RANGE edge advances may still inspect.
-    pub(super) fn first_pos(&self) -> usize {
-        self.first.as_ref().and_then(|edge| edge.next).unwrap_or(0)
-    }
-
-    /// Loads the timestamps of `piece`.
-    ///
-    /// # Safety
-    /// As for [`Frames::of`].
-    #[inline(always)]
-    pub(super) unsafe fn load(&mut self, order: Order, piece: &Range<usize>) -> KernelResult<()> {
-        let edges = [&self.first, &self.after];
-        let starts = edges
-            .into_iter()
-            .flatten()
-            .map(|edge| edge.next.unwrap_or(piece.start));
-        let is_contiguous = matches!(order, Order::Same(_));
-        let is_near = |start: &usize| is_contiguous || piece.end - start <= SPAN;
-        let start = starts.filter(is_near).min().unwrap_or(piece.start);
-        // SAFETY: forwarded to the caller.
-        unsafe { self.near.load::<i64>(order, start..piece.end) }
-    }
-
-    /// Writes the bounds of the positions of `run`.
-    ///
-    /// # Safety
-    /// As for [`Frames::of`].
-    #[inline(always)]
-    pub(super) unsafe fn fill<S: IsaSimd>(
-        &mut self,
-        simd: S,
-        order: Order,
-        is_time_descending: Option<bool>,
-        run: Run,
-        from: &mut [usize],
-        to: &mut [usize],
-    ) -> KernelResult<()> {
-        match &mut self.first {
-            None => from.fill(run.start),
-            // SAFETY: forwarded to the caller, here and below.
-            Some(edge) => {
-                unsafe { edge.move_on(simd, order, is_time_descending, run, &self.near, from) }?
-            }
-        }
-        match &mut self.after {
-            None => to
-                .iter_mut()
-                .zip(run.lo + 1..)
-                .for_each(|(to, next)| *to = next),
-            Some(edge) => {
-                unsafe { edge.move_on(simd, order, is_time_descending, run, &self.near, to) }?
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Edge {
-    /// Writes the position of the edge for each row of `run`, whose timestamps are among those of
-    /// `near`.
-    ///
-    /// # Safety
-    /// As for [`Frames::of`].
-    #[inline(always)]
-    unsafe fn move_on<S: IsaSimd>(
-        &mut self,
-        simd: S,
-        order: Order,
-        is_time_descending: Option<bool>,
-        run: Run,
-        near: &Stretch,
-        out: &mut [usize],
-    ) -> KernelResult<()> {
-        let nows = &near.values::<i64>()[run.lo - near.positions.start..][..out.len()];
-        // SAFETY: forwarded to the caller.
-        let time = |position| unsafe { self.times.cells().read::<i64>(order.row(position)) };
-        let is_falling = match is_time_descending {
-            Some(desc) => desc,
-            None => infer_falling(run, nows, time),
-        };
-        let mut next = match self.next {
-            _ if run.lo == run.start => run.start,
-            Some(next) => next,
-            None => {
-                let first_now = nows[0];
-                let d = self.distance;
-                if is_falling {
-                    search(run.start..run.lo, |pos| {
-                        has_left::<true>(time(pos), first_now, d)
-                    })
-                } else {
-                    search(run.start..run.lo, |pos| {
-                        has_left::<false>(time(pos), first_now, d)
-                    })
-                }
-            }
-        };
-        let is_contiguous = matches!(order, Order::Same(_));
-        let mut done = 0;
-        while done < out.len() {
-            let times = if near.has(&(next..run.hi)) {
-                near
-            } else {
-                let end = if is_contiguous {
-                    run.hi
-                } else {
-                    run.hi.min(next + SPAN)
-                };
-                // SAFETY: forwarded to the caller.
-                unsafe { self.times.load::<i64>(order, next..end) }?;
-                &self.times
-            };
-            let start = times.positions.start;
-            let times = &times.values::<i64>()[..run.hi.min(times.positions.end) - start];
-            let (mut index, distance) = (next - start, self.distance);
-            let (nows, out) = (&nows[done..], &mut out[done..]);
-            done += match is_falling {
-                true => leave::<S, true>(simd, times, nows, distance, start, &mut index, out),
-                false => leave::<S, false>(simd, times, nows, distance, start, &mut index, out),
-            };
-            next = start + index;
-        }
-        self.next = Some(next);
-        Ok(())
-    }
-}
-
-/// Infers descending order from non-NULL endpoints when no explicit [`Rows::is_time_descending`]
-/// was provided (direct unit tests).
-#[cold]
-fn infer_falling(run: Run, nows: &[i64], time: impl Fn(usize) -> i64) -> bool {
-    let Some(&last_non_null) = nows.iter().rev().find(|&&t| t != NULL_TIME) else {
-        return false;
+    let start = run.start;
+    let rows = (run.end - start) as i64;
+    let rows_u64 = rows as u64;
+    let lo_shift: i64 = match frame.lo.kind {
+        BoundKind::UnboundedPreceding => -rows,
+        BoundKind::Preceding => -(frame.lo.offset.as_u64().min(rows_u64) as i64),
+        BoundKind::CurrentRow => 0,
+        BoundKind::Following => frame.lo.offset.as_u64().min(rows_u64) as i64,
+        BoundKind::UnboundedFollowing => rows,
     };
-    let first_t = time(run.start);
-    if first_t != NULL_TIME {
-        return first_t > last_non_null;
-    }
-    // Leading NULLs (NULLS FIRST): find the first non-NULL timestamp in the partition.
-    let first_non_null_pos = search(run.start..run.hi, |pos| time(pos) == NULL_TIME);
-    if first_non_null_pos < run.hi {
-        time(first_non_null_pos) > last_non_null
-    } else {
-        false
-    }
-}
-
-/// Exact overflow-free and `NULL_TIME`-isolated RANGE edge test: whether `time` has fallen behind
-/// `now` by strictly more than `distance` (so `time` is outside the edge for `now`).
-#[inline(always)]
-fn has_left<const IS_FALLING: bool>(time: i64, now: i64, distance: i64) -> bool {
-    if time == NULL_TIME {
-        return now != NULL_TIME;
-    }
-    if now == NULL_TIME {
-        return true;
-    }
-    if IS_FALLING {
-        now.checked_add(distance).is_some_and(|limit| time > limit)
-    } else {
-        now.checked_sub(distance).is_some_and(|limit| time < limit)
-    }
-}
-
-#[inline(always)]
-fn limit_one<const IS_FALLING: bool>(now: i64, distance: i64) -> i64 {
-    if IS_FALLING {
-        now + distance
-    } else {
-        now - distance
-    }
-}
-
-#[inline(always)]
-fn before_one<const IS_FALLING: bool>(time: i64, limit: i64) -> bool {
-    if IS_FALLING {
-        time > limit
-    } else {
-        time < limit
-    }
-}
-
-#[inline(always)]
-fn before_vec<const IS_FALLING: bool>(times: Times, limits: Times) -> TimeMask {
-    if IS_FALLING {
-        times.simd_gt(limits)
-    } else {
-        times.simd_lt(limits)
-    }
-}
-
-/// Exponential gallop + binary search for the first index in `from..times.len()` where
-/// `!before_one(times[i], limit)`.
-#[inline(always)]
-fn gallop_fast<const IS_FALLING: bool>(times: &[i64], from: usize, limit: i64) -> usize {
-    let len = times.len();
-    let mut lo = from;
-    let mut step = 1usize;
-    while lo + step < len && before_one::<IS_FALLING>(times[lo + step], limit) {
-        lo += step;
-        step <<= 1;
-    }
-    let mut hi = (lo + step).min(len);
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1);
-        if before_one::<IS_FALLING>(times[mid], limit) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    lo
-}
-
-/// Checked scalar advancement handling `NULL_TIME` and boundary underflow/overflow on every row.
-#[cold]
-fn leave_checked<const IS_FALLING: bool>(
-    times: &[i64],
-    nows: &[i64],
-    distance: i64,
-    start: usize,
-    next: &mut usize,
-    out: &mut [usize],
-) -> usize {
-    let mut done = 0;
-    for (&now, slot) in nows.iter().zip(out) {
-        while let Some(&t) = times.get(*next) {
-            if has_left::<IS_FALLING>(t, now, distance) {
-                *next += 1;
-            } else {
-                break;
-            }
-        }
-        if *next == times.len() {
-            return done;
-        }
-        *slot = start + *next;
-        done += 1;
-    }
-    done
-}
-
-/// Moves `next` on to the first of `times` that is no farther than `distance` from each of
-/// `nows`, and writes its position, `start` for the first of all, to `out`. Stops at the end of
-/// `times`, and returns for how many of `nows` it found one.
-#[inline(always)]
-fn leave<S: IsaSimd, const IS_FALLING: bool>(
-    simd: S,
-    times: &[i64],
-    nows: &[i64],
-    distance: i64,
-    start: usize,
-    next: &mut usize,
-    out: &mut [usize],
-) -> usize {
-    if nows.is_empty() || *next >= times.len() {
-        return 0;
-    }
-
-    // Fast O(1) guard: 99.9999% of pieces have no NULL_TIME and no underflow/overflow at endpoints.
-    let first_now = nows[0];
-    let last_now = nows[nows.len() - 1];
-    let endpoints_non_null = first_now != NULL_TIME
-        && last_now != NULL_TIME
-        && times[*next] != NULL_TIME
-        && times[times.len() - 1] != NULL_TIME;
-    let in_bounds = |v: i64| {
-        if IS_FALLING {
-            v.checked_add(distance).is_some()
-        } else {
-            v.checked_sub(distance).is_some()
-        }
+    let to_shift: i64 = match frame.hi.kind {
+        BoundKind::UnboundedFollowing => rows,
+        BoundKind::Following => frame.hi.offset.as_u64().saturating_add(1).min(rows_u64) as i64,
+        BoundKind::CurrentRow => 1,
+        BoundKind::Preceding => 1 - frame.hi.offset.as_u64().min(rows_u64.saturating_add(1)) as i64,
+        BoundKind::UnboundedPreceding => -rows,
     };
-    if endpoints_non_null && in_bounds(first_now) && in_bounds(last_now) {
-        return leave_fast::<S, IS_FALLING>(simd, times, nows, distance, start, next, out);
+    let base_rel = (run.lo - start) as i64;
+    for (idx, (f, t)) in from.iter_mut().zip(to).enumerate() {
+        let rel = base_rel + idx as i64;
+        *f = start + (rel + lo_shift).clamp(0, rows) as usize;
+        *t = start + (rel + to_shift).clamp(0, rows) as usize;
     }
-
-    // Cold path: handle leading NULLs, leading underflow/overflow, middle fast segment, and
-    // trailing NULLs without ever wrapping or folding NULL_TIME into numeric ranges.
-    leave_with_boundaries::<S, IS_FALLING>(simd, times, nows, distance, start, next, out)
-}
-
-#[cold]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn leave_with_boundaries<S: IsaSimd, const IS_FALLING: bool>(
-    simd: S,
-    times: &[i64],
-    nows: &[i64],
-    distance: i64,
-    start: usize,
-    next: &mut usize,
-    out: &mut [usize],
-) -> usize {
-    let mut done = 0;
-
-    // 1. Leading NULL_TIME prefix in `nows` (NULLS FIRST).
-    if nows[0] == NULL_TIME {
-        let end_nulls = nows
-            .iter()
-            .position(|&v| v != NULL_TIME)
-            .unwrap_or(nows.len());
-        let step = leave_checked::<IS_FALLING>(
-            times,
-            &nows[..end_nulls],
-            distance,
-            start,
-            next,
-            &mut out[..end_nulls],
-        );
-        done += step;
-        if step < end_nulls || done == nows.len() {
-            return done;
-        }
-    }
-
-    // 2. Skip any leading NULL_TIME entries in `times` now that `nows[done] != NULL_TIME`.
-    while *next < times.len() && times[*next] == NULL_TIME {
-        *next += 1;
-    }
-    if *next == times.len() {
-        return done;
-    }
-
-    // 3. Identify non-NULL middle segment of `nows` (before any trailing NULLS LAST suffix).
-    let rem_nows = &nows[done..];
-    let non_null_len = if rem_nows[rem_nows.len() - 1] == NULL_TIME {
-        rem_nows
-            .iter()
-            .position(|&v| v == NULL_TIME)
-            .unwrap_or(rem_nows.len())
-    } else {
-        rem_nows.len()
-    };
-
-    if non_null_len > 0 {
-        let mid_nows = &rem_nows[..non_null_len];
-        let mid_out = &mut out[done..done + non_null_len];
-        // Exclude any trailing NULL_TIME entries from `times` while processing non-NULL `nows`.
-        let valid_times_end = if times[times.len() - 1] == NULL_TIME {
-            times
-                .iter()
-                .rposition(|&t| t != NULL_TIME)
-                .map_or(0, |i| i + 1)
-        } else {
-            times.len()
-        };
-        let valid_times = &times[..valid_times_end];
-        if *next >= valid_times.len() {
-            return done;
-        }
-        let in_bounds = |v: i64| {
-            if IS_FALLING {
-                v.checked_add(distance).is_some()
-            } else {
-                v.checked_sub(distance).is_some()
-            }
-        };
-        // Skip leading underflow/overflow rows where no non-NULL row can leave.
-        let lead_oob = mid_nows
-            .iter()
-            .position(|&v| in_bounds(v))
-            .unwrap_or(mid_nows.len());
-        mid_out[..lead_oob].fill(start + *next);
-        done += lead_oob;
-        if lead_oob < mid_nows.len() {
-            let fast_nows = &mid_nows[lead_oob..];
-            let fast_out = &mut mid_out[lead_oob..];
-            let step = if in_bounds(fast_nows[0]) && in_bounds(fast_nows[fast_nows.len() - 1]) {
-                leave_fast::<S, IS_FALLING>(
-                    simd,
-                    valid_times,
-                    fast_nows,
-                    distance,
-                    start,
-                    next,
-                    fast_out,
-                )
-            } else {
-                leave_checked::<IS_FALLING>(valid_times, fast_nows, distance, start, next, fast_out)
-            };
-            done += step;
-            if step < fast_nows.len() {
-                return done;
-            }
-        }
-    }
-
-    // 4. Trailing NULL_TIME suffix in `nows` (NULLS LAST).
-    if done < nows.len() {
-        done += leave_checked::<IS_FALLING>(
-            times,
-            &nows[done..],
-            distance,
-            start,
-            next,
-            &mut out[done..],
-        );
-    }
-    done
-}
-
-/// Zero-overhead hot loop over verified non-NULL, in-bounds timestamps.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn leave_fast<S: IsaSimd, const IS_FALLING: bool>(
-    simd: S,
-    times: &[i64],
-    nows: &[i64],
-    distance: i64,
-    start: usize,
-    next: &mut usize,
-    out: &mut [usize],
-) -> usize {
-    let mut done = 0;
-    while done < nows.len() {
-        let (rem_nows, rem_out) = (&nows[done..], &mut out[done..]);
-        if let (Some(chunk_nows), Some(chunk_out)) = (
-            rem_nows.first_chunk::<LANES>(),
-            rem_out.first_chunk_mut::<LANES>(),
-        ) {
-            if leave_lanes_fast::<S, IS_FALLING>(
-                simd, times, chunk_nows, distance, start, next, chunk_out,
-            ) {
-                done += LANES;
-                continue;
-            }
-        }
-        // Scalar tail (at most LANES rows per chunk, or when a Stretch boundary is hit).
-        let take = LANES.min(rem_nows.len());
-        let mut cur = *next;
-        for (&now, slot) in rem_nows[..take].iter().zip(&mut rem_out[..take]) {
-            let lim = limit_one::<IS_FALLING>(now, distance);
-            if cur + 8 < times.len() && before_one::<IS_FALLING>(times[cur + 8], lim) {
-                cur = gallop_fast::<IS_FALLING>(times, cur + 8, lim);
-            } else {
-                while cur < times.len() && before_one::<IS_FALLING>(times[cur], lim) {
-                    cur += 1;
-                }
-            }
-            if cur == times.len() {
-                *next = cur;
-                return done;
-            }
-            *slot = start + cur;
-            done += 1;
-        }
-        *next = cur;
-    }
-    done
-}
-
-/// Computes `out[0..8]` with `start` fused directly into the vector store and advances `*next`.
-/// Returns `true` when all 8 lanes completed, or `false` when the 8-row block hits the end of
-/// `times` or needs a huge per-lane jump (`>= CLOSE`); on `false`, `*next` still retains any
-/// lane-0 gallop progress so the scalar tail does not re-gallop lane 0.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn leave_lanes_fast<S: IsaSimd, const IS_FALLING: bool>(
-    simd: S,
-    times: &[i64],
-    nows: &[i64; LANES],
-    distance: i64,
-    start: usize,
-    next: &mut usize,
-    out: &mut [usize; LANES],
-) -> bool {
-    const NUMBERS: Times = Times::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
-    let cur_next = *next;
-    let Some(&t_next) = times.get(cur_next) else {
-        return false;
-    };
-    let limit_last = limit_one::<IS_FALLING>(nows[LANES - 1], distance);
-
-    // Path A (D == 0): no row leaves across all 8 lanes -> 1 splat store (~0.5 inst/row).
-    if !before_one::<IS_FALLING>(t_next, limit_last) {
-        out.fill(start + cur_next);
-        return true;
-    }
-
-    // Path 0 (all 8 current timestamps equal): single gallop/scan + 1 splat store!
-    if nows[0] == nows[LANES - 1] {
-        let mut cur = cur_next + 1;
-        if cur + 8 < times.len() && before_one::<IS_FALLING>(times[cur + 8], limit_last) {
-            cur = gallop_fast::<IS_FALLING>(times, cur + 8, limit_last);
-        } else {
-            while cur < times.len() && before_one::<IS_FALLING>(times[cur], limit_last) {
-                cur += 1;
-            }
-        }
-        *next = cur;
-        if cur < times.len() {
-            out.fill(start + cur);
-            return true;
-        }
-        return false;
-    }
-
-    if !S::HAS_I64_ORDER {
-        return false;
-    }
-
-    let limits = if IS_FALLING {
-        Times::from_array(*nows) + Times::splat(distance)
-    } else {
-        Times::from_array(*nows) - Times::splat(distance)
-    };
-
-    // Path B (D == LANES, regular 1-to-1 stride): works from `next == 0` too, 2 vector compares.
-    if let Some(window) = times
-        .get(cur_next..)
-        .and_then(|s| s.first_chunk::<{ LANES + 1 }>())
-    {
-        let one = before_vec::<IS_FALLING>(Times::from_slice(&window[0..LANES]), limits);
-        let two = before_vec::<IS_FALLING>(Times::from_slice(&window[1..LANES + 1]), limits);
-        if (one & !two).all() {
-            *out = (Times::splat((start + cur_next + 1) as i64) + NUMBERS)
-                .cast()
-                .to_array();
-            *next = cur_next + LANES;
-            return true;
-        }
-        // Path B2 (+/-1 jitter): only checked when exact 1-to-1 missed.
-        if cur_next > 0 {
-            if let Some(wide) = times
-                .get(cur_next - 1..)
-                .and_then(|s| s.first_chunk::<{ LANES + 3 }>())
-            {
-                let zero = before_vec::<IS_FALLING>(Times::from_slice(&wide[0..LANES]), limits);
-                let three =
-                    before_vec::<IS_FALLING>(Times::from_slice(&wide[3..LANES + 3]), limits);
-                if (zero & !three).all() {
-                    let base = Times::splat((start + cur_next) as i64) + NUMBERS;
-                    let res = simd.add_mask(simd.add_mask(base, one), two);
-                    *out = res.cast().to_array();
-                    *next = (res[LANES - 1] as usize) - start;
-                    return true;
-                }
-            }
-        }
-    }
-
-    // Path C: advance `cur` to lane 0's edge first (galloping across large gaps), then count
-    // remaining leaving timestamps with 8x/4x tie-skipping SIMD blocks.
-    let limit_first = limits[0];
-    let mut cur = cur_next;
-    if before_one::<IS_FALLING>(t_next, limit_first) {
-        if cur + 8 < times.len() && before_one::<IS_FALLING>(times[cur + 8], limit_first) {
-            cur = gallop_fast::<IS_FALLING>(times, cur + 8, limit_first);
-        } else {
-            cur += 1;
-            while cur < times.len() && before_one::<IS_FALLING>(times[cur], limit_first) {
-                cur += 1;
-            }
-        }
-        *next = cur;
-        if cur >= times.len() {
-            return false;
-        }
-        // Re-check Path A after advancing to lane 0 (handles gap jumps into a tie burst!).
-        if !before_one::<IS_FALLING>(times[cur], limit_last) {
-            out.fill(start + cur);
-            return true;
-        }
-    }
-
-    let end = (cur + CLOSE).min(times.len());
-    // Ensure the last leaving timestamp lies strictly inside `cur..end` (never hits `times.len()`).
-    if before_one::<IS_FALLING>(times[end - 1], limit_last) {
-        return false;
-    }
-
-    let mut count = Times::splat((start + cur) as i64);
-    while cur < end {
-        let t = times[cur];
-        if !before_one::<IS_FALLING>(t, limit_last) {
-            break;
-        }
-        if cur + 8 <= end && times[cur + 7] == t {
-            let m = before_vec::<IS_FALLING>(Times::splat(t), limits).to_simd();
-            count += m & Times::splat(8);
-            cur += 8;
-        } else if cur + 4 <= end && times[cur + 3] == t {
-            let m = before_vec::<IS_FALLING>(Times::splat(t), limits).to_simd();
-            count += m & Times::splat(4);
-            cur += 4;
-        } else {
-            count = simd.add_mask(count, before_vec::<IS_FALLING>(Times::splat(t), limits));
-            cur += 1;
-        }
-    }
-    *out = count.cast().to_array();
-    *next = (count[LANES - 1] as usize) - start;
-    true
-}
-
-/// Exact overflow-free and `NULL_TIME`-isolated RANGE edge test for streaming windows: whether an
-/// earlier row's timestamp `time` has fallen strictly more than `distance` behind `now`.
-///
-/// Matches [`has_left`] identically for both ascending and descending monotonic timestamp streams,
-/// isolating `NULL_TIME` (`i64::MIN`) peers from non-NULL numeric ranges under both `NULLS FIRST`
-/// and `NULLS LAST`.
-#[inline(always)]
-pub(super) fn has_time_left(time: i64, now: i64, distance: u64) -> bool {
-    if time == NULL_TIME {
-        return now != NULL_TIME;
-    }
-    if now == NULL_TIME {
-        return true;
-    }
-    time.abs_diff(now) > distance
-}
-
-/// Exact overflow-free and `NULL_TIME`-isolated RANGE upper-bound test for streaming windows:
-/// whether an earlier row's timestamp `time` is at least `nearest` away from `now` (matching
-/// [`has_left`] with `distance = nearest - 1`, or always true for `nearest == 0` / `CURRENT ROW`).
-#[inline(always)]
-pub(super) fn has_time_entered(time: i64, now: i64, nearest: u64) -> bool {
-    nearest == 0 || has_time_left(time, now, nearest - 1)
-}
-
-/// The first of `positions` for which `is_before` no longer holds, or their end.
-fn search(positions: Range<usize>, is_before: impl Fn(usize) -> bool) -> usize {
-    let (mut lo, mut hi) = (positions.start, positions.end);
-    while lo < hi {
-        let middle = lo + (hi - lo) / 2;
-        if is_before(middle) {
-            lo = middle + 1;
-        } else {
-            hi = middle;
-        }
-    }
-    lo
 }
