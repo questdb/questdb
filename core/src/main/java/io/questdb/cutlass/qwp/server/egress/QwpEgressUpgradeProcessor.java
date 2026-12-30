@@ -2089,6 +2089,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * account comes from the request or the upgrade. Either way, the request
      * records the account it runs as, which its trailer reports, see
      * {@link QwpEgressProcessorState#recordQueryServiceAccount()}.
+     * <p>
+     * A security context can also fail to leave the account of an earlier
+     * request, as QuestDB Enterprise's does on a replica that cannot refresh its
+     * access lists. The request then fails too, and its trailer reports the
+     * account it was to run as rather than that earlier one, which the client
+     * would otherwise take for its own: the client's next query tries again.
      *
      * @return false when the request failed, and its {@code QUERY_ERROR} went out
      */
@@ -2102,6 +2108,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         final CharSequence serviceAccount = requestedServiceAccount.length() > 0
                 ? requestedServiceAccount
                 : state.getOpeningServiceAccount();
+        state.recordQueryServiceAccount(serviceAccount);
         try {
             if (serviceAccount.length() > 0) {
                 securityContext.assumeServiceAccount(serviceAccount);

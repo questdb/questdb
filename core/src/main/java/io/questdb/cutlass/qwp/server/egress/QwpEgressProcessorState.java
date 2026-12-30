@@ -120,7 +120,7 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     // by of(), cleared by clear().
     private final StringSink openingServiceAccount = new StringSink();
     // The service account the current request runs as, once recordQueryServiceAccount()
-    // has taken it from the security context; see getQueryServiceAccount().
+    // has recorded it; see getQueryServiceAccount().
     private final StringSink queryServiceAccount = new StringSink();
     // Receives the rows calculateSize() counts past the end of a row window.
     private final RecordCursor.Counter rowCounter = new RecordCursor.Counter();
@@ -1347,8 +1347,19 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
      * naming it, and the next query assumes it again.
      */
     public void recordQueryServiceAccount() {
+        recordQueryServiceAccount(securityContext.getAssumedServiceAccount());
+    }
+
+    /**
+     * Records {@code serviceAccount}, null or empty for the principal, as the one
+     * the current request runs as, see {@link #getQueryServiceAccount}. The
+     * processor records the account a request is to run as before the security
+     * context switches to it, so an error reports that one when the switch fails
+     * and leaves the connection running as the account of an earlier request.
+     */
+    public void recordQueryServiceAccount(@Nullable CharSequence serviceAccount) {
         queryServiceAccount.clear();
-        queryServiceAccount.put(securityContext.getAssumedServiceAccount());
+        queryServiceAccount.put(serviceAccount);
         isQueryServiceAccountRecorded = true;
     }
 

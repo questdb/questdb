@@ -93,6 +93,9 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
     private static volatile boolean isAssumeIgnored;
     // whether TRUNCATE TABLE, which authorizes and runs while it compiles, switches the role of the node
     private static volatile boolean isRoleSwitchedByTruncate;
+    // whether the security contexts fail to assume and to leave an account, as Enterprise's do on a replica that
+    // cannot refresh its access lists
+    private static volatile boolean isSwitchFailing;
     // the service account each HTTP connection opens as, as the qdbServiceAccount cookie of a browser's
     // upgrade makes it in Enterprise; null opens it as the principal
     private static volatile String openingServiceAccount;
@@ -108,6 +111,7 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
         ASSUMABLE.add("s\u00e9rvice \u20ac\uD834\uDD1E");
         isAssumeIgnored = false;
         isRoleSwitchedByTruncate = false;
+        isSwitchFailing = false;
         openingServiceAccount = null;
     }
 
@@ -116,6 +120,7 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
         ASSUMABLE.clear();
         isAssumeIgnored = false;
         isRoleSwitchedByTruncate = false;
+        isSwitchFailing = false;
         openingServiceAccount = null;
         QwpEgressUpgradeProcessor.DEBUG_FORCE_TRANSPORT_FAILURE_AFTER_BATCHES = 0;
     }
@@ -227,6 +232,39 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
                 isAssumeIgnored = false;
                 client.setServiceAccount("sa");
                 Assert.assertEquals(Arrays.asList("sa", PRINCIPAL), who(client));
+            }
+        });
+    }
+
+    @Test
+    public void testFailedSwitchLeavesTheClientTheAccountItNamed() throws Exception {
+        // The context can neither assume an account nor leave the one it assumed for
+        // the query before, so the connection keeps running as that one. The query
+        // fails, but the client keeps the account it named, or none, and its next
+        // query runs as it once the context works again.
+        assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startWithServiceAccounts();
+                 QwpQueryClient client = newClient()) {
+                client.connect();
+                for (String account : new String[]{null, "s\u00e9rvice \u20ac\uD834\uDD1E", "sa"}) {
+                    client.setServiceAccount("sa");
+                    Assert.assertEquals(Arrays.asList("sa", PRINCIPAL), who(client));
+
+                    client.setServiceAccount(account);
+                    isSwitchFailing = true;
+                    for (int i = 0; i < 2; i++) {
+                        final Rows failed = new Rows(client);
+                        client.execute(WHO, failed);
+                        Assert.assertEquals(QwpConstants.STATUS_INTERNAL_ERROR, failed.errorStatus);
+                        Assert.assertEquals("[-1] cannot refresh the access lists", failed.error);
+                        Assert.assertTrue(failed.values.isEmpty());
+                        Assert.assertEquals(account, failed.accountAtEnd);
+                        Assert.assertEquals(account, client.getServiceAccount());
+                    }
+                    isSwitchFailing = false;
+                    Assert.assertEquals(Arrays.asList(account != null ? account : PRINCIPAL, PRINCIPAL), who(client));
+                    Assert.assertEquals(account, client.getServiceAccount());
+                }
             }
         });
     }
@@ -607,11 +645,11 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
      * Runs as the principal, or as the service account it assumed, as
      * Enterprise's security context does; allows every operation. It may assume
      * the accounts of {@link #ASSUMABLE}, which the tests change while it runs,
-     * so it refuses an account it may no longer assume. It starts as
-     * {@code assumed}, as Enterprise's does once the qdbServiceAccount cookie of
-     * the request has run, and forgets the account when the node switches role,
-     * see {@link #ROLE_SWITCHES}, as Enterprise's connection gets a new context
-     * then.
+     * so it refuses an account it may no longer assume, and fails to switch while
+     * {@link #isSwitchFailing} is set. It starts as {@code assumed}, as
+     * Enterprise's does once the qdbServiceAccount cookie of the request has run,
+     * and forgets the account when the node switches role, see
+     * {@link #ROLE_SWITCHES}, as Enterprise's connection gets a new context then.
      */
     private static final class ServiceAccountSecurityContext extends AllowAllSecurityContext {
         private final String principal;
@@ -627,6 +665,7 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
 
         @Override
         public void assumeServiceAccount(CharSequence serviceAccountName) {
+            checkSwitch();
             if (!ASSUMABLE.contains(Chars.toString(serviceAccountName))) {
                 throw CairoException.authorization().put("User cannot assume service account [user=").put(principal)
                         .put(", service account=").put(serviceAccountName).put(']');
@@ -647,6 +686,7 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
 
         @Override
         public void exitServiceAccount(CharSequence serviceAccountName) {
+            checkSwitch();
             if (!Chars.equals(serviceAccountName, getPrincipal())) {
                 throw CairoException.nonCritical().put("service account ").put(serviceAccountName)
                         .put(" was not previously assumed, currently logged in as ").put(getPrincipal());
@@ -672,6 +712,12 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
         @Override
         protected SecurityContext newPrincipalContext(CharSequence principal) {
             return new ServiceAccountSecurityContext(Chars.toString(principal), null);
+        }
+
+        private static void checkSwitch() {
+            if (isSwitchFailing) {
+                throw CairoException.nonCritical().put("cannot refresh the access lists");
+            }
         }
     }
 
