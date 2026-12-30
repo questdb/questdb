@@ -191,6 +191,68 @@ public class WalTxnDetailsDeltaTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUnknownNegativeControlKindAfterDataTxnMarksLastSegmentUsage() throws Exception {
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+            node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, isPartitioned ? 1000 : 0);
+            for (int unknownWalId : new int[]{-5, Integer.MIN_VALUE}) {
+                final String table = "unknown_neg_" + (unknownWalId == Integer.MIN_VALUE ? "min" : -unknownWalId)
+                        + "_" + (isPartitioned ? "v2" : "v1");
+                execute("CREATE TABLE " + table + " (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final TableToken token = engine.verifyTableName(table);
+                execute("INSERT INTO " + table + " VALUES ('2026-01-01T00:00:01.000000Z', 1)");
+                execute("INSERT INTO " + table + " VALUES ('2026-01-01T00:00:02.000000Z', 2)");
+                engine.clear();
+
+                // Overwrite record 2's walId with an unknown negative control kind (< MIN_WAL_ID)
+                // and clear its CRC so lookahead sees both walId > 0 (txn 1) and walId < MIN_WAL_ID (txn 2)
+                // in the same batch (unsigned sort puts walId < MIN_WAL_ID after walId > 0).
+                final File recordFile = (isPartitioned
+                        ? Paths.get(root, token.getDirName(), SEQ_DIR, TXNLOG_PARTS_DIR, "0")
+                        : Paths.get(root, token.getDirName(), SEQ_DIR, TXNLOG_FILE_NAME)).toFile();
+                final long base = isPartitioned ? 0 : TableTransactionLogFile.HEADER_SIZE;
+                final long recordSize = isPartitioned ? TableTransactionLogV2.RECORD_SIZE : TableTransactionLogV1.RECORD_SIZE;
+                try (RandomAccessFile f = new RandomAccessFile(recordFile, "rw")) {
+                    final long rec2 = base + recordSize;
+                    f.seek(rec2 + TableTransactionLogFile.TX_LOG_WAL_ID_OFFSET);
+                    f.writeInt(Integer.reverseBytes(unknownWalId));
+                    if (isPartitioned) {
+                        f.seek(rec2 + TableTransactionLogV2.RESERVED_OFFSET);
+                        f.writeLong(0L);
+                    }
+                }
+
+                // Verify lookahead loads txn 1 (DATA, last segment usage set) + txn 2 (NONE barrier)
+                // without tripping assertions on unsigned-wrapped walId < MIN_WAL_ID.
+                try (
+                        Path tablePath = new Path();
+                        TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(token, 0);
+                        WalTxnDetails details = new WalTxnDetails(configuration, 1000)
+                ) {
+                    tablePath.of(root).concat(token).slash();
+                    details.readObservableTxnMeta(tablePath, cursor, tablePath.size(), 0, Long.MIN_VALUE, Long.MAX_VALUE);
+                    Assert.assertEquals(2, details.getLastSeqTxn());
+                    Assert.assertEquals(WalTxnType.DATA, details.getWalTxnType(1));
+                    Assert.assertTrue("preceding data txn must still be marked as last segment usage", details.isLastSegmentUsage(1));
+                    Assert.assertEquals(unknownWalId, details.getWalId(2));
+                    Assert.assertEquals(WalTxnType.NONE, details.getWalTxnType(2));
+                    Assert.assertEquals(WalTxnDetails.FORCE_FULL_COMMIT, details.getCommitToTimestamp(2));
+                }
+
+                // Verify end-to-end apply commits intact txn 1 and suspends cleanly on txn 2.
+                drainWalQueue();
+                Assert.assertTrue(engine.getTableSequencerAPI().isSuspended(token));
+                Assert.assertEquals(1L, engine.getTableSequencerAPI().getTxnTracker(token).getWriterTxn());
+                assertQuery("SELECT count() n, max(v) hi FROM " + table)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("n\thi\n1\t1\n");
+            }
+        });
+    }
+
+    @Test
     public void testUnknownKindsAreZeroRowBarriersInLookahead() throws Exception {
         assertMemoryLeak(() -> {
             for (int walId : new int[]{0, -5}) {

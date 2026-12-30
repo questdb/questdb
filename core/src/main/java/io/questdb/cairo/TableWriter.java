@@ -17772,6 +17772,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             if (hasIncomingRows) {
                 walPath.trimTo(walRootPathLen);
                 segmentFileCache.closeWalFiles(isLastSegmentUsage || !success, walIdSegmentId, initialSize);
+            } else if (isLastSegmentUsage || !success) {
+                segmentFileCache.closeWalSegmentFiles(walIdSegmentId);
             }
         }
     }
