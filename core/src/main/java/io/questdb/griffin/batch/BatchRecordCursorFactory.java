@@ -76,6 +76,8 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
     private final boolean hasFrameRows;
     private final boolean hasNonNullTimestamp;
     private final boolean hasTableScanTimestamp;
+    // whether tiny bounded executions of this factory may run inline on the caller's network thread
+    private final boolean isInlineEligible;
     // the factory closes the plan; the plan of a sub-query belongs to its parent's plan, see SubqueryPlan
     private final boolean isPlanOwned;
     private final ObjList<String> notes;
@@ -88,6 +90,8 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
     private @Nullable BatchExecutionPool<BatchExecution> executions;
     // the execution the latest open of a cursor took, which the test hooks read
     private volatile BatchExecution openedExecution;
+    // sticky demotion once an execution proves non-inline-ready (e.g. table grew, converted to Parquet, or bind-arg grew)
+    private volatile boolean isInlineDemoted;
     private PreparedBatchPlan preparedPlan;
     private ObjList<AbstractPartitionFrameCursorFactory> tableReferences;
 
@@ -143,6 +147,10 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
         this.scanDirection = scanDirection == SCAN_DIRECTION_OTHER ? pipeline.getScanDirection() : scanDirection;
         this.updateTable = updateTable;
         this.openedExecution = firstExecution;
+        this.isInlineEligible = updateTable == null
+                && !hasExternalDataSource
+                && (plan == null || !plan.hasSubqueries())
+                && firstExecution.isInlineEligible();
         if (updateTable == null && pipeline.getFrameScan() != null) {
             final int n = metadata.getColumnCount();
             projectionColumns = new IntList(n);
@@ -232,6 +240,30 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
     }
 
     /**
+     * Whether {@code factory} is a batch plan structurally eligible to run tiny bounded executions inline on a
+     * network thread without handing off to the query host.
+     */
+    public static boolean isInlineEligible(@Nullable RecordCursorFactory factory) {
+        RecordCursorFactory current = factory;
+        while (current != null && !(current instanceof BatchRecordCursorFactory)) {
+            final RecordCursorFactory next = current.getBaseFactory();
+            if (next == current) {
+                break;
+            }
+            current = next;
+        }
+        return current instanceof BatchRecordCursorFactory batch && batch.isInlineEligible && !batch.isInlineDemoted;
+    }
+
+    /**
+     * Whether {@code cursor} is an open batch cursor proven tiny and single-driver at open time, safe to drain
+     * inline on the network thread with zero query-host handovers.
+     */
+    public static boolean isCursorInlineReady(@Nullable RecordCursor cursor) {
+        return BatchExecution.isCursorInlineReady(cursor);
+    }
+
+    /**
      * Resolves the scan direction of an open {@code cursor} for a factory whose plan-time direction is
      * {@link #SCAN_DIRECTION_OTHER} (for example, {@code generate_series} with a bind-variable step), without reading
      * shared mutable state on the factory across connections.
@@ -249,7 +281,11 @@ public final class BatchRecordCursorFactory extends AbstractRecordCursorFactory 
         final BatchExecution execution = acquire(executionContext);
         openedExecution = execution;
         try {
-            return execution.openCursor(executionContext);
+            final RecordCursor cursor = execution.openCursor(executionContext);
+            if (isInlineEligible && !isInlineDemoted && PlanAnalysis.of(executionContext) == null && !execution.isInlineReady()) {
+                isInlineDemoted = true;
+            }
+            return cursor;
         } catch (Throwable th) {
             returnFailedOpen(execution, th);
             throw th;

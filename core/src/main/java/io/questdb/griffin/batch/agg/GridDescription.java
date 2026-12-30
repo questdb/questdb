@@ -45,10 +45,6 @@ final class GridDescription implements QuietCloseable {
     private final DirectUtf8Sink zone = new DirectUtf8Sink(32, false);
     private long address;
 
-    GridDescription(boolean isNano, long stride, char unit) {
-        this(isNano, stride, unit, null);
-    }
-
     GridDescription(boolean isNano, long stride, char unit, @Nullable ExecutionMemory memory) {
         this.block = new KeptBlock(memory);
         this.isNano = isNano;

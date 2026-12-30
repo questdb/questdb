@@ -313,7 +313,7 @@ final class BatchPlanExplainer {
         if (predicate != null) {
             // the analysis access path planning ran on the predicate, which instantiates no bound
             generator.intervalAnalysis.analyse(predicate, scan.getNativeTimestampColumnId(), scan.getNativeTimestampType(),
-                    scan.hasParquetPartitions(), scan.getDepth(), generator.expressionRewriter);
+                    scan.hasParquetPartitions(), scan.getDepth(), generator.expressionRewriter, true);
             LogicalPlans.collectConjuncts(predicate, generator.conjuncts);
             int boundCount = 0;
             for (int i = 0, n = generator.conjuncts.size(); i < n; i++) {

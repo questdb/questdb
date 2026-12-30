@@ -375,15 +375,6 @@ final class JoinedSubqueries implements Mutable {
     }
 
     /**
-     * Whether the predicate is a set filter candidate that waits for {@link #resolve}: {@code column IN (query)} or its
-     * negation, which the clause holds.
-     */
-    boolean isPending(int index) {
-        final int state = states.getQuick(index);
-        return state == PENDING || state == PENDING_NESTED;
-    }
-
-    /**
      * Whether the predicate is a nested {@code value IN (query)} below OR/NOT/CASE awaiting mark-join resolution.
      */
     boolean isPendingNested(int index) {

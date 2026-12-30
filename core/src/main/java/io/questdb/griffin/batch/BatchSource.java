@@ -149,6 +149,13 @@ public interface BatchSource extends SymbolTableSource, QuietCloseable {
     BatchView next();
 
     /**
+     * Whether this source is eligible to run inline on a network thread when its open-time row bound is tiny.
+     */
+    default boolean isInlineSource() {
+        return false;
+    }
+
+    /**
      * Whether each column the source delivers that is a native page of a table stays mapped until the source is
      * released, so a consumer can keep a reference to it instead of a copy.
      */

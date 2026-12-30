@@ -148,6 +148,14 @@ public interface MorselScan extends QuietCloseable {
     long getMaxTimestamp();
 
     /**
+     * The earliest designated timestamp that a row of the open scan can have, {@link Long#MAX_VALUE} for a scan without
+     * rows, or {@link Long#MIN_VALUE} when the scan cannot tell.
+     */
+    default long getMinTimestamp() {
+        return Long.MIN_VALUE;
+    }
+
+    /**
      * Whether the open scan restricts rows by designated-timestamp intervals.
      */
     default boolean hasIntervals() {
@@ -271,6 +279,32 @@ public interface MorselScan extends QuietCloseable {
             last = Math.max(last, intervals.getQuick(i));
         }
         return Math.min(reader.getMaxTimestamp(), last);
+    }
+
+    /**
+     * The earliest timestamp that a row of {@code reader} within {@code intervals}, which are in any order, can have;
+     * null intervals keep every row.
+     */
+    static long minTimestamp(TableReader reader, @Nullable LongList intervals) {
+        if (reader.getMetadata().getTimestampIndex() < 0) {
+            return Long.MIN_VALUE;
+        }
+        final long readerMin = reader.getMinTimestamp();
+        if (readerMin == Numbers.LONG_NULL || readerMin == Long.MAX_VALUE) {
+            return Long.MAX_VALUE;
+        }
+        if (intervals == null) {
+            return readerMin;
+        }
+        long first = Long.MAX_VALUE;
+        for (int i = 0, n = intervals.size(); i + 1 < n; i += 2) {
+            final long lo = intervals.getQuick(i);
+            final long hi = intervals.getQuick(i + 1);
+            if (lo <= hi) {
+                first = Math.min(first, lo);
+            }
+        }
+        return first == Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(readerMin, first);
     }
 
     /**

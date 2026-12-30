@@ -110,20 +110,12 @@ final class EncodedBlock extends BufferOwner {
         return dataCapacity;
     }
 
-    int getDataLength() {
-        return dataLength;
-    }
-
     long getGeneration() {
         return generation;
     }
 
     long getOffsetsAddress() {
         return offsetsAddress;
-    }
-
-    int getRowCount() {
-        return rowCount;
     }
 
     void growData(long newCapacity) {

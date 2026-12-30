@@ -414,6 +414,47 @@ public final class FillSpec implements RoundsSpec {
     }
 
     /**
+     * Whether this fill declares explicit FROM or TO range bounds that may expand a small input into many buckets.
+     */
+    boolean hasExplicitRangeBounds() {
+        return plan != null
+                ? (plan.getFrom() != null || plan.getTo() != null)
+                : (sampleBy.getFrom() != null || sampleBy.getTo() != null);
+    }
+
+    /**
+     * Conservative minimum duration of one output bucket in the output timestamp column's units (micros or nanos),
+     * or {@code 0} if unknown.
+     */
+    long minBucketStep() {
+        if (stride <= 0) {
+            return 0;
+        }
+        final int tsIndex = output.getTimestampIndex();
+        if (tsIndex < 0) {
+            return 0;
+        }
+        final long second = ColumnType.isTimestampNano(output.getColumnType(tsIndex)) ? 1_000_000_000L : 1_000_000L;
+        final long unitDuration = switch (unit) {
+            case 'n' -> 1L;
+            case 'U' -> second / 1_000_000L;
+            case 'T' -> second / 1_000L;
+            case 's' -> second;
+            case 'm' -> 60L * second;
+            case 'h' -> 3_600L * second;
+            case 'd' -> 86_400L * second;
+            case 'w' -> 7L * 86_400L * second;
+            case 'M' -> 28L * 86_400L * second;
+            case 'y' -> 365L * 86_400L * second;
+            default -> 0L;
+        };
+        if (unitDuration <= 0L) {
+            return 0L;
+        }
+        return stride > Long.MAX_VALUE / unitDuration ? Long.MAX_VALUE : stride * unitDuration;
+    }
+
+    /**
      * The fill of the execution of {@code scope}, which the caller owns.
      */
     NativeFill newFill(ExecutionScope scope, @Nullable ExecutionMemory memory) throws SqlException {

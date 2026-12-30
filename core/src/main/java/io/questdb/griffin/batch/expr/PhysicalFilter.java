@@ -273,10 +273,6 @@ public final class PhysicalFilter extends PhysicalOperator<BatchOperator> {
             this(lateColumns, null, isParquetRead, consumedColumns, isBackwardScan, false, null);
         }
 
-        public DriverReads(@Nullable IntHashSet lateColumns, boolean isParquetRead, @Nullable IntHashSet consumedColumns) {
-            this(lateColumns, null, isParquetRead, consumedColumns, false, false, null);
-        }
-
         public static DriverReads secondaryParquet(@Nullable IntHashSet consumedColumns, @Nullable IntHashSet stage0Columns, boolean isBackwardScan) {
             return new DriverReads(null, null, true, consumedColumns, isBackwardScan, true, stage0Columns);
         }

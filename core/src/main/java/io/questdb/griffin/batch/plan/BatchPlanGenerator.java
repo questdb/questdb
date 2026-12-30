@@ -47,6 +47,7 @@ import io.questdb.griffin.batch.agg.LatestOnSpec;
 import io.questdb.griffin.batch.agg.PhysicalHashGroupBy;
 import io.questdb.griffin.batch.agg.PhysicalHashGroups;
 import io.questdb.griffin.batch.agg.PhysicalRounds;
+import io.questdb.griffin.batch.agg.PhysicalAdaptiveFillInput;
 import io.questdb.griffin.batch.agg.PhysicalRoundsInput;
 import io.questdb.griffin.batch.agg.RoundsSpec;
 import io.questdb.griffin.batch.expr.ExpressionShares;
@@ -852,11 +853,14 @@ public final class BatchPlanGenerator {
                     }
                 } else if (stage instanceof WindowPlan window && WindowSteps.isParallel(window)) {
                     final boolean keepsRows = keepsRowsInDrivers(window);
-                    final boolean isAdaptive = !keepsRows && canRunUnpartitionedInParallel(window, rows);
+                    final boolean isUnorderedSliding = !keepsRows
+                            && BatchWindowCompiler.hasSlidingFrame(window)
+                            && deliveries.of(window).mode() == BatchDelivery.Mode.UNORDERED;
+                    final boolean isAdaptive = !keepsRows && canRunAdaptiveWindow(window, rows);
                     final WindowSteps steps = WindowSteps.of(window, rows.metadata(), !keepsRows, rows.canReadLate(), projectedWindowColumns(window));
                     rows.compute(steps.getProjection(), state.scope());
                     for (int i = 0, n = steps.getStepCount(); i < n; i++) {
-                        rows = rows.addWindowStep(steps.getStep(i), isAdaptive);
+                        rows = rows.addWindowStep(steps.getStep(i), isAdaptive, isUnorderedSliding);
                     }
                     rows.endWindow(window, steps);
                     attachLevel4RuntimeFilters(rows, window);
@@ -930,9 +934,14 @@ public final class BatchPlanGenerator {
      */
     private PlanRows inRounds(DriverRows rows, RoundsSpec spec, LogicalPlan plan, int base, int top) throws SqlException {
         final int drivers = rows.getDrivers();
-        final PhysicalRoundsInput input;
+        final PhysicalSegmentInput input;
         try {
-            input = new PhysicalRoundsInput(rows.collect(spec), spec);
+            if (spec instanceof FillSpec fill && !fill.isKeyed() && drivers > 1 && rows.isOrdered() && !rows.isFannedOut()) {
+                final PhysicalSegmentRows taken = rows.takeRowsFor(fill);
+                input = new PhysicalAdaptiveFillInput(configuration, taken, rows.metadata(), fill);
+            } else {
+                input = new PhysicalRoundsInput(rows.collect(spec), spec);
+            }
         } catch (Throwable th) {
             Misc.free(rows, th);
             throw th;
@@ -1548,29 +1557,30 @@ public final class BatchPlanGenerator {
                 yield lowering.sortsInDrivers(sort) && (limit == null || !BatchOperatorLowering.keepsFewRows(limit))
                         && !lowering.tieOrder(sort, hasRowIds).isMirrored();
             }
-            case WindowPlan window -> keepsRowsInDrivers(window);
+            case WindowPlan window -> keepsRowsInDrivers(window)
+                    || WindowSteps.isParallel(window)
+                    && BatchWindowCompiler.hasSlidingFrame(window)
+                    && deliveries.of(window).mode() == BatchDelivery.Mode.UNORDERED;
             default -> false;
         };
     }
 
     /**
-     * Whether the drivers that put out the rows of {@code window}'s input keep them, and compute the results together, see
-     * {@code StoredWindow}. The drivers of a window that streams its rows keep a few batches instead, stop with their
-     * consumer, and are faster too, see {@code StreamedWindow}. But the states of frames that rows leave again are large:
-     * with many partitions they miss the cache so often that storing the rows wins. So drivers do that for a consumer
-     * that takes all rows, one that reads no order.
+     * Whether the drivers that put out the rows of {@code window}'s input must keep them to compute the results
+     * together, see {@code StoredWindow}. Streamable windows — including unordered sliding frames under aggregates —
+     * route through {@code StreamedWindow} or {@link io.questdb.griffin.batch.window.PhysicalAdaptiveWindowInput} so
+     * they adaptively parallelize when memory allows and stream cleanly under tight memory budgets.
      */
     boolean keepsRowsInDrivers(WindowPlan window) {
-        return WindowSteps.isParallel(window) && (!BatchOperatorLowering.isStreamed(window)
-                || BatchWindowCompiler.hasSlidingFrame(window) && deliveries.of(window).mode() == BatchDelivery.Mode.UNORDERED);
+        return WindowSteps.isParallel(window) && !BatchOperatorLowering.isStreamed(window);
     }
 
     /**
-     * Whether an unpartitioned streamed window step may adaptively switch to parallel {@code StoredWindow}
-     * execution at open time when input size exceeds the crossover threshold: requires multiple drivers and
-     * no non-sorting LIMIT above the window so single-threaded and LIMIT queries stay on pure zero-tax streaming.
+     * Whether a streamed window step may adaptively switch to parallel {@code StoredWindow} execution at open time
+     * when input size exceeds the crossover threshold and memory headroom permits: requires multiple drivers and no
+     * non-sorting LIMIT above the window so single-threaded and LIMIT queries stay on pure zero-tax streaming.
      */
-    boolean canRunUnpartitionedInParallel(WindowPlan window, DriverRows rows) {
+    boolean canRunAdaptiveWindow(WindowPlan window, DriverRows rows) {
         return rows.getDrivers() > 1
                 && BatchOperatorLowering.isStreamed(window)
                 && WindowSteps.isParallel(window)

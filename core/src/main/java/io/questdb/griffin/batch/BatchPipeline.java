@@ -44,6 +44,10 @@ import java.util.function.Consumer;
  * stages before it, see {@link #scanAccess(int)}.
  */
 public final class BatchPipeline extends StageChain implements BatchSource {
+    // Maximum bounded row count drained inline on a caller/network thread before offloading to the query host.
+    public static final int INLINE_MAX_ROWS = 256;
+    // Maximum scan input bound allowed for an inline filtered query so selective LIMITs never scan large tables on network threads.
+    public static final int INLINE_FILTER_MAX_INPUT_ROWS = 8_192;
     private final Consumer<BatchView> batchReceiver = batch -> received = batch;
     // the access of each stage after the first to the scan of its input, made as the stage first asks for it
     private final ObjList<StageAccess> stageAccesses = new ObjList<>(0);
@@ -227,6 +231,63 @@ public final class BatchPipeline extends StageChain implements BatchSource {
     @Override
     public boolean retainsNativePages() {
         return traits.isStream() && source.retainsNativePages();
+    }
+
+    /**
+     * Whether this pipeline is structurally eligible to execute inline on a network thread for tiny bounded queries.
+     */
+    boolean isInlineEligible() {
+        if (hasWaitingOperator() || hasDeferredProjection()) {
+            return false;
+        }
+        boolean hasInlineLimit = false;
+        for (int i = 0, n = operators.size(); i < n; i++) {
+            final BatchOperator op = operators.getQuick(i);
+            if (!op.isInlineSafe()) {
+                return false;
+            }
+            if (op.isLimit()) {
+                hasInlineLimit = true;
+            }
+        }
+        if (source instanceof DriverSegment segment) {
+            return segment.isInlineEligible(hasInlineLimit);
+        }
+        return source.isInlineSource();
+    }
+
+    /**
+     * Whether the open pipeline is proven tiny ({@code <= INLINE_MAX_ROWS} rows, single direct driver, non-Parquet)
+     * and safe to drain directly on the caller's network thread.
+     */
+    boolean isInlineReady() {
+        if (!isInlineEligible()) {
+            return false;
+        }
+        if (source instanceof DriverSegment segment) {
+            if (!segment.isInlineReady()) {
+                return false;
+            }
+        } else if (!source.isInlineSource()) {
+            return false;
+        }
+        final long bound = rowBound();
+        if (bound < 0 || bound > INLINE_MAX_ROWS) {
+            return false;
+        }
+        for (int i = 0, n = operators.size(); i < n; i++) {
+            final BatchOperator op = operators.getQuick(i);
+            if (!op.isInlineReady(INLINE_MAX_ROWS)) {
+                return false;
+            }
+            if (op.isInlineFilter()) {
+                final long inputRows = source.rowBound();
+                if (inputRows < 0 || inputRows > INLINE_FILTER_MAX_INPUT_ROWS) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     @Override

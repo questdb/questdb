@@ -69,7 +69,7 @@ use crate::kernel::group::table::{
 use crate::kernel::key_columns::{hash_rows, KeyReader, SymbolKeys};
 use crate::kernel::key_map::NO_NUMBER;
 use crate::kernel::key_spec::KeySpec;
-use crate::kernel::lists::{pop, room_for, Excess, Renew};
+use crate::kernel::lists::{pop, Excess, Renew};
 use crate::kernel::order_by;
 use crate::kernel::partition::{Partitioning, Spread};
 use crate::kernel::progress::Progress;
@@ -1125,40 +1125,6 @@ impl GroupDriver {
             .ok_or_else(|| KernelError::invalid("missing groups for capped admission"))?;
         groups.swap_map(target);
         Ok(())
-    }
-
-    /// Probes only key columns against Driver 0's `KeyMap` without reading or updating states,
-    /// writing group numbers (or `NO_NUMBER`) into `out`.
-    ///
-    /// # Safety
-    /// As for [`GroupDriver::add`].
-    pub(super) unsafe fn probe_keys_admitting(
-        &mut self,
-        key: &KeySpec,
-        input: &GroupInput,
-        out: &mut AcVec<u32>,
-    ) -> KernelResult<Option<CellError>> {
-        let source = &mut **self.source.as_mut().ok_or_else(ended)?;
-        let (Some(keys), Some(groups)) = (&mut self.keys, &source.groups) else {
-            return Err(KernelError::invalid("missing groups for capped admission"));
-        };
-        let failure = unsafe {
-            keys.read_columns(
-                &key.shape,
-                input.columns,
-                &key.columns,
-                input.rows,
-                self.tier,
-            )
-        }?;
-        if failure.is_some() {
-            return Ok(failure);
-        }
-        keys.fill_words(input.rows, SymbolKeys::Own, self.tier)?;
-        let numbers = room_for(input.rows, out)?;
-        // SAFETY: forwarded to the caller.
-        unsafe { groups.map().find(keys, numbers) }?;
-        Ok(None)
     }
 
     pub(super) fn keys_mut(&mut self) -> KernelResult<&mut KeyReader> {

@@ -72,6 +72,11 @@ final class SeriesSource implements BatchSource {
     }
 
     @Override
+    public boolean isInlineSource() {
+        return true;
+    }
+
+    @Override
     public @Nullable BatchView next() {
         return batches.next();
     }

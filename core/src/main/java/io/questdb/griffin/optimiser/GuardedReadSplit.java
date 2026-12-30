@@ -133,7 +133,7 @@ final class GuardedReadSplit implements OptimiserPass {
         }
         try {
             intervals.analyse(predicate, scan.getNativeTimestampColumnId(), scan.getOutput().getColumnType(timestampIndex),
-                    context.getTableAccessInfo(scan).hasParquetPartitions(), 0, context.getRewriter());
+                    context.getTableAccessInfo(scan).hasParquetPartitions(), 0, context.getRewriter(), context.isBatch());
             return intervals.getResidual() == null && !intervals.isIntrinsicFalse();
         } finally {
             intervals.clear();

@@ -114,6 +114,26 @@ public abstract class SqlConnectionFiberTask<C extends IOContext<C>> extends Fib
         return true;
     }
 
+    protected final void checkQueryHostAvailable(CairoEngine engine) {
+        final MessageBus bus = engine.getMessageBus();
+        final QueryParallelFiberDispatcher queryHost = bus.getQueryParallelFiberDispatcher();
+        final FiberRuntime target = queryHost == null ? null : queryHost.getRuntime();
+        if (admissionRuntime != null && admissionRuntime != target) {
+            cancelDeferredQuery();
+        }
+        if (target == null ? bus.isQueryHostRequired() : target.state() != FiberRuntimeState.OPEN) {
+            cancelDeferredQuery();
+            throw new QueryHostUnavailableException();
+        }
+    }
+
+    protected final boolean isOnQueryHost(CairoEngine engine) {
+        final QueryParallelFiberDispatcher queryHost = engine.getMessageBus().getQueryParallelFiberDispatcher();
+        final FiberRuntime target = queryHost == null ? null : queryHost.getRuntime();
+        final FiberRuntime current = Fiber.currentRuntime();
+        return target == null || current == null || current == target;
+    }
+
     protected final boolean deferQuery(CairoEngine engine) {
         return deferQuery(engine, false);
     }

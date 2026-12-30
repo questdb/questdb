@@ -137,18 +137,6 @@ public final class AggregateArguments implements QuietCloseable {
     }
 
     /**
-     * Writes the entry of row {@code row} of {@code view}, a column of values of {@code type}, a STRING, a VARCHAR or an
-     * array, at {@code target}, see the class: {@code varchar} reads a VARCHAR value, {@code array} an array value.
-     */
-    static void putEntry(ColumnView view, int row, int type, long target, @Nullable Utf8SplitString varchar, @Nullable BorrowedArray array) {
-        switch (ColumnType.tagOf(type)) {
-            case ColumnType.STRING -> putStringEntry(view, row, target);
-            case ColumnType.VARCHAR -> putVarcharEntry(view, row, target, varchar);
-            default -> putArrayEntry(view, row, type, target, array);
-        }
-    }
-
-    /**
      * The log2 of the bytes of the value of a row of type {@code type} that a kernel reads: of an entry for a STRING,
      * a VARCHAR or an array, see the class, else of the value.
      */

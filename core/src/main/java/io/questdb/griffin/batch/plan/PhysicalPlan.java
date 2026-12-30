@@ -141,6 +141,10 @@ public final class PhysicalPlan implements QuietCloseable {
         return subqueryPlans;
     }
 
+    public boolean hasSubqueries() {
+        return subqueryPlans.size() > 0;
+    }
+
     public int getWorkerLimit() {
         return workerLimit;
     }

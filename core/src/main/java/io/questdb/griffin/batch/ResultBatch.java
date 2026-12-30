@@ -343,6 +343,10 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
         return activeEncodedBlock != null && encodedSliceBytePos >= encodedSliceByteEnd;
     }
 
+    @Nullable MemoryTracker getMemoryTracker() {
+        return source.getMemoryTracker();
+    }
+
     /** Returns whether parallel driver-side block encoding is active for this execution. */
     public boolean isParallelEncodeEnabled() {
         return attachedParallelEncode != null && attachedParallelEncode.isActive();
@@ -800,6 +804,14 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
         boolean isOpenPending();
 
         /**
+         * Whether this open batch cursor is proven tiny and single-driver and may drain inline on the caller's
+         * network thread without handing off to the query host.
+         */
+        default boolean isInlineReady() {
+            return false;
+        }
+
+        /**
          * Completes a pending open as {@link #pollResult} does before it reads a batch, and returns READY once open.
          */
         Status settleOpen(ResultBatch sink, @Nullable TaskWait.Sink waitSink);
@@ -814,6 +826,10 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
          */
         default int getScanDirection() {
             return RecordCursorFactory.SCAN_DIRECTION_OTHER;
+        }
+
+        default @Nullable MemoryTracker getMemoryTracker() {
+            return null;
         }
     }
 }

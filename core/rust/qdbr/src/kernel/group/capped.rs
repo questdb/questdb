@@ -28,18 +28,15 @@
 //! 1. **Phase 1 (`STATE_ADMITTING`, Driver 0 alone).** Driver 0 admits distinct keys into its own
 //!    `Groups` table until either `cap` distinct keys are admitted or [`ADMISSION_SCAN_ROWS`] rows
 //!    have been scanned:
-//!    - When `groups.len() == cap`: if enough rows remain in the current batch, Driver 0 probes
-//!      their match ratio against its `KeyMap` without updating states yet. When many rows match
-//!      (`>= 25%`) and the estimated uncapped group table is small (`<= 16_384`), Driver 0
-//!      publishes [`STATE_DISABLED`] and hands the remaining rows to normal uncapped `HashGroups`
-//!      with zero re-reads or dropped rows. Otherwise Driver 0 swaps its populated `KeyMap` into
-//!      [`FrozenKeySet`], builds an optional L1 prefilter for an 8-byte key column, and publishes
+//!    - When `groups.len() == cap`: Driver 0 swaps its populated `KeyMap` into [`FrozenKeySet`],
+//!      builds an optional L1 prefilter for a fixed-width key column, and publishes
 //!      [`STATE_FROZEN`] with `Ordering::Release`.
 //!    - When [`ADMISSION_SCAN_ROWS`] rows finish with fewer than `cap` distinct keys (or Java's
 //!      lead coordinator calls [`CappedState::end_admission`]): publishes [`STATE_DISABLED`] so all
 //!      drivers run normal full-parallel `HashGroups`, retaining Driver 0's partial groups.
 //! 2. **Phase 2 (`STATE_FROZEN`, all workers lock-free in parallel).** Each worker probes the
-//!    frozen `KeyMap` directly via `KeyMap::find(&self)`:
+//!    frozen `KeyMap` directly via `KeyMap::find_integers_any(&self)` (direct array lookup for
+//!    dense 32-bit integer/symbol keys) or `KeyMap::find(&self)`:
 //!    - For fixed-state specs (`!spec.has_growing_aggs`), unmatched rows (`NO_NUMBER`) map
 //!      branchlessly to an unused dummy state slot `cap` and run ordinary `Target::Numbered`
 //!      aggregate updates at full uncapped speed.
@@ -96,12 +93,6 @@ pub(super) const PREFILTER_SCAN_MATCH_ALL: i64 = -2;
 
 /// Maximum distinct 8-byte values handled by exact SIMD register equality.
 const MAX_EXACT_VALUES: usize = 16;
-
-/// Minimum trailing rows needed after reaching `cap` to measure match ratio before freezing.
-const MIN_MATCH_PROBE_ROWS: usize = 64;
-
-/// Maximum estimated total group count for disabling the cap when match ratio is high (`>= 25%`).
-const DISABLE_MAX_EST_GROUPS: usize = 16_384;
 
 /// Rows scanned per SIMD prefilter window on dense 8-byte keys.
 const SCAN_WINDOW_ROWS: usize = 4_096;
@@ -695,76 +686,10 @@ pub(super) unsafe fn push_admitting(
 
             let new_groups = driver.table_group_count();
             if new_groups >= cap {
-                let tail_rows = input.rows - offset;
-                if tail_rows >= MIN_MATCH_PROBE_ROWS {
-                    // Measure match ratio on trailing rows before deciding freeze vs disable.
-                    let probe_len = tail_rows.min(BATCH_ROWS);
-                    let probe_sub = input.part(offset, probe_len, &mut scratch.admit_cols)?;
-                    // SAFETY: forwarded to the caller.
-                    if let Some(error) = unsafe {
-                        driver.probe_keys_admitting(key, &probe_sub, &mut scratch.work.numbers)
-                    }? {
-                        unsafe { driver.record_failure(error) }?;
-                        return Ok(Progress::Failed);
-                    }
-                    let hits = scratch.work.numbers[..probe_len]
-                        .iter()
-                        .filter(|&&n| n != NO_NUMBER)
-                        .count();
-                    let is_high_match_small = hits > 0
-                        && hits * 4 >= probe_len
-                        && (cap as u128 * probe_len as u128) / (hits as u128)
-                            <= DISABLE_MAX_EST_GROUPS as u128;
-                    if is_high_match_small {
-                        // High match ratio on a small group table: stay uncapped without losing
-                        // or double-counting `probe_sub` (its states were not updated yet).
-                        return unsafe {
-                            disable_and_finish_tail(
-                                driver,
-                                grouping,
-                                capped,
-                                input,
-                                offset,
-                                seen,
-                                false,
-                                &mut scratch.admit_cols,
-                            )
-                        };
-                    }
-                    // Freeze Driver 0's KeyMap via CAS, then immediately apply already-probed
-                    // `probe_sub`. If `end_admission()` won the race (`STATE_DISABLED`), fall back
-                    // to uncapped ingestion from `offset` with zero lost or double-counted rows.
-                    if !unsafe { freeze_driver_map(driver, key, capped, cap, seen, &allocator) }? {
-                        return unsafe {
-                            disable_and_finish_tail(
-                                driver,
-                                grouping,
-                                capped,
-                                input,
-                                offset,
-                                seen,
-                                false,
-                                &mut scratch.admit_cols,
-                            )
-                        };
-                    }
-                    let has_errors = has_column_errors(spec, key, &probe_sub)?;
-                    let progress = unsafe {
-                        apply_found_numbers(
-                            driver,
-                            spec,
-                            cap,
-                            &probe_sub,
-                            has_errors,
-                            &mut scratch.work,
-                        )
-                    }?;
-                    if progress == Progress::Failed {
-                        return Ok(Progress::Failed);
-                    }
-                    offset += probe_len;
-                } else if !unsafe { freeze_driver_map(driver, key, capped, cap, seen, &allocator) }?
-                {
+                // Freeze Driver 0's KeyMap via CAS. If `end_admission()` won the race
+                // (`STATE_DISABLED`), fall back to uncapped ingestion from `offset` with zero
+                // lost or double-counted rows.
+                if !unsafe { freeze_driver_map(driver, key, capped, cap, seen, &allocator) }? {
                     return unsafe {
                         disable_and_finish_tail(
                             driver,
@@ -1190,10 +1115,15 @@ unsafe fn probe_and_update_chunk(
             unsafe { driver.record_failure(error) }?;
             return Ok(Progress::Failed);
         }
-        keys.fill_words(sub.rows, SymbolKeys::Own, tier)?;
         let numbers = room_for(sub.rows, &mut work.numbers)?;
-        // SAFETY: `frozen.map` is immutable during `STATE_FROZEN`.
-        unsafe { frozen.map.find(keys, numbers) }?;
+        let is_found = keys
+            .integers()
+            .is_some_and(|integers| frozen.map.find_integers_any(integers, numbers));
+        if !is_found {
+            keys.fill_words(sub.rows, SymbolKeys::Own, tier)?;
+            // SAFETY: `frozen.map` is immutable during `STATE_FROZEN`.
+            unsafe { frozen.map.find(keys, numbers) }?;
+        }
     }
     unsafe { apply_found_numbers(driver, spec, frozen.cap, sub, has_errors, work) }
 }

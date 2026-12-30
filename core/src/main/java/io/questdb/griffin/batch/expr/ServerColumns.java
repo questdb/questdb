@@ -171,10 +171,4 @@ final class ServerColumns implements QuietCloseable {
         this.failure = null;
         return failure;
     }
-
-    void toTop() {
-        for (int i = 0, n = functions.size(); i < n; i++) {
-            functions.getQuick(i).toTop();
-        }
-    }
 }

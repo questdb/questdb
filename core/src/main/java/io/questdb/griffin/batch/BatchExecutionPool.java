@@ -53,10 +53,6 @@ public abstract class BatchExecutionPool<T> implements QuietCloseable {
     private boolean isClosed;
     private boolean isFirstUnmeasured;
 
-    protected BatchExecutionPool(T first) {
-        this(first, DEFAULT_MAX_IDLE, DEFAULT_MAX_IDLE_BYTES);
-    }
-
     protected BatchExecutionPool(T first, int maxIdle, long maxIdleBytes) {
         this.maxIdle = Math.max(1, maxIdle);
         this.maxIdleBytes = Math.max(0L, maxIdleBytes);

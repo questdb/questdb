@@ -72,9 +72,14 @@ final class RangeSelection extends RowSelection {
     private static final double PREFILTER_FRACTION_LIMIT = 0.25;
     private static final double PREFILTER_FRACTION_WEIGHT = 0.3;
     private static final int PREFILTER_MIN_DENSE_WINDOWS = 2;
+    // Window size for SIMD ScanPrefilter over native mapped frames: large enough to amortize JNI and skip full
+    // payload pages on zero-hit windows while keeping sparse row-index scratch tiny.
+    private static final int NATIVE_PREFILTER_WINDOW_ROWS = BatchRuntime.LONG_BATCH_ROW_COUNT;
     private static final int PREFILTER_NONE = 0;
     private static final int PREFILTER_EMIT_SPARSE = 1;
     private static final int PREFILTER_EMIT_FULL = 2;
+    private static final int PREFILTER_EMIT_NATIVE_SPARSE = 3;
+    private static final int PREFILTER_EMIT_NATIVE_FULL = 4;
     // reusable set holding earlyColumns \ filterColumns for two-phase late filtering when earlyColumns != null
     private final IntHashSet filterPayloadColumns = new IntHashSet();
     // reusable set holding decidedEarlyColumns intersect consumedColumns when dictionaries decide the filter
@@ -106,6 +111,8 @@ final class RangeSelection extends RowSelection {
     private boolean isDecidedCount;
     // whether the last decoded window in windows held only prefilterColumns
     private boolean isLastWindowPrefilter;
+    // whether activePrefilter's payload column set was initialized for a decoded (Parquet) morsel
+    private boolean isLastPrefilterDecoded;
     // whether the source reads the listed rows of the morsel, which row and rowHi then are places of
     private boolean isListed;
     // whether high prefilter hit rate or column mismatch fell back to single-phase all-column decoding
@@ -119,6 +126,7 @@ final class RangeSelection extends RowSelection {
     private int prefilterCol = -1;
     private int prefilterEmitted;
     private double prefilterHitFraction = -1.0;
+    private int prefilterMatchedCount;
     private int prefilterState = PREFILTER_NONE;
     private int prefilterWindowHi;
     private int prefilterWindowLo;
@@ -176,6 +184,10 @@ final class RangeSelection extends RowSelection {
                     continue;
                 }
                 decodeWindow();
+            } else if (!source.isDecoded && canUsePrefilter()) {
+                if (scanNativePrefilterWindow()) {
+                    continue;
+                }
             }
             final MorselSource source = this.source;
             final boolean isBackward = isReadFromEnd();
@@ -246,7 +258,7 @@ final class RangeSelection extends RowSelection {
             source.frameMemory = null;
             return;
         }
-        if (filter == null && canUsePrefilter() && row < rowHi) {
+        if (filter == null && source.isDecoded && canUsePrefilter() && row < rowHi) {
             openNonWindowedPrefilter();
             return;
         }
@@ -687,21 +699,31 @@ final class RangeSelection extends RowSelection {
     }
 
     private boolean canUsePrefilter() {
-        if (!source.isDecoded || source.lateFilter != null || source.dictionaries != null || source.secondaryDictionaries != null || isDecidedCount || isListed || isPrefilterDense) {
+        if (source.lateFilter != null || source.dictionaries != null || source.secondaryDictionaries != null || isDecidedCount || isListed || isPrefilterDense) {
             return false;
         }
-        if (activePrefilter == null) {
-            final ScanPrefilter sp = source.scan.getScanPrefilter();
-            if (sp == null) {
-                return false;
+        if (!source.isDecoded && source.frameMemory == null) {
+            return false;
+        }
+        final ScanPrefilter currentPrefilter = source.scan.getScanPrefilter();
+        if (currentPrefilter == null) {
+            if (activePrefilter != null) {
+                resetPrefilterExecution();
             }
+            return false;
+        }
+        if (activePrefilter != currentPrefilter || isLastPrefilterDecoded != source.isDecoded) {
+            if (activePrefilter != null && activePrefilter != currentPrefilter) {
+                resetPrefilterExecution();
+            }
+            final ScanPrefilter sp = currentPrefilter;
             final int col = sp.columnIndex();
             final int colCount = source.metadata.getColumnCount();
             if (col < 0 || col >= colCount) {
                 isPrefilterDense = true;
                 return false;
             }
-            final @Nullable IntHashSet decoded = decodedColumns();
+            final @Nullable IntHashSet decoded = source.isDecoded ? decodedColumns() : null;
             if (decoded != null && !decoded.contains(col)) {
                 isPrefilterDense = true;
                 return false;
@@ -725,6 +747,7 @@ final class RangeSelection extends RowSelection {
             }
             activePrefilter = sp;
             prefilterCol = col;
+            isLastPrefilterDecoded = source.isDecoded;
         }
         return true;
     }
@@ -874,7 +897,135 @@ final class RangeSelection extends RowSelection {
     }
 
     private @Nullable BatchView emitPrefilterBatch() {
-        return prefilterState == PREFILTER_EMIT_SPARSE ? emitPrefilterSparseBatch() : emitPrefilterFullBatch();
+        return switch (prefilterState) {
+            case PREFILTER_EMIT_SPARSE -> emitPrefilterSparseBatch();
+            case PREFILTER_EMIT_FULL -> emitPrefilterFullBatch();
+            case PREFILTER_EMIT_NATIVE_SPARSE -> emitPrefilterNativeSparseBatch();
+            case PREFILTER_EMIT_NATIVE_FULL -> emitPrefilterNativeFullBatch();
+            default -> null;
+        };
+    }
+
+    /**
+     * Scans only the prefilter key column of a native mapped frame window via SIMD {@link ScanPrefilter}.
+     * Zero-hit windows advance immediately without touching any payload column page; sparse windows emit
+     * an indexed selection over only the matching rows; dense windows fall back to contiguous range emission.
+     *
+     * @return {@code true} when this method advanced {@link #row}/{@link #rowHi} or armed a prefilter emission state
+     *         (caller should loop); {@code false} when the prefilter is unsupported and caller should fall through.
+     */
+    private boolean scanNativePrefilterWindow() {
+        final MorselSource source = this.source;
+        final boolean isBackward = isReadFromEnd();
+        int maxWindowRows = source.batchRows < source.batchRowCount ? source.batchRows : NATIVE_PREFILTER_WINDOW_ROWS;
+        final MemoryTracker tracker = source.tracker;
+        if (tracker != null && tracker.hasLimit() && tracker.getAvailableBytes() < (1L << 20)) {
+            maxWindowRows = Math.min(maxWindowRows, source.batchRows);
+        }
+        final int winRows = Math.min(rowHi - row, maxWindowRows);
+        final int lo = isBackward ? rowHi - winRows : row;
+        final int hi = lo + winRows;
+        final int matched = scanPrefilterWindow(lo, hi);
+        if (matched == 0) {
+            updatePrefilterFraction(0.0);
+            if (isBackward) {
+                rowHi = lo;
+            } else {
+                row = hi;
+            }
+            source.checkCircuitBreaker();
+            return true;
+        }
+        if (matched == ScanPrefilter.UNSUPPORTED) {
+            isPrefilterDense = true;
+            return false;
+        }
+        prefilterWindowLo = lo;
+        prefilterWindowHi = hi;
+        prefilterEmitted = 0;
+        if (matched == ScanPrefilter.MATCH_ALL || matched == winRows) {
+            updatePrefilterFraction(1.0);
+            if (prefilterWindows >= PREFILTER_MIN_DENSE_WINDOWS && prefilterHitFraction >= PREFILTER_FRACTION_LIMIT) {
+                isPrefilterDense = true;
+            }
+            prefilterState = PREFILTER_EMIT_NATIVE_FULL;
+            return true;
+        }
+        final double frac = (double) matched / winRows;
+        updatePrefilterFraction(frac);
+        if (frac >= PREFILTER_FRACTION_LIMIT) {
+            if (prefilterWindows >= PREFILTER_MIN_DENSE_WINDOWS && prefilterHitFraction >= PREFILTER_FRACTION_LIMIT) {
+                isPrefilterDense = true;
+            }
+            prefilterState = PREFILTER_EMIT_NATIVE_FULL;
+            return true;
+        }
+        source.ensureStoragesOpen();
+        source.storages.ensureWritable();
+        final DirectIntList idRows = source.storages.storage().rows;
+        idRows.clear();
+        if (idRows.getCapacity() < matched) {
+            idRows.setCapacity(matched);
+        }
+        if (isBackward) {
+            for (int j = matched - 1; j >= 0; j--) {
+                idRows.add(lo + prefilterRows.get(j));
+            }
+        } else {
+            for (int j = 0; j < matched; j++) {
+                idRows.add(lo + prefilterRows.get(j));
+            }
+        }
+        prefilterMatchedCount = matched;
+        prefilterState = PREFILTER_EMIT_NATIVE_SPARSE;
+        return true;
+    }
+
+    private @Nullable BatchView emitPrefilterNativeSparseBatch() {
+        final MorselSource source = this.source;
+        final boolean isBackward = isReadFromEnd();
+        if (prefilterEmitted >= prefilterMatchedCount) {
+            finishNativePrefilterWindow(isBackward);
+            return null;
+        }
+        final int count = Math.min(prefilterMatchedCount - prefilterEmitted, source.batchRows);
+        final long rowsAddr = source.storages.storage().rows.getAddress() + ((long) prefilterEmitted << 2);
+        source.publishRows(rowsAddr, count, prefilterWindowHi);
+        prefilterEmitted += count;
+        if (prefilterEmitted == prefilterMatchedCount) {
+            finishNativePrefilterWindow(isBackward);
+        }
+        return source.batch;
+    }
+
+    private @Nullable BatchView emitPrefilterNativeFullBatch() {
+        final MorselSource source = this.source;
+        final boolean isBackward = isReadFromEnd();
+        final int windowRows = prefilterWindowHi - prefilterWindowLo;
+        if (prefilterEmitted >= windowRows) {
+            finishNativePrefilterWindow(isBackward);
+            return null;
+        }
+        final boolean isLong = source.hasLongBatches && source.batchRows == source.batchRowCount;
+        final int batchRows = isLong ? BatchRuntime.LONG_BATCH_ROW_COUNT : source.batchRows;
+        final int count = Math.min(batchRows, windowRows - prefilterEmitted);
+        final int first = isBackward ? prefilterWindowHi - 1 - prefilterEmitted : prefilterWindowLo + prefilterEmitted;
+        source.publishRange(first, isBackward ? -1 : 1, count, source.claimedRowHi, null);
+        prefilterEmitted += count;
+        if (prefilterEmitted == windowRows) {
+            finishNativePrefilterWindow(isBackward);
+        }
+        return source.batch;
+    }
+
+    private void finishNativePrefilterWindow(boolean isBackward) {
+        prefilterState = PREFILTER_NONE;
+        prefilterMatchedCount = 0;
+        if (isBackward) {
+            rowHi = prefilterWindowLo;
+        } else {
+            row = prefilterWindowHi;
+        }
     }
 
     private @Nullable BatchView emitPrefilterSparseBatch() {
@@ -1004,11 +1155,12 @@ final class RangeSelection extends RowSelection {
                 : PREFILTER_FRACTION_WEIGHT * fraction + (1.0 - PREFILTER_FRACTION_WEIGHT) * prefilterHitFraction;
     }
 
-    private void resetPrefilterExecution() {
+    void resetPrefilterExecution() {
         activePrefilter = null;
         prefilterCol = -1;
         isPrefilterDense = false;
         isLastWindowPrefilter = false;
+        isLastPrefilterDecoded = false;
         prefilterHitFraction = -1.0;
         prefilterWindows = 0;
         resetPrefilterWindow();
@@ -1017,6 +1169,7 @@ final class RangeSelection extends RowSelection {
     private void resetPrefilterWindow() {
         prefilterState = PREFILTER_NONE;
         prefilterEmitted = 0;
+        prefilterMatchedCount = 0;
         prefilterWindowLo = 0;
         prefilterWindowHi = 0;
     }

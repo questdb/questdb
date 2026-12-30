@@ -36,6 +36,7 @@ import io.questdb.cairo.security.DenyAllSecurityContext;
 import io.questdb.cairo.security.SecurityContextFactory;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cutlass.QueryHostUnavailableException;
 import io.questdb.cutlass.auth.AuthenticatorException;
 import io.questdb.cutlass.auth.SocketAuthenticator;
@@ -456,7 +457,9 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                 if (nextExec != null) {
                     if (nextExec.hasBatchCursor()) {
                         try {
-                            if (fiberTask.deferQueryProcessing(engine)) {
+                            if (nextExec.isInlineBatchCursorReady()) {
+                                fiberTask.checkQueryHostForInline(engine);
+                            } else if (fiberTask.deferQueryProcessing(engine)) {
                                 return;
                             }
                         } catch (QueryHostUnavailableException e) {
@@ -1091,7 +1094,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         pipelineCurrentEntry.setStateDesc(isPortal ? PGPipelineEntry.SYNC_DESC_ROW_DESCRIPTION : PGPipelineEntry.SYNC_DESC_PARAMETER_DESCRIPTION);
     }
 
-    private void msgExecute(long lo, long msgLimit) throws PGMessageProcessingException {
+    private void msgExecute(long lo, long msgLimit, boolean isDeferRecompile) throws PGMessageProcessingException {
         if (pipelineCurrentEntry != null && pipelineCurrentEntry.isError()) {
             return;
         }
@@ -1139,13 +1142,17 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                     utf8String,
                     binarySequenceParamsPool,
                     tempSequence,
-                    preparedStatementDeallocator
+                    preparedStatementDeallocator,
+                    isDeferRecompile
             ));
             if (!pipelineCurrentEntry.settleOpen(sqlExecutionContext, false)) {
                 // the connection reads no further message until the open completes
                 resumeCallback = settleOpenRef;
                 throw QueryPendingException.INSTANCE;
             }
+        } catch (TableReferenceOutOfDateException e) {
+            pipelineCurrentEntry.setStateExec(false);
+            throw e;
         } finally {
             pipelineCurrentEntry.unmountSqlExecutionOwnerAfterExecute();
         }
@@ -1522,7 +1529,9 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         if (fiberTask != null) {
             if (messageEngine == QueryEngine.BATCH) {
                 try {
-                    if (fiberTask.deferQueryProcessing(engine)) {
+                    if (canRunMessageInline(type, msgLo, msgLimit)) {
+                        fiberTask.checkQueryHostForInline(engine);
+                    } else if (fiberTask.deferQueryProcessing(engine)) {
                         return false;
                     }
                 } catch (QueryHostUnavailableException e) {
@@ -1542,6 +1551,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         }
 
         // we have enough to read entire message
+        final long savedReadOffset = recvBufferReadOffset;
         isMessageQueryEngineResolved = false;
         recvBufferReadOffset += msgLen + 1;
 
@@ -1574,7 +1584,24 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                 msgDescribe(msgLo, msgLimit);
                 break;
             case 'E': // execute
-                msgExecute(msgLo, msgLimit);
+                try {
+                    msgExecute(msgLo, msgLimit, messageEngine == QueryEngine.BATCH && fiberTask != null && !fiberTask.isOnQueryHostForInline(engine));
+                } catch (TableReferenceOutOfDateException e) {
+                    recvBufferReadOffset = savedReadOffset;
+                    if (fiberTask != null) {
+                        try {
+                            if (fiberTask.deferQueryProcessing(engine)) {
+                                return false;
+                            }
+                        } catch (QueryHostUnavailableException unavailable) {
+                            recvBufferReadOffset += msgLen + 1;
+                            failPendingQueryHostWork(unavailable);
+                            return true;
+                        }
+                    }
+                    recvBufferReadOffset += msgLen + 1;
+                    msgExecute(msgLo, msgLimit, false);
+                }
                 break;
             case 'Q': // simple query
                 msgQuery(msgLo, msgLimit);
@@ -1595,6 +1622,83 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                 throw msgKaput().put("unknown message [type=").put(type).put(']');
         }
         return true;
+    }
+
+    private boolean canRunMessageInline(byte type, long msgLo, long msgLimit) {
+        if (pendingWriters.size() > 0) {
+            return false;
+        }
+        return switch (type) {
+            case 'B' -> {
+                final PGPipelineEntry entry = peekBindEntry(msgLo, msgLimit);
+                yield entry != null && entry.isInlineBatchEligible();
+            }
+            case 'E' -> {
+                final PGPipelineEntry entry = peekExecuteEntry(msgLo, msgLimit);
+                yield entry != null && entry.isInlineBatchEligible();
+            }
+            case 'S', 'H' -> isPendingBatchInlineReady();
+            default -> false;
+        };
+    }
+
+    private boolean isPendingBatchInlineReady() {
+        boolean hasBatch = false;
+        for (PGPipelineEntry entry : pipeline) {
+            if (entry.isStateExec() && !entry.isError() && entry.getCompiledQueryEngine() == QueryEngine.BATCH) {
+                if (!entry.isInlineBatchEligible()) {
+                    return false;
+                }
+                hasBatch = true;
+            }
+        }
+        if (pipelineCurrentEntry != null && pipelineCurrentEntry.isStateExec() && !pipelineCurrentEntry.isError()
+                && pipelineCurrentEntry.getCompiledQueryEngine() == QueryEngine.BATCH) {
+            if (!pipelineCurrentEntry.isInlineBatchEligible()) {
+                return false;
+            }
+            hasBatch = true;
+        }
+        return hasBatch;
+    }
+
+    private @Nullable PGPipelineEntry peekBindEntry(long msgLo, long msgLimit) {
+        if (pipelineCurrentEntry != null && pipelineCurrentEntry.isError()) {
+            return null;
+        }
+        final long portalHi = findStringEnd(msgLo, msgLimit);
+        if (portalHi < 0 || portalHi + 1 >= msgLimit) {
+            return null;
+        }
+        final long stmtLo = portalHi + 1;
+        final long stmtHi = findStringEnd(stmtLo, msgLimit);
+        if (stmtHi < 0) {
+            return null;
+        }
+        final Utf8Sequence namedStatement = getUtf8NamedStatement(stmtLo, stmtHi);
+        if (namedStatement != null) {
+            return namedStatements.get(namedStatement);
+        }
+        if (unnamedStatementSql != null
+                && pipelineCurrentEntry != null
+                && !pipelineCurrentEntry.isPortal()
+                && !pipelineCurrentEntry.isPreparedStatement()
+                && pipelineCurrentEntry.getSqlText() == unnamedStatementSql) {
+            return pipelineCurrentEntry;
+        }
+        return null;
+    }
+
+    private @Nullable PGPipelineEntry peekExecuteEntry(long msgLo, long msgLimit) {
+        if (pipelineCurrentEntry != null && pipelineCurrentEntry.isError()) {
+            return null;
+        }
+        final long portalHi = findStringEnd(msgLo, msgLimit);
+        if (portalHi < 0) {
+            return null;
+        }
+        final Utf8Sequence namedPortal = getUtf8NamedPortal(msgLo, portalHi);
+        return namedPortal != null ? namedPortals.get(namedPortal) : pipelineCurrentEntry;
     }
 
     private @Nullable QueryEngine peekBindQueryEngine(long msgLo, long msgLimit) {
@@ -1792,7 +1896,9 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             if (fiberTask != null && pipelineCurrentEntry.isStateExec() && !pipelineCurrentEntry.isError()) {
                 if (pipelineCurrentEntry.hasBatchCursor()) {
                     try {
-                        if (fiberTask.deferQueryProcessing(engine)) {
+                        if (pipelineCurrentEntry.isInlineBatchCursorReady()) {
+                            fiberTask.checkQueryHostForInline(engine);
+                        } else if (fiberTask.deferQueryProcessing(engine)) {
                             throw PeerIsSlowToReadException.INSTANCE;
                         }
                     } catch (QueryHostUnavailableException e) {

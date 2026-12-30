@@ -51,6 +51,7 @@ import io.questdb.griffin.engine.table.TablePageFrameCursor;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -69,8 +70,16 @@ final class AdaptiveWindowInput extends EitherInput {
      * stats/EMA/DECIMAL): 4 * PART_ROW_COUNT (262,144 rows).
      */
     static final long PARALLEL_THRESHOLD = 4L * NativeWindow.PART_ROW_COUNT;
+    /**
+     * Lower crossover threshold for partitioned sliding frames under unordered consumers (such as outer
+     * aggregates), where sorting by partition improves cache locality once input exceeds a few batches.
+     */
+    static final long PARTITIONED_SLIDING_PARALLEL_THRESHOLD = 8_192L;
+    // Extra per-row overhead for partition hash/sort metadata in StoredWindow when partitioned.
+    private static final long PARTITIONED_STORED_EXTRA_BYTES_PER_ROW = 16L;
 
     private final BatchOpen.Step chooseAndOpenStep = this::chooseAndOpen;
+    private final boolean isUnorderedSliding;
     private final DriverSegment segment;
     private final WindowStep step;
     private final WindowInput storedInput;
@@ -90,9 +99,10 @@ final class AdaptiveWindowInput extends EitherInput {
             WindowStep step,
             StoredWindow stored,
             StreamedWindow streamed,
-            ObjList<WindowStream> streams
+            ObjList<WindowStream> streams,
+            boolean isUnorderedSliding
     ) {
-        this(segment, upstreamRows, step, new WindowInput(segment, step, stored), new StreamedBranch(segment, upstreamRows, step, streamed, streams), streamed);
+        this(segment, upstreamRows, step, new WindowInput(segment, step, stored), new StreamedBranch(segment, upstreamRows, step, streamed, streams), streamed, isUnorderedSliding);
     }
 
     private AdaptiveWindowInput(
@@ -101,7 +111,8 @@ final class AdaptiveWindowInput extends EitherInput {
             WindowStep step,
             WindowInput storedInput,
             StreamedBranch streamedInput,
-            StreamedWindow streamed
+            StreamedWindow streamed,
+            boolean isUnorderedSliding
     ) {
         super(storedInput, streamedInput);
         this.segment = segment;
@@ -110,6 +121,7 @@ final class AdaptiveWindowInput extends EitherInput {
         this.storedInput = storedInput;
         this.streamedInput = streamedInput;
         this.streamed = streamed;
+        this.isUnorderedSliding = isUnorderedSliding;
     }
 
     @Override
@@ -192,7 +204,10 @@ final class AdaptiveWindowInput extends EitherInput {
             return false;
         }
         final long hookThreshold = ctx.getCairoEngine().getBatchTestHooks().getUnpartitionedWindowParallelRows();
-        final long threshold = hookThreshold > 0 ? hookThreshold : PARALLEL_THRESHOLD;
+        final long defaultThreshold = isUnorderedSliding && !step.isUnpartitioned()
+                ? PARTITIONED_SLIDING_PARALLEL_THRESHOLD
+                : PARALLEL_THRESHOLD;
+        final long threshold = hookThreshold > 0 ? hookThreshold : defaultThreshold;
 
         final long reported = upstreamRows.reportedSize();
         final long bound = upstreamRows.rowBound();
@@ -210,7 +225,14 @@ final class AdaptiveWindowInput extends EitherInput {
         }
 
         final MemoryTracker tracker = ctx.getMemoryTracker();
+        final long maxAllowed;
         if (tracker != null && tracker.hasLimit()) {
+            maxAllowed = Math.max(0L, tracker.getAvailableBytes()) / 4;
+        } else {
+            final long rssLimit = Unsafe.getRssMemLimit();
+            maxAllowed = rssLimit > 0 ? Math.max(0L, rssLimit - Unsafe.getRssMemUsed()) / 4 : Long.MAX_VALUE;
+        }
+        if (maxAllowed < Long.MAX_VALUE) {
             final long worstRows = reported >= 0 ? reported : bound;
             boolean canShareNativePages = segment.retainsNativePages();
             if (canShareNativePages) {
@@ -222,8 +244,10 @@ final class AdaptiveWindowInput extends EitherInput {
                     canShareNativePages = false;
                 }
             }
-            final long bytesPerRow = step.estimateStoredBytesPerRow(canShareNativePages);
-            final long maxAllowed = Math.max(0L, tracker.getAvailableBytes()) / 4;
+            long bytesPerRow = step.estimateStoredBytesPerRow(canShareNativePages);
+            if (bytesPerRow > 0 && !step.isUnpartitioned()) {
+                bytesPerRow += PARTITIONED_STORED_EXTRA_BYTES_PER_ROW;
+            }
             if (bytesPerRow <= 0 || worstRows > maxAllowed / bytesPerRow) {
                 return false;
             }

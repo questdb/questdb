@@ -83,6 +83,7 @@ public final class NativeExpressionState implements ExecutionMemory.Kept, QuietC
     // null once the state closed
     private NativeExpression expression;
     // see #readFromTail
+    private boolean hasExternalInput;
     private boolean isFromTail;
     private boolean isOpen;
     // the Rust state holds the values of the execution
@@ -447,6 +448,9 @@ public final class NativeExpressionState implements ExecutionMemory.Kept, QuietC
         column.ofOutput(output(index), rowCount, symbols.getQuick(index));
         column.setHasRowArrayTypes(ColumnType.isArray(expression.getType(index)));
         column.setDataOwner(outputs != null ? outputs.allocation : null);
+        if (hasExternalInput && column.getLayout() == ColumnView.LAYOUT_VARCHAR_SLICE) {
+            column.markExternalPayload();
+        }
     }
 
     /**
@@ -532,9 +536,13 @@ public final class NativeExpressionState implements ExecutionMemory.Kept, QuietC
         final IntList columns = expression.getColumns();
         final IntList columnTypes = expression.getColumnTypes();
         final long descriptors = this.descriptors.getAddress();
+        hasExternalInput = false;
         for (int i = 0, n = columns.size(); i < n; i++) {
             final int index = columns.getQuick(i);
             final ColumnView column = columnAt(input, index);
+            if (column.hasExternalPayload()) {
+                hasExternalInput = true;
+            }
             final long descriptor = descriptors + (long) index * NativeExpressions.COLUMN_DESC_SIZE;
             column.describe(descriptor, columnTypes.getQuick(i));
             final NativeDictionary dictionary = dictionaries.getQuick(i);

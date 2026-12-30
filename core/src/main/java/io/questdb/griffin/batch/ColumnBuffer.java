@@ -522,17 +522,6 @@ public final class ColumnBuffer implements QuietCloseable {
     }
 
     /**
-     * Copies cell error {@code errorAddress} onto row {@code row}, whose value stays NULL.
-     */
-    public void copyError(int row, long errorAddress) {
-        getErrors().copy(row, errorAddress);
-    }
-
-    /**
-     * Appends row {@code row}, whose value cannot be computed because of {@code message}, at {@code position}, as the
-     * error of its cell. An operator that finds such rows itself needs no exception of each.
-     */
-    /**
      * Appends row {@code row} as a cell whose computation failed other than with an error of its value, see
      * {@link CellErrors#addServerFailure}.
      */

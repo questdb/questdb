@@ -118,7 +118,9 @@ use crate::kernel::expr::arena::Arena;
 use crate::kernel::key_columns::{
     is_pair, with_word, FoldRange, KeyCodes, KeyForm, KeyShape, KeyWords, Keys, StoredWord,
 };
-use crate::kernel::key_map::array::{Array, FindInArray, FindIntegers, FindReach, Reach};
+use crate::kernel::key_map::array::{
+    Array, FindInArray, FindIntegers, FindIntegersAny, FindReach, Reach,
+};
 use crate::kernel::key_map::few::{FewKeys, MAX_CODES};
 use crate::kernel::key_map::lines::{AddToLines, FindInLines, FindRest, Held, Lines, Met};
 use crate::kernel::key_runs::{RunKeys, Starts, Told};
@@ -625,6 +627,18 @@ impl KeyMap {
         match &self.index {
             Index::Array(array) if self.added.is_empty() && self.form == KeyForm::Word32 => {
                 dispatch(self.tier, FindIntegers { array, integers, numbers })
+            }
+            _ => false,
+        }
+    }
+
+    /// Writes the number of each of `integers` to `numbers`, or [`NO_NUMBER`] for any absent or
+    /// out-of-range integer, using the direct array without computing key words. Returns `false`
+    /// when the map is not backed by an array for 32-bit words.
+    pub fn find_integers_any(&self, integers: &[i32], numbers: &mut [u32]) -> bool {
+        match &self.index {
+            Index::Array(array) if self.form == KeyForm::Word32 => {
+                dispatch(self.tier, FindIntegersAny { array, integers, numbers })
             }
             _ => false,
         }

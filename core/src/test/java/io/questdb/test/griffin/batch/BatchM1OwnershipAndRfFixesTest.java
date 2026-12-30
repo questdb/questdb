@@ -165,17 +165,15 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                 Assert.assertTrue("clearing dataOwner must mark column transient again", col.isTransient());
                 Assert.assertFalse(col.canRetain());
 
-                if (ColumnView.class.desiredAssertionStatus()) {
-                    try (BatchLease lease = new BatchLease(null, 1)) {
-                        final BatchView view = new BatchView(1);
-                        view.getColumn(0).copyFrom(col);
-                        view.setRowCount(1);
-                        try {
-                            lease.accept(view);
-                            Assert.fail("expected AssertionError when retaining a transient unowned column under -ea");
-                        } catch (AssertionError expected) {
-                            TestUtils.assertContains(expected.getMessage(), "transient column");
-                        }
+                try (BatchLease lease = new BatchLease(null, 1)) {
+                    final BatchView view = new BatchView(1);
+                    view.getColumn(0).copyFrom(col);
+                    view.setRowCount(1);
+                    try {
+                        lease.accept(view);
+                        Assert.fail("expected CairoException when retaining a transient unowned column");
+                    } catch (CairoException expected) {
+                        TestUtils.assertContains(expected.getFlyweightMessage(), "transient column");
                     }
                 }
 

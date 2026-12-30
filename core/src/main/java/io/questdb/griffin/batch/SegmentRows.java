@@ -358,7 +358,7 @@ public final class SegmentRows implements QuietCloseable {
      * Whether one driver reads the rows of the open input, and what its stages join them to, sooner than several that
      * share them: the execution then runs a single driver, on the consumer.
      */
-    boolean isSmall() {
+    public boolean isSmall() {
         if (!hasSmallSecondInputs()) {
             return false;
         }

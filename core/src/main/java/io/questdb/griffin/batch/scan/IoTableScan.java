@@ -107,10 +107,6 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
     static final int PREFETCH_ALL = 2;
     static final int PREFETCH_NONE = 0;
     static final int PREFETCH_SUBSET = 1;
-    // max partitions pre-opened asynchronously ahead of the current partition on full scans
-    private static final int PREOPEN_MAX = 8;
-    // max FDs allowed for speculatively pre-opened native partitions (each native column opens up to 2 FDs)
-    private static final int NATIVE_PREOPEN_FD_BUDGET = 64;
     // bit layout of heldRowGroupState: top 20 bits execution generation, bottom 44 bits held bytes (up to 16 TiB)
     private static final int HELD_BYTES_BITS = 44;
     private static final long HELD_BYTES_MASK = (1L << HELD_BYTES_BITS) - 1L;
@@ -139,16 +135,13 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
     // file columns read whole by the last finished row group of prefetchPartitionIndex, or all columns when
     // isPrefetchAllColumns is true (guarded by prefetchColumns)
     private final IntHashSet prefetchColumns = new IntHashSet();
-    // partitions pre-opened asynchronously ahead of the claim cursor
-    private final ObjList<IoPartition> preopened = new ObjList<>();
     // the readers of the drivers, which the completion of an open or a search wakes on another thread, also while the
     // consumer takes one more
     private final CopyOnWriteArrayList<IoMorselReader> readers = new CopyOnWriteArrayList<>();
     private final IoRowGroups rowGroups;
     private long cachedIntervalRows = -1;
     private @Nullable SqlExecutionCircuitBreaker circuitBreaker;
-    // partitions claimed so far in the current pass, used to ramp async pre-open without touching extra partitions on tiny queries
-    private int claimedPartitions;
+    private boolean hasClaimedPartition;
     private long deltaBaseRowOffset;
     private long deltaIntervalHi = Long.MAX_VALUE;
     private long deltaIntervalLo = Long.MIN_VALUE;
@@ -326,14 +319,17 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
 
     @Override
     public void close() {
-        release();
-        retainer = Misc.free(retainer);
-        Misc.free(frames);
-        Misc.free(rowGroups);
-        Misc.free(deltaFilterState);
-        deltaIoReader = Misc.free(deltaIoReader);
-        endpointPath = Misc.free(endpointPath);
-        Misc.free(ioReader);
+        Throwable failure = release(null);
+        failure = Misc.freeBestEffort(failure, retainer);
+        retainer = null;
+        failure = Misc.freeBestEffort(failure, frames);
+        failure = Misc.freeBestEffort(failure, rowGroups);
+        failure = Misc.freeBestEffort(failure, deltaFilterState);
+        failure = Misc.freeBestEffort(failure, deltaIoReader);
+        deltaIoReader = null;
+        failure = Misc.freeBestEffort(failure, endpointPath);
+        endpointPath = null;
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, ioReader));
     }
 
     /**
@@ -384,6 +380,11 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
     @Override
     public long getMaxTimestamp() {
         return MorselScan.maxTimestamp(reader, intervals);
+    }
+
+    @Override
+    public long getMinTimestamp() {
+        return MorselScan.minTimestamp(reader, intervals);
     }
 
     @Override
@@ -612,8 +613,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
         assert search == null : "rewind while a claim waits for a search";
         rowGroups.reset();
         releasePartition();
-        CairoException.rethrowCleanupFailure(releasePreopened(null));
-        claimedPartitions = 0;
+        hasClaimedPartition = false;
         waitingClaims.set(0);
         for (int i = 0, n = readers.size(); i < n; i++) {
             readers.get(i).setWaitingRowGroupMemory(false);
@@ -659,7 +659,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
     ) {
         if (hasRuntimeFilters() || isClaimBackward != isBackward
                 || rowLo != 0 || rowHi != Long.MAX_VALUE
-                || partition != null || search != null || claimedPartitions != 0
+                || partition != null || search != null || hasClaimedPartition
                 || reader == null || reader.hasAnyDelta() || reader.getTxFile().hasDeltaState()
                 || reader.hasCatalogPartitions()
                 || rowGroups.isPruning()) {
@@ -2134,7 +2134,6 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
                     releasePartition();
                     rangePartitionIndex = nextPartition();
                     if (rangePartitionIndex < 0) {
-                        CairoException.rethrowCleanupFailure(releasePreopened(null));
                         return false;
                     }
                     if (isDeltaCandidate(rangePartitionIndex)) {
@@ -2160,7 +2159,6 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
                         continue;
                     }
                     partition = acquireNextPartition(rangePartitionIndex);
-                    preopenAhead(target);
                     rowGroups.of(partition, isClaimBackward, isInsideInterval ? Long.MIN_VALUE : intervalLo,
                             isInsideInterval ? Long.MAX_VALUE : intervalHi);
                     continue;
@@ -2185,7 +2183,6 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
             // a partition whose rows the interval leaves out or the limit skips whole stays closed
             if (passSkippedRows()) {
                 partition = acquireNextPartition(rangePartitionIndex);
-                preopenAhead(target);
                 return true;
             }
         }
@@ -2223,8 +2220,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
         } catch (Throwable th) {
             failure = Misc.foldCleanupFailure(failure, th);
         }
-        failure = releasePreopened(failure);
-        claimedPartitions = 0;
+        hasClaimedPartition = false;
         waitingClaims.set(0);
         for (int i = 0, n = readers.size(); i < n; i++) {
             readers.get(i).setWaitingRowGroupMemory(false);
@@ -2290,119 +2286,9 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
     }
 
     private IoPartition acquireNextPartition(int partitionIndex) {
-        claimedPartitions++;
-        for (int i = 0, n = preopened.size(); i < n; i++) {
-            final IoPartition candidate = preopened.getQuick(i);
-            if (candidate.getPartitionIndex() == partitionIndex) {
-                preopened.remove(i);
-                return candidate;
-            }
-        }
+        hasClaimedPartition = true;
         synchronized (bindLock) {
             return ioReader.acquirePartition(partitionIndex);
-        }
-    }
-
-    private boolean hasPreopened(int partitionIndex) {
-        if (partition != null && partition.getPartitionIndex() == partitionIndex) {
-            return true;
-        }
-        for (int i = 0, n = preopened.size(); i < n; i++) {
-            if (preopened.getQuick(i).getPartitionIndex() == partitionIndex) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * Pre-opens up to {@link #PREOPEN_MAX} upcoming non-empty partitions on the file read pool once the scan has
-     * moved past its first partition, overlapping multi-partition open latency with decode and reads.
-     */
-    private void preopenAhead(IoMorselReader target) {
-        if (claimedPartitions <= 1 || isClaimBackward != isBackward || rowsLeft != Long.MAX_VALUE
-                || skipLeft != 0 || retainer != null || isMemoryLimited() || isSinkAdmitting
-                || queue == null || !queue.isAsync() || target.isBriefConsumer()) {
-            return;
-        }
-        final int targetAhead = Math.min(PREOPEN_MAX, (claimedPartitions - 1) * 2);
-        int colFds = 0;
-        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
-            colFds += ColumnType.isVarSize(metadata.getColumnType(i)) && !isAuxOnly(i) ? 2 : 1;
-        }
-        final int nativeColFds = Math.max(1, colFds);
-        final int nativeMaxAhead = Math.min(targetAhead, NATIVE_PREOPEN_FD_BUDGET / nativeColFds);
-        if (preopened.size() >= targetAhead) {
-            return;
-        }
-        int nativePreopened = 0;
-        for (int i = 0, n = preopened.size(); i < n; i++) {
-            if (!preopened.getQuick(i).isParquet()) {
-                nativePreopened++;
-            }
-        }
-        final int step = isClaimBackward ? -1 : 1;
-        int pCursor = partitionCursor;
-        int pHi = partitionCursorHi;
-        int iCursor = intervalCursor;
-        int currentInterval = intervals != null ? (isClaimBackward ? iCursor + 1 : iCursor - 1) : -1;
-        int inspected = 0;
-        while (preopened.size() < targetAhead && inspected < PREOPEN_MAX * 2) {
-            if (intervals == null) {
-                if (pCursor == pHi) {
-                    break;
-                }
-            } else {
-                while (pCursor == pHi) {
-                    if (iCursor < 0 || iCursor == intervals.size() / 2) {
-                        return;
-                    }
-                    currentInterval = iCursor;
-                    iCursor += step;
-                    final int lo = firstPartition(currentInterval);
-                    final int hi = lastPartition(currentInterval);
-                    if (lo > hi) {
-                        continue;
-                    }
-                    pCursor = isClaimBackward ? hi : lo;
-                    pHi = isClaimBackward ? lo - 1 : hi + 1;
-                }
-            }
-            final int p = pCursor;
-            pCursor += step;
-            inspected++;
-            if (isDeltaCandidate(p)) {
-                continue;
-            }
-            final long rowCount = reader.getPartitionRowCountFromMetadata(p);
-            if (rowCount <= 0) {
-                continue;
-            }
-            final boolean isParquet = isParquet(p);
-            if (!isParquet) {
-                if (nativePreopened >= nativeMaxAhead) {
-                    break;
-                }
-                if (intervals != null) {
-                    final long lo = intervals.getQuick(2 * currentInterval);
-                    final long hi = intervals.getQuick(2 * currentInterval + 1);
-                    if (!isPartitionInsideInterval(p, lo, hi)) {
-                        // Boundary native partition may hold zero rows in the interval; leave it closed until searched.
-                        break;
-                    }
-                }
-            }
-            if (hasPreopened(p)) {
-                continue;
-            }
-            final IoPartition ahead;
-            synchronized (bindLock) {
-                ahead = ioReader.acquirePartition(p);
-            }
-            preopened.add(ahead);
-            if (!isParquet) {
-                nativePreopened++;
-            }
         }
     }
 
@@ -2463,17 +2349,5 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
             partition = null;
             released.release();
         }
-    }
-
-    private @Nullable Throwable releasePreopened(@Nullable Throwable failure) {
-        for (int i = 0, n = preopened.size(); i < n; i++) {
-            try {
-                preopened.getQuick(i).release();
-            } catch (Throwable th) {
-                failure = Misc.foldCleanupFailure(failure, th);
-            }
-        }
-        preopened.clear();
-        return failure;
     }
 }

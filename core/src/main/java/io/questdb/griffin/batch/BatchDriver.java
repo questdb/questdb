@@ -221,7 +221,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
     }
 
     void openTaskOutputs(SqlExecutionContext executionContext, @Nullable MemoryTracker tracker) {
-        if (local == null) {
+        if (local == null || segment.isDirectStreamOverride()) {
             if (!isStageOutputsOpen) {
                 if (stageOutputs == null) {
                     stageOutputs = new StageOutputs(segment.getPool(), pipeline.operators);
@@ -1478,7 +1478,7 @@ public final class BatchDriver extends BatchDriverRhsPadding implements QueryBud
                 } catch (Throwable th) {
                     final int failed = ordinal;
                     dropMorsel(th);
-                    if (isDirect || local == null || !MorselScheduler.isForgettableFailure(th) || local.needsMorsel(failed)) {
+                    if (isDirect || local == null || segment.isDirectStreamOverride() || !MorselScheduler.isForgettableFailure(th) || local.needsMorsel(failed)) {
                         throw th;
                     }
                     // the sink ended the input before the row that failed

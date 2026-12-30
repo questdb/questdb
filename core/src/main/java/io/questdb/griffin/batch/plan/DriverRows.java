@@ -422,15 +422,16 @@ final class DriverRows implements PlanRows {
      * turns, see {@code WindowStream}. Others keep the rows, and those of the rows this returns read them with the
      * results, see {@code WindowInput}. Takes the rows then, unless it fails.
      */
-    DriverRows addWindowStep(WindowStep step, boolean isAdaptive) throws SqlException {
+    DriverRows addWindowStep(WindowStep step, boolean isAdaptive, boolean isUnorderedSliding) throws SqlException {
         final boolean isWithin = step.isWithin(partitioning);
-        if (!isWithin && step.isStreamed() && isAdaptive && step.isUnpartitioned() && step.hasHeavyCalls()) {
+        if (!isWithin && step.isStreamed() && isAdaptive
+                && (isUnorderedSliding || step.isUnpartitioned() && step.hasHeavyCalls())) {
             final LogicalPlan rows = plan;
             final RecordMetadata upstreamMetadata = metadata;
             final PhysicalSegmentRows taken = takeRows();
             PhysicalAdaptiveWindowInput adaptive = null;
             try {
-                adaptive = new PhysicalAdaptiveWindowInput(generator.configuration, taken, upstreamMetadata, step);
+                adaptive = new PhysicalAdaptiveWindowInput(generator.configuration, taken, upstreamMetadata, step, isUnorderedSliding);
                 return new DriverRows(generator, adaptive, rows, step.getMetadata(), drivers,
                         isOrdered ? "restores input order" : null);
             } catch (Throwable th) {
@@ -678,6 +679,15 @@ final class DriverRows implements PlanRows {
     PhysicalSegment collect(RoundsSpec spec) throws SqlException {
         metadata = spec.addInput(stages, generator.state.scope());
         return segment(BatchDelivery.LOCAL_SINKS, true);
+    }
+
+    /**
+     * Adds any input conversion {@code spec} requires and hands over the underlying {@link PhysicalSegmentRows}
+     * without wrapping them in a {@link PhysicalSegment}, for adaptive inputs that choose execution mode at open time.
+     */
+    PhysicalSegmentRows takeRowsFor(RoundsSpec spec) throws SqlException {
+        metadata = spec.addInput(stages, generator.state.scope());
+        return takeRows();
     }
 
     /**

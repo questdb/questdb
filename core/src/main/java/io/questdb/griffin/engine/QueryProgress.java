@@ -1052,6 +1052,11 @@ public class QueryProgress extends AbstractRecordCursorFactory {
             }
 
             @Override
+            public boolean isInlineReady() {
+                return base() instanceof ResultBatch.Source source && source.isInlineReady();
+            }
+
+            @Override
             public ResultBatch.Status settleOpen(ResultBatch sink, @Nullable TaskWait.Sink waitSink) {
                 final ResultBatch.Status status;
                 try {

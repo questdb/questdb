@@ -701,6 +701,35 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             @Transient SCSequence tempSequence,
             Consumer<? super Utf8Sequence> namedStatementDeallocator
     ) throws PGMessageProcessingException {
+        return msgExecute(
+                sqlExecutionContext,
+                transactionState,
+                taiPool,
+                pendingWriters,
+                writerSource,
+                bindVariableCharacterStore,
+                directUtf8String,
+                binarySequenceParamsPool,
+                tempSequence,
+                namedStatementDeallocator,
+                false
+        );
+    }
+
+    // return transaction state
+    public int msgExecute(
+            SqlExecutionContext sqlExecutionContext,
+            int transactionState,
+            WeakSelfReturningObjectPool<TypesAndInsert> taiPool,
+            ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters,
+            WriterSource writerSource,
+            @Transient CharacterStore bindVariableCharacterStore,
+            @Transient DirectUtf8String directUtf8String,
+            @Transient ObjectPool<DirectBinarySequence> binarySequenceParamsPool,
+            @Transient SCSequence tempSequence,
+            Consumer<? super Utf8Sequence> namedStatementDeallocator,
+            boolean isDeferRecompile
+    ) throws PGMessageProcessingException {
         // do not execute anything, that has been parse-executed
         if (stateParseExecuted) {
             stateParseExecuted = false;
@@ -735,7 +764,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 case CompiledQuery.EXPLAIN:
                 case CompiledQuery.SELECT:
                 case CompiledQuery.PSEUDO_SELECT:
-                    msgExecuteSelect(sqlExecutionContext, transactionState, pendingWriters, taiPool, maxRecompileAttempts);
+                    msgExecuteSelect(sqlExecutionContext, transactionState, pendingWriters, taiPool, maxRecompileAttempts, isDeferRecompile);
                     break;
                 case CompiledQuery.INSERT:
                 case CompiledQuery.INSERT_AS_SELECT:
@@ -798,6 +827,11 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             }
         } catch (PGMessageProcessingException e) {
             throw e;
+        } catch (TableReferenceOutOfDateException e) {
+            if (isDeferRecompile) {
+                throw e;
+            }
+            setExecuteError(e);
         } catch (Throwable th) {
             setExecuteError(th);
         } finally {
@@ -1819,9 +1853,31 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             int transactionState,
             ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters,
             WeakSelfReturningObjectPool<TypesAndInsert> taiPool,
-            int maxRecompileAttempts
+            int maxRecompileAttempts,
+            boolean isDeferRecompile
     ) throws SqlException, PGMessageProcessingException {
         if (cursor == null) {
+            if (isDeferRecompile && factory != null && pendingWriters.size() == 0) {
+                if (!sqlExecutionContext.getCircuitBreaker().isTimerSet()) {
+                    sqlExecutionContext.getCircuitBreaker().resetTimer();
+                }
+                sqlExecutionContext.setCacheHit(cacheHit);
+                try {
+                    openCursor(sqlExecutionContext);
+                } catch (TableReferenceOutOfDateException e) {
+                    throw e;
+                } catch (Throwable e) {
+                    engine.getMetrics().pgWireMetrics().markStart();
+                    factory = Misc.free(factory);
+                    tas = null;
+                    throw e;
+                }
+                engine.getMetrics().pgWireMetrics().markStart();
+                if (isPreparedStatement() && selectIsCacheable) {
+                    cacheHit = true;
+                }
+                return;
+            }
             engine.getMetrics().pgWireMetrics().markStart();
 
             // commit implicitly if we are not in a transaction
@@ -3932,6 +3988,20 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
 
     boolean hasBatchCursor() {
         return resultBatch != null;
+    }
+
+    boolean isInlineBatchCursorReady() {
+        return resultBatch != null && BatchRecordCursorFactory.isCursorInlineReady(cursor);
+    }
+
+    boolean isInlineBatchEligible() {
+        if (error || empty) {
+            return false;
+        }
+        if (resultBatch != null) {
+            return BatchRecordCursorFactory.isCursorInlineReady(cursor);
+        }
+        return factory != null && BatchRecordCursorFactory.isInlineEligible(ParquetExportMode.unwrapFactory(factory));
     }
 
     boolean hasLegacyCursor() {

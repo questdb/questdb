@@ -522,3 +522,67 @@ impl SimdTask for FindIntegers<'_> {
         !is_missing
     }
 }
+
+/// Finds the numbers of `integers` in `array`, writing [`NO_NUMBER`] for any absent or
+/// out-of-range integer. Returns `true` when `array` handled the lookup directly.
+pub(super) struct FindIntegersAny<'a> {
+    pub array: &'a Array,
+    pub integers: &'a [i32],
+    pub numbers: &'a mut [u32],
+}
+
+impl SimdTask for FindIntegersAny<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, _simd: S) -> bool {
+        let Self { array, integers, numbers } = self;
+        if array.len == 0 || integers.len() != numbers.len() {
+            return false;
+        }
+        let entries = array.tickets.ptr() as *const u32;
+        let len = array.len;
+        let first = array.first;
+        let outside = len as u32;
+        let null_idx = len as u32 + 1;
+        let sentinel = i32::try_from(array.sentinel).ok();
+        // SAFETY: `array.tickets` holds `len + 2` entries whenever `len > 0`.
+        let has_sentinel_ticket =
+            sentinel.is_some() && unsafe { *entries.add(null_idx as usize) } != 0;
+
+        // Fast path when all values lie in `[first, first + len)` and the sentinel is not admitted:
+        // `put()` never writes the sentinel into `0..len`, so an unadmitted sentinel inside the
+        // range reads 0 and becomes `NO_NUMBER`.
+        let mut places = 0u64;
+        for &integer in integers {
+            places |= (integer as i64).wrapping_sub(first) as u64;
+        }
+        if places < len && !has_sentinel_ticket {
+            for (number, &integer) in numbers.iter_mut().zip(integers) {
+                let place = (integer as i64).wrapping_sub(first) as usize;
+                // SAFETY: `len` is a power of 2 and `places < len` guarantees `place < len`.
+                *number = unsafe { *entries.add(place) }.wrapping_sub(1);
+            }
+            return true;
+        }
+
+        if has_sentinel_ticket {
+            let s = sentinel.unwrap_or(0);
+            for (number, &integer) in numbers.iter_mut().zip(integers) {
+                let place = (integer as i64).wrapping_sub(first) as u64;
+                let idx = select_unpredictable(place < len, place as u32, outside);
+                let idx = select_unpredictable(integer == s, null_idx, idx);
+                // SAFETY: `idx <= len + 1` and `array.tickets` holds `len + 2` entries.
+                *number = unsafe { *entries.add(idx as usize) }.wrapping_sub(1);
+            }
+        } else {
+            for (number, &integer) in numbers.iter_mut().zip(integers) {
+                let place = (integer as i64).wrapping_sub(first) as u64;
+                let idx = select_unpredictable(place < len, place as u32, outside);
+                // SAFETY: `idx <= len` and `array.tickets` holds `len + 2` entries.
+                *number = unsafe { *entries.add(idx as usize) }.wrapping_sub(1);
+            }
+        }
+        true
+    }
+}

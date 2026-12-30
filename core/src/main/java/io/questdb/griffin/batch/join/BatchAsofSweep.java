@@ -138,6 +138,13 @@ final class BatchAsofSweep implements BatchSource {
     }
 
     /**
+     * Upper bound on rows of the open master pipeline, or -1 when unknown.
+     */
+    long getMasterRowBound() {
+        return master.rowBound();
+    }
+
+    /**
      * Upper bound on rows of the open slave pipeline, or -1 when unknown.
      */
     long getSlaveRowBound() {

@@ -451,6 +451,29 @@ public interface BatchOperator extends SymbolTableSource, QuietCloseable {
     }
 
     /**
+     * Whether this operator can drop arbitrary input rows so an inline LIMIT still requires a small input row bound.
+     */
+    default boolean isInlineFilter() {
+        return false;
+    }
+
+    /**
+     * Whether this operator is non-blocking, self-contained, and safe to execute inline on a network thread for
+     * tiny bounded queries without handing off to the query host.
+     */
+    default boolean isInlineSafe() {
+        return false;
+    }
+
+    /**
+     * Whether this open operator is bounded to at most {@code maxInlineRows} of work for inline execution on a
+     * network thread.
+     */
+    default boolean isInlineReady(int maxInlineRows) {
+        return isInlineSafe();
+    }
+
+    /**
      * Whether this operator is eligible for the single-frame fast path when it does not wait at open.
      */
     default boolean isSingleFrameStage() {

@@ -89,7 +89,7 @@ public class IntervalExtractionTest extends AbstractCairoTest {
                             + " AND ts < '2020-01-02T00:00:00.000000Z'",
                     "Interval forward scan",
                     false,
-                    "PageFrame > Row forward scan > Interval forward scan on: lp_interval",
+                    "SelectedRecord > PageFrame > Row forward scan > Interval forward scan on: lp_interval",
                     "id\n"
             );
         });

@@ -128,6 +128,14 @@ public final class PGConnectionFiberTask extends SqlConnectionFiberTask<PGConnec
         stagedEvent = (incarnation << EVENT_SHIFT) | EVENT_READ | EVENT_READY;
     }
 
+    void checkQueryHostForInline(CairoEngine engine) {
+        checkQueryHostAvailable(engine);
+    }
+
+    boolean isOnQueryHostForInline(CairoEngine engine) {
+        return isOnQueryHost(engine);
+    }
+
     boolean deferQueryProcessing(CairoEngine engine) {
         if (deferQuery(engine)) {
             assert stagedEvent == 0;

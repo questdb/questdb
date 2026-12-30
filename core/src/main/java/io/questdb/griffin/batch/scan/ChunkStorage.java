@@ -253,10 +253,6 @@ final class ChunkStorage extends ReadStorage<ChunkWindow> {
         window.accountRequestedPrefetch(requestedColumns);
     }
 
-    long getUnaccountedRequestedPrefetchBytes() {
-        return window.getRequestedPrefetchBytes(requestedColumns);
-    }
-
     boolean hasPrefetch() {
         return hasPrefetch;
     }

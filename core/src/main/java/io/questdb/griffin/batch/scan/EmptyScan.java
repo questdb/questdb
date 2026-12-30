@@ -79,6 +79,16 @@ final class EmptyScan implements BatchSource {
     }
 
     @Override
+    public boolean isInlineSource() {
+        return true;
+    }
+
+    @Override
+    public long reportedSize() {
+        return 0;
+    }
+
+    @Override
     public @Nullable BatchView next() {
         return null;
     }

@@ -205,10 +205,9 @@ final class TimeStepPlanner {
 
     /**
      * Whether the right input of an ASOF/LT join is a single-stream ordered plan (non-brief LIMIT or window function)
-     * where building an {@code Ordered Build} copies the entire right side for little gain. Brief constant LIMITs stay
-     * on {@code ORDERED_BUILD} so a tiny right side still probes a large left side in parallel.
+     * whose open-time row counts decide between parallel {@code Ordered Build} and 1-driver streaming sweep.
      */
-    private static boolean isSingleStreamOrderedRight(LogicalPlan plan) {
+    static boolean isSingleStreamOrderedRight(LogicalPlan plan) {
         while (plan instanceof ProjectPlan || plan instanceof FilterPlan) {
             plan = plan.inputAt(0);
         }
@@ -627,13 +626,12 @@ final class TimeStepPlanner {
             return StepAlgorithm.FRAME_LOOKUP;
         }
         // One driver sweeps both sides in time order without materializing the right side when running serially,
-        // under an observed driving or right path, under a small LIMIT, or when the right side is already a
-        // single-stream ordered plan (non-brief LIMIT or window function) where laying out keys copies the whole right side.
+        // under an observed driving or right path, or under a small LIMIT. Single-stream ordered right plans (non-brief
+        // LIMIT or window) stay on ORDERED_BUILD and decide at open time in AdaptiveAsofSource using actual row bounds.
         final boolean isSerialOrBrief = isChainSerial
                 || !generator.state.parallelism().isParallel()
                 || delivery.isBrief()
                 || isBriefLeft(join, position)
-                || isSingleStreamOrderedRight(step.getInput())
                 || JoinStepRules.hasObservedDrivingStep(join.getOrderedInputs(), position, generator.state.observedDrivingPlans)
                 || JoinStepRules.hasObservedDrivingPlan(step.getInput(), generator.state.observedDrivingPlans);
         return isSerialOrBrief && PhysicalProperties.isInTimeOrder(join, position)

@@ -202,17 +202,18 @@ public interface SegmentInput extends QuietCloseable {
     }
 
     /**
+     * The earliest designated timestamp that a row of the open input can have, {@link Long#MAX_VALUE} for an input
+     * without rows, or {@link Long#MIN_VALUE} when unknown.
+     */
+    default long getMinTimestamp() {
+        return Long.MIN_VALUE;
+    }
+
+    /**
      * The scan of the input, or null for an input that reads no table.
      */
     default @Nullable MorselScan getScan() {
         return null;
-    }
-
-    /**
-     * Whether morsel cuts are fixed across driver counts (e.g. for deterministic single-group floating-point sums).
-     */
-    default boolean hasFixedMorsels() {
-        return false;
     }
 
     /**

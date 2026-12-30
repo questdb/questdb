@@ -43,13 +43,20 @@ import io.questdb.std.Misc;
 public final class PhysicalAdaptiveAsofSource extends PhysicalSource<BatchSource> {
     private final long estimatedRightRowBytes;
     private final PhysicalPipeline fallback;
+    private final boolean isSingleStreamOrderedRight;
     private final PhysicalPipeline primary;
 
-    public PhysicalAdaptiveAsofSource(PhysicalPipeline primary, PhysicalPipeline fallback, long estimatedRightRowBytes) {
+    public PhysicalAdaptiveAsofSource(
+            PhysicalPipeline primary,
+            PhysicalPipeline fallback,
+            long estimatedRightRowBytes,
+            boolean isSingleStreamOrderedRight
+    ) {
         assert fallback.getSource() instanceof PhysicalAsofSweep;
         this.primary = primary;
         this.fallback = fallback;
         this.estimatedRightRowBytes = estimatedRightRowBytes;
+        this.isSingleStreamOrderedRight = isSingleStreamOrderedRight;
     }
 
     @Override
@@ -65,7 +72,7 @@ public final class PhysicalAdaptiveAsofSource extends PhysicalSource<BatchSource
         try {
             second = fallback.instantiate(scope);
             final BatchAsofSweep sweep = (BatchAsofSweep) second.source;
-            return new AdaptiveAsofSource(first, second, sweep, estimatedRightRowBytes);
+            return new AdaptiveAsofSource(first, second, sweep, estimatedRightRowBytes, isSingleStreamOrderedRight);
         } catch (Throwable th) {
             Misc.free(second, th);
             Misc.free(first, th);

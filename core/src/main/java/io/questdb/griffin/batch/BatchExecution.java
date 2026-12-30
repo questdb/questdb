@@ -248,6 +248,10 @@ public final class BatchExecution implements QuietCloseable {
         return open(context, new RowView());
     }
 
+    static boolean isCursorInlineReady(@Nullable RecordCursor cursor) {
+        return cursor instanceof ResultBatch.Source source && source.isInlineReady();
+    }
+
     /**
      * Opens the frames of the execution's frame scan, apart from its pipeline, under the execution's own context, see
      * {@link Frames}.
@@ -442,6 +446,14 @@ public final class BatchExecution implements QuietCloseable {
     /**
      * Whether no other execution may go on with the objects of this one.
      */
+    boolean isInlineEligible() {
+        return pipeline.isInlineEligible();
+    }
+
+    boolean isInlineReady() {
+        return pendingOpen == null && pipeline.isInlineReady();
+    }
+
     boolean hasFailed() {
         return hasDefect || hasCleanupFailure || reportedFailure.hasError();
     }
@@ -630,6 +642,11 @@ public final class BatchExecution implements QuietCloseable {
         }
 
         @Override
+        public @Nullable MemoryTracker getMemoryTracker() {
+            return executionContext != null ? executionContext.getMemoryTracker() : null;
+        }
+
+        @Override
         public int getScanDirection() {
             resumeOpenInPlace();
             return pipeline.getScanDirection();
@@ -765,8 +782,9 @@ public final class BatchExecution implements QuietCloseable {
             lastRow = -1;
         }
 
-        private BatchExecution execution() {
-            return BatchExecution.this;
+        @Override
+        public boolean isInlineReady() {
+            return executionContext != null && BatchExecution.this.isInlineReady();
         }
 
         /**

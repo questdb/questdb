@@ -81,8 +81,13 @@ public final class IntervalAnalysis implements Mutable {
      */
     public void analyse(BoundExpression predicate, int timestampColumnId, int timestampType, boolean hasParquetPartitions, int depth,
                         BoundExpressionRewriter rewriter) throws SqlException {
+        analyse(predicate, timestampColumnId, timestampType, hasParquetPartitions, depth, rewriter, false);
+    }
+
+    public void analyse(BoundExpression predicate, int timestampColumnId, int timestampType, boolean hasParquetPartitions, int depth,
+                        BoundExpressionRewriter rewriter, boolean isBatch) throws SqlException {
         bounds.clear();
-        residual = extractor.analyse(predicate, timestampColumnId, timestampType, hasParquetPartitions, depth, bounds, rewriter);
+        residual = extractor.analyse(predicate, timestampColumnId, timestampType, hasParquetPartitions, depth, bounds, rewriter, isBatch);
     }
 
     @Override

@@ -3850,8 +3850,7 @@ public class BatchEngineMemoryAndFaultTest extends AbstractBatchEngineTest {
                     assertParallelMatchesLegacy(compiler, context, sql);
                 }
                 for (String sql : asofs) {
-                    final int expectedWorkers = sql.contains(" LIMIT ") ? 1 : workers;
-                    assertPlanLine(compiler, context, sql, sql.contains(" LT JOIN ") ? "Lt Join" : "Asof Join", expectedWorkers);
+                    assertPlanLine(compiler, context, sql, sql.contains(" LT JOIN ") ? "Lt Join" : "Asof Join", workers);
                     assertParallelMatchesLegacy(compiler, context, sql);
                 }
                 if (pass == 0) {

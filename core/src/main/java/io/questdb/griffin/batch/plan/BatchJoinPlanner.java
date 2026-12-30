@@ -199,6 +199,7 @@ final class BatchJoinPlanner {
         );
         PlanRows joined = null;
         boolean hasMemoryFallback = false;
+        boolean isAdaptiveSingleStreamRight = false;
         final BatchDelivery joinDelivery = generator.deliveries.of(join);
         final boolean isLimited = joinDelivery.isLimited();
         final boolean isBrief = joinDelivery.isBrief();
@@ -218,12 +219,15 @@ final class BatchJoinPlanner {
                         final DriverRows rows = previous != null ? DriverRows.of(generator, previous, join, choice.stage().workers())
                                 : drivingRows(steps.getQuick(0).getInput(), choice);
                         try {
+                            final boolean isSingleStreamRight = n == 2
+                                    && TimeStepPlanner.isSingleStreamOrderedRight(steps.getQuick(1).getInput());
                             if (n == 2 && choice.algorithm() == StepAlgorithm.ORDERED_BUILD
                                     && choice.stage().workers() > 1 && drivers > 1 && chainReason == null
                                     && numbers == null && PhysicalProperties.isInTimeOrder(join, 1)
-                                    && !generator.timeSteps.hasUpperBound(rows, join, 1)
+                                    && (isSingleStreamRight || !generator.timeSteps.hasUpperBound(rows, join, 1))
                                     && !isChainDisqualifiedForAdaptive(join, base, top)) {
                                 hasMemoryFallback = true;
+                                isAdaptiveSingleStreamRight = isSingleStreamRight;
                             }
                         } catch (Throwable th) {
                             Misc.free(rows, th);
@@ -238,7 +242,7 @@ final class BatchJoinPlanner {
             }
             if (hasMemoryFallback && joined instanceof DriverRows rows) {
                 joined = null;
-                return adaptiveOrderedBuild(join, rows, base, top);
+                return adaptiveOrderedBuild(join, rows, base, top, isAdaptiveSingleStreamRight);
             }
             if (joined instanceof DriverRows rows) {
                 joined = null;
@@ -276,7 +280,7 @@ final class BatchJoinPlanner {
      * {@code BatchAsofSweep} fallback so queries over fanned-out or unbounded left subqueries stay parallel
      * under normal memory budgets while streaming cleanly in O(distinct keys) memory under tight limits.
      */
-    private Subplan adaptiveOrderedBuild(JoinPlan join, DriverRows rows, int base, int top) throws SqlException {
+    private Subplan adaptiveOrderedBuild(JoinPlan join, DriverRows rows, int base, int top, boolean isSingleStreamOrderedRight) throws SqlException {
         DriverRows ownedRows = rows;
         Subplan primarySerial = null;
         Subplan swept = null;
@@ -341,7 +345,8 @@ final class BatchJoinPlanner {
             adaptiveSource = new PhysicalAdaptiveAsofSource(
                     primarySerial.pipeline(),
                     fallbackSerial.pipeline(),
-                    estimatedRightRowBytes
+                    estimatedRightRowBytes,
+                    isSingleStreamOrderedRight
             );
             final RecordMetadata metadata = primarySerial.metadata();
             primarySerial = null;

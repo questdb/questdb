@@ -160,11 +160,6 @@ final class ParallelMergeInput implements SegmentInput {
     }
 
     @Override
-    public boolean hasFixedMorsels() {
-        return isFixed;
-    }
-
-    @Override
     public boolean needsPreparation(int phase) {
         return phase == 0;
     }

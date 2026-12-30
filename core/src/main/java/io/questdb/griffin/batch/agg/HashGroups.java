@@ -123,20 +123,6 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
      * Takes {@code calls}, those of {@code spec}. {@code builds}: those whose row numbers the rows may have, the one whose
      * rows are the groups first. {@code memory}: that of the groups, which stay for the next execution then, or null.
      */
-    HashGroups(GroupSpec spec, ObjList<AggregateCall> calls, ObjList<JoinBuild> builds, @Nullable ExecutionMemory memory) {
-        this(spec, calls, builds, memory, null, null);
-    }
-
-    HashGroups(
-            GroupSpec spec,
-            ObjList<AggregateCall> calls,
-            ObjList<JoinBuild> builds,
-            @Nullable ExecutionMemory memory,
-            @Nullable FusedGroupConsumer fusedConsumer
-    ) {
-        this(spec, calls, builds, memory, fusedConsumer, null);
-    }
-
     HashGroups(
             GroupSpec spec,
             ObjList<AggregateCall> calls,
@@ -541,20 +527,6 @@ final class HashGroups implements ExecutionMemory.Kept, PipelineSink, NativeRun.
      */
     void open(BatchOpen open, int driverCount, boolean retainsPages, long expectedRows) throws SqlException {
         open(open, null, driverCount, retainsPages, expectedRows, false);
-    }
-
-    /**
-     * Opens the groups for {@code driverCount} drivers of the execution that {@code open} opens, with {@code input}
-     * providing static symbol tables for any fused consumer.
-     */
-    void open(
-            BatchOpen open,
-            @Nullable SymbolTableSource input,
-            int driverCount,
-            boolean retainsPages,
-            long expectedRows
-    ) throws SqlException {
-        open(open, input, driverCount, retainsPages, expectedRows, false);
     }
 
     /**

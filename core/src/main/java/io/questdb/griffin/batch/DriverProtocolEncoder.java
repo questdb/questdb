@@ -25,18 +25,10 @@
 package io.questdb.griffin.batch;
 
 import io.questdb.cairo.CairoException;
-import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.griffin.batch.expr.NativeDictionary;
 import io.questdb.griffin.batch.kernel.NativeEncode;
-import io.questdb.griffin.batch.kernel.NativeExpressions;
-import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
-import io.questdb.std.Misc;
-import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
-import io.questdb.std.Unsafe;
-import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -51,62 +43,21 @@ import org.jetbrains.annotations.Nullable;
 final class DriverProtocolEncoder implements QuietCloseable {
     private static final long DEFAULT_BYTES_PER_ROW = 64L;
 
-    private final ObjList<NativeDictionary> dictionaries = new ObjList<>();
+    private final ProtocolEncoderScratch scratch = new ProtocolEncoderScratch();
     private long configuredSpecGeneration = -1;
-    private long descriptorsAddress;
-    private int descriptorsCapacity;
     private long estimatedBytesPerRow = DEFAULT_BYTES_PER_ROW;
-    private long resultAddress;
-    private long specsAddress;
-    private int specsCapacity;
 
     @Override
     public void close() {
-        Throwable failure = NativeDictionary.releaseAll(dictionaries, null);
-        failure = Misc.freeObjListBestEffort(failure, dictionaries);
-        dictionaries.clear();
-        try {
-            if (descriptorsAddress != 0) {
-                descriptorsAddress = Unsafe.free(
-                        descriptorsAddress,
-                        (long) descriptorsCapacity * NativeExpressions.COLUMN_DESC_SIZE,
-                        MemoryTag.NATIVE_DEFAULT
-                );
-                descriptorsCapacity = 0;
-            }
-        } catch (Throwable th) {
-            failure = Misc.foldCleanupFailure(failure, th);
-        } finally {
-            try {
-                if (specsAddress != 0) {
-                    specsAddress = Unsafe.free(
-                            specsAddress,
-                            (long) specsCapacity * NativeEncode.COL_SPEC_SIZE,
-                            MemoryTag.NATIVE_DEFAULT
-                    );
-                    specsCapacity = 0;
-                }
-            } catch (Throwable th) {
-                failure = Misc.foldCleanupFailure(failure, th);
-            } finally {
-                try {
-                    if (resultAddress != 0) {
-                        resultAddress = Unsafe.free(resultAddress, NativeEncode.RESULT_DESC_SIZE, MemoryTag.NATIVE_DEFAULT);
-                    }
-                } catch (Throwable th) {
-                    failure = Misc.foldCleanupFailure(failure, th);
-                }
-            }
-        }
         configuredSpecGeneration = -1;
         estimatedBytesPerRow = DEFAULT_BYTES_PER_ROW;
-        CairoException.rethrowCleanupFailure(failure);
+        scratch.close();
     }
 
     @Nullable Throwable release(@Nullable Throwable failure) {
         configuredSpecGeneration = -1;
         estimatedBytesPerRow = DEFAULT_BYTES_PER_ROW;
-        return NativeDictionary.releaseAll(dictionaries, failure);
+        return scratch.releaseDictionaries(failure);
     }
 
     /**
@@ -135,15 +86,9 @@ final class DriverProtocolEncoder implements QuietCloseable {
         }
         final long specGen = ctx.getSpecGeneration();
         if (configuredSpecGeneration != specGen) {
-            ensureDescriptors(metaCount);
-            ensureResultBuffer();
-            ensureSpecs(specCount);
+            scratch.ensureBuffers(metaCount, specCount);
             for (int i = 0; i < specCount; i++) {
-                NativeEncode.putColSpec(
-                        specsAddress + (long) i * NativeEncode.COL_SPEC_SIZE,
-                        ctx.getSpecColIndex(i),
-                        ctx.getSpecColFlag(i)
-                );
+                scratch.putColSpec(i, ctx.getSpecColIndex(i), ctx.getSpecColFlag(i));
             }
             configuredSpecGeneration = specGen;
             estimatedBytesPerRow = DEFAULT_BYTES_PER_ROW;
@@ -152,7 +97,7 @@ final class DriverProtocolEncoder implements QuietCloseable {
         try {
             for (int i = 0; i < specCount; i++) {
                 final int srcIndex = ctx.getSpecColIndex(i);
-                if (!describeColumn(result, metadata, rowCount, srcIndex, tracker)) {
+                if (!scratch.describeColumn(result, metadata, rowCount, srcIndex, tracker)) {
                     return false;
                 }
             }
@@ -186,10 +131,11 @@ final class DriverProtocolEncoder implements QuietCloseable {
                     return false;
                 }
                 final long remainingCap = block.getDataCapacity() - bytesDone;
+                final long resultAddr = scratch.getResultAddress();
                 NativeEncode.encodeBatchIndexed(
-                        descriptorsAddress,
+                        scratch.getDescriptorsAddress(),
                         metaCount,
-                        specsAddress,
+                        scratch.getSpecsAddress(),
                         specCount,
                         format,
                         flags,
@@ -199,11 +145,11 @@ final class DriverProtocolEncoder implements QuietCloseable {
                         remainingCap,
                         block.getOffsetsAddress() + (long) rowsDone * Integer.BYTES,
                         bytesDone,
-                        resultAddress
+                        resultAddr
                 );
-                final int writtenRows = NativeEncode.resultRowsWritten(resultAddress);
-                final long writtenBytes = NativeEncode.resultBytesWritten(resultAddress);
-                final int status = NativeEncode.resultStatus(resultAddress);
+                final int writtenRows = NativeEncode.resultRowsWritten(resultAddr);
+                final long writtenBytes = NativeEncode.resultBytesWritten(resultAddr);
+                final int status = NativeEncode.resultStatus(resultAddr);
                 rowsDone += writtenRows;
                 bytesDone += (int) writtenBytes;
                 if (status == NativeEncode.STATUS_OK) {
@@ -253,88 +199,5 @@ final class DriverProtocolEncoder implements QuietCloseable {
                 }
             }
         }
-    }
-
-    private boolean describeColumn(
-            BatchView batch,
-            RecordMetadata metadata,
-            int rowCount,
-            int colIndex,
-            @Nullable MemoryTracker tracker
-    ) {
-        final ColumnView column = batch.getColumn(colIndex);
-        final int type = metadata.getColumnType(colIndex);
-        final long desc = descriptorsAddress + (long) colIndex * NativeExpressions.COLUMN_DESC_SIZE;
-        column.describe(desc, type);
-        if (ColumnType.isSymbol(type) && column.getLayout() != ColumnView.LAYOUT_ABSENT) {
-            if (column.getSymbolTable() == null) {
-                return false;
-            }
-            final NativeDictionary dict = getOrCreateDictionary(colIndex);
-            final long symbolsAddr = dict.describe(column, rowCount, tracker);
-            if (symbolsAddr == 0) {
-                return false;
-            }
-            Unsafe.putLong(desc + NativeExpressions.COLUMN_DESC_SYMBOLS_OFFSET, symbolsAddr);
-        }
-        return true;
-    }
-
-    private void ensureDescriptors(int count) {
-        final int needed = Math.max(1, count);
-        if (descriptorsCapacity >= needed) {
-            return;
-        }
-        final long newSize = (long) needed * NativeExpressions.COLUMN_DESC_SIZE;
-        if (descriptorsAddress == 0) {
-            descriptorsAddress = Unsafe.calloc(newSize, MemoryTag.NATIVE_DEFAULT);
-        } else {
-            final long oldSize = (long) descriptorsCapacity * NativeExpressions.COLUMN_DESC_SIZE;
-            descriptorsAddress = Unsafe.realloc(
-                    descriptorsAddress,
-                    oldSize,
-                    newSize,
-                    MemoryTag.NATIVE_DEFAULT
-            );
-            Vect.memset(descriptorsAddress + oldSize, newSize - oldSize, 0);
-        }
-        descriptorsCapacity = needed;
-    }
-
-    private void ensureResultBuffer() {
-        if (resultAddress == 0) {
-            resultAddress = Unsafe.malloc(NativeEncode.RESULT_DESC_SIZE, MemoryTag.NATIVE_DEFAULT);
-        }
-    }
-
-    private void ensureSpecs(int count) {
-        final int needed = Math.max(1, count);
-        if (specsCapacity >= needed) {
-            return;
-        }
-        final long newSize = (long) needed * NativeEncode.COL_SPEC_SIZE;
-        if (specsAddress == 0) {
-            specsAddress = Unsafe.malloc(newSize, MemoryTag.NATIVE_DEFAULT);
-        } else {
-            specsAddress = Unsafe.realloc(
-                    specsAddress,
-                    (long) specsCapacity * NativeEncode.COL_SPEC_SIZE,
-                    newSize,
-                    MemoryTag.NATIVE_DEFAULT
-            );
-        }
-        specsCapacity = needed;
-    }
-
-    private NativeDictionary getOrCreateDictionary(int columnIndex) {
-        while (dictionaries.size() <= columnIndex) {
-            dictionaries.add(null);
-        }
-        NativeDictionary dict = dictionaries.getQuick(columnIndex);
-        if (dict == null) {
-            dict = new NativeDictionary();
-            dictionaries.setQuick(columnIndex, dict);
-        }
-        return dict;
     }
 }

@@ -50,6 +50,7 @@ import org.jetbrains.annotations.Nullable;
  */
 public final class PhysicalAdaptiveWindowInput extends PhysicalSegmentInput {
     private final CairoConfiguration configuration;
+    private final boolean isUnorderedSliding;
     private final WindowStep step;
     private final PhysicalSegmentRows upstream;
     private final RecordMetadata upstreamMetadata;
@@ -62,12 +63,14 @@ public final class PhysicalAdaptiveWindowInput extends PhysicalSegmentInput {
             CairoConfiguration configuration,
             PhysicalSegmentRows upstream,
             RecordMetadata upstreamMetadata,
-            WindowStep step
+            WindowStep step,
+            boolean isUnorderedSliding
     ) {
         this.configuration = configuration;
         this.upstream = upstream;
         this.upstreamMetadata = upstreamMetadata;
         this.step = step;
+        this.isUnorderedSliding = isUnorderedSliding;
         joinNext();
     }
 
@@ -96,7 +99,7 @@ public final class PhysicalAdaptiveWindowInput extends PhysicalSegmentInput {
             for (int d = 0; d < driverCount; d++) {
                 streams.add(new WindowStream(streamed, true, true, d == 0 ? scope.getDriverMemory() : null));
             }
-            return new AdaptiveWindowInput(segment, rows, step, stored, streamed, streams);
+            return new AdaptiveWindowInput(segment, rows, step, stored, streamed, streams, isUnorderedSliding);
         } catch (Throwable th) {
             Misc.freeObjListIfCloseableBestEffort(th, streams);
             Misc.free(streamed, th);

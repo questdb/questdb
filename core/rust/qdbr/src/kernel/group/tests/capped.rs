@@ -269,9 +269,7 @@ fn capped_q17_composite_long_varchar_exact_and_bloom_caps() {
         (17, 4, 2_048, Some(true)),
         (64, 4, 2_048, Some(true)),
         (512, 4, 2_048, Some(true)),
-        // 4,096 / 5,000 (~82% match on a small table) auto-disables so high-match LIMIT runs
-        // uncapped at full speed (P1-27).
-        (4_096, 4, 4_096, Some(false)),
+        (4_096, 4, 4_096, Some(true)),
     ] {
         run_capped_and_verify(&case, cap, drivers, chunk, expected_frozen, &mut rng);
     }
@@ -327,10 +325,7 @@ fn capped_single_fixed_width_keys_and_all_widths() {
         }
         let case = Case::new(&[ty], keys, &CAPPED_CALLS[..6], &mut rng);
         for cap in caps {
-            // Caps covering >= 25% of a small distinct set auto-disable to avoid paying cap
-            // overhead on high-match queries (P1-27); small caps freeze.
-            let expect_frozen = Some(cap * 4 < distinct_count);
-            run_capped_and_verify(&case, cap, 4, 1_500, expect_frozen, &mut rng);
+            run_capped_and_verify(&case, cap, 4, 1_500, Some(true), &mut rng);
         }
     }
 }
@@ -358,8 +353,7 @@ fn capped_all_variable_keys_use_hash_filter() {
     }
     let case = Case::new(&types, keys, &CAPPED_CALLS[..8], &mut rng);
     for cap in [1, 10, 16, 17, 64] {
-        let expect_frozen = Some(cap * 4 < 100);
-        run_capped_and_verify(&case, cap, 4, 1_024, expect_frozen, &mut rng);
+        run_capped_and_verify(&case, cap, 4, 1_024, Some(true), &mut rng);
     }
 }
 
@@ -1054,8 +1048,7 @@ fn capped_symbol_composite_key_exact_and_bloom() {
         &mut rng,
     );
     for cap in [1usize, 10, 16, 17, 64] {
-        let expect_frozen = Some(cap * 4 < 120);
-        run_capped_and_verify(&case, cap, 4, 1_500, expect_frozen, &mut rng);
+        run_capped_and_verify(&case, cap, 4, 1_500, Some(true), &mut rng);
     }
 }
 
@@ -1809,12 +1802,21 @@ fn scan_frozen_prefilter_exact_bloom_bitset_absent_and_mismatch() {
 }
 
 #[test]
-fn capped_high_match_limit_900_of_1000_auto_disables_and_low_match_4096_freezes() {
+fn capped_high_match_direct_array_and_time_clustered_burst_stay_frozen() {
     let mut rng = StdRng::seed_from_u64(0x5E_0027);
-    // P1-27: `GROUP BY k1000 LIMIT 900` (90% match ratio on 1,000 groups) MUST auto-disable to
-    // `STATE_DISABLED` so uncapped `HashGroups` runs at full speed with exact results.
+    // P1-27: `GROUP BY k1000 LIMIT 900` (including NULL and negative/out-of-range INTs) freezes
+    // and probes via `KeyMap::find_integers_any` direct array lookup with exact results.
     let keys_1k: Vec<Vec<Cell>> = (0..12_000usize)
-        .map(|i| vec![Some(((i % 1_000) as i32).to_le_bytes().to_vec())])
+        .map(|i| {
+            let v = if i == 3 || i % 1_003 == 0 {
+                i32::MIN
+            } else if i % 1_001 == 0 {
+                -500
+            } else {
+                (i % 1_000) as i32
+            };
+            vec![Some(v.to_le_bytes().to_vec())]
+        })
         .collect();
     let case_1k = Case::new(
         &[SqlType::INT],
@@ -1822,10 +1824,9 @@ fn capped_high_match_limit_900_of_1000_auto_disables_and_low_match_4096_freezes(
         &[(Aggregated::Rows, false), (Aggregated::Sum, false)],
         &mut rng,
     );
-    run_capped_and_verify(&case_1k, 900, 4, 2_048, Some(false), &mut rng);
+    run_capped_and_verify(&case_1k, 900, 4, 2_048, Some(true), &mut rng);
 
-    // High-cardinality low-match table (`cap = 4_096` of `25_000` groups -> ~16% match) MUST
-    // still freeze and cap memory/work to `4_096` groups.
+    // High-cardinality low-match table (`cap = 4_096` of `25_000` groups) stays frozen.
     let keys_25k: Vec<Vec<Cell>> = (0..32_000usize)
         .map(|i| vec![long((i % 25_000) as i64)])
         .collect();
@@ -1836,6 +1837,33 @@ fn capped_high_match_limit_900_of_1000_auto_disables_and_low_match_4096_freezes(
         &mut rng,
     );
     run_capped_and_verify(&case_25k, 4_096, 4, 8_192, Some(true), &mut rng);
+
+    // Time-clustered burst: first 1,000 rows repeat only 10 keys (99% match in Batch 0),
+    // followed by 20,000 unique wide VARCHAR keys. Must freeze at 10 groups (never disabling
+    // capping or ScanPrefilter on clustered time-series prefixes) and stay bounded in RAM.
+    let pad = "x".repeat(220);
+    let burst_keys: Vec<Vec<Cell>> = (0..21_000usize)
+        .map(|i| {
+            if i < 1_000 {
+                let k = (i % 10) as i64;
+                vec![long(k), Some(format!("seed_{k}").into_bytes())]
+            } else if i % 500 == 0 {
+                vec![long(1), Some(b"seed_1".to_vec())]
+            } else {
+                vec![
+                    long(50_000 + i as i64),
+                    Some(format!("miss_{i}_{pad}").into_bytes()),
+                ]
+            }
+        })
+        .collect();
+    let burst_case = Case::new(
+        &[SqlType::LONG, SqlType::VARCHAR],
+        burst_keys,
+        &[(Aggregated::Rows, false), (Aggregated::Sum, false)],
+        &mut rng,
+    );
+    run_capped_and_verify(&burst_case, 10, 4, 1_024, Some(true), &mut rng);
 }
 
 #[test]
@@ -1908,10 +1936,10 @@ fn capped_rejects_decimal_sum_and_avg_but_allows_decimal_min_max() {
 fn capped_freeze_driver_map_cas_rollback_when_end_admission_wins() {
     // Deterministically exercises the `freeze_driver_map` CAS failure path when `end_admission()`
     // transitions `STATE_ADMITTING -> STATE_DISABLED` while Driver 0 is inside `push_admitting`,
-    // covering all three branch shapes around `MIN_MATCH_PROBE_ROWS` (64):
-    // - `(16, 2_000)`: `tail_rows = 1_984 >= 64` (match-probe CAS rollback with uncapped tail)
-    // - `(1_970, 2_000)`: `tail_rows = 30 < 64` (direct-freeze CAS rollback with non-empty tail)
-    // - `(32, 32)`: `tail_rows = 0 < 64` (direct-freeze CAS rollback with empty tail)
+    // covering large, small, and empty uncapped tail shapes:
+    // - `(16, 2_000)`: `tail_rows = 1_984` (large uncapped tail)
+    // - `(1_970, 2_000)`: `tail_rows = 30` (short uncapped tail)
+    // - `(32, 32)`: `tail_rows = 0` (empty tail)
     for (cap, d0_rows) in [
         (16usize, 2_000usize),
         (1_970usize, 2_000usize),

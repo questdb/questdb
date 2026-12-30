@@ -132,6 +132,11 @@ final class BatchProjection implements BatchOperator {
     }
 
     @Override
+    public boolean isInlineSafe() {
+        return !waitsAtOpen();
+    }
+
+    @Override
     public boolean isSingleFrameStage() {
         return !waitsAtOpen();
     }

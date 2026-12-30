@@ -43,19 +43,31 @@ import org.jetbrains.annotations.Nullable;
 final class AdaptiveAsofSource extends EitherSource {
     // When right rowBound() is unknown (-1) and the query memory limit is at most 4 MiB, prefer streaming sweep.
     static final long UNKNOWN_ROWS_FALLBACK_LIMIT = 4L << 20;
+    // For single-stream ordered right plans (LIMIT/window), keep sweep when left is tiny or right exceeds this cap
+    // without a much larger left side to amortize serial right materialization across parallel left probing.
+    static final long SINGLE_STREAM_LEFT_PARALLEL_MIN = 32_768L;
+    static final long SINGLE_STREAM_RIGHT_BUILD_CAP = 65_536L;
 
     private final BatchOpen.Step chooseAfterFallbackOpen = this::chooseAfterFallbackOpen;
     private final long estimatedRightRowBytes;
+    private final boolean isSingleStreamOrderedRight;
     private final BatchAsofSweep sweep;
     private @Nullable PlanAnalysis analysis;
     private int fallbackSegmentMark;
     private boolean isFallback;
     private long openLimit;
 
-    AdaptiveAsofSource(BatchSource primary, BatchSource fallback, BatchAsofSweep sweep, long estimatedRightRowBytes) {
+    AdaptiveAsofSource(
+            BatchSource primary,
+            BatchSource fallback,
+            BatchAsofSweep sweep,
+            long estimatedRightRowBytes,
+            boolean isSingleStreamOrderedRight
+    ) {
         super(primary, fallback);
         this.sweep = sweep;
         this.estimatedRightRowBytes = Math.max(1L, estimatedRightRowBytes);
+        this.isSingleStreamOrderedRight = isSingleStreamOrderedRight;
     }
 
     @Override
@@ -63,14 +75,14 @@ final class AdaptiveAsofSource extends EitherSource {
         analysis = PlanAnalysis.of(open.getExecutionContext());
         final MemoryTracker tracker = open.getExecutionContext().getMemoryTracker();
         final long limit = tracker != null && tracker.hasLimit() ? tracker.getLimit() : 0;
-        if (limit <= 0) {
+        if (limit <= 0 && !isSingleStreamOrderedRight) {
             isFallback = false;
             isChosenOpen = true;
             first.beginOpen(open);
             return;
         }
-        // Memory limit active: open lightweight streaming sweep first (zero build materialization),
-        // check right's rowBound(), and switch to parallel primary only if estimated build fits in limit / 2.
+        // Open lightweight streaming sweep first (zero build materialization), inspect actual open-time
+        // row bounds against memory budget and left/right sizes, and switch to parallel primary when justified.
         openLimit = limit;
         fallbackSegmentMark = open.markSegments();
         isFallback = true;
@@ -92,13 +104,25 @@ final class AdaptiveAsofSource extends EitherSource {
 
     private void chooseAfterFallbackOpen(BatchOpen open) throws SqlException {
         final long rightRows = sweep.getSlaveRowBound();
-        final long budget = openLimit >>> 1;
-        final boolean isOverBudget = rightRows < 0
-                ? openLimit <= UNKNOWN_ROWS_FALLBACK_LIMIT
-                : rightRows > 0 && rightRows > budget / estimatedRightRowBytes;
-        if (isOverBudget) {
+        final long leftRows = sweep.getMasterRowBound();
+        final boolean isOverBudget;
+        if (openLimit > 0) {
+            final long budget = openLimit >>> 1;
+            isOverBudget = rightRows < 0
+                    ? openLimit <= UNKNOWN_ROWS_FALLBACK_LIMIT
+                    : rightRows > 0 && rightRows > budget / estimatedRightRowBytes;
+        } else {
+            isOverBudget = false;
+        }
+        final boolean isSingleStreamSweep = isSingleStreamOrderedRight
+                && (leftRows >= 0 && leftRows < SINGLE_STREAM_LEFT_PARALLEL_MIN
+                || rightRows > SINGLE_STREAM_RIGHT_BUILD_CAP && (leftRows < 0 || rightRows > leftRows / 2)
+                || rightRows < 0 && leftRows < 0);
+        if (isOverBudget || isSingleStreamSweep) {
             if (analysis != null) {
-                analysis.addFact(this, "execution", "streamed on one driver under memory limit");
+                analysis.addFact(this, "execution", isOverBudget
+                        ? "streamed on one driver under memory limit"
+                        : "streamed on one driver for single-stream right input");
             }
             return;
         }

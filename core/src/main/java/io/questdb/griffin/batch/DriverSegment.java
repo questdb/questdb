@@ -126,7 +126,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     private final AsyncQueryErrorState driverError = new AsyncQueryErrorState();
     private final ObjList<BatchDriver> drivers;
     // the delivery of an execution that runs one driver, or null where the drivers keep the consumer's state
-    private final @Nullable ReadyGather single;
+    private @Nullable ReadyGather single;
     private final Host host = new Host();
     // the preparation of a phase beside the drivers that still read the one before
     private final SideWork phaseAhead = new SideWork() {
@@ -208,6 +208,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     private boolean hasSeededFirstObservations;
     // whether openDrivers() deferred full task/pool/delivery setup for a single-driver owner execution
     private boolean isTaskStateDeferred;
+    // whether this execution overrides a local-sink segment to stream directly on one driver through next()
+    private boolean isDirectStreamOverride;
     // active execution mode of the segment; see transitionMode(Mode) for legal transitions
     private Mode mode = Mode.PARALLEL;
     // whether the owner deferred launching driver 0 so it can drive it directly first
@@ -440,7 +442,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             isStarted = true;
             throwIfFailed();
             if (!hasRows && !hasHandedRows()) {
-                if (local != null) {
+                if (usesLocalDelivery()) {
                     local.completeAlone(activeDriverCount, context.getCircuitBreaker());
                     scheduler.throwIfFailed();
                 }
@@ -523,6 +525,17 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         open.then(openDrivers);
     }
 
+    /**
+     * Opens the segment in single-driver streaming mode when its {@link SegmentRows} have already started opening in
+     * {@code open}, delivering rows through {@link #next()} instead of {@link LocalSinks} even when constructed with
+     * {@code isLocal = true}. Used by {@code AdaptiveFillInput} to stream small tables through {@code BatchFill}.
+     */
+    public void beginOpenDirectStreamWithOpenRows(BatchOpen open) throws SqlException {
+        resetOpenState(open);
+        isDirectStreamOverride = true;
+        open.then(openDrivers);
+    }
+
     private void resetOpenState(BatchOpen open) {
         final SqlExecutionContext executionContext = open.getExecutionContext();
         this.context = executionContext;
@@ -535,6 +548,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         hasConsumerSymbolTables = false;
         hasSeededFirstObservations = false;
         isTaskStateDeferred = false;
+        isDirectStreamOverride = false;
         mode = Mode.PARALLEL;
         isSingleFrame = false;
         canSkipWaitScope = false;
@@ -592,14 +606,23 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         final boolean isSmallDataShared = hooks.isSmallDataShared();
         final QueryParallelFiberDispatcher dispatcher = executionContext.getCairoEngine().getMessageBus().getQueryParallelFiberDispatcher();
         final boolean hasContextWorkers = dispatcher != null && dispatcher.hasWorkers() && BatchRuntime.executionDriverCount(executionContext) > 1;
-        isSingleFrame = canReadSingleFrame && !isSmallDataShared && (tracker == null || !tracker.hasLimit())
+        isSingleFrame = !isDirectStreamOverride && canReadSingleFrame && !isSmallDataShared && (tracker == null || !tracker.hasLimit())
                 && PlanAnalysis.of(executionContext) == null
                 && (dispatcher == null || !dispatcher.isQuiescing())
                 && drivers.getQuick(0).getSource() instanceof MorselSource singleSource
                 && singleSource.tryBindSingleFrame((TableScan) scan);
         int driverCount = 1;
         final boolean isDeferringTaskState;
-        if (isSingleFrame) {
+        if (isDirectStreamOverride) {
+            isSmall = true;
+            isDeferringTaskState = canRunWithoutTask() && (dispatcher == null || !dispatcher.isQuiescing());
+            if (!isDeferringTaskState) {
+                bind(executionContext);
+                reopenStop();
+                runOnOwner();
+            }
+            drivers.getQuick(0).getPipeline().serveNormalBatches();
+        } else if (isSingleFrame) {
             isSmall = true;
             isDeferringTaskState = true;
         } else {
@@ -631,7 +654,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             }
         }
         isTaskStateDeferred = isDeferringTaskState;
-        transitionMode(isDeferringTaskState ? (local == null ? Mode.DIRECT : Mode.ALONE) : Mode.PARALLEL);
+        transitionMode(isDeferringTaskState ? (usesLocalDelivery() || isDirectStreamOverride ? Mode.ALONE : Mode.DIRECT) : Mode.PARALLEL);
         activeDriverCount = driverCount;
         if (isTaskStateDeferred) {
             bindAlone(executionContext);
@@ -639,7 +662,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         rows.setDriverCount(driverCount);
         baseMorselRowLimit = isSingleFrame ? BatchRuntime.BATCH_ROW_COUNT : rows.sizeMorsels(hooks.getMorselRows(), driverCount);
         morselRowLimit = baseMorselRowLimit;
-        if (mode != Mode.DIRECT && local == null) {
+        if (mode != Mode.DIRECT && !usesLocalDelivery()) {
             openPool(executionContext);
         }
         canSkipWaitScope = isTaskStateDeferred && (isSingleFrame || (scan != null && scan.hasMappedPages() && !rows.hasSecondInput()))
@@ -751,7 +774,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
                 openPhases();
                 continue;
             }
-            if (local != null) {
+            if (usesLocalDelivery()) {
                 local.completeAlone(1, context.getCircuitBreaker());
             }
             rows.finishRead();
@@ -774,6 +797,14 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         return mode == Mode.DIRECT;
     }
 
+    boolean isDirectStreamOverride() {
+        return isDirectStreamOverride;
+    }
+
+    private boolean usesLocalDelivery() {
+        return local != null && !isDirectStreamOverride;
+    }
+
     boolean isLeading() {
         return mode == Mode.LEADING;
     }
@@ -791,7 +822,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         if (mode != Mode.LEADING) {
             return false;
         }
-        if (local != null && local.wantsLead()) {
+        if (usesLocalDelivery() && local.wantsLead()) {
             if (local.isLeadComplete()) {
                 return true;
             }
@@ -917,6 +948,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         }
         isOpen = false;
         isCountOnly = false;
+        isDirectStreamOverride = false;
         tailGroupTarget = null;
         hasSeededFirstObservations = false;
         isResumingAfterErrors = false;
@@ -1079,7 +1111,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         assert scan.canLimitRows();
         scan.limitRows(lo, hi);
         rowLimit = hi >= lo ? hi - lo : 0;
-        if (BatchRuntime.isSmall(rowLimit) && local == null && rows.getTraits().isProjection()) {
+        if (BatchRuntime.isSmall(rowLimit) && !usesLocalDelivery() && rows.getTraits().isProjection()) {
             if (activeDriverCount > 1 && !hasPhases && !rows.hasCostlyRows()
                     && !context.getCairoEngine().getBatchTestHooks().isSmallDataShared()
                     && context.getCairoEngine().getBatchTestHooks().getPendingInjection() == null
@@ -1341,6 +1373,61 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         return isSingleFrame;
     }
 
+    /**
+     * Whether this segment is eligible to run inline on a network thread when open-time bounds prove it tiny:
+     * requires a bounded mapped {@link TableScan} (with an inline-safe LIMIT) or {@link SeriesInput} with no joins,
+     * no preparations, no runtime filters, and only inline-safe driver stages.
+     */
+    boolean isInlineEligible(boolean hasOuterInlineLimit) {
+        if (handedInput != null || local != null || !canReadAhead || rows.needsPreparation(0) || rows.hasRuntimeFilters() || rows.hasSecondInput()) {
+            return false;
+        }
+        final boolean isTableScan = scan instanceof TableScan table && table.canReadSingleFrame();
+        final boolean isSeries = rows.getInput() instanceof SeriesInput;
+        if (!isTableScan && !isSeries) {
+            return false;
+        }
+        boolean hasInlineLimit = hasOuterInlineLimit;
+        final ObjList<BatchOperator> stages = drivers.getQuick(0).getPipeline().operators;
+        for (int i = 0, n = stages.size(); i < n; i++) {
+            final BatchOperator stage = stages.getQuick(i);
+            if (!stage.isInlineSafe()) {
+                return false;
+            }
+            if (stage.isLimit()) {
+                hasInlineLimit = true;
+            }
+        }
+        return !isTableScan || hasInlineLimit;
+    }
+
+    /**
+     * Whether the open segment runs purely on the caller's thread in direct mode with no Parquet/catalog/delta
+     * partitions, and keeps filtered inputs bounded so a selective LIMIT never scans a large table on a network thread.
+     */
+    boolean isInlineReady() {
+        if (!isTaskStateDeferred || activeDriverCount > 1) {
+            return false;
+        }
+        if (scan instanceof TableScan table && table.hasNonInlinePartitions()) {
+            return false;
+        }
+        final ObjList<BatchOperator> stages = drivers.getQuick(0).getPipeline().operators;
+        for (int i = 0, n = stages.size(); i < n; i++) {
+            final BatchOperator stage = stages.getQuick(i);
+            if (!stage.isInlineReady(BatchPipeline.INLINE_MAX_ROWS)) {
+                return false;
+            }
+            if (stage.isInlineFilter()) {
+                final long inputRows = rows.rowBound();
+                if (inputRows < 0 || inputRows > BatchPipeline.INLINE_FILTER_MAX_INPUT_ROWS) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     @TestOnly
     public void setDeliveryPausedForTesting(boolean paused, boolean renewTimeout) {
         setDeliveryPaused(paused, renewTimeout);
@@ -1500,7 +1587,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
      * Whether the consumer reads a row of the open execution.
      */
     boolean needsInput() {
-        return local == null || local.needsInput();
+        return !usesLocalDelivery() || local.needsInput();
     }
 
     /**
@@ -1549,7 +1636,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         if (budget != null) {
             return budget.getBatchByteLimit();
         }
-        final MemoryTracker tracker = local != null ? context.getMemoryTracker() : null;
+        final MemoryTracker tracker = usesLocalDelivery() ? context.getMemoryTracker() : null;
         return tracker != null && tracker.hasLimit() ? Math.max(1, tracker.getBudget().getBatchShare() / activeDriverCount) : 0;
     }
 
@@ -1573,14 +1660,6 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
      */
     public boolean isDeliveryQuiescent() {
         return taskCount == 0 || (!driverError.hasError() && delivery != null && delivery.isEnded());
-    }
-
-    /**
-     * The drivers that the execution opened, or that the last one did: fewer than it may run where the first one has the
-     * rows of a brief delivery.
-     */
-    int getOpenDriverCount() {
-        return isOpen ? openDriverCount : lastOpenDriverCount;
     }
 
     /**
@@ -1693,14 +1772,18 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         final MemoryTracker tracker = context.getMemoryTracker();
         final boolean isLone = isTaskStateDeferred && handedInput == null;
         scheduler = isLone ? loneScheduler : getOrCreateSharedScheduler();
-        if (local != null) {
+        if (usesLocalDelivery()) {
             local.setScheduler(scheduler);
             local.open(tracker, activeDriverCount);
             delivery = local;
             isDeliveryOpen = true;
         } else if (activeDriverCount == 1) {
             // one producer queues its batches in order, so a consumer that reads serial order needs no gather
-            single.setScheduler(scheduler);
+            if (single == null) {
+                single = new ReadyGather(scheduler, plannedDelivery.mode() == BatchDelivery.Mode.UNORDERED, 1);
+            } else {
+                single.setScheduler(scheduler);
+            }
             delivery = single;
             if (isTaskStateDeferred) {
                 single.openAlone(tracker);
@@ -1831,18 +1914,6 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     }
 
     /**
-     * Whether the segment reads directly from a posting index latest scan in listed key order (or single key) with no
-     * intervening stages.
-     */
-    public boolean canPassthroughListedLatest() {
-        return scan != null
-                && scan.getFrameScan() instanceof TableScan frames
-                && frames.isListedLatestOrder()
-                && drivers.getQuick(0).getPipeline().hasNoStages()
-                && drivers.getQuick(0).getSource().isDirectMorselSource();
-    }
-
-    /**
      * Maps output column {@code outputColumn} to the underlying {@link TableScan} column index when the segment reads
      * a non-indexed {@link TableScan} through stream stages that can evaluate ahead (no row errors or side effects) and
      * preserve the column's exact bit value and order, or returns -1 otherwise.
@@ -1879,15 +1950,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
 
     /**
      * Keeps the rows of the segment's input as {@link #retainScanRows} does for every output column, with output columns
-     * {@code earlyColumns} read first: those of a scan that no index selects, or groups, see {@code RetainedGroups}.
-     */
-    public @Nullable RetainedRows retainRows(IntHashSet earlyColumns, RowRetention.Publishing publishing) {
-        return retainRows(earlyColumns, publishing, null);
-    }
-
-    /**
-     * As {@link #retainRows(IntHashSet, RowRetention.Publishing)}, with published column indices {@code toldColumns}
-     * whose values the consumer decodes from its sort entries rather than storing or locating.
+     * {@code earlyColumns} read first and published column indices {@code toldColumns} whose values the consumer decodes
+     * from its sort entries rather than storing or locating.
      */
     public @Nullable RetainedRows retainRows(IntHashSet earlyColumns, RowRetention.Publishing publishing, @Nullable IntHashSet toldColumns) {
         return scan == null || !scan.isIndexed() ? retainRows(null, earlyColumns, publishing, toldColumns, true) : null;
@@ -2226,7 +2290,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             }
         } else {
             final long rowCount = Math.min(enoughRows, rowLimit);
-            final boolean hasFewRows = local == null && BatchRuntime.isSmall(rowCount);
+            final boolean hasFewRows = !usesLocalDelivery() && BatchRuntime.isSmall(rowCount);
             if (hasFewRows && gather != null && delivery == gather) {
                 // Honor BatchTestHooks#setSmallDataShared(true), which asks tests to run every driver immediately.
                 final boolean isSmallDataShared = context.getCairoEngine().getBatchTestHooks().isSmallDataShared();
@@ -2239,8 +2303,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
                 morselRowLimit = baseMorselRowLimit;
                 isSmallLimitRamp = false;
             }
-            final boolean canEndEarly = hasFewRows || latestKeyCount() >= 0 || local != null && local.canEndInput();
-            final boolean wantsSinkLead = local != null && local.wantsLead() && handedInput == null;
+            final boolean canEndEarly = hasFewRows || latestKeyCount() >= 0 || usesLocalDelivery() && local.canEndInput();
+            final boolean wantsSinkLead = usesLocalDelivery() && local.wantsLead() && handedInput == null;
             final boolean isLeading = scheduler.getFailedMorsel() < 0
                     && ((wantsSinkLead && canRunWithoutTask())
                     || (openDriverCount < activeDriverCount && !rows.hasCostlyRows() && (canEndEarly || isInputBrief())));
@@ -2339,7 +2403,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             drivers.getQuick(i).renewTask();
         }
         taskCount = activeDriverCount;
-        final boolean isDeferringPeers = local != null
+        final boolean isDeferringPeers = usesLocalDelivery()
                 && local.wantsLead()
                 && !local.isLeadComplete()
                 && handedInput == null
@@ -2470,7 +2534,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     }
 
     private boolean isHandoffSourceEligible() {
-        return local != null
+        return usesLocalDelivery()
                 && activeDriverCount > 1
                 && hasWorkers()
                 && !isStopped
@@ -2500,8 +2564,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             return;
         }
         final long rowCount = Math.min(enoughRows, rowLimit);
-        final boolean hasFewRows = local == null && BatchRuntime.isSmall(rowCount);
-        final boolean canEndEarly = hasFewRows || latestKeyCount() >= 0 || local != null && (local.canEndInput() || local.wantsLead());
+        final boolean hasFewRows = !usesLocalDelivery() && BatchRuntime.isSmall(rowCount);
+        final boolean canEndEarly = hasFewRows || latestKeyCount() >= 0 || usesLocalDelivery() && (local.canEndInput() || local.wantsLead());
         if (canEndEarly || isInputBrief()) {
             return;
         }

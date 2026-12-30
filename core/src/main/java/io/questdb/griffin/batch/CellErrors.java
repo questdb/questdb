@@ -66,11 +66,6 @@ public final class CellErrors implements QuietCloseable {
         add(row, type, container.getPosition(), container.getFlyweightMessage());
     }
 
-    /** Adds an error of the value of {@code row} that no exception tells: {@code message} at {@code position}. */
-    void add(int row, int position, CharSequence message) {
-        add(row, NativeExpressions.MESSAGE_CAIRO, position, message);
-    }
-
     /** Adds the error of a cell that the server failed to compute, and whose exception the caller holds. */
     public void addServerFailure(int row) {
         NativeExpressions.addError(getErrors(), row, NativeExpressions.ERROR_SERVER, 0, 0, 0);

@@ -121,6 +121,30 @@ public interface PartitionFrameCursor extends QuietCloseable, SymbolTableSource 
     }
 
     /**
+     * Advances cursor state past a whole native partition previously returned by
+     * {@link #peekNextWholePartitionIndex()} without opening its files under the claim lock.
+     */
+    default void advanceWholePartitionIndex(int expectedPartition, long partRows) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Upper bound on the number of remaining whole partitions reachable from the current cursor position.
+     */
+    default int getRemainingWholePartitionCount() {
+        return 0;
+    }
+
+    /**
+     * Returns the next non-empty partition index whose entire row range {@code [0, partRows)} is included by
+     * this cursor without mutating cursor state or opening partition files, or {@code -1} when exhausted or when
+     * the next partition requires boundary timestamp search.
+     */
+    default int peekNextWholePartitionIndex() {
+        return -1;
+    }
+
+    /**
      * Reload the partition frame and return the cursor to the beginning of
      * the partition frame
      *

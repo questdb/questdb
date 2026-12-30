@@ -27,16 +27,19 @@ package io.questdb.griffin.batch.sort;
 import io.questdb.griffin.batch.BatchCopier;
 import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchOperator;
+import io.questdb.griffin.batch.BatchPipeline;
 import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchTraits;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.scan.ScanAccess;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.async.AsyncQueryErrorState;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.LimitBounds;
+import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -56,6 +59,7 @@ final class BatchLimit implements BatchOperator {
     private final BatchCopier copier;
     private final ObjList<BatchView> freeChunks = new ObjList<>();
     private final long fixedRowBytes;
+    private final boolean isInlineSafe;
     private final boolean isScanRowCount;
     private final ObjList<BatchView> laterChunks = new ObjList<>();
     // the access of the input to the scan it reads in order, or null
@@ -97,6 +101,38 @@ final class BatchLimit implements BatchOperator {
         this.columnCount = columnCount;
         this.fixedRowBytes = copier.fixedRowBytes();
         this.isScanRowCount = isScanRowCount;
+        this.isInlineSafe = isConstantLimitInlineSafe(bounds, isScanRowCount);
+    }
+
+    private static boolean isConstantLimitInlineSafe(LimitBounds bounds, boolean isScanRowCount) {
+        if (bounds.isWaiting()) {
+            return false;
+        }
+        final Function loFn = bounds.getLoFunction();
+        final Function hiFn = bounds.getHiFunction();
+        if (!(loFn instanceof ConstantFunction) || (hiFn != null && !(hiFn instanceof ConstantFunction))) {
+            return false;
+        }
+        final boolean hasHi = hiFn != null;
+        long lo = loFn.getLong(null);
+        long hi = hasHi ? hiFn.getLong(null) : 0;
+        if (!hasHi) {
+            hi = 0;
+        } else {
+            lo = LimitBounds.loOf(lo, hi);
+        }
+        final boolean isDescending = LimitBounds.isDescending(lo, hi);
+        final long first = isDescending ? hi : lo;
+        final long second = isDescending ? lo : hi;
+        if (first < 0 || second < 0) {
+            return false;
+        }
+        final long take = second - first;
+        if (take < 0 || take > BatchPipeline.INLINE_MAX_ROWS) {
+            return false;
+        }
+        final int maxSkip = isScanRowCount ? BatchPipeline.INLINE_FILTER_MAX_INPUT_ROWS : BatchPipeline.INLINE_MAX_ROWS;
+        return first <= maxSkip;
     }
 
     @Override
@@ -219,6 +255,19 @@ final class BatchLimit implements BatchOperator {
     @Override
     public boolean hasDeferredProjection(boolean hasDeferredInput) {
         return hasDeferredInput;
+    }
+
+    @Override
+    public boolean isInlineSafe() {
+        return isInlineSafe;
+    }
+
+    @Override
+    public boolean isInlineReady(int maxInlineRows) {
+        if (!isInlineSafe || keepRowCount > 0 || isTailRead || takeRowCount > maxInlineRows) {
+            return false;
+        }
+        return skipRowCount <= maxInlineRows && skipRowCount <= maxInlineRows - takeRowCount;
     }
 
     @Override

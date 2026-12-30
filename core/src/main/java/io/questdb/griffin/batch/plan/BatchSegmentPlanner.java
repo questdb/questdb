@@ -37,6 +37,7 @@ import io.questdb.griffin.batch.PhysicalFunctionSource;
 import io.questdb.griffin.batch.PhysicalRecordSource;
 import io.questdb.griffin.batch.PhysicalSeriesInput;
 import io.questdb.griffin.batch.agg.GroupSpec;
+import io.questdb.griffin.batch.expr.HostFunctionFactory;
 import io.questdb.griffin.batch.expr.NativeExecutionLowering;
 import io.questdb.griffin.batch.expr.NativeExpressionLowering;
 import io.questdb.griffin.batch.expr.PhysicalDynamicFilter;
@@ -67,6 +68,7 @@ import io.questdb.cairo.sql.TableDescriptor;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.griffin.AggregateLowering;
 import io.questdb.griffin.FilteredAggregateFactory;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.IntervalModelTemplate;
@@ -76,6 +78,8 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.codegen.ScanFactoryGenerator;
+import io.questdb.griffin.engine.functions.OrderingFunctionFactory;
+import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.griffin.engine.functions.regex.MatchSymbolFunctionFactory;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
@@ -88,6 +92,7 @@ import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
+import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
@@ -101,6 +106,7 @@ import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
@@ -346,10 +352,24 @@ final class BatchSegmentPlanner {
                     || (firstChainFilter != null && firstPredicate == firstChainFilter.getPredicate()))
                     ? trySplitLateFilter(leaf, firstPredicate, output, fullFilterColumns, ownedScan.isParquetRead(), generator.expressionRewriter)
                     : null;
-            final BoundExpression earlyDriverResidual = lateFilterSplit != null && scan != null ? lateFilterSplit.parallel() : driverResidual;
-            final BoundExpression lateDriverResidual = lateFilterSplit != null && scan != null ? lateFilterSplit.serial() : null;
-            final BoundExpression earlyChainPredicate = lateFilterSplit != null && firstChainFilter != null ? lateFilterSplit.parallel() : null;
-            final BoundExpression lateChainPredicate = lateFilterSplit != null && firstChainFilter != null ? lateFilterSplit.serial() : null;
+            final BoundExpression orderedDriverResidual = scan != null && driverResidual != null
+                    ? orderPureConjuncts(leaf, driverResidual, output, generator.expressionRewriter)
+                    : driverResidual;
+            final BoundExpression orderedChainPredicate = firstChainFilter != null
+                    ? orderPureConjuncts(leaf, firstChainFilter.getPredicate(), firstChainFilter.getChild().getOutput(), generator.expressionRewriter)
+                    : null;
+            final BoundExpression earlyDriverResidual = lateFilterSplit != null && scan != null
+                    ? orderPureConjuncts(leaf, lateFilterSplit.parallel(), output, generator.expressionRewriter)
+                    : orderedDriverResidual;
+            final BoundExpression lateDriverResidual = lateFilterSplit != null && scan != null
+                    ? orderPureConjuncts(leaf, lateFilterSplit.serial(), output, generator.expressionRewriter)
+                    : null;
+            final BoundExpression earlyChainPredicate = lateFilterSplit != null && firstChainFilter != null
+                    ? orderPureConjuncts(leaf, lateFilterSplit.parallel(), firstChainFilter.getChild().getOutput(), generator.expressionRewriter)
+                    : orderedChainPredicate;
+            final BoundExpression lateChainPredicate = lateFilterSplit != null && firstChainFilter != null
+                    ? orderPureConjuncts(leaf, lateFilterSplit.serial(), firstChainFilter.getChild().getOutput(), generator.expressionRewriter)
+                    : null;
             final IntHashSet filterColumns = lateFilterSplit != null
                     ? lateFilterColumns(lateFilterSplit.parallel(), output)
                     : fullFilterColumns;
@@ -513,9 +533,9 @@ final class BatchSegmentPlanner {
                     rows,
                     scan,
                     output,
-                    hasEarlyLateRf ? driverResidual : earlyDriverResidual,
+                    hasEarlyLateRf ? orderedDriverResidual : earlyDriverResidual,
                     hasEarlyLateRf ? null : lateDriverResidual,
-                    hasEarlyLateRf ? null : earlyChainPredicate,
+                    hasEarlyLateRf ? orderedChainPredicate : earlyChainPredicate,
                     hasEarlyLateRf ? null : lateChainPredicate,
                     consumerTop,
                     stageFilterReads,
@@ -889,10 +909,133 @@ final class BatchSegmentPlanner {
     }
 
     private static boolean isPureAndInfallible(LogicalPlan leaf, BoundExpression expr) {
-        return !expr.isVolatile()
-                && !SqlExecutionRequirements.isObserved(expr)
-                && !LogicalPlans.hasSubquery(expr)
-                && !BatchFallibility.canFail(leaf, expr);
+        if (expr.isVolatile()
+                || SqlExecutionRequirements.isObserved(expr)
+                || LogicalPlans.hasSubquery(expr)
+                || BatchFallibility.canFail(leaf, expr)) {
+            return false;
+        }
+        return expr.walk(node -> {
+            if (node instanceof FunctionExpression call && isShortCircuitFallible(call)) {
+                return TreeWalk.STOP;
+            }
+            return TreeWalk.CONTINUE;
+        });
+    }
+
+    /**
+     * Strict short-circuit-safe fallibility guard for reordering {@code AND} conjuncts: unlike
+     * {@link BatchFallibility#canFail} (which treats constant-operand implicit conversions as row-order
+     * independent), hoisting a fallible conjunct ahead of an earlier short-circuiting conjunct can turn a
+     * zero-match row into an exception (e.g. {@code WHERE v = 'match' AND i + 'x' > 0}). Also rejects
+     * operations with runtime error paths not marked in {@link BatchFallibility} (such as {@code CONCAT}
+     * length limits and {@code TIMESTAMP_FLOOR*}/{@code TIMESTAMP_CEIL} overflow).
+     */
+    private static boolean isShortCircuitFallible(FunctionExpression call) {
+        final FunctionFactoryDescriptor overload = call.getOverload();
+        if (!Fallibility.areArgumentsInfallible(call) || overload.getFactory().isFallible(call.getArguments())) {
+            return true;
+        }
+        final ScalarLowering.Operation op = overload.getScalarLowering();
+        if (op == null) {
+            return true;
+        }
+        final FunctionFactory impl = overload.getImplementation();
+        if (impl instanceof HostFunctionFactory || impl instanceof RecordFreeFunctionFactory) {
+            return true;
+        }
+        if (BatchFallibility.canCallFail(call)) {
+            return true;
+        }
+        final boolean isOpFallible = switch (op) {
+            case ADD_TIMESTAMP_LONG, BAR, BASE64, CONCAT, EQ_GEOHASH_STR, EQ_INT_STR, EQ_LONG256_STR,
+                 EQ_SYMBOL_LONG, EQ_UUID_STR, IPV4_CONTAINED_BY, IPV4_CONTAINED_BY_OR_EQUAL,
+                 IPV4_CONTAINS, IPV4_CONTAINS_OR_EQUAL, LPAD, MAKE_GEOHASH, MATCH, NETMASK, NOT_MATCH,
+                 QUOTE_IDENT, REPLACE, RPAD, SPLIT_PART, SUB_TIMESTAMP_LONG, TIMESTAMP_CEIL,
+                 TIMESTAMP_FLOOR, TIMESTAMP_FLOOR_FROM, TIMESTAMP_FLOOR_OFFSET, TIMESTAMP_FLOOR_OFFSET_UTC,
+                 TO_CHAR_BINARY, TO_DATE, TO_LONG128, TO_LONG256, TO_PG_DATE, TO_STR, TO_TIMESTAMP,
+                 TO_TIMEZONE, TO_UTC, TO_UUID, WITHIN_BOX, WITHIN_GEOHASH, WITHIN_RADIUS -> true;
+            case CAST -> {
+                if (call.getArgumentCount() == 0) {
+                    yield true;
+                }
+                final int srcType = call.argumentAt(0).getDataType();
+                final int dstType = call.getDataType();
+                if (ColumnType.isDecimal(dstType)) {
+                    yield !BatchFallibility.isExactDecimal(call);
+                }
+                if (srcType == ColumnType.NULL) {
+                    yield false;
+                }
+                if (ColumnType.isVarcharOrString(dstType)
+                        && (ColumnType.isVarcharOrString(srcType) || ColumnType.isSymbol(srcType))) {
+                    yield false;
+                }
+                yield !BatchFallibility.convertsWithoutFailure(srcType);
+            }
+            case SUBSTRING -> call.getArgumentCount() >= 3
+                    && !(call.argumentAt(2) instanceof ConstantExpression c && !c.isNull() && c.getLongValue() >= 0);
+            case LIKE, ILIKE, GLOB -> call.getArgumentCount() < 2 || !(call.argumentAt(1) instanceof ConstantExpression);
+            case DATE_TRUNC, EXTRACT -> call.getArgumentCount() < 1 || !(call.argumentAt(0) instanceof ConstantExpression);
+            case CASE, SWITCH, COALESCE -> ColumnType.isDecimal(call.getDataType()) && !BatchFallibility.isExactDecimal(call);
+            default -> false;
+        };
+        if (isOpFallible) {
+            return true;
+        }
+        if (op == ScalarLowering.Operation.CAST || BatchFallibility.isExactDecimal(call)) {
+            return false;
+        }
+        final int resultType = call.getDataType();
+        final boolean isChoice = op == ScalarLowering.Operation.CASE
+                || op == ScalarLowering.Operation.SWITCH
+                || op == ScalarLowering.Operation.COALESCE
+                || op == ScalarLowering.Operation.NULLIF
+                || op == ScalarLowering.Operation.GREATEST
+                || op == ScalarLowering.Operation.LEAST;
+        final boolean isTextIn = op == ScalarLowering.Operation.IN_VARCHAR
+                || op == ScalarLowering.Operation.IN_STR
+                || op == ScalarLowering.Operation.IN_SYMBOL;
+        final boolean isTypedIn = op == ScalarLowering.Operation.IN_CHAR
+                || op == ScalarLowering.Operation.IN_UUID
+                || op == ScalarLowering.Operation.IN_IPV4
+                || op == ScalarLowering.Operation.IN_LONG256;
+        final OrderingFunctionFactory orderingFactory = overload.getFactory() instanceof OrderingFunctionFactory f
+                && f.getComparedType() != ColumnType.UNDEFINED ? f : null;
+        boolean hasCoarseTime = false;
+        boolean hasNanoTime = ColumnType.isTimestampNano(resultType);
+        final int firstArgType = call.getArgumentCount() > 0 ? call.argumentAt(0).getDataType() : ColumnType.UNDEFINED;
+        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+            final BoundExpression arg = call.argumentAt(i);
+            final int argType = arg.getDataType();
+            if (Fallibility.isCoarseTime(argType)) {
+                hasCoarseTime = true;
+            }
+            if (ColumnType.isTimestampNano(argType)) {
+                hasNanoTime = true;
+            }
+            if (orderingFactory != null
+                    && NullValue.ofArgument(arg, NullValue.NOT_NULL, orderingFactory.getComparedType()) == NullValue.MAY_FAIL) {
+                return true;
+            }
+            if (argType == ColumnType.NULL
+                    || BatchFallibility.convertsWithoutFailure(argType)
+                    || BatchFallibility.readsWithoutConversion(call, i)) {
+                continue;
+            }
+            if (isChoice && (argType == resultType
+                    || (ColumnType.isVarcharOrString(resultType) && (ColumnType.isVarcharOrString(argType) || ColumnType.isSymbol(argType))))) {
+                continue;
+            }
+            if (isTextIn && (ColumnType.isVarcharOrString(argType) || ColumnType.isSymbol(argType) || argType == ColumnType.CHAR)) {
+                continue;
+            }
+            if (isTypedIn && argType == firstArgType) {
+                continue;
+            }
+            return true;
+        }
+        return hasCoarseTime && hasNanoTime;
     }
 
     private static boolean isAllPureAndInfallible(LogicalPlan leaf, ObjList<BoundExpression> conjuncts) {
@@ -971,12 +1114,90 @@ final class BatchSegmentPlanner {
         return needsData.size() == 0;
     }
 
+    /**
+     * Statically orders pure, infallible top-level {@code AND} conjuncts ahead of runtime adaptive reordering
+     * by general cost/selectivity tier:
+     * <ol>
+     *   <li>fixed-width predicates;</li>
+     *   <li>aux-only VARCHAR predicates (nullness, empty/length, inlined {@code <= 9B} comparisons);</li>
+     *   <li>positive data-reading variable-length predicates;</li>
+     *   <li>negative data-reading variable-length predicates ({@code NOT LIKE}, {@code !=}, {@code NOT IN}, etc.).</li>
+     * </ol>
+     * Preserves original relative order within each tier and leaves the expression untouched when already ordered
+     * or when any conjunct is volatile, observed, contains a subquery, or may fail.
+     */
+    public static BoundExpression orderPureConjuncts(
+            LogicalPlan leaf,
+            BoundExpression predicate,
+            OutputSchema output,
+            io.questdb.griffin.plan.logical.BoundExpressionRewriter rewriter
+    ) throws SqlException {
+        if (!isCheapNativeFilter(predicate)) {
+            return predicate;
+        }
+        final ObjList<BoundExpression> conjuncts = new ObjList<>();
+        LogicalPlans.collectConjuncts(predicate, conjuncts);
+        final int count = conjuncts.size();
+        if (count < 2) {
+            return predicate;
+        }
+        IntIntHashMap varcharColMap = null;
+        IntHashSet needsData = null;
+        boolean hasBuiltVarcharMap = false;
+        final ObjList<BoundExpression> tier0 = new ObjList<>(count);
+        final ObjList<BoundExpression> tier1 = new ObjList<>(count);
+        final ObjList<BoundExpression> tier2 = new ObjList<>(count);
+        final ObjList<BoundExpression> tier3 = new ObjList<>(count);
+        int maxTier = 0;
+        boolean isReordered = false;
+        for (int i = 0; i < count; i++) {
+            final BoundExpression conjunct = conjuncts.getQuick(i);
+            final int tier;
+            if (!referencesVarSizeColumn(conjunct, output)) {
+                tier = 0;
+                tier0.add(conjunct);
+            } else {
+                if (!hasBuiltVarcharMap) {
+                    hasBuiltVarcharMap = true;
+                    varcharColMap = buildVarcharColumnMap(output);
+                    needsData = varcharColMap != null ? new IntHashSet() : null;
+                }
+                if (isAuxOnlyVarConjunct(conjunct, output, varcharColMap, needsData)) {
+                    tier = 1;
+                    tier1.add(conjunct);
+                } else if (!isNegatedPredicate(conjunct)) {
+                    tier = 2;
+                    tier2.add(conjunct);
+                } else {
+                    tier = 3;
+                    tier3.add(conjunct);
+                }
+            }
+            if (tier < maxTier) {
+                isReordered = true;
+            } else {
+                maxTier = tier;
+            }
+        }
+        if (!isReordered || !isAllPureAndInfallible(leaf, conjuncts)) {
+            return predicate;
+        }
+        final ObjList<BoundExpression> ordered = new ObjList<>(count);
+        ordered.addAll(tier0);
+        ordered.addAll(tier1);
+        ordered.addAll(tier2);
+        ordered.addAll(tier3);
+        return combineConjuncts(ordered, rewriter);
+    }
+
     private static boolean isNegatedPredicate(BoundExpression expr) {
         if (!(expr instanceof FunctionExpression call)) {
             return false;
         }
         return call.getOverload().getScalarLowering() == ScalarLowering.Operation.NOT
-                || call.getOverload().isNegated();
+                || call.getOverload().isNegated()
+                || Chars.equals(call.getIntrinsicName(), "!=")
+                || Chars.equals(call.getIntrinsicName(), "<>");
     }
 
     private static boolean hasAnyVarSizeColumn(OutputSchema output) {
@@ -1752,20 +1973,25 @@ final class BatchSegmentPlanner {
                             isDeferredRfPending = false;
                         }
                         generator.lowering.explain(filter, null, rows.addGate(filter.getPredicate()));
-                    } else if (i == firstChainIdx && earlyChainPredicate != null && lateChainPredicate != null) {
+                    } else if (i == firstChainIdx && earlyChainPredicate != null) {
                         if (isDeferredRfPending && !isCheapNativeFilter(earlyChainPredicate)) {
                             stages.add(deferredLateRf);
                             isDeferredRfPending = false;
                         }
                         addFilter(earlyChainPredicate, filter.getAlgorithm(), filter.getChild().getOutput(), metadata, stages, filterReads);
-                        addFilter(lateChainPredicate, null, filter.getChild().getOutput(), metadata, stages, lateSplitFilterReads);
+                        if (lateChainPredicate != null) {
+                            addFilter(lateChainPredicate, null, filter.getChild().getOutput(), metadata, stages, lateSplitFilterReads);
+                        }
                         generator.lowering.explain(filter, null, stages.getLast());
                     } else {
-                        if (isDeferredRfPending && !isCheapNativeFilter(filter.getPredicate())) {
+                        final BoundExpression stagePredicate = !PhysicalFilter.isByRow(filter.getPredicate())
+                                ? orderPureConjuncts(filter.getChild(), filter.getPredicate(), filter.getChild().getOutput(), generator.expressionRewriter)
+                                : filter.getPredicate();
+                        if (isDeferredRfPending && !isCheapNativeFilter(stagePredicate)) {
                             stages.add(deferredLateRf);
                             isDeferredRfPending = false;
                         }
-                        addFilter(filter.getPredicate(), filter.getAlgorithm(), filter.getChild().getOutput(), metadata, stages, filterReads);
+                        addFilter(stagePredicate, filter.getAlgorithm(), filter.getChild().getOutput(), metadata, stages, filterReads);
                         generator.lowering.explain(filter, null, stages.getLast());
                     }
                 } else {

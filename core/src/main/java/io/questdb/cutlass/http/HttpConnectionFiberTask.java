@@ -392,6 +392,14 @@ public final class HttpConnectionFiberTask extends SqlConnectionFiberTask<HttpCo
         }
     }
 
+    void checkQueryHostForInline(CairoEngine engine) {
+        checkQueryHostAvailable(engine);
+    }
+
+    boolean isOnQueryHostRuntime(CairoEngine engine) {
+        return isOnQueryHost(engine);
+    }
+
     boolean deferQueryWrite(CairoEngine engine, boolean readWhileWaiting) {
         if (!deferQuery(engine, readWhileWaiting)) {
             return false;

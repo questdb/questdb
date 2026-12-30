@@ -711,7 +711,7 @@ final class AccessPathPlanning implements Mutable {
                 return false;
             }
             intervals.analyse(predicate, scan.getNativeTimestampColumnId(), scan.getNativeTimestampType(),
-                    context.getTableAccessInfo(scan).hasParquetPartitions(), depth, context.getRewriter());
+                    context.getTableAccessInfo(scan).hasParquetPartitions(), depth, context.getRewriter(), context.isBatch());
             if (intervals.getResidual() != null) {
                 return false;
             }
@@ -823,7 +823,7 @@ final class AccessPathPlanning implements Mutable {
             }
             if (scan.getNativeTimestampColumnId() >= 0) {
                 intervals.analyse(predicate, scan.getNativeTimestampColumnId(), scan.getNativeTimestampType(),
-                        !isSequencedUpdate && context.getTableAccessInfo(scan).hasParquetPartitions(), depth, context.getRewriter());
+                        !isSequencedUpdate && context.getTableAccessInfo(scan).hasParquetPartitions(), depth, context.getRewriter(), context.isBatch());
                 residual = intervals.getResidual();
                 intervalPredicate = predicate;
             } else {

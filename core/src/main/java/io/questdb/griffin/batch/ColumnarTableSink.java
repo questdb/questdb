@@ -44,6 +44,7 @@ import io.questdb.griffin.RecordToRowCopier;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
@@ -491,8 +492,9 @@ public final class ColumnarTableSink {
                 if (col.getLayout() == ColumnView.LAYOUT_ABSENT) {
                     writer.appendColumnarNulls(dstCol, runLen);
                 } else if (ColumnType.isSymbol(colType)) {
-                    writeTableSymbolColumn(
+                    writeSymbolColumn(
                             writer,
+                            null,
                             dstCol,
                             col,
                             rowOffset,
@@ -516,8 +518,16 @@ public final class ColumnarTableSink {
             writer.commitColumnarAppend(runLen, runMaxTs);
             return runLen;
         } catch (Throwable failure) {
-            writer.cancelColumnarAppend(savedTransientRowCount);
-            writer.handleColumnarFailure(failure);
+            try {
+                writer.cancelColumnarAppend(savedTransientRowCount);
+            } catch (Throwable cancelTh) {
+                Misc.foldCleanupFailure(failure, cancelTh);
+            }
+            try {
+                writer.handleColumnarFailure(failure);
+            } catch (Throwable handleTh) {
+                Misc.foldCleanupFailure(failure, handleTh);
+            }
             throw failure;
         }
     }
@@ -608,7 +618,8 @@ public final class ColumnarTableSink {
                     continue;
                 }
                 if (ColumnType.isSymbol(colType)) {
-                    writeWalSymbolColumn(
+                    writeSymbolColumn(
+                            null,
                             writer,
                             dstCol,
                             col,
@@ -631,7 +642,11 @@ public final class ColumnarTableSink {
             writer.finishBatchColumnarWrite(runLen, minTs, maxTs, isOutOfOrder);
             return runLen;
         } catch (Throwable failure) {
-            writer.cancelBatchColumnarWrite(startRowId);
+            try {
+                writer.cancelBatchColumnarWrite(startRowId);
+            } catch (Throwable cancelTh) {
+                Misc.foldCleanupFailure(failure, cancelTh);
+            }
             throw failure;
         }
     }
@@ -773,8 +788,9 @@ public final class ColumnarTableSink {
         return converter == null ? raw : converter.convert(raw);
     }
 
-    private static int resolveTableSymbolKey(
-            TableWriter writer,
+    private static int resolveSymbolKey(
+            @Nullable TableWriter tableWriter,
+            @Nullable WalWriter walWriter,
             int dstCol,
             SymbolTable srcTable,
             IntList remap,
@@ -794,39 +810,17 @@ public final class ColumnarTableSink {
                     remap.setQuick(k, UNMAPPED_SYMBOL);
                 }
             }
-            final int dstKey = writer.putColumnarSymbol(dstCol, srcTable.valueOf(srcKey));
+            final CharSequence sym = srcTable.valueOf(srcKey);
+            final int dstKey = tableWriter != null
+                    ? tableWriter.putColumnarSymbol(dstCol, sym)
+                    : walWriter.resolveColumnarSymbol(dstCol, sym);
             remap.setQuick(srcKey, dstKey);
             return dstKey;
         }
-        return writer.putColumnarSymbol(dstCol, srcTable.valueOf(srcKey));
-    }
-
-    private static int resolveWalSymbolKey(
-            WalWriter writer,
-            int dstCol,
-            SymbolTable srcTable,
-            IntList remap,
-            int srcKey
-    ) {
-        if (srcKey < MAX_SYMBOL_REMAP_SIZE) {
-            if (srcKey < remap.size()) {
-                final int cached = remap.getQuick(srcKey);
-                if (cached != UNMAPPED_SYMBOL) {
-                    return cached;
-                }
-            } else {
-                final int oldSize = remap.size();
-                final int newSize = Math.min(MAX_SYMBOL_REMAP_SIZE, Math.max(srcKey + 1, oldSize + 64));
-                remap.setPos(newSize);
-                for (int k = oldSize; k < newSize; k++) {
-                    remap.setQuick(k, UNMAPPED_SYMBOL);
-                }
-            }
-            final int dstKey = writer.resolveColumnarSymbol(dstCol, srcTable.valueOf(srcKey));
-            remap.setQuick(srcKey, dstKey);
-            return dstKey;
-        }
-        return writer.resolveColumnarSymbol(dstCol, srcTable.valueOf(srcKey));
+        final CharSequence sym = srcTable.valueOf(srcKey);
+        return tableWriter != null
+                ? tableWriter.putColumnarSymbol(dstCol, sym)
+                : walWriter.resolveColumnarSymbol(dstCol, sym);
     }
 
     private static void writeFixedColumn(MemoryMA dst, ColumnView col, int rowOffset, int runLen, int shift) {
@@ -935,8 +929,9 @@ public final class ColumnarTableSink {
         }
     }
 
-    private static void writeTableSymbolColumn(
-            TableWriter writer,
+    private static void writeSymbolColumn(
+            @Nullable TableWriter tableWriter,
+            @Nullable WalWriter walWriter,
             int dstCol,
             ColumnView col,
             int rowOffset,
@@ -948,7 +943,9 @@ public final class ColumnarTableSink {
     ) {
         final SymbolTable srcTable = col.getSymbolTable();
         prepareSymbolRemap(srcTable, remap, symLastTables, symLastGens, slot);
-        final MemoryMA dst = writer.getColumnarPrimary(dstCol);
+        final MemoryMA dst = tableWriter != null
+                ? tableWriter.getColumnarPrimary(dstCol)
+                : walWriter.getColumnarDataColumn(dstCol);
         final long srcData = col.getDataAddress();
         boolean hasNull = false;
 
@@ -964,7 +961,7 @@ public final class ColumnarTableSink {
                         dstKey = SymbolTable.VALUE_IS_NULL;
                         hasNull = true;
                     } else {
-                        dstKey = resolveTableSymbolKey(writer, dstCol, srcTable, remap, srcKey);
+                        dstKey = resolveSymbolKey(tableWriter, walWriter, dstCol, srcTable, remap, srcKey);
                         if (dstKey == SymbolTable.VALUE_IS_NULL) {
                             hasNull = true;
                         }
@@ -980,7 +977,7 @@ public final class ColumnarTableSink {
                         dstKey = SymbolTable.VALUE_IS_NULL;
                         hasNull = true;
                     } else {
-                        dstKey = resolveTableSymbolKey(writer, dstCol, srcTable, remap, srcKey);
+                        dstKey = resolveSymbolKey(tableWriter, walWriter, dstCol, srcTable, remap, srcKey);
                         if (dstKey == SymbolTable.VALUE_IS_NULL) {
                             hasNull = true;
                         }
@@ -996,7 +993,7 @@ public final class ColumnarTableSink {
                     dstKey = SymbolTable.VALUE_IS_NULL;
                     hasNull = true;
                 } else {
-                    dstKey = resolveTableSymbolKey(writer, dstCol, srcTable, remap, srcKey);
+                    dstKey = resolveSymbolKey(tableWriter, walWriter, dstCol, srcTable, remap, srcKey);
                     if (dstKey == SymbolTable.VALUE_IS_NULL) {
                         hasNull = true;
                     }
@@ -1005,7 +1002,11 @@ public final class ColumnarTableSink {
             }
         }
         if (hasNull) {
-            writer.markColumnarSymbolNull(dstCol);
+            if (tableWriter != null) {
+                tableWriter.markColumnarSymbolNull(dstCol);
+            } else {
+                walWriter.markColumnarSymbolNull(dstCol);
+            }
         }
     }
 
@@ -1093,80 +1094,6 @@ public final class ColumnarTableSink {
         for (int i = 0; i < runLen; i++) {
             final Utf8Sequence value = col.varchar(rowOffset + i, varcharView);
             VarcharTypeDriver.appendValue(dstAux, dstData, value);
-        }
-    }
-
-    private static void writeWalSymbolColumn(
-            WalWriter writer,
-            int dstCol,
-            ColumnView col,
-            int rowOffset,
-            int runLen,
-            IntList remap,
-            ObjList<SymbolTable> symLastTables,
-            LongList symLastGens,
-            int slot
-    ) {
-        final SymbolTable srcTable = col.getSymbolTable();
-        prepareSymbolRemap(srcTable, remap, symLastTables, symLastGens, slot);
-        final MemoryMA dst = writer.getColumnarDataColumn(dstCol);
-        final long srcData = col.getDataAddress();
-        boolean hasNull = false;
-
-        if (col.isIdentity() && col.getIdentityStep() == 1) {
-            final long srcBase = srcData + (((long) col.getIdentityStart() + rowOffset) << 2);
-            final long dstBytes = (long) runLen << 2;
-            if (dstBytes < dst.getAppendAddressSize()) {
-                final long dstPtr = dst.getAppendAddress();
-                for (int i = 0; i < runLen; i++) {
-                    final int srcKey = Unsafe.getInt(srcBase + ((long) i << 2));
-                    final int dstKey;
-                    if (srcKey < 0) {
-                        dstKey = SymbolTable.VALUE_IS_NULL;
-                        hasNull = true;
-                    } else {
-                        dstKey = resolveWalSymbolKey(writer, dstCol, srcTable, remap, srcKey);
-                        if (dstKey == SymbolTable.VALUE_IS_NULL) {
-                            hasNull = true;
-                        }
-                    }
-                    Unsafe.putInt(dstPtr + ((long) i << 2), dstKey);
-                }
-                dst.skip(dstBytes);
-            } else {
-                for (int i = 0; i < runLen; i++) {
-                    final int srcKey = Unsafe.getInt(srcBase + ((long) i << 2));
-                    final int dstKey;
-                    if (srcKey < 0) {
-                        dstKey = SymbolTable.VALUE_IS_NULL;
-                        hasNull = true;
-                    } else {
-                        dstKey = resolveWalSymbolKey(writer, dstCol, srcTable, remap, srcKey);
-                        if (dstKey == SymbolTable.VALUE_IS_NULL) {
-                            hasNull = true;
-                        }
-                    }
-                    dst.putInt(dstKey);
-                }
-            }
-        } else {
-            for (int i = 0; i < runLen; i++) {
-                final int srcKey = Unsafe.getInt(srcData + (col.mappedRow(rowOffset + i) << 2));
-                final int dstKey;
-                if (srcKey < 0) {
-                    dstKey = SymbolTable.VALUE_IS_NULL;
-                    hasNull = true;
-                } else {
-                    dstKey = resolveWalSymbolKey(writer, dstCol, srcTable, remap, srcKey);
-                    if (dstKey == SymbolTable.VALUE_IS_NULL) {
-                        hasNull = true;
-                    }
-                }
-                dst.putInt(dstKey);
-            }
-        }
-        if (hasNull) {
-            writer.markColumnarSymbolNull(dstCol);
         }
     }
 

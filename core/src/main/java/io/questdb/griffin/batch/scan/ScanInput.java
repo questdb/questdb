@@ -124,13 +124,13 @@ public final class ScanInput implements SegmentInput {
     }
 
     @Override
-    public MorselScan getScan() {
-        return scan;
+    public long getMinTimestamp() {
+        return scan.getMinTimestamp();
     }
 
     @Override
-    public boolean hasFixedMorsels() {
-        return hasFixedMorsels;
+    public MorselScan getScan() {
+        return scan;
     }
 
     @Override

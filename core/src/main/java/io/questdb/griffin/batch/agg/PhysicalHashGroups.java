@@ -96,10 +96,6 @@ public final class PhysicalHashGroups extends PhysicalNode<QuietCloseable> {
         return new PhysicalHashGroups(innerSpec, null, null, null, null, outerSpec, inputMap);
     }
 
-    public boolean isFusedOuterAgg() {
-        return fusedOuterSpec != null;
-    }
-
     public boolean isFusedTopN() {
         return fusedSortKeys != null;
     }

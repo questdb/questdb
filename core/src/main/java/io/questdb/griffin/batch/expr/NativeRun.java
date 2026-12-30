@@ -99,6 +99,10 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
     // the address of the descriptions in the open execution
     private long address;
     private SqlExecutionCircuitBreaker circuitBreaker;
+    // whether the active input batch or a prior probe step can supply external or text-backed slices to computed outputs
+    private boolean hasExternalOrTextInput;
+    // whether any step in this run is a join probe whose build arena holds variable-length payload bytes
+    private boolean hasProbeStep;
     // whether Rust has rows of the batch that it did not finish
     private boolean isBegun;
     private boolean isFirstBatch;
@@ -187,6 +191,7 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
             input(i);
         }
         passOrigins();
+        hasProbeStep = true;
         addStep(NativePipelines.KIND_PROBE, residual, 0, columnLo, probe, build);
     }
 
@@ -441,6 +446,8 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
         steps.clear();
         symbols.clear();
         types.clear();
+        hasExternalOrTextInput = false;
+        hasProbeStep = false;
         isBegun = false;
         groupTarget = null;
         groupDriver = 0;
@@ -488,9 +495,17 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
 
     private void begin(BatchView input, long batchByteLimit) {
         final int rowCount = input.getRowCount();
+        boolean hasExternalOrText = hasProbeStep;
         for (int i = 0, n = types.size(); i < n; i++) {
-            input.getColumn(i).describe(inputAddress(i), types.getQuick(i));
+            final ColumnView column = input.getColumn(i);
+            final int type = types.getQuick(i);
+            column.describe(inputAddress(i), type);
+            if (column.hasExternalPayload()
+                    || type != 0 && (ColumnType.isVarchar(type) || ColumnType.isString(type) || ColumnType.isSymbol(type))) {
+                hasExternalOrText = true;
+            }
         }
+        hasExternalOrTextInput = hasExternalOrText;
         for (int i = 0, n = dictionaryColumns.size(); i < n; i++) {
             final int colIdx = dictionaryColumns.getQuick(i);
             final ColumnView column = input.getColumn(colIdx);
@@ -573,7 +588,11 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
                 // the texts of a column that passes through may have moved as its dictionary grew
                 dictionary.of(Unsafe.getLong(descriptor + NativeExpressions.COLUMN_DESC_SYMBOLS_OFFSET));
             }
-            output.getColumn(i).ofDescriptor(descriptor, rows.allocation, table);
+            final ColumnView target = output.getColumn(i);
+            target.ofDescriptor(descriptor, rows.allocation, table);
+            if (origin == COMPUTED && !hasExternalOrTextInput && rows.allocation != null) {
+                target.clearExternalPayload();
+            }
         }
     }
 

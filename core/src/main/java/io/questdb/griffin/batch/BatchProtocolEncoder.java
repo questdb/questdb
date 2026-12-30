@@ -27,16 +27,11 @@ package io.questdb.griffin.batch;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.griffin.batch.expr.NativeDictionary;
 import io.questdb.griffin.batch.kernel.NativeEncode;
-import io.questdb.griffin.batch.kernel.NativeExpressions;
 import io.questdb.std.BitSet;
 import io.questdb.std.IntList;
-import io.questdb.std.MemoryTag;
-import io.questdb.std.ObjList;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.QuietCloseable;
-import io.questdb.std.Unsafe;
-import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -48,18 +43,13 @@ import org.jetbrains.annotations.Nullable;
  * {@link NativeEncode#STATUS_BUFFER_FULL} avoids re-describing columns.
  */
 public final class BatchProtocolEncoder implements QuietCloseable {
-    private final ObjList<NativeDictionary> dictionaries = new ObjList<>();
+    private final ProtocolEncoderScratch scratch = new ProtocolEncoderScratch();
     private long describedBatchSeq = -1;
     private int describedColumnCount;
     private @Nullable ResultBatch describedResult;
-    private long descriptorsAddress;
-    private int descriptorsCapacity;
     private boolean isBatchFallback;
     private long lastBytesWritten;
     private int lastRowsWritten;
-    private long resultAddress;
-    private long specsAddress;
-    private int specsCapacity;
 
     /**
      * Checks whether the Rust batch encoder supports {@code columnType} for the target protocol.
@@ -101,40 +91,13 @@ public final class BatchProtocolEncoder implements QuietCloseable {
 
     @Override
     public void close() {
-        final Throwable failure = releaseDictionaries(null);
-        for (int i = 0, n = dictionaries.size(); i < n; i++) {
-            final NativeDictionary dict = dictionaries.getQuick(i);
-            if (dict != null) {
-                dict.close();
-            }
-        }
-        dictionaries.clear();
-        if (descriptorsAddress != 0) {
-            descriptorsAddress = Unsafe.free(
-                    descriptorsAddress,
-                    (long) descriptorsCapacity * NativeExpressions.COLUMN_DESC_SIZE,
-                    MemoryTag.NATIVE_DEFAULT
-            );
-            descriptorsCapacity = 0;
-        }
-        if (specsAddress != 0) {
-            specsAddress = Unsafe.free(
-                    specsAddress,
-                    (long) specsCapacity * NativeEncode.COL_SPEC_SIZE,
-                    MemoryTag.NATIVE_DEFAULT
-            );
-            specsCapacity = 0;
-        }
-        if (resultAddress != 0) {
-            resultAddress = Unsafe.free(resultAddress, NativeEncode.RESULT_DESC_SIZE, MemoryTag.NATIVE_DEFAULT);
-        }
         describedResult = null;
         describedBatchSeq = -1;
         describedColumnCount = 0;
         isBatchFallback = false;
         lastRowsWritten = 0;
         lastBytesWritten = 0;
-        CairoException.rethrowCleanupFailure(failure);
+        scratch.close();
     }
 
     /**
@@ -290,7 +253,7 @@ public final class BatchProtocolEncoder implements QuietCloseable {
         isBatchFallback = false;
         lastRowsWritten = 0;
         lastBytesWritten = 0;
-        final Throwable failure = releaseDictionaries(null);
+        final Throwable failure = scratch.releaseDictionaries(null);
         CairoException.rethrowCleanupFailure(failure);
     }
 
@@ -309,13 +272,12 @@ public final class BatchProtocolEncoder implements QuietCloseable {
             }
         }
         final int metaCount = metadata.getColumnCount();
-        ensureDescriptors(metaCount);
-        ensureResultBuffer();
-        ensureSpecs(columnCount);
+        scratch.ensureBuffers(metaCount, columnCount);
         final BatchView batch = resultBatch.currentBatch();
         final int rowCount = batch.getRowCount();
+        final MemoryTracker tracker = resultBatch.getMemoryTracker();
         for (int i = 0; i < columnCount; i++) {
-            if (!describeColumn(batch, metadata, rowCount, i)) {
+            if (!scratch.describeColumn(batch, metadata, rowCount, i, tracker)) {
                 markFallback(resultBatch);
                 return false;
             }
@@ -326,7 +288,7 @@ public final class BatchProtocolEncoder implements QuietCloseable {
                     flags = NativeEncode.COL_FLAG_PG_BINARY;
                 }
             }
-            NativeEncode.putColSpec(specsAddress + (long) i * NativeEncode.COL_SPEC_SIZE, i, flags);
+            scratch.putColSpec(i, i, flags);
         }
         describedResult = resultBatch;
         describedBatchSeq = resultBatch.currentBatchSeq();
@@ -350,18 +312,17 @@ public final class BatchProtocolEncoder implements QuietCloseable {
             }
         }
         final int metaCount = metadata.getColumnCount();
-        ensureDescriptors(metaCount);
-        ensureResultBuffer();
-        ensureSpecs(columnCount);
+        scratch.ensureBuffers(metaCount, columnCount);
         final BatchView batch = resultBatch.currentBatch();
         final int rowCount = batch.getRowCount();
+        final MemoryTracker tracker = resultBatch.getMemoryTracker();
         for (int i = 0; i < columnCount; i++) {
             final int srcIndex = isSkewed ? columnSkewList.getQuick(i) : i;
-            if (!describeColumn(batch, metadata, rowCount, srcIndex)) {
+            if (!scratch.describeColumn(batch, metadata, rowCount, srcIndex, tracker)) {
                 markFallback(resultBatch);
                 return false;
             }
-            NativeEncode.putColSpec(specsAddress + (long) i * NativeEncode.COL_SPEC_SIZE, srcIndex, 0);
+            scratch.putColSpec(i, srcIndex, 0);
         }
         describedResult = resultBatch;
         describedBatchSeq = resultBatch.currentBatchSeq();
@@ -370,94 +331,18 @@ public final class BatchProtocolEncoder implements QuietCloseable {
         return true;
     }
 
-    private boolean describeColumn(BatchView batch, RecordMetadata metadata, int rowCount, int colIndex) {
-        final ColumnView column = batch.getColumn(colIndex);
-        final int type = metadata.getColumnType(colIndex);
-        final long desc = descriptorsAddress + (long) colIndex * NativeExpressions.COLUMN_DESC_SIZE;
-        column.describe(desc, type);
-        if (ColumnType.isSymbol(type) && column.getLayout() != ColumnView.LAYOUT_ABSENT) {
-            if (column.getSymbolTable() == null) {
-                return false;
-            }
-            final NativeDictionary dict = getOrCreateDictionary(colIndex);
-            final long symbolsAddr = dict.describe(column, rowCount, null);
-            if (symbolsAddr == 0) {
-                return false;
-            }
-            Unsafe.putLong(desc + NativeExpressions.COLUMN_DESC_SYMBOLS_OFFSET, symbolsAddr);
-        }
-        return true;
-    }
-
-    private void ensureDescriptors(int count) {
-        final int needed = Math.max(1, count);
-        if (descriptorsCapacity >= needed) {
-            return;
-        }
-        final long newSize = (long) needed * NativeExpressions.COLUMN_DESC_SIZE;
-        if (descriptorsAddress == 0) {
-            descriptorsAddress = Unsafe.calloc(newSize, MemoryTag.NATIVE_DEFAULT);
-        } else {
-            final long oldSize = (long) descriptorsCapacity * NativeExpressions.COLUMN_DESC_SIZE;
-            descriptorsAddress = Unsafe.realloc(
-                    descriptorsAddress,
-                    oldSize,
-                    newSize,
-                    MemoryTag.NATIVE_DEFAULT
-            );
-            Vect.memset(descriptorsAddress + oldSize, newSize - oldSize, 0);
-        }
-        descriptorsCapacity = needed;
-    }
-
-    private void ensureResultBuffer() {
-        if (resultAddress == 0) {
-            resultAddress = Unsafe.malloc(NativeEncode.RESULT_DESC_SIZE, MemoryTag.NATIVE_DEFAULT);
-        }
-    }
-
-    private void ensureSpecs(int count) {
-        final int needed = Math.max(1, count);
-        if (specsCapacity >= needed) {
-            return;
-        }
-        final long newSize = (long) needed * NativeEncode.COL_SPEC_SIZE;
-        if (specsAddress == 0) {
-            specsAddress = Unsafe.malloc(newSize, MemoryTag.NATIVE_DEFAULT);
-        } else {
-            specsAddress = Unsafe.realloc(
-                    specsAddress,
-                    (long) specsCapacity * NativeEncode.COL_SPEC_SIZE,
-                    newSize,
-                    MemoryTag.NATIVE_DEFAULT
-            );
-        }
-        specsCapacity = needed;
-    }
-
     private int fallback() {
         lastRowsWritten = 0;
         lastBytesWritten = 0;
         return NativeEncode.STATUS_FALLBACK;
     }
 
-    private NativeDictionary getOrCreateDictionary(int columnIndex) {
-        while (dictionaries.size() <= columnIndex) {
-            dictionaries.add(null);
-        }
-        NativeDictionary dict = dictionaries.getQuick(columnIndex);
-        if (dict == null) {
-            dict = new NativeDictionary();
-            dictionaries.setQuick(columnIndex, dict);
-        }
-        return dict;
-    }
-
     private int invoke(int specCount, int format, int flags, int startRow, int maxRows, long outBuf, long outCap) {
+        final long resultAddr = scratch.getResultAddress();
         NativeEncode.encodeBatch(
-                descriptorsAddress,
+                scratch.getDescriptorsAddress(),
                 describedColumnCount,
-                specsAddress,
+                scratch.getSpecsAddress(),
                 specCount,
                 format,
                 flags,
@@ -465,11 +350,11 @@ public final class BatchProtocolEncoder implements QuietCloseable {
                 maxRows,
                 outBuf,
                 outCap,
-                resultAddress
+                resultAddr
         );
-        lastRowsWritten = NativeEncode.resultRowsWritten(resultAddress);
-        lastBytesWritten = NativeEncode.resultBytesWritten(resultAddress);
-        final int status = NativeEncode.resultStatus(resultAddress);
+        lastRowsWritten = NativeEncode.resultRowsWritten(resultAddr);
+        lastBytesWritten = NativeEncode.resultBytesWritten(resultAddr);
+        final int status = NativeEncode.resultStatus(resultAddr);
         if (status == NativeEncode.STATUS_FALLBACK) {
             isBatchFallback = true;
         }
@@ -485,9 +370,5 @@ public final class BatchProtocolEncoder implements QuietCloseable {
         describedBatchSeq = resultBatch.currentBatchSeq();
         describedColumnCount = 0;
         isBatchFallback = true;
-    }
-
-    private @Nullable Throwable releaseDictionaries(@Nullable Throwable failure) {
-        return NativeDictionary.releaseAll(dictionaries, failure);
     }
 }

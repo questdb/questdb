@@ -72,12 +72,6 @@ final class HashGroupBy implements BatchOperator {
 
     /**
      * {@code segment}: the segment whose drivers group the rows, or null. Takes {@code groups}.
-     */
-    HashGroupBy(HashGroups groups, @Nullable DriverSegment segment) {
-        this(groups, segment, false);
-    }
-
-    /**
      * {@code isKeepingTexts}: when true (per-morsel execution), each emitted batch copies external VARCHAR
      * texts into its own arena so restarting {@code groups} for the next morsel cannot overwrite leased texts.
      */

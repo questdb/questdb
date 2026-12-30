@@ -438,6 +438,16 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         return fiberTask;
     }
 
+    public void checkQueryHostAvailable(CairoEngine engine) {
+        if (fiberTask != null) {
+            fiberTask.checkQueryHostForInline(engine);
+        }
+    }
+
+    public boolean isOnQueryHost(CairoEngine engine) {
+        return fiberTask == null || fiberTask.isOnQueryHostRuntime(engine);
+    }
+
     public boolean deferQuery(CairoEngine engine) {
         return fiberTask != null && fiberTask.deferQueryWrite(engine, false);
     }

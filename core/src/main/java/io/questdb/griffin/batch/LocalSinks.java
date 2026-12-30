@@ -293,10 +293,6 @@ final class LocalSinks extends SegmentDelivery.Headless {
         return sink != null ? sink.getScanPrefilter() : null;
     }
 
-    @Nullable PipelineSink getSink() {
-        return sink;
-    }
-
     boolean hasSink() {
         return sink != null;
     }

@@ -42,7 +42,6 @@ import io.questdb.griffin.batch.scan.KeySubquery;
 import io.questdb.griffin.batch.scan.RowFetch;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
@@ -63,8 +62,6 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.Arrays;
-
 import static io.questdb.griffin.batch.expr.NativeExpressionLowering.valueType;
 
 /**
@@ -76,21 +73,9 @@ import static io.questdb.griffin.batch.expr.NativeExpressionLowering.valueType;
 final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
     // The most places of the array by which symbols of several keys find their rows. Without it they go through a hash.
     private static final int MAX_PLACES = 1 << 20;
-    private static final int MAX_DIRECT_SYMBOLS = 4096;
     // the columns whose values the kernel keeps
     private final IntList copiedColumns = new IntList();
-    private final int[] colWidths;
-    private final Object directLock = new Object();
-    private final KeptBlock directSlab;
-    private final long[] directAddrs;
-    private final long[] directPresent = new long[BatchRuntime.BATCH_ROW_COUNT >>> 6];
-    private final long[] directSrcAddrs;
-    private final long[] directSrcIndices;
-    private final int[] directSrcStarts;
-    private final int[] directSrcSteps;
-    private final boolean[] directSrcAbsent;
     private final RecordMetadata input;
-    private final boolean isAllFixed;
     private final boolean isKeyOrder;
     private final IntList keyColumns;
     private final KeptBlock keysDesc;
@@ -127,16 +112,6 @@ final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
     private boolean isIdOrder;
     // whether the open execution actually opened the native kernel (false when 0 table keys)
     private boolean isActive;
-    // whether the execution collects fixed-width listed-order results directly in directSlab without Rust (synchronized across drivers via directLock)
-    private boolean isDirectListed;
-    private boolean isDirectCompacted;
-    private int directSlots;
-    private int directExpected;
-    private int directCount;
-    private long directMaxWinToken;
-    private int directSymLimit;
-    private @Nullable int[] directSymRank;
-    private @Nullable long[] directWinToken;
     // whether execution memory holds the native kernel across executions
     private boolean isKept;
     // the scan reads some columns of the latest rows as they come out, in the last execution that opened
@@ -167,28 +142,6 @@ final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
         this.tableKeys = tableKeys;
         this.memory = memory;
         this.keysDesc = new KeptBlock(memory);
-        this.directSlab = new KeptBlock(memory);
-        final int colCount = input.getColumnCount();
-        this.colWidths = new int[colCount];
-        this.directAddrs = new long[colCount];
-        this.directSrcAddrs = new long[colCount];
-        this.directSrcIndices = new long[colCount];
-        this.directSrcStarts = new int[colCount];
-        this.directSrcSteps = new int[colCount];
-        this.directSrcAbsent = new boolean[colCount];
-        boolean allFixed = true;
-        for (int i = 0; i < colCount; i++) {
-            final int type = input.getColumnType(i);
-            final int width = ColumnType.tagOf(type) != ColumnType.RECORD && ColumnView.layoutOf(type, false) == ColumnView.LAYOUT_FIXED
-                    ? ColumnType.sizeOf(type) : 0;
-            if (width <= 0) {
-                allFixed = false;
-                colWidths[i] = 0;
-            } else {
-                colWidths[i] = width;
-            }
-        }
-        this.isAllFixed = allFixed;
         this.records = KeptRecords.of(input);
         if (segment != null) {
             IntHashSet earlyColumns = null;
@@ -215,7 +168,7 @@ final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
 
     @Override
     public void close() {
-        final Throwable failure = Misc.freeBestEffort(Misc.freeBestEffort(release(null), keysDesc), directSlab);
+        final Throwable failure = Misc.freeBestEffort(release(null), keysDesc);
         destroy();
         destroySpec();
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, tableKeys));
@@ -250,9 +203,6 @@ final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
     public int countParts() {
         if (!isActive) {
             return 0;
-        }
-        if (isDirectListed) {
-            return directCount > 0 ? 1 : 0;
         }
         if (isReadingBack()) {
             // the rows come out in an order that the frames of the scan need not follow
@@ -293,9 +243,6 @@ final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
 
     @Override
     public int nextRound() {
-        if (isDirectListed) {
-            return 0;
-        }
         return (int) NativeLatestOn.nextRound(address);
     }
 
@@ -303,10 +250,6 @@ final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
     public void open(SymbolTableSource symbols, long inputSize, @Nullable DriverSegment rows, SqlExecutionContext executionContext) throws SqlException {
         isActive = false;
         isLocating = false;
-        isDirectListed = false;
-        isDirectCompacted = false;
-        directCount = 0;
-        directSlots = 0;
         final long indexKeyCount = rows != null ? rows.latestKeyCount() : -1;
         rowBound = indexKeyCount >= 0 ? indexKeyCount : rows != null ? rows.rowBound() : inputSize;
         final PlanAnalysis metrics = PlanAnalysis.metricsOf(executionContext);
@@ -362,252 +305,11 @@ final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
         hasSharedKeys = hasSymbolArray(symbols);
         canEndInput = hasSharedKeys && tableKeys.getCount() < Long.MAX_VALUE;
         final int driverCount = rows != null ? Math.max(1, rows.getActiveDriverCount()) : 1;
-        final int slotCount = isListedOrder() ? listedOrder.size() : (indexKeyCount == 1 ? 1 : 0);
-        if (driverCount == 1 && isAllFixed && !isKeyOrder && !isLocating && hasSharedKeys && keyColumns.size() == 1
-                && (!isListedOrder() || !tableKeys.isExcluded())
-                && slotCount > 0 && slotCount <= BatchRuntime.BATCH_ROW_COUNT
-                && rows != null && rows.canPassthroughListedLatest()) {
-            final StaticSymbolTable keySymbols = (StaticSymbolTable) symbols.getSymbolTable(keyColumns.getQuick(0));
-            final int symLimit = keySymbols.getSymbolCount() + 1;
-            if (symLimit <= MAX_DIRECT_SYMBOLS) {
-                openDirectListed(slotCount, symLimit, keySymbols.containsNullValue());
-                return;
-            }
-        }
         if (spec == 0 || specOrder != order || isSpecIdOrder != isIdOrder || specFlip != flippedIdBits || !specColumns.equals(copiedColumns)) {
             destroySpec();
             createSpec(order);
         }
         createKernel(symbols, driverCount);
-    }
-
-    private void openDirectListed(int slotCount, int symLimit, boolean containsNull) {
-        directSlots = slotCount;
-        directCount = 0;
-        directMaxWinToken = Long.MAX_VALUE;
-        isDirectCompacted = false;
-        directSymLimit = symLimit;
-        Arrays.fill(directPresent, 0, (slotCount + 63) >>> 6, 0L);
-        if (directWinToken == null || directWinToken.length < slotCount) {
-            directWinToken = new long[Math.max(16, slotCount)];
-        }
-        Arrays.fill(directWinToken, 0, slotCount, Long.MAX_VALUE);
-        int expected = slotCount;
-        if (isListedOrder()) {
-            if (directSymRank == null || directSymRank.length < symLimit) {
-                directSymRank = new int[Math.max(16, symLimit)];
-            }
-            Arrays.fill(directSymRank, 0, symLimit, -1);
-            expected = 0;
-            for (int i = 0; i < slotCount; i++) {
-                final int sym = listedOrder.getQuick(i);
-                if (sym < 0 && !containsNull) {
-                    continue;
-                }
-                final int idx = sym < 0 ? 0 : sym + 1;
-                if (idx >= 0 && idx < symLimit && directSymRank[idx] < 0) {
-                    directSymRank[idx] = i;
-                    expected++;
-                }
-            }
-        }
-        directExpected = (int) Math.min(expected, tableKeys.getCount());
-        long total = 0;
-        final int colCount = colWidths.length;
-        for (int i = 0; i < colCount; i++) {
-            directAddrs[i] = total;
-            total += ((long) slotCount * colWidths[i] + 7L) & ~7L;
-        }
-        final long base = directSlab.get(total, tracker);
-        for (int i = 0; i < colCount; i++) {
-            directAddrs[i] += base;
-        }
-        isDirectListed = true;
-        isActive = true;
-    }
-
-    private int pushDirectListed(BatchView batch, long firstToken) {
-        final int rows = batch.getRowCount();
-        if (rows == 0) {
-            return Integer.MAX_VALUE;
-        }
-        synchronized (directLock) {
-            if (directExpected > 0 && directCount >= directExpected && firstToken >= directMaxWinToken) {
-                return (int) (directMaxWinToken >>> 32) + 1;
-            }
-            final int slots = directSlots;
-            final int colCount = colWidths.length;
-            boolean allIdentity = true;
-            for (int c = 0; c < colCount; c++) {
-                final ColumnView col = batch.getColumn(c);
-                final boolean absent = col.getLayout() == ColumnView.LAYOUT_ABSENT;
-                directSrcAbsent[c] = absent;
-                if (absent) {
-                    directSrcAddrs[c] = 0;
-                    directSrcIndices[c] = 0;
-                    directSrcStarts[c] = 0;
-                    directSrcSteps[c] = 1;
-                    allIdentity = false;
-                } else {
-                    directSrcAddrs[c] = col.getDataAddress();
-                    final long idxAddr = col.getIndexAddress();
-                    directSrcIndices[c] = idxAddr;
-                    final int start = col.getIdentityStart();
-                    final int step = col.getIdentityStep();
-                    directSrcStarts[c] = start;
-                    directSrcSteps[c] = step;
-                    if (idxAddr != 0 || start != 0 || step != 1) {
-                        allIdentity = false;
-                    }
-                }
-            }
-            final int keyCol = keyColumns.getQuick(0);
-            final boolean listed = isListedOrder();
-            final int[] symRank = directSymRank;
-            final int symLimit = directSymLimit;
-            final long[] present = directPresent;
-            final long[] winToken = directWinToken;
-            final long[] dstAddrs = directAddrs;
-            final int[] widths = colWidths;
-            final long[] srcAddrs = directSrcAddrs;
-            boolean updated = false;
-            if (allIdentity) {
-                final long keyBase = srcAddrs[keyCol];
-                for (int r = 0; r < rows; r++) {
-                    final int slot;
-                    if (listed) {
-                        final int sym = Unsafe.getInt(keyBase + ((long) r << 2));
-                        final int idx = sym < 0 ? 0 : sym + 1;
-                        slot = idx >= 0 && idx < symLimit ? symRank[idx] : -1;
-                        if (slot < 0) {
-                            continue;
-                        }
-                    } else {
-                        slot = 0;
-                    }
-                    final long rowToken = firstToken + r;
-                    final long prevToken = winToken[slot];
-                    if (rowToken >= prevToken) {
-                        continue;
-                    }
-                    winToken[slot] = rowToken;
-                    if (prevToken == Long.MAX_VALUE) {
-                        present[slot >>> 6] |= 1L << slot;
-                        directCount++;
-                    }
-                    updated = true;
-                    for (int c = 0; c < colCount; c++) {
-                        final int width = widths[c];
-                        final long dst = dstAddrs[c] + (long) slot * width;
-                        final long src = srcAddrs[c] + (long) r * width;
-                        copyFixedCell(src, dst, width);
-                    }
-                }
-            } else {
-                final long[] srcIndices = directSrcIndices;
-                final int[] srcStarts = directSrcStarts;
-                final int[] srcSteps = directSrcSteps;
-                final boolean[] srcAbsent = directSrcAbsent;
-                for (int r = 0; r < rows; r++) {
-                    final int slot;
-                    if (listed) {
-                        final int sym;
-                        if (srcAbsent[keyCol]) {
-                            sym = SymbolTable.VALUE_IS_NULL;
-                        } else {
-                            final long keyRow = srcIndices[keyCol] != 0
-                                    ? Unsafe.getInt(srcIndices[keyCol] + ((long) r << 2))
-                                    : srcStarts[keyCol] + (long) r * srcSteps[keyCol];
-                            sym = Unsafe.getInt(srcAddrs[keyCol] + (keyRow << 2));
-                        }
-                        final int idx = sym < 0 ? 0 : sym + 1;
-                        slot = idx >= 0 && idx < symLimit ? symRank[idx] : -1;
-                        if (slot < 0) {
-                            continue;
-                        }
-                    } else {
-                        slot = 0;
-                    }
-                    final long rowToken = firstToken + r;
-                    final long prevToken = winToken[slot];
-                    if (rowToken >= prevToken) {
-                        continue;
-                    }
-                    winToken[slot] = rowToken;
-                    if (prevToken == Long.MAX_VALUE) {
-                        present[slot >>> 6] |= 1L << slot;
-                        directCount++;
-                    }
-                    updated = true;
-                    for (int c = 0; c < colCount; c++) {
-                        final int width = widths[c];
-                        final long dst = dstAddrs[c] + (long) slot * width;
-                        if (srcAbsent[c]) {
-                            TableUtils.setNull(input.getColumnType(c), dst, 1);
-                        } else {
-                            final long srcRow = srcIndices[c] != 0
-                                    ? Unsafe.getInt(srcIndices[c] + ((long) r << 2))
-                                    : srcStarts[c] + (long) r * srcSteps[c];
-                            copyFixedCell(srcAddrs[c] + srcRow * width, dst, width);
-                        }
-                    }
-                }
-            }
-            if (directExpected > 0 && directCount >= directExpected) {
-                if (updated) {
-                    long maxTok = 0;
-                    for (int i = 0; i < slots; i++) {
-                        final long tok = winToken[i];
-                        if (tok != Long.MAX_VALUE && tok > maxTok) {
-                            maxTok = tok;
-                        }
-                    }
-                    directMaxWinToken = maxTok;
-                }
-                return (int) (directMaxWinToken >>> 32) + 1;
-            }
-            return Integer.MAX_VALUE;
-        }
-    }
-
-    private static void copyFixedCell(long src, long dst, int width) {
-        switch (width) {
-            case 8 -> Unsafe.putLong(dst, Unsafe.getLong(src));
-            case 4 -> Unsafe.putInt(dst, Unsafe.getInt(src));
-            case 2 -> Unsafe.putShort(dst, Unsafe.getShort(src));
-            case 1 -> Unsafe.putByte(dst, Unsafe.getByte(src));
-            case 16 -> {
-                Unsafe.putLong(dst, Unsafe.getLong(src));
-                Unsafe.putLong(dst + 8, Unsafe.getLong(src + 8));
-            }
-            case 32 -> {
-                Unsafe.putLong(dst, Unsafe.getLong(src));
-                Unsafe.putLong(dst + 8, Unsafe.getLong(src + 8));
-                Unsafe.putLong(dst + 16, Unsafe.getLong(src + 16));
-                Unsafe.putLong(dst + 24, Unsafe.getLong(src + 24));
-            }
-            default -> Unsafe.copyMemory(src, dst, width);
-        }
-    }
-
-    private void compactDirectListed() {
-        final int colCount = colWidths.length;
-        final int words = (directSlots + 63) >>> 6;
-        int out = 0;
-        for (int w = 0; w < words; w++) {
-            for (long bits = directPresent[w]; bits != 0; bits &= bits - 1) {
-                final int slot = (w << 6) + Long.numberOfTrailingZeros(bits);
-                if (slot != out) {
-                    for (int c = 0; c < colCount; c++) {
-                        final int width = colWidths[c];
-                        copyFixedCell(directAddrs[c] + (long) slot * width, directAddrs[c] + (long) out * width, width);
-                    }
-                }
-                out++;
-            }
-        }
-        assert out == directCount;
-        isDirectCompacted = true;
     }
 
     @Override
@@ -623,7 +325,7 @@ final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
                 if (memory == null) {
                     NativeLatestOn.destroy(address, 0);
                     address = 0;
-                } else if (isActive && !isDirectListed) {
+                } else if (isActive) {
                     // the first driver gets its state back before ExecutionMemory#end renews both
                     final long driverAddr = firstDriver != null ? firstDriver.state.getAddress() : 0;
                     NativeLatestOn.recycle(address, driverAddr);
@@ -633,16 +335,10 @@ final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
                 }
             }
             keysDesc.release();
-            directSlab.release();
         } catch (Throwable th) {
             failure = Misc.foldCleanupFailure(failure, th);
         } finally {
             isActive = false;
-            isDirectListed = false;
-            isDirectCompacted = false;
-            directCount = 0;
-            directSlots = 0;
-            directExpected = 0;
             context = null;
             tracker = null;
         }
@@ -888,9 +584,6 @@ final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
 
         @Override
         public int push(BatchView batch, long firstToken) {
-            if (isDirectListed) {
-                return pushDirectListed(batch, firstToken);
-            }
             final long driver = getDriver();
             state.setBusy(true);
             final int progress;
@@ -979,9 +672,6 @@ final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
 
         @Override
         public void begin(int part) {
-            if (isDirectListed) {
-                return;
-            }
             if (reader == 0) {
                 reader = state.open(context);
                 batches.open(tracker, isReadingBack() ? -1 : rowBytes, null, PlanAnalysis.metricsOf(context));
@@ -999,21 +689,6 @@ final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
 
         @Override
         public boolean next(BatchView output, ObjList<SymbolTable> symbols) {
-            if (isDirectListed) {
-                if (!isDirectCompacted && directCount < directSlots) {
-                    compactDirectListed();
-                }
-                final int colCount = colWidths.length;
-                for (int c = 0; c < colCount; c++) {
-                    final ColumnView col = output.getColumn(c);
-                    col.of(ColumnView.LAYOUT_FIXED, directAddrs[c], (long) directCount * colWidths[c], 0, 0, symbols.getQuick(c));
-                    col.markLasting();
-                    col.mapIdentity(0);
-                }
-                output.setRowCount(directCount);
-                hasMore = false;
-                return false;
-            }
             // a fetch that waited for its reads goes on with the same rows
             if (!isLocating || !fetch.isPending()) {
                 final NativeOutputs outputs = output.getNativeOutputs(NativeOutputs.Kind.ROWS);

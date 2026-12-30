@@ -767,6 +767,16 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
     }
 
     @Override
+    public boolean isInlineFilter() {
+        return true;
+    }
+
+    @Override
+    public boolean isInlineSafe() {
+        return isNative() && !waitsAtOpen();
+    }
+
+    @Override
     public boolean isSingleFrameStage() {
         return !waitsAtOpen();
     }

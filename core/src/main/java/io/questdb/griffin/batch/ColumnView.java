@@ -251,6 +251,21 @@ public final class ColumnView {
     }
 
     /**
+     * Whether variable-length payload bytes live in a producer kernel arena outside {@link #dataOwner}.
+     */
+    public boolean hasExternalPayload() {
+        return hasExternalPayload;
+    }
+
+    /**
+     * Clears the external-payload mark for a self-contained computed column whose variable-length bytes live inside
+     * its own {@link #dataOwner}.
+     */
+    public void clearExternalPayload() {
+        hasExternalPayload = false;
+    }
+
+    /**
      * Marks a column whose {@code dataOwner} keeps its aux/data buffers alive for a lease, while variable-length
      * payload bytes live in a producer kernel arena and cannot be retained across operators.
      */
@@ -449,6 +464,11 @@ public final class ColumnView {
         }
         // Rust copies the types of the values with their entries
         hasRowArrayTypes = layout == LAYOUT_ARRAY;
+        // RowBatch emits LAYOUT_VARCHAR_SLICE with raw pointers into operator arenas unless backed by slice pages:
+        // keep dataOwner for intra-execution leases while refusing cross-operator/post-execution external pins.
+        if (layout == LAYOUT_VARCHAR_SLICE && slicePagesCount == 0) {
+            hasExternalPayload = true;
+        }
         dataOwner = owner;
         isTransient = owner == null && (dataAddress | auxAddress) != 0;
         mapDescribed(address, mappingOwner);
@@ -660,9 +680,13 @@ public final class ColumnView {
 
     void retain(BatchLease lease) {
         // a batch that outlives its call reads a mapping only through its owner: an operator's own list changes under it
-        assert indexAddress == 0 || mappingOwner != null : "published mapping without an owner";
+        if (indexAddress != 0 && mappingOwner == null) {
+            throw CairoException.nonCritical().put("published mapping without an owner");
+        }
         // a batch that outlives its call must not hold transient unowned buffers
-        assert !isTransient : "published transient column without an owner [layout=" + layout + ']';
+        if (isTransient) {
+            throw CairoException.nonCritical().put("published transient column without an owner [layout=").put(layout).put(']');
+        }
         lease.retain(dataOwner);
         lease.retain(mappingOwner);
     }

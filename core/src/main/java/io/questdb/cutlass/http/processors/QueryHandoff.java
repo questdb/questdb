@@ -26,5 +26,6 @@ package io.questdb.cutlass.http.processors;
 
 enum QueryHandoff {
     EXECUTE,
+    RECOMPILE,
     RESUME
 }

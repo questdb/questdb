@@ -24,7 +24,6 @@
 
 package io.questdb.griffin.engine.table;
 
-import io.questdb.cairo.AbstractFullPartitionFrameCursor;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ReaderScanProfile;
 import io.questdb.cairo.TableReader;
@@ -96,11 +95,11 @@ public interface TablePageFrameCursor extends PageFrameCursor {
      * partition frame cursor underneath.
      */
     /**
-     * Returns the underlying full partition cursor when this page-frame cursor is at a clean partition boundary
-     * with no active pushdown filter, allowing callers to coalesce small native partitions without opening them
-     * under the claim lock.
+     * Returns the underlying full or interval partition cursor when this page-frame cursor is at a clean partition
+     * boundary with no active pushdown filter, allowing callers to coalesce whole small native partitions without
+     * opening them under the claim lock.
      */
-    default @Nullable AbstractFullPartitionFrameCursor getFullPartitionCursorAtBoundary() {
+    default @Nullable PartitionFrameCursor getWholePartitionCursorAtBoundary() {
         return null;
     }
 

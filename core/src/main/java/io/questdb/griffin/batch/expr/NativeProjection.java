@@ -191,6 +191,11 @@ final class NativeProjection implements BatchOperator, LiveViewWalInput.ScratchR
     }
 
     @Override
+    public boolean isInlineSafe() {
+        return state.isSelfContained() && !waitsAtOpen();
+    }
+
+    @Override
     public boolean isSingleFrameStage() {
         return !waitsAtOpen();
     }

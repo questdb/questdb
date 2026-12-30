@@ -57,13 +57,6 @@ final class HashGroupsReader implements FetchedRows.GroupFetcher {
     private int set;
 
     /**
-     * A reader of the read columns of the groups. {@code groups}: owns what the reader has in the kernel.
-     */
-    HashGroupsReader(HashGroups groups) {
-        this(groups, groups.getSpec().getReadColumns(), true, false);
-    }
-
-    /**
      * A reader of the read columns of the groups, kept between executions when {@code isKept}.
      */
     HashGroupsReader(HashGroups groups, boolean isKept) {

@@ -113,7 +113,7 @@ public final class TableScan extends AbstractTableScan {
     private static final int COALESCE_MAX_PARTITIONS = 64;
     // Coalesce small native partitions only when the table has enough partitions to preserve
     // ample parallel morsel granularity across drivers while collapsing claim-lock overhead.
-    private static final int COALESCE_MIN_PARTITIONS = 256;
+    private static final int COALESCE_MIN_PARTITIONS = 64;
     private static final int COALESCE_TARGET_MORSELS = 64;
     // Maximum rows claimed in small slices on a mapped Parquet frame while a terminal sink is admitting.
     private static final int ADMITTING_PARQUET_SLICE_LIMIT = 65_536;
@@ -166,7 +166,6 @@ public final class TableScan extends AbstractTableScan {
     private @Nullable SqlExecutionContext openContext;
     private @Nullable PartitionFrameCursor origPartitionFrameCursor;
     private boolean isAllLocalOpen;
-    private boolean isAllNativeOpen;
     private volatile boolean isBriefDemand;
     private boolean isIndexOpen;
     private boolean isSamplingIndex;
@@ -395,6 +394,12 @@ public final class TableScan extends AbstractTableScan {
     }
 
     @Override
+    public long getMinTimestamp() {
+        return frames != null || liveView != null ? Long.MIN_VALUE
+                : MorselScan.minTimestamp(pageFrameCursor.getTableReader(), pageFrameCursor.hasIntervalFilter() ? pageFrameCursor.getIntervals() : null);
+    }
+
+    @Override
     public boolean canClaimAtOnce(MorselSource target) {
         if (index != null) {
             return false;
@@ -410,6 +415,24 @@ public final class TableScan extends AbstractTableScan {
 
     @Override
     public boolean hasMappedPages() {
+        return true;
+    }
+
+    /**
+     * Whether the currently open cursor reads Parquet, catalog, delta, or non-table partitions that must not
+     * execute inline on a network thread.
+     */
+    public boolean hasNonInlinePartitions() {
+        if (openCursor instanceof ReadParquetPageFrameCursor || openCursor instanceof LiveViewPageFrameCursor) {
+            return true;
+        }
+        if (openCursor instanceof TablePageFrameCursor tableCursor) {
+            final TableReader reader = tableCursor.getTableReader();
+            return reader == null
+                    || reader.hasParquetPartitions()
+                    || reader.hasCatalogPartitions()
+                    || reader.hasAnyDelta();
+        }
         return true;
     }
 
@@ -461,7 +484,6 @@ public final class TableScan extends AbstractTableScan {
         resetScanPrefilter();
         admittingClaimedRows = 0;
         isAllLocalOpen = false;
-        isAllNativeOpen = false;
         isBriefDemand = false;
         isIndexOpen = false;
         clearTopKPruner();
@@ -514,7 +536,6 @@ public final class TableScan extends AbstractTableScan {
         frameSerial = 0;
         isSingleFrameBound = false;
         isAllLocalOpen = canClaimOpenLocalFrame();
-        isAllNativeOpen = isAllLocalOpen && canClaimOpenNativeFrame();
         resetClaims();
     }
 
@@ -746,7 +767,6 @@ public final class TableScan extends AbstractTableScan {
             index.release();
         }
         isAllLocalOpen = false;
-        isAllNativeOpen = false;
         isBriefDemand = false;
         isIndexOpen = false;
         resetScanPrefilter();
@@ -974,7 +994,7 @@ public final class TableScan extends AbstractTableScan {
         if (rowsLeft == 0 || index != null && index.isComplete()) {
             return false;
         }
-        if (frameRow == frameRowHi && canDeferSmallNativePartitions(target) && tryClaimDeferredNativePartitions(target, maxRows)) {
+        if (frameRow == frameRowHi && !isSinkAdmitting && canDeferSmallNativePartitions(target) && tryClaimDeferredNativePartitions(target, maxRows)) {
             return true;
         }
         while (frameRow == frameRowHi) {
@@ -982,15 +1002,14 @@ public final class TableScan extends AbstractTableScan {
                 return false;
             }
         }
-        final boolean isAdmittingParquetSlice = isFrameDecoded
-                && isSinkAdmitting
+        final boolean isAdmittingSlice = isSinkAdmitting
                 && !target.isWholeFrameRequired()
                 && index == null
                 && tailCursor == null
                 && admittingClaimedRows < ADMITTING_PARQUET_SLICE_LIMIT;
         final boolean isWholeFrame = target.isWholeFrameRequired() || index != null && index.isLatest()
-                || coveredReader == null && isFrameDecoded && !isAdmittingParquetSlice;
-        final long rowLimit = isAdmittingParquetSlice
+                || coveredReader == null && isFrameDecoded && !isAdmittingSlice;
+        final long rowLimit = isAdmittingSlice
                 ? Math.min(maxRows, 4L * target.getBatchRows())
                 : index == null ? maxRows : index.rowLimit(coveredReader == null ? maxRows : index.coveredRowLimit(maxRows, target.getBatchRows()));
         final boolean isTail = isRowBackward() != (tailCursor != null);
@@ -1020,7 +1039,7 @@ public final class TableScan extends AbstractTableScan {
             return true;
         }
         rowsLeft -= hi - lo;
-        if (isAdmittingParquetSlice) {
+        if (isAdmittingSlice) {
             admittingClaimedRows += hi - lo;
         }
         if (isTail) {
@@ -1028,20 +1047,11 @@ public final class TableScan extends AbstractTableScan {
         } else {
             frameRow = hi;
         }
-        if (!hasFixedMorsels && !isWholeFrame && !isFrameDecoded && index == null && tailCursor == null
-                && frameRow == frameRowHi && rowsLeft > 0 && isAllNativeOpen
-                && hi - lo < maxRows
-                && openCursor instanceof TablePageFrameCursor tc
-                && tc.getTableReader() != null
-                && tc.getTableReader().getPartitionCount() >= COALESCE_MIN_PARTITIONS) {
-            final int maxParts = Math.min(COALESCE_MAX_PARTITIONS, Math.max(2, tc.getTableReader().getPartitionCount() / COALESCE_TARGET_MORSELS));
-            coalesceMoreOpenNativeFrames(target, maxRows, hi - lo, isTail, frame.getPartitionIndex(), maxParts);
-        }
         return true;
     }
 
     @Nullable AtomicFrameSlice tryPublishAtomicFrame(MorselSource target, int maxRows, int baseOrdinal) {
-        if (frame == null || isFrameDecoded || index != null || tailCursor != null || analysis != null
+        if (frame == null || isFrameDecoded || isSinkAdmitting || index != null || tailCursor != null || analysis != null
                 || retainer != null || target.isWholeFrameRequired() || maxRows <= 0) {
             return null;
         }
@@ -1105,53 +1115,55 @@ public final class TableScan extends AbstractTableScan {
         if (!(openCursor instanceof TablePageFrameCursor tableCursor) || tableCursor.isExternal()) {
             return false;
         }
-        if (tableCursor.getFullPartitionCursorAtBoundary() == null) {
+        final PartitionFrameCursor partCursor = tableCursor.getWholePartitionCursorAtBoundary();
+        if (partCursor == null) {
             return false;
         }
         final TableReader reader = tableCursor.getTableReader();
-        return reader != null && reader.hasSharedPartitions() && !reader.hasAnyDelta() && reader.getPartitionCount() >= COALESCE_MIN_PARTITIONS;
+        return reader != null && reader.hasSharedPartitions() && !reader.hasAnyDelta()
+                && reader.getPartitionCount() >= COALESCE_MIN_PARTITIONS
+                && partCursor.getRemainingWholePartitionCount() >= 2;
     }
 
     private boolean peekHasSmallNativePartition() {
         final TablePageFrameCursor tableCursor = (TablePageFrameCursor) openCursor;
-        final AbstractFullPartitionFrameCursor full = tableCursor.getFullPartitionCursorAtBoundary();
-        if (full == null) {
+        final PartitionFrameCursor partCursor = tableCursor.getWholePartitionCursorAtBoundary();
+        if (partCursor == null) {
             return false;
         }
         final TableReader reader = tableCursor.getTableReader();
         final long maxSmallPartRows = Math.min(BatchRuntime.LONG_BATCH_ROW_COUNT, tableCursor.getPageFrameMaxRows());
-        int p = full.peekNextPartitionIndex();
-        while (p >= 0) {
-            final long partRows = reader.getPartitionRowCountFromMetadata(p);
-            if (partRows >= 1) {
-                return !reader.getTxFile().isPartitionParquet(p)
-                        && !reader.getTxFile().isPartitionComposite(p)
-                        && partRows <= maxSmallPartRows;
-            }
-            p = full.peekPartitionIndexAfter(p);
+        final int p = partCursor.peekNextWholePartitionIndex();
+        if (p < 0) {
+            return false;
         }
-        return false;
+        final long partRows = reader.getPartitionRowCountFromMetadata(p);
+        return partRows >= 1
+                && !reader.getTxFile().isPartitionParquet(p)
+                && !reader.getTxFile().isPartitionComposite(p)
+                && partRows <= maxSmallPartRows;
     }
 
     private boolean tryClaimDeferredNativePartitions(MorselSource target, int maxRows) {
         final TablePageFrameCursor tableCursor = (TablePageFrameCursor) openCursor;
-        final AbstractFullPartitionFrameCursor full = tableCursor.getFullPartitionCursorAtBoundary();
-        if (full == null) {
+        final PartitionFrameCursor partCursor = tableCursor.getWholePartitionCursorAtBoundary();
+        if (partCursor == null) {
             return false;
         }
         final TableReader reader = tableCursor.getTableReader();
         final long maxSmallPartRows = Math.min(BatchRuntime.LONG_BATCH_ROW_COUNT, tableCursor.getPageFrameMaxRows());
-        final int maxCoalesceParts = Math.min(COALESCE_MAX_PARTITIONS, Math.max(2, reader.getPartitionCount() / COALESCE_TARGET_MORSELS));
+        final int remainingParts = partCursor.getRemainingWholePartitionCount();
+        final int maxCoalesceParts = Math.min(COALESCE_MAX_PARTITIONS, Math.max(2, remainingParts / COALESCE_TARGET_MORSELS));
         int coalesced = 0;
         int totalRows = 0;
         while (coalesced < maxCoalesceParts && rowsLeft > 0) {
-            final int p = full.peekNextPartitionIndex();
+            final int p = partCursor.peekNextWholePartitionIndex();
             if (p < 0) {
                 break;
             }
             final long partRows = reader.getPartitionRowCountFromMetadata(p);
             if (partRows < 1) {
-                full.advancePartitionIndex();
+                partCursor.advanceWholePartitionIndex(p, 0);
                 continue;
             }
             if (partRows > maxSmallPartRows || reader.getTxFile().isPartitionParquet(p) || reader.getTxFile().isPartitionComposite(p)) {
@@ -1159,7 +1171,7 @@ public final class TableScan extends AbstractTableScan {
             }
             if (skipLeft >= partRows) {
                 skipLeft -= partRows;
-                full.advancePartitionIndex();
+                partCursor.advanceWholePartitionIndex(p, partRows);
                 continue;
             }
             final long avail = partRows - skipLeft;
@@ -1177,7 +1189,7 @@ public final class TableScan extends AbstractTableScan {
                 hi = lo + take;
             }
             skipLeft = 0;
-            full.advancePartitionIndex();
+            partCursor.advanceWholePartitionIndex(p, partRows);
             if (coalesced == 0) {
                 target.beginCoalescedPartitions(reader, columnIndexes, columnSizeShifts, isBackward);
             }
@@ -1193,49 +1205,6 @@ public final class TableScan extends AbstractTableScan {
             return true;
         }
         return false;
-    }
-
-    private void coalesceMoreOpenNativeFrames(MorselSource target, int maxRows, int initialRows, boolean isTail, int firstPartIndex, int maxParts) {
-        int totalRows = initialRows;
-        int coalesced = 1;
-        int prevPartIndex = firstPartIndex;
-        while (totalRows < maxRows && coalesced < maxParts && rowsLeft > 0) {
-            if (!nextFrame()) {
-                return;
-            }
-            if (isFrameDecoded || frame.getPartitionIndex() == prevPartIndex) {
-                // Leave Parquet frames or sub-partition splits ready in `frame` for the next morsel.
-                return;
-            }
-            final int avail = frameRowHi - frameRow;
-            final int budget = (int) Math.min(maxRows - totalRows, rowsLeft);
-            if (avail > budget) {
-                // Keep larger native frames whole for their own morsel rather than splitting unnecessarily.
-                return;
-            }
-            final int lo;
-            final int hi;
-            if (isTail) {
-                lo = frameRowHi - avail;
-                hi = frameRowHi;
-            } else {
-                lo = frameRow;
-                hi = frameRow + avail;
-            }
-            prevPartIndex = frame.getPartitionIndex();
-            target.appendCoalescedFrame(frame, frameSerial, lo, hi, !isTail && requestedRowIds == RowIds.ORDINAL ? claimedScanRows() - lo : -1);
-            if (analysis != null) {
-                countAnalyzedMorselBytes(frame, false, lo, hi);
-            }
-            rowsLeft -= avail;
-            if (isTail) {
-                frameRowHi = lo;
-            } else {
-                frameRow = hi;
-            }
-            totalRows += avail;
-            coalesced++;
-        }
     }
 
     /**
@@ -1665,17 +1634,6 @@ public final class TableScan extends AbstractTableScan {
         return !ParquetFilterState.canActivateUnfilteredMmapSlicing(reader, table.getSharedQueryWorkerCount());
     }
 
-    private boolean canClaimOpenNativeFrame() {
-        if (index != null || frames != null || liveView != null || retainer != null) {
-            return false;
-        }
-        if (!(openCursor instanceof TablePageFrameCursor table) || table.isExternal() || table.hasActivePushdownFilter()) {
-            return false;
-        }
-        final TableReader reader = table.getTableReader();
-        return reader != null && reader.hasAllNativePartitionsAndActiveColumnsOpen();
-    }
-
     private void clearPeeked() {
         peekedFrame = null;
         isPeekedEmpty = false;
@@ -1904,7 +1862,7 @@ public final class TableScan extends AbstractTableScan {
         }
         if (openCursor instanceof TablePageFrameCursor tableCursor) {
             final TableReader reader = tableCursor.getTableReader();
-            return reader != null && reader.hasParquetPartitions() && !reader.hasAnyDelta();
+            return reader != null && !reader.hasAnyDelta();
         }
         return false;
     }

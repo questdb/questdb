@@ -179,6 +179,45 @@ public class ConcurrentAssociativeCache<V> implements AssociativeCache<V> {
     }
 
     @Override
+    public V pollIf(@NotNull CharSequence key, @Nullable Function<V, V> acquire, @NotNull Predicate<V> filter) {
+        final int row = row(key);
+        final String[] rowKeys = keys.getQuick(row);
+        final V[] rowValues = values.getQuick(row);
+        V value = null;
+        boolean isTransferred = false;
+
+        synchronized (rowKeys) {
+            for (int i = 0; i < blocks; i++) {
+                if (rowKeys[i] == null) {
+                    break;
+                }
+                if (rowValues[i] != null && Chars.equals(key, rowKeys[i])) {
+                    if (!filter.test(rowValues[i])) {
+                        return null;
+                    }
+                    value = rowValues[i];
+                    final V lease = acquire != null ? acquire.apply(value) : null;
+                    if (lease == null) {
+                        rowValues[i] = null;
+                        isTransferred = true;
+                    } else {
+                        value = lease;
+                    }
+                    break;
+                }
+            }
+        }
+
+        if (value != null) {
+            if (isTransferred) {
+                cachedGauge.dec();
+            }
+            hitCounter.inc();
+        }
+        return value;
+    }
+
+    @Override
     public void put(@NotNull CharSequence key, @Nullable V value) {
         put(key, value, false);
     }

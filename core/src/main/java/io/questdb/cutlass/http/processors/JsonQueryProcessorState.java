@@ -48,6 +48,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionOwner;
 import io.questdb.griffin.batch.BatchProtocolEncoder;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.batch.kernel.NativeEncode;
 import io.questdb.griffin.engine.ops.Operation;
@@ -1553,6 +1554,10 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
 
     boolean hasActiveBatchExecutionWork() {
         return hasActiveSqlExecutionWork() && resultBatch != null;
+    }
+
+    boolean isInlineBatchCursor() {
+        return resultBatch != null && BatchRecordCursorFactory.isCursorInlineReady(cursor);
     }
 
     boolean hasActiveSqlExecutionWork() {

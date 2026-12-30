@@ -42,6 +42,14 @@ public final class SelectCache {
         return cache.poll(key, QueryProgress::acquireSharedPlan);
     }
 
+    public static RecordCursorFactory pollIf(
+            AssociativeCache<RecordCursorFactory> cache,
+            CharSequence key,
+            java.util.function.Predicate<RecordCursorFactory> filter
+    ) {
+        return cache.pollIf(key, QueryProgress::acquireSharedPlan, filter);
+    }
+
     public static void release(
             AssociativeCache<RecordCursorFactory> cache,
             CharSequence key,
