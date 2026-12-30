@@ -2333,6 +2333,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
     }
 
+    public void closeWalSegmentFiles() {
+        if (segmentFileCache != null) {
+            segmentFileCache.closeWalFiles();
+        }
+    }
+
     public ColumnVersionReader columnVersionReader() {
         return columnVersionWriter;
     }
@@ -4573,6 +4579,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     public void goPassive() {
         Misc.freeObjListAndKeepObjects(o3MemColumns1);
         Misc.freeObjListAndKeepObjects(o3MemColumns2);
+        closeWalSegmentFiles();
     }
 
     public boolean hasO3() {
@@ -6923,6 +6930,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         }
                     }
                 }
+
+                if (walTxnDetails.isLastSegmentUsage(seqTxn)) {
+                    segmentFileCache.closeWalSegmentFiles(walTxnDetails.getWalSegment(seqTxn));
+                }
             }
 
             LOG.info().$("skipping replaced WAL transactions [table=").$(tableToken)
@@ -7667,6 +7678,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         // putting it inside the try block will cause the WAL files to be closed twice in the finally block
         // in case of the exception.
         segmentFileCache.mmapWalColumns(segmentCopyInfo, metadata, path);
+        boolean success = true;
         try {
             final long timestampAddr;
             final boolean copiedToMemory;
@@ -7763,11 +7775,14 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 o3Columns = o3MemColumns1;
             }
             return blockTransactionCount;
+        } catch (Throwable th) {
+            success = false;
+            throw th;
         } finally {
             if (memColumnShifted) {
                 clearMemColumnShifts();
             }
-            segmentFileCache.closeWalFiles(segmentCopyInfo, metadata.getColumnCount());
+            segmentFileCache.closeWalFiles(segmentCopyInfo, metadata.getColumnCount(), success);
             if (tempDirectMemList != null) {
                 tempDirectMemList.resetCapacity();
             }
@@ -11335,6 +11350,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // save point keep their txn), and the apply job applies its transactions again from the WAL, which the WAL
     // purge keeps from seqTxn on.
     private boolean discardWalLag(String reason) {
+        closeWalSegmentFiles();
         final int lagTxnCount = txWriter.getLagTxnCount();
         final int lagRowCount = txWriter.getLagRowCount();
         if (lagTxnCount == 0 && lagRowCount == 0) {
@@ -11566,9 +11582,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         Misc.free(walTxnDetails);
         Misc.free(blockFileWriter);
         tempDirectMemList = Misc.free(tempDirectMemList);
-        if (segmentFileCache != null) {
-            segmentFileCache.closeWalFiles();
-        }
+        closeWalSegmentFiles();
         updateOperatorImpl = Misc.free(updateOperatorImpl);
         convertOperatorImpl = Misc.free(convertOperatorImpl);
         dropIndexOperator = null;
@@ -19156,6 +19170,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             walPath.trimTo(walRootPathLen);
             if (rowLo < rowHi) {
                 segmentFileCache.closeWalFiles(isLastSegmentUsage || !success, walIdSegmentId, initialSize);
+            } else if (isLastSegmentUsage || !success) {
+                segmentFileCache.closeWalSegmentFiles(walIdSegmentId);
             }
         }
     }
@@ -22353,6 +22369,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     private void rewriteAndSwapMetadata(TableWriterMetadata metadata) {
+        closeWalSegmentFiles();
         final int metadataEffectiveCommitMode = metaSwapCommitMode(getFlushCommitMode());
         // create new _meta.swp
         this.metaSwapIndex = rewriteMetadata(metadata, metadataEffectiveCommitMode);

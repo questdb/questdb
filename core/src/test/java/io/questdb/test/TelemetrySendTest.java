@@ -722,10 +722,10 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                             h1 + ",1000,4\n"
                                     + h1 + ",2000,2\n"
                                     + h1 + ",3000,4\n"
+                                    + (h1 + 500L) + ",20,2\n"
                                     + h2 + ",1000,32767\n"
                                     + h2 + ",2000,1\n"
-                                    + h2 + ",3000,32767\n"
-                                    + (h1 + 500L) + ",20,2\n",
+                                    + h2 + ",3000,32767\n",
                             collected.toString()
                     );
                     Assert.assertEquals(0, engine.getBusyReaderCount());
@@ -817,10 +817,10 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                             h1 + ",1000,4\n"
                                     + h1 + ",2000,2\n"
                                     + h1 + ",3000,4\n"
+                                    + (h1 + 700L) + ",21,3\n"
                                     + h2 + ",1000,32767\n"
                                     + h2 + ",2000,1\n"
-                                    + h2 + ",3000,32767\n"
-                                    + (h1 + 700L) + ",21,3\n",
+                                    + h2 + ",3000,32767\n",
                             collected.toString()
                     );
                     Assert.assertEquals(0, engine.getBusyReaderCount());
@@ -1214,11 +1214,19 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                     Assert.assertEquals(0, engine.getBusyReaderCount());
 
                     // Next normal interval recompiles usageFactory and sends only rows at or after the preserved cursor.
+                    // The collector takes lastUpdated from the last row, even when the latest hour has only WAL data.
+                    final long walOnlyHour = baseHour + Micros.HOUR_MICROS;
+                    engine.execute("INSERT INTO \"" + walTable + "\" (created, rowCount, latency) VALUES (" + (walOnlyHour + 1) + "::timestamp, 3000, 4000.0)", sqlCtx);
+                    wallMicros.addAndGet(Micros.HOUR_MICROS);
                     monoNanos.addAndGet(TimeUnit.HOURS.toNanos(1));
                     Assert.assertFalse(recoveryJob.run(Job.RUNNING_STATUS));
                     Assert.assertEquals(reqBeforeDrop + 4, collector.requests.size());
                     Assert.assertEquals("/add", collector.requests.get(reqBeforeDrop + 3).path);
-                    TestUtils.assertContains(collector.requests.get(reqBeforeDrop + 3).body, "[\"" + (baseHour + 10L * Micros.MINUTE_MICROS) + "\",13,2]");
+                    TestUtils.assertContains(
+                            collector.requests.get(reqBeforeDrop + 3).body,
+                            "\"dataset\":[[\"" + (baseHour + 10L * Micros.MINUTE_MICROS) + "\",13,2],"
+                                    + "[\"" + walOnlyHour + "\",1000,3],[\"" + walOnlyHour + "\",2000,1],[\"" + walOnlyHour + "\",3000,4]]"
+                    );
                     Assert.assertFalse(collector.requests.get(reqBeforeDrop + 3).body.contains("[\"" + (baseHour - 30L * Micros.MINUTE_MICROS) + "\",12,1]"));
                     Assert.assertEquals(0, engine.getBusyReaderCount());
                 }
