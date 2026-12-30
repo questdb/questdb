@@ -804,7 +804,7 @@ public final class SqlBinder implements Mutable {
             aggregateBinder.validateHorizonGroupBy(model, source, sourcePlan.getOutput());
         }
         if (model.isDistinct() && isOrderBound) {
-            aggregateBinder.validateDistinctOrder(model, source, sourcePlan.getOutput());
+            aggregateBinder.validateDistinctOrder(model, source, sourcePlan);
         }
         windowBinder.validateWindowOrder(model, source);
         final boolean hasWindows = windowBinder.hasWindows(model, source);

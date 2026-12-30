@@ -1189,7 +1189,7 @@ final class TemporalJoinBinder implements Mutable {
         }
         if (model.isDistinct()) {
             if (isOrderBound) {
-                aggregateBinder.validateDistinctOrder(model, source, plan.getOutput());
+                aggregateBinder.validateDistinctOrder(model, source, plan);
             }
             return orderBinder.bindLimit(aggregateBinder.bindDistinct(model, source, plan, project, executionContext), model, isOrderBound, executionContext);
         }

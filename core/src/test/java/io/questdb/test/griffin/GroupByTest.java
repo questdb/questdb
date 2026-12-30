@@ -1247,6 +1247,176 @@ public class GroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDistinctOrderBySelectedExpression() throws Exception {
+        // The remainder is 0 for two values of z. An ORDER BY that repeats a selected expression, whole or as an operand
+        // and with or without qualifiers, sorts by the selected value, so DISTINCT still merges the two rows.
+        assertMemoryLeak(() -> {
+            createJoinedTables();
+            final String join = " FROM b JOIN a ON a.id = b.id ";
+            final String windowJoin = "WINDOW JOIN p RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING ";
+            final String[][] blocks = {
+                    {"SELECT DISTINCT a.*, b.z % 10 d" + join, "", ""},
+                    {"SELECT DISTINCT a.id, a.k, b.z % 10 d" + join, "", ""},
+                    {"SELECT DISTINCT a.*, z % 10 d" + join, "", ""},
+                    {"SELECT DISTINCT a.*, b.z % 10 d" + join + "GROUP BY a.id, a.k, b.z % 10 ", "", ""},
+                    {"SELECT DISTINCT a.*, b.z % 10 d" + join + "GROUP BY a.id, a.k, b.z ", "", ""},
+                    {"SELECT DISTINCT a.*, b.z % 10 d, min(k) m" + join, "\tm", "\t7", "\t8"},
+                    {"SELECT DISTINCT a.*, b.z % 10 d, min(a.k) m" + join + "GROUP BY a.id, a.k, b.z ", "\tm", "\t7", "\t8"},
+                    {"SELECT DISTINCT a.*, b.z % 10 d, max(b.z) OVER () m" + join, "\tm", "\t20", "\t20"},
+                    {"SELECT DISTINCT a.id, a.k, z % 10 d, max(b.z) OVER () m" + join, "\tm", "\t20", "\t20"},
+                    {"SELECT DISTINCT a.*, b.z % 10 d, sum(p.bid) s" + join + windowJoin, "\ts", "\t900", "\t900"},
+                    // f reads the value of e
+                    {"SELECT DISTINCT a.*, b.z % 10 d, a.k + 0 e, e + 1 f" + join, "\te\tf", "\t7\t8", "\t8\t9"},
+            };
+            for (String[] block : blocks) {
+                final String first = block[block.length - 2];
+                final String second = block[block.length - 1];
+                for (String order : new String[]{"z % 10", "b.z % 10", "B.Z % 1_0", "z % 10, k, b.z % 10 DESC", "(z % 10) * 2 + 1", "-(-(b.z % 10))"}) {
+                    assertQuery(block[0] + "ORDER BY " + order)
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("id\tk\td" + block[1] + "\n1\t7\t0" + first + "\n2\t8\t1" + second + "\n1\t7\t5" + first + "\n");
+                }
+                for (String order : new String[]{"z % 10 DESC", "-(z % 10)", "-(b.z % 10)", "k * 0, 1 - (z % 10)"}) {
+                    assertQuery(block[0] + "ORDER BY " + order)
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("id\tk\td" + block[1] + "\n1\t7\t5" + first + "\n2\t8\t1" + second + "\n1\t7\t0" + first + "\n");
+                }
+                // another expression over the same column has no one value for a row that DISTINCT returns
+                for (String[] order : new String[][]{{"", "z", " % 9"}, {"-(", "b.z", " % 9)"}, {"z % 10, ", "z", ""}, {"(z % 10) + ", "z", ""}}) {
+                    assertQuery(block[0] + "ORDER BY " + order[0] + order[1] + order[2])
+                            .noLeakCheck()
+                            .fails((block[0] + "ORDER BY " + order[0]).length(), "ORDER BY expressions must appear in select list. Invalid column: " + order[1]);
+                }
+            }
+
+            // a key that the select list spells in another way is selected, so an aggregate has one value for each row
+            for (String key : new String[]{"b.z % 10", "z % 10"}) {
+                assertQuery("SELECT DISTINCT a.*, b.z % 10 d" + join + "GROUP BY a.id, a.k, " + key + " ORDER BY sum(b.z) DESC")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tk\td
+                                1\t7\t0
+                                1\t7\t5
+                                2\t8\t1
+                                """);
+            }
+
+            // a constant argument stays constant when the select list holds an equal value
+            assertQuery("SELECT DISTINCT a.id, 1 + 1 c, max(b.z) OVER () m" + join + "ORDER BY round(-a.id / 3.0, 1 + 1)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc\tm
+                            2\t2\t20
+                            1\t2\t20
+                            """);
+
+            // two calls that differ in their windows are two expressions
+            final String window = "SELECT DISTINCT a.k, max(b.z) OVER (PARTITION BY a.id) m" + join + "ORDER BY -";
+            assertQuery(window + "max(b.z) OVER (PARTITION BY a.id)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tm
+                            7\t20
+                            8\t1
+                            """);
+            assertQuery(window + "max(b.z) OVER (PARTITION BY b.y)")
+                    .noLeakCheck()
+                    .fails(window.length(), "ORDER BY expressions must appear in select list. Invalid column: max");
+            final String aggregate = "SELECT DISTINCT a.k, max(b.z) m" + join + "ORDER BY -";
+            assertQuery(aggregate + "max(b.z) OVER ()")
+                    .noLeakCheck()
+                    .fails(aggregate.length(), "ORDER BY expressions must appear in select list. Invalid column: max");
+
+            for (String select : new String[]{"SELECT ", "SELECT DISTINCT "}) {
+                for (String order : new String[]{"z % 10", "-(-(b.z % 10))"}) {
+                    assertQuery(select + "ts, b.z % 10 d, count() c FROM b SAMPLE BY 1d ORDER BY " + order)
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .returns("""
+                                    ts\td\tc
+                                    1970-01-01T00:00:00.000000Z\t0\t2
+                                    1970-01-01T00:00:00.000000Z\t1\t1
+                                    1970-01-01T00:00:00.000000Z\t5\t1
+                                    """);
+                }
+            }
+
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 10);
+            for (String select : new String[]{"SELECT DISTINCT a.id, b.z % $1 d", "SELECT DISTINCT a.id, b.z % $1 d, max(b.z) OVER () m"}) {
+                final String suffix = select.endsWith("m") ? "\t20" : "";
+                assertQuery(select + join + "ORDER BY -(z % $1)")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("id\td" + (suffix.isEmpty() ? "" : "\tm") + "\n1\t5" + suffix + "\n2\t1" + suffix + "\n1\t0" + suffix + "\n");
+            }
+        });
+    }
+
+    @Test
+    public void testDistinctOrderByUnselectedArrayElement() throws Exception {
+        assertMemoryLeak(() -> {
+            createJoinedTables();
+            execute("INSERT INTO u VALUES (1, ARRAY[5.0, 2.0])");
+            for (String select : new String[]{"SELECT DISTINCT id FROM u ORDER BY ", "SELECT DISTINCT id, max(id) OVER () m FROM u ORDER BY "}) {
+                for (String order : new String[]{"", "id, "}) {
+                    assertQuery(select + order + "arr[1]")
+                            .noLeakCheck()
+                            .fails((select + order).length(), "ORDER BY expressions must appear in select list. Invalid column: arr");
+                }
+            }
+            for (String order : new String[]{"arr[2] DESC", "-arr[2]", "-u.arr[2]"}) {
+                assertQuery("SELECT DISTINCT id, arr[2] x, max(id) OVER () m FROM u ORDER BY " + order)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                id\tx\tm
+                                2\t3.0\t2
+                                1\t2.0\t2
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testDistinctSubsampleOrderByOutputNameInExpression() throws Exception {
+        // the ORDER BY of a SUBSAMPLE reads the sampled output, so z is the selected value there, also within an
+        // expression, although an unselected source column bears the name
+        assertMemoryLeak(() -> {
+            createJoinedTables();
+            final String join = " FROM b JOIN a ON a.id = b.id ";
+            final String[][] blocks = {
+                    {"SELECT DISTINCT a.*, b.ts, b.z % 10 z" + join, "", ""},
+                    {"SELECT DISTINCT a.id, a.k, b.ts, b.z % 10 z" + join, "", ""},
+                    {"SELECT DISTINCT a.*, b.ts, b.z % 10 z, count() n" + join, "\tn", "\t1"},
+                    {"SELECT DISTINCT a.*, b.ts, b.z % 10 z, max(b.y) OVER () m" + join, "\tm", "\t3"},
+            };
+            for (String[] block : blocks) {
+                for (String order : new String[]{"-z, ts", "z * -1, ts", "z DESC, ts::LONG"}) {
+                    assertQuery(block[0] + "SUBSAMPLE uniform(10) ORDER BY " + order)
+                            .noLeakCheck()
+                            .returns("id\tk\tts\tz" + block[1]
+                                    + "\n1\t7\t1970-01-01T00:00:03.000000Z\t5" + block[2]
+                                    + "\n2\t8\t1970-01-01T00:00:04.000000Z\t1" + block[2]
+                                    + "\n1\t7\t1970-01-01T00:00:01.000000Z\t0" + block[2]
+                                    + "\n1\t7\t1970-01-01T00:00:02.000000Z\t0" + block[2] + "\n");
+                }
+                for (String unselected : new String[]{"y", "b.z"}) {
+                    final String query = block[0] + "SUBSAMPLE uniform(10) ORDER BY -";
+                    assertQuery(query + unselected)
+                            .noLeakCheck()
+                            .fails(query.length(), "ORDER BY expressions must appear in select list. Invalid column: " + unselected);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testDistinctWildcardOrderByGeneratedName() throws Exception {
         // a.* and b.id both output an id, and the second one takes the name id1. A bare ORDER BY name reads the output
         // column first, also when an unselected column of the source bears that name.
@@ -1307,13 +1477,16 @@ public class GroupByTest extends AbstractCairoTest {
                             2\t8\t2\t900
                             1\t7\t1\t900
                             """);
-            assertQuery("SELECT DISTINCT a.*, b.id, b.ts" + join + "SUBSAMPLE lttb(k, 2) ORDER BY id1 DESC")
-                    .noLeakCheck()
-                    .returns("""
-                            id\tk\tid1\tts
-                            2\t8\t2\t1970-01-01T00:00:04.000000Z
-                            1\t7\t1\t1970-01-01T00:00:01.000000Z
-                            """);
+            // under SUBSAMPLE, an expression reads the output column as well
+            for (String order : new String[]{"id1 DESC", "-id1"}) {
+                assertQuery("SELECT DISTINCT a.*, b.id, b.ts" + join + "SUBSAMPLE lttb(k, 2) ORDER BY " + order)
+                        .noLeakCheck()
+                        .returns("""
+                                id\tk\tid1\tts
+                                2\t8\t2\t1970-01-01T00:00:04.000000Z
+                                1\t7\t1\t1970-01-01T00:00:01.000000Z
+                                """);
+            }
 
             // no output column bears the name, or the item reads the source column: an expression does, as does c.id1
             final String[][] unselectedColumns = {
@@ -1324,6 +1497,7 @@ public class GroupByTest extends AbstractCairoTest {
                     {"SELECT DISTINCT a.*, max(b.z) OVER () m" + join + "ORDER BY ", "id1"},
                     {"SELECT DISTINCT a.*, sum(p.bid) s" + join + windowJoin + "ORDER BY ", "id1"},
                     {"SELECT DISTINCT a.*, b.ts" + join + "SUBSAMPLE lttb(k, 2) ORDER BY ", "id1"},
+                    {"SELECT DISTINCT a.*, b.ts" + join + "SUBSAMPLE lttb(k, 2) ORDER BY -", "id1"},
                     {"SELECT DISTINCT a.*, b.id" + join + "ORDER BY -", "id1"},
                     {"SELECT DISTINCT a.*, b.id" + join + "ORDER BY id1, -", "id1"},
                     {"SELECT DISTINCT a.*, b.id" + join + "ORDER BY ", "c.id1"},
@@ -1432,6 +1606,17 @@ public class GroupByTest extends AbstractCairoTest {
                                 2\t8\t1
                                 """);
             }
+            // the wildcard gives no column the name z, which reads the column that zz selects
+            assertQuery("SELECT DISTINCT a.*, b.z zz" + join + "ORDER BY z DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tk\tzz
+                            1\t7\t20
+                            1\t7\t10
+                            1\t7\t5
+                            2\t8\t1
+                            """);
             for (String select : new String[]{"*", "a.*, b.*"}) {
                 assertQuery("SELECT DISTINCT " + select + join + "ORDER BY -b.z")
                         .noLeakCheck()

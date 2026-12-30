@@ -135,7 +135,7 @@ final class OrderBinder implements Mutable {
                     final BindScope.SubstitutionScope substitution = scope.substitution();
                     substitution.nodes.clear();
                     substitution.columns.clear();
-                    collectOrderSubstitutions(order, sourceScope, scopeAlias, project, visibleCount, source.getSubsample() != null, null, null);
+                    collectOrderSubstitutions(order, sourceScope, scopeAlias, project, visibleCount, source.getSubsample() != null);
                     expression = ctx.functionBinder.bind(order, project.getOutput(), null,
                             substitution.nodes, substitution.columns, executionContext);
                     if (expression instanceof ColumnExpression column) {
@@ -633,23 +633,14 @@ final class OrderBinder implements Mutable {
     }
 
     /**
-     * Collects the substitutions that bind an ORDER BY expression over the columns of {@code project}. With
-     * {@code selected}, a window call that spells a selected expression reads that expression's column.
+     * Collects the substitutions that bind an ORDER BY expression over the columns of {@code project}.
      */
     void collectOrderSubstitutions(
             ExpressionNode expression, OutputSchema input, CharSequence scopeAlias, ProjectPlan project, int visibleCount,
-            boolean isAliasPreferred, ObjList<ExpressionNode> selected, QueryModel source
+            boolean isAliasPreferred
     ) throws SqlException {
         final BindScope.SubstitutionScope substitution = ctx.scope().substitution();
         if (expression == null) {
-            return;
-        }
-        if (selected != null && expression.windowExpression != null) {
-            final int index = selectedOrderIndex(expression, selected, input, source, null);
-            assert index >= 0;
-            final OutputSchema output = project.getOutput();
-            substitution.nodes.add(expression);
-            substitution.columns.add(ctx.planNodes.columns.next().of(output.getColumnId(index), output.getColumnType(index), expression.position));
             return;
         }
         if (expression.type == ExpressionNode.LITERAL) {
@@ -673,7 +664,7 @@ final class OrderBinder implements Mutable {
             return;
         }
         for (int i = 0, n = expression.operandCount(); i < n; i++) {
-            collectOrderSubstitutions(expression.operandAt(i), input, scopeAlias, project, visibleCount, isAliasPreferred, selected, source);
+            collectOrderSubstitutions(expression.operandAt(i), input, scopeAlias, project, visibleCount, isAliasPreferred);
         }
     }
 

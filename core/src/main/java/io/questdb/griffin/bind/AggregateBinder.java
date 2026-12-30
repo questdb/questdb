@@ -59,6 +59,8 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.IntObjHashMap;
+import io.questdb.std.LowerCaseCharSequenceHashSet;
+import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
@@ -85,6 +87,9 @@ final class AggregateBinder implements Mutable {
     // the calls and operators whose operands a walk of an expression has yet to visit
     private final ObjList<ExpressionNode> operandNodes = new ObjList<>();
     private final OrderBinder orderBinder;
+    private final LowerCaseCharSequenceIntHashMap outputNameSequences = new LowerCaseCharSequenceIntHashMap();
+    // the names the select list gives the output columns before the one isOutputName looks at
+    private final LowerCaseCharSequenceHashSet outputNames = new LowerCaseCharSequenceHashSet();
     private final SampleByBinder sampleByBinder;
 
     AggregateBinder(BindContext ctx, OrderBinder orderBinder, SampleByBinder sampleByBinder) {
@@ -105,6 +110,8 @@ final class AggregateBinder implements Mutable {
         havingValues.clear();
         horizonGroupingKeys.clear();
         operandNodes.clear();
+        outputNameSequences.clear();
+        outputNames.clear();
     }
 
     /**
@@ -260,15 +267,6 @@ final class AggregateBinder implements Mutable {
         final CharSequence name = GenericLexer.unquote(literal.token);
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
             if (isNameSpelling(ctx.selectName(model, i), name)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private boolean isSelectedExpression(ExpressionNode expression, QueryModel model) {
-        for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            if (ExpressionNode.compareNodesExact(expression, ctx.selectAst(model, i))) {
                 return true;
             }
         }
@@ -1022,6 +1020,34 @@ final class AggregateBinder implements Mutable {
         }
     }
 
+    /**
+     * Collects the substitutions that bind an ORDER BY expression above the DISTINCT over {@code project}: a selected
+     * expression within it reads the column that holds the value, so that the rows DISTINCT merges keep one sort key,
+     * and a name reads the column it spells. A constant stays in place, as some calls take no column there.
+     */
+    private void collectDistinctOrderSubstitutions(
+            ExpressionNode expression, QueryModel model, QueryModel source, OutputSchema input, ProjectPlan project, int visibleCount
+    ) throws SqlException {
+        if (expression == null || isConstantGroupingExpression(expression)) {
+            return;
+        }
+        if (expression.type == ExpressionNode.LITERAL) {
+            orderBinder.collectOrderSubstitutions(expression, input, sourceAlias(source), project, visibleCount, false);
+            return;
+        }
+        final int index = selectedOutputIndex(expression, model, source, input);
+        if (index >= 0) {
+            final BindScope.SubstitutionScope substitution = ctx.scope().substitution();
+            final OutputSchema output = project.getOutput();
+            substitution.nodes.add(expression);
+            substitution.columns.add(ctx.planNodes.columns.next().of(output.getColumnId(index), output.getColumnType(index), expression.position));
+            return;
+        }
+        for (int i = 0, n = expression.operandCount(); i < n; i++) {
+            collectDistinctOrderSubstitutions(expression.operandAt(i), model, source, input, project, visibleCount);
+        }
+    }
+
     private void collectGroupingExpressions(ExpressionNode expression, QueryModel model, QueryModel source, GroupingPlan aggregate, SqlExecutionContext context) throws SqlException {
         collectGroupingExpressions(expression, model, source, aggregate, context, false);
     }
@@ -1187,7 +1213,7 @@ final class AggregateBinder implements Mutable {
      * An outer column may be qualified in one of them only, unless the select list gives its name to a column: ORDER BY,
      * and without GROUP BY a later select expression, reads that column by the unqualified name, but HAVING the outer
      * one. A PIVOT, which has no {@code model}, keeps a key for each spelling. A HAVING name that reads a select alias
-     * is no column of the input.
+     * is no column of the input. Two window calls are one only when they are the same expression.
      */
     private boolean equalGroupingExpressions(ExpressionNode left, ExpressionNode right, QueryModel model, QueryModel source, OutputSchema input) {
         if (left == right) {
@@ -1196,7 +1222,7 @@ final class AggregateBinder implements Mutable {
         if (left == null || right == null || left.type != right.type || left.paramCount != right.paramCount) {
             return false;
         }
-        if (left.type == ExpressionNode.QUERY) {
+        if (left.type == ExpressionNode.QUERY || left.windowExpression != null || right.windowExpression != null) {
             return ExpressionNode.compareNodesExact(left, right);
         }
         if (left.type == ExpressionNode.LITERAL) {
@@ -1527,7 +1553,8 @@ final class AggregateBinder implements Mutable {
         final ObjList<ExpressionNode> groupBy = groupingBlock(model, source).getGroupBy();
         for (int i = 0, n = groupBy.size(); i < n; i++) {
             final ExpressionNode group = resolveGroupBy(groupBy.getQuick(i), model);
-            if (!isSelectedExpression(group, model) && (group.type != ExpressionNode.LITERAL || isOmittedSourceColumn(group, model, source, input))) {
+            if (selectedExpressionIndex(group, model, source, input) < 0
+                    && (group.type != ExpressionNode.LITERAL || isOmittedSourceColumn(group, model, source, input))) {
                 return false;
             }
         }
@@ -1601,6 +1628,42 @@ final class AggregateBinder implements Mutable {
     }
 
     /**
+     * Whether an output column of the block bears the unqualified name: a select alias, or the name that the expansion
+     * of a wildcard over {@code input} gives a column, as {@code id1} to the second {@code id} of a join. Names the
+     * output columns as the projection of the block will, see {@link BindContext#createOutputName(CharSequence)}.
+     */
+    private boolean isOutputName(ExpressionNode literal, QueryModel model, QueryModel source, LogicalPlan input) {
+        if (isSelectAlias(literal, model)) {
+            return true;
+        }
+        if (FunctionBinder.qualifierEnd(literal, null) >= 0 || !hasWildcard(model)) {
+            return false;
+        }
+        final CharSequence name = GenericLexer.unquote(literal.token);
+        final CharSequence inputAlias = sourceAlias(source);
+        final OutputSchema schema = input.getOutput();
+        outputNameSequences.clear();
+        outputNames.clear();
+        for (int i = 0, n = model.getColumns().size(); i < n; i++) {
+            final ExpressionNode column = ctx.selectAst(model, i);
+            if (!column.isWildcard()) {
+                if (Chars.equalsIgnoreCase(name, ctx.createOutputName(ctx.selectName(model, i), outputNames, outputNameSequences))) {
+                    return true;
+                }
+                continue;
+            }
+            for (int j = 0, count = schema.getColumnCount(); j < count; j++) {
+                final int k = input instanceof HorizonJoinPlan horizon ? TemporalJoinBinder.horizonWildcardIndex(horizon, j) : j;
+                if (isWildcardColumn(column, schema, k, inputAlias)
+                        && Chars.equalsIgnoreCase(name, ctx.createOutputName(schema.getColumnName(k), outputNames, outputNameSequences))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
      * Whether a SELECT expression reads the input column of the literal outside the arguments of aggregate calls.
      */
     private boolean isReadBySelectExpression(ExpressionNode literal, OutputSchema input) {
@@ -1612,14 +1675,6 @@ final class AggregateBinder implements Mutable {
             }
         }
         return false;
-    }
-
-    /**
-     * Whether the ORDER BY name may be one that a wildcard generates for an output column, as {@code id1} for the
-     * second {@code id} of a join. Only the bound projection tells, see {@link #validateWildcardNameOrder}.
-     */
-    private boolean isWildcardNameCandidate(ExpressionNode order, QueryModel model) {
-        return order.type == ExpressionNode.LITERAL && FunctionBinder.qualifierEnd(order, null) < 0 && hasWildcard(model);
     }
 
     /**
@@ -2085,6 +2140,43 @@ final class AggregateBinder implements Mutable {
     }
 
     /**
+     * The index in the select list of the expression that computes {@code expression} over {@code input}, the input of
+     * the block: an equal tree, else the first one that spells the same columns in another way, see
+     * {@link #equalGroupingExpressions}; -1 when there is none. Under SUBSAMPLE, ORDER BY reads the output of the block
+     * rather than its input, so only an equal tree counts.
+     */
+    private int selectedExpressionIndex(ExpressionNode expression, QueryModel model, QueryModel source, OutputSchema input) {
+        final boolean isInputRead = source.getSubsample() == null;
+        int index = -1;
+        for (int i = 0, n = model.getColumns().size(); i < n; i++) {
+            final ExpressionNode column = ctx.selectAst(model, i);
+            if (ExpressionNode.compareNodesExact(expression, column)) {
+                return i;
+            }
+            if (index < 0 && isInputRead && !column.isWildcard() && equalGroupingExpressions(expression, column, model, source, input)) {
+                index = i;
+            }
+        }
+        return index;
+    }
+
+    /**
+     * The index of the output column that holds {@code expression}, see {@link #selectedExpressionIndex}, with a
+     * wildcard counting the columns it expands to in {@code input}; -1 when the select list does not hold it.
+     */
+    private int selectedOutputIndex(ExpressionNode expression, QueryModel model, QueryModel source, OutputSchema input) {
+        final int selectIndex = selectedExpressionIndex(expression, model, source, input);
+        int index = selectIndex;
+        for (int i = 0; i < selectIndex; i++) {
+            final ExpressionNode column = ctx.selectAst(model, i);
+            if (column.isWildcard()) {
+                index += ctx.wildcardExpansionCount(column, input, source) - 1;
+            }
+        }
+        return index;
+    }
+
+    /**
      * Gives the outputs of {@code aggregate} ids of their own once the block is bound, which read them as columns of
      * {@code groups}, see {@link #projectGroups}, so that no two columns of the plan share an id. A key that a wildcard
      * selects stays one, see {@link BindContext#wildcardColumnIds}.
@@ -2233,22 +2325,20 @@ final class AggregateBinder implements Mutable {
     }
 
     private void validateDistinctOrder(
-            ExpressionNode node, QueryModel model, QueryModel source, OutputSchema input, boolean isGroupingSelected
+            ExpressionNode node, QueryModel model, QueryModel source, LogicalPlan input, boolean isGroupingSelected, boolean isAliasPreferred
     ) throws SqlException {
-        if (node == null || isSelectedExpression(node, model)) {
+        if (node == null || selectedExpressionIndex(node, model, source, input.getOutput()) >= 0) {
             return;
         }
         if (node.type == ExpressionNode.LITERAL) {
-            if (isOmittedSourceColumn(node, model, source, input)) {
+            if (isOmittedSourceColumn(node, model, source, input.getOutput())
+                    && !(isAliasPreferred && isOutputName(node, model, source, input))) {
                 throw orderNotSelected(node);
             }
             return;
         }
         if (node.windowExpression != null) {
             throw orderNotSelected(node);
-        }
-        if (node.type != ExpressionNode.FUNCTION && node.type != ExpressionNode.OPERATION) {
-            return;
         }
         if (ctx.isAggregate(node)) {
             if (!isGroupingSelected) {
@@ -2257,22 +2347,7 @@ final class AggregateBinder implements Mutable {
             return;
         }
         for (int i = 0, n = node.operandCount(); i < n; i++) {
-            validateDistinctOrder(node.operandAt(i), model, source, input, isGroupingSelected);
-        }
-    }
-
-    /**
-     * Rejects an ORDER BY name that {@link #isWildcardNameCandidate} left open and that reads an unselected source
-     * column after all, as no column of {@code output}, the bound projection, bears it.
-     */
-    private void validateWildcardNameOrder(QueryModel model, QueryModel source, OutputSchema input, OutputSchema output) throws SqlException {
-        for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
-            final ExpressionNode order = source.getOrderBy().getQuick(i);
-            if (isWildcardNameCandidate(order, model) && orderProjectionIndex(order, output, output.getColumnCount()) < 0
-                    && isOmittedSourceColumn(order, model, source, input)
-                    && (model.isDistinct() || !isReadBySelectExpression(order, input))) {
-                throw orderNotSelected(order);
-            }
+            validateDistinctOrder(node.operandAt(i), model, source, input, isGroupingSelected, isAliasPreferred);
         }
     }
 
@@ -2453,21 +2528,18 @@ final class AggregateBinder implements Mutable {
                 final ExpressionNode order = source.getOrderBy().getQuick(i);
                 if (sampleByBucket != null && (order.type == ExpressionNode.FUNCTION || order.type == ExpressionNode.OPERATION)
                         && !ctx.hasAggregate(order) && !sampleByBinder.referencesSampleByTimestamp(order, input.getOutput(), source)
-                        && !isSelectedExpression(order, model) && !hasVirtualSelection) {
+                        && selectedExpressionIndex(order, model, source, input.getOutput()) < 0 && !hasVirtualSelection) {
                     // SAMPLE BY groups by a computed ORDER BY expression.
                     addGroupingExpression(order, model, source, aggregate, executionContext);
                     continue;
                 }
                 if ((order.type == ExpressionNode.FUNCTION || order.type == ExpressionNode.OPERATION
-                        || isHorizonJoin && order.type == ExpressionNode.LITERAL && !isSelectAlias(order, model)
-                        && FunctionBinder.findColumn(order, input.getOutput(), null) >= 0)
+                        || isHorizonJoin && order.type == ExpressionNode.LITERAL
+                        && FunctionBinder.findColumn(order, input.getOutput(), null) >= 0 && !isOutputName(order, model, source, input))
                         && (!isHorizonJoin && !hasSelectAliases && !ctx.hasAggregate(order) && findGroupingExpression(order, source, aggregate) < 0
                         && !hasVirtualSelection
                         || hasUngroupedReference(order, model, source, aggregate, hasSelectAliases))) {
                     if (order.type == ExpressionNode.LITERAL && !isReadBySelectExpression(order, input.getOutput())) {
-                        if (isWildcardNameCandidate(order, model)) {
-                            continue;
-                        }
                         throw orderNotSelected(order);
                     }
                     if (sampleBy != null && sampleByBinder.referencesSampleByTimestamp(order, input.getOutput(), source)) {
@@ -2615,9 +2687,6 @@ final class AggregateBinder implements Mutable {
                 project.getOutput().setTimestampIndex(i);
             }
         }
-        if (isOrderBound && (model.isDistinct() || isHorizonJoin)) {
-            validateWildcardNameOrder(model, source, input.getOutput(), project.getOutput());
-        }
         final boolean isDistinctBound = isDistinctRetained || model.isDistinct() && !isGroupIdentified(aggregate, project);
         final LogicalPlan result = isDistinctBound
                 ? bindDistinctAggregation(model, source, aggregate, project, executionContext)
@@ -2652,8 +2721,10 @@ final class AggregateBinder implements Mutable {
                         throw orderNotSelected(order);
                     }
                 } else if (index < 0) {
-                    index = orderBinder.resolveOrderIndex(order, orderBinder.selectExpressions(model), sourcePlan.getOutput(), source, null,
-                            source.getOrderBy(), i);
+                    index = selectedOutputIndex(order, model, source, sourcePlan.getOutput());
+                    if (index < 0) {
+                        index = orderBinder.earlierOrderIndex(order, source.getOrderBy(), i);
+                    }
                     if (index < 0) {
                         // A computed ORDER BY key evaluates above the DISTINCT, over the selected tuple.
                         if (project == original) {
@@ -2670,8 +2741,7 @@ final class AggregateBinder implements Mutable {
                         final BindScope.SubstitutionScope substitution = scope.substitution();
                         substitution.nodes.clear();
                         substitution.columns.clear();
-                        orderBinder.collectOrderSubstitutions(order, sourcePlan.getOutput(), sourceAlias(source), original, visibleCount, false,
-                                orderBinder.selectExpressions(model), source);
+                        collectDistinctOrderSubstitutions(order, model, source, sourcePlan.getOutput(), original, visibleCount);
                         final BoundExpression bound = ctx.functionBinder.bind(order, original.getOutput(), null,
                                 substitution.nodes, substitution.columns, executionContext);
                         final CharSequence name = SqlUtil.createColumnAlias(ctx.characterStore, order.token,
@@ -2774,21 +2844,20 @@ final class AggregateBinder implements Mutable {
      * one that reads a source column the select list leaves out, or an aggregate whose groups the
      * select list does not fix.
      */
-    void validateDistinctOrder(QueryModel model, QueryModel source, OutputSchema input) throws SqlException {
+    void validateDistinctOrder(QueryModel model, QueryModel source, LogicalPlan input) throws SqlException {
         // The wildcard of an unknown table selects nothing: report the table, not the ORDER BY columns left out.
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
             final ExpressionNode column = ctx.selectAst(model, i);
             if (column.isWildcard()) {
-                ctx.validateWildcard(column, input, source);
+                ctx.validateWildcard(column, input.getOutput(), source);
             }
         }
-        final boolean isGroupingSelected = isDistinctGroupingSelected(model, source, input);
+        final boolean isGroupingSelected = isDistinctGroupingSelected(model, source, input.getOutput());
         for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
             final ExpressionNode order = source.getOrderBy().getQuick(i);
-            if (order.type == ExpressionNode.LITERAL && (isSelectAlias(order, model) || isWildcardNameCandidate(order, model))) {
-                continue;
-            }
-            validateDistinctOrder(order, model, source, input, isGroupingSelected);
+            // A name reads the output column that bears it first, but within an expression only under SUBSAMPLE.
+            final boolean isAliasPreferred = order.type == ExpressionNode.LITERAL || source.getSubsample() != null;
+            validateDistinctOrder(order, model, source, input, isGroupingSelected, isAliasPreferred);
         }
     }
 

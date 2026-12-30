@@ -1,7 +1,8 @@
 # name: test/sql/aggregate/group/test_group_by_order_by.test
 # description: Test ORDER BY values that the select list of a grouped or DISTINCT query does not hold
-# Expected results agree with SQLite. PostgreSQL differs in two places: it sorts the NULL group last by default, and
-# under DISTINCT it accepts only the select list's own expressions in ORDER BY, not others over the selected columns.
+# Expected results agree with SQLite. PostgreSQL differs in two places: it sorts NULL as the largest value, not the
+# smallest, and under DISTINCT it accepts only the select list's own expressions in ORDER BY, not others over the
+# selected columns.
 # group: [group]
 
 statement ok
@@ -72,7 +73,7 @@ statement ok
 INSERT INTO b VALUES (1, 1, 10), (1, 1, 20), (1, 2, 5), (2, 3, 1)
 
 # DISTINCT over the wildcard of one table sorts by the columns of that table only. SQLite accepts the rejected queries,
-# PostgreSQL rejects all four.
+# PostgreSQL rejects all of them.
 query II
 SELECT DISTINCT a.* FROM a JOIN b ON a.id = b.id ORDER BY -a.k
 ----
@@ -85,6 +86,21 @@ SELECT DISTINCT a.*, b.y FROM a JOIN b ON a.id = b.id ORDER BY -b.y
 2	8	3
 1	7	2
 1	7	1
+
+# a selected expression under another spelling
+query III
+SELECT DISTINCT a.*, b.z % 10 FROM a JOIN b ON a.id = b.id ORDER BY -(z % 10)
+----
+1	7	5
+2	8	1
+1	7	0
+
+query IIII
+SELECT DISTINCT a.*, b.z % 10, MAX(b.z) OVER () FROM a JOIN b ON a.id = b.id ORDER BY -(z % 10)
+----
+1	7	5	20
+2	8	1	20
+1	7	0	20
 
 statement error ORDER BY expressions must appear in select list. Invalid column: b.z
 SELECT DISTINCT a.* FROM a JOIN b ON a.id = b.id ORDER BY -b.z
