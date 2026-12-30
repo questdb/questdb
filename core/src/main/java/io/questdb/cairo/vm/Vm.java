@@ -117,6 +117,10 @@ public class Vm {
         return new MemoryCMRImpl(bypassFdCache);
     }
 
+    public static MemoryCMR getCMRInstance(CairoConfiguration configuration) {
+        return new MemoryCMRImpl(configuration);
+    }
+
     public static MemoryCMR getCMRInstance(FilesFacade ff, LPSZ name, long size, int memoryTag) {
         return new MemoryCMRImpl(ff, name, size, memoryTag);
     }
@@ -127,6 +131,10 @@ public class Vm {
 
     public static MemoryCMOR getMemoryCMOR(boolean bypassFdCache) {
         return new MemoryCMORImpl(bypassFdCache);
+    }
+
+    public static MemoryCMOR getMemoryCMOR(CairoConfiguration configuration) {
+        return new MemoryCMORImpl(configuration);
     }
 
     public static MemoryMAR getPMARInstance(CairoConfiguration configuration) {

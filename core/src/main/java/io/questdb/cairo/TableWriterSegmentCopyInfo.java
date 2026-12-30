@@ -24,6 +24,7 @@
 
 package io.questdb.cairo;
 
+import io.questdb.std.BoolList;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
@@ -36,6 +37,7 @@ import io.questdb.std.QuietCloseable;
  * It is used by {@link TableWriter} and {@link io.questdb.cairo.wal.WalTxnDetails}
  */
 public class TableWriterSegmentCopyInfo implements QuietCloseable {
+    private final BoolList lastSegmentUse = new BoolList();
     private final IntList seqTxnOrder = new IntList();
     private boolean allDataInOrder;
     private boolean hasSegmentGap;
@@ -48,10 +50,12 @@ public class TableWriterSegmentCopyInfo implements QuietCloseable {
     private DirectLongList txns = new DirectLongList(4, MemoryTag.NATIVE_TABLE_WRITER);
 
     public void addSegment(int walId, int segmentId, long segmentLo, long segmentHi, boolean isLastSegmentUse) {
+        assert segmentLo >= 0 && segmentHi >= segmentLo;
         segments.add(walId);
         segments.add(segmentId);
         segments.add(segmentLo);
-        segments.add(isLastSegmentUse ? segmentHi : -segmentHi);
+        segments.add(segmentHi);
+        lastSegmentUse.add(isLastSegmentUse);
     }
 
     public void addTxn(long segmentRowOffset, int relativeSeqTxn, long committedRowsCount, int segmentIndex, long minTimestamp, long maxTimestamp) {
@@ -71,6 +75,7 @@ public class TableWriterSegmentCopyInfo implements QuietCloseable {
 
     public void clear() {
         segments.clear();
+        lastSegmentUse.clear();
         txns.clear();
         seqTxnOrder.clear();
         totalRows = 0;
@@ -109,11 +114,11 @@ public class TableWriterSegmentCopyInfo implements QuietCloseable {
     }
 
     public long getRowHi(int segmentIndex) {
-        return Math.abs(segments.get(segmentIndex * 4L + 3));
+        return segments.get(segmentIndex * 4L + 3);
     }
 
     public long getRowLo(int segmentIndex) {
-        return Math.abs(segments.get(segmentIndex * 4L + 2));
+        return segments.get(segmentIndex * 4L + 2);
     }
 
     public int getSegmentCount() {
@@ -179,7 +184,7 @@ public class TableWriterSegmentCopyInfo implements QuietCloseable {
     }
 
     public boolean isLastSegmentUse(int segmentIndex) {
-        return segments.get(segmentIndex * 4L + 3) > 0;
+        return lastSegmentUse.get(segmentIndex);
     }
 
     public void setAllTxnDataInOrder(boolean allInOrder) {
