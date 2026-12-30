@@ -120,6 +120,7 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100_000);
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 4_096);
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "snappy");
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_MIN_COMPRESSION_RATIO, "0.0");
         engine.getBatchTestHooks().setSmallDataShared(true);
         inputRoot = root;
     }
@@ -128,6 +129,7 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
     @After
     public void tearDown() throws Exception {
         setProperty(PropertyKey.CAIRO_PARQUET_PAGE_INDEX_MIN_SLICE_ROWS, ParquetMetaFileReader.DEFAULT_MIN_SLICE_ROWS);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_MIN_COMPRESSION_RATIO, "1.2");
         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
         super.tearDown();
     }
@@ -141,9 +143,9 @@ public class ParquetPageIndexTest extends AbstractCairoTest {
                 execute(
                         "CREATE TABLE " + tbl + " ("
                                 + "ts TIMESTAMP, "
-                                + "k LONG, "
-                                + "rev LONG, "
-                                + "d DOUBLE, "
+                                + "k LONG PARQUET(PLAIN), "
+                                + "rev LONG PARQUET(PLAIN), "
+                                + "d DOUBLE PARQUET(PLAIN), "
                                 + "s VARCHAR, "
                                 + "payload VARCHAR"
                                 + ") TIMESTAMP(ts) PARTITION BY DAY " + walClause

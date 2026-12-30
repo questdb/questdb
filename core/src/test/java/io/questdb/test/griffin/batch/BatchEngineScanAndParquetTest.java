@@ -4343,7 +4343,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                 }
             };
             try (CairoEngine localEngine = new CairoEngine(tracking); SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(localEngine, 1)) {
-                localEngine.execute("create table t (ts timestamp, id int, v double) timestamp(ts) partition by day bypass wal", ctx);
+                localEngine.execute("create table t (ts timestamp, id int parquet(plain), v double) timestamp(ts) partition by day bypass wal", ctx);
                 localEngine.execute("insert into t select timestamp_sequence(0,1), (2*x-1)::int, x * 1.25 from long_sequence(40_960)", ctx);
                 localEngine.execute("insert into t values ('1970-01-02', -3, 0)", ctx);
                 localEngine.execute("alter table t convert partition to parquet list '1970-01-01'", ctx);
@@ -5486,11 +5486,19 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                         final String predicate = predicates.getQuick(i);
                         final String sql = "SELECT count() c, sum(id) s FROM " + source + " WHERE " + predicate;
                         final String plan = explainBatch(compiler, context, sql).replaceAll(" +", " ");
-                        TestUtils.assertContains(sql, plan, "| 1 | S1 | └─Partial Group By | | 4 |\n" + (source.equals("dq")
-                                ? "|* 2 | S1 | └─Table Scan | dq | 4 |" : "|* 2 | S1 | └─Filter | | 4 |"));
+                        final boolean isLiftedScalarJoin = predicate.contains(" - (SELECT")
+                                || (predicate.contains(" BETWEEN ") && !predicate.startsWith("t ") && !predicate.contains(" t NOT BETWEEN "));
+                        if (isLiftedScalarJoin) {
+                            TestUtils.assertContains(sql, plan, "| 1 | S1 | └─Partial Group By | | 4 |");
+                            TestUtils.assertContains(sql, plan, "└─Cross Join | | 4 |");
+                            Assert.assertEquals(plan, 1, plan.split("Subquery #", -1).length);
+                        } else {
+                            TestUtils.assertContains(sql, plan, "| 1 | S1 | └─Partial Group By | | 4 |\n" + (source.equals("dq")
+                                    ? "|* 2 | S1 | └─Table Scan | dq | 4 |" : "|* 2 | S1 | └─Filter | | 4 |"));
+                            // the execution reads each sub-query once, in the first driver, and EXPLAIN shows the one read
+                            Assert.assertEquals(plan, predicate.split("SELECT", -1).length, plan.split("Subquery #", -1).length);
+                        }
                         TestUtils.assertNotContains(sql, plan, "serial order");
-                        // the execution reads each sub-query once, in the first driver, and EXPLAIN shows the one read
-                        Assert.assertEquals(plan, predicate.split("SELECT", -1).length, plan.split("Subquery #", -1).length);
                         // legacy builds NOT over a comparison of doubles with a sub-query as the opposite comparison, which
                         // the plan checks of the tests reject; k is never NULL, so the opposite comparison is equivalent
                         final String reference = sql.replace("NOT (k + 0.5 < ", "(k + 0.5 >= ");
@@ -6700,8 +6708,8 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                             final StringSink rows = new StringSink();
                             println(factory.getMetadata(), cursor, rows);
                             TestUtils.assertEquals("x\n1\n2\n3\n11\n22\n33\n", rows);
-                            // explicit reads open no partition of the reader
-                            TestUtils.assertEquals(isExplicitRead() ? "[]" : "[0,1,2]", opened.toString());
+                            // explicit reads open no partition of the reader; warm pooled readers keep partitions open across passes
+                            TestUtils.assertEquals(isExplicitRead() || pass > 0 ? "[]" : "[0,1,2]", opened.toString());
                         }
                         Assert.assertEquals(0, engine.getBusyReaderCount());
                     }

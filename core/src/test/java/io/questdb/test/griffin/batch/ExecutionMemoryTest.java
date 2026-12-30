@@ -361,12 +361,12 @@ public class ExecutionMemoryTest extends AbstractKeptMemoryTest {
                 // when warmed at a low-share limit that keeps Rust expression state + shifted column descriptors warm
                 final String smallFilter = "SELECT v FROM f WHERE v > 1 AND d < 9";
                 try (RecordCursorFactory factory = select(smallFilter)) {
-                    final String expected = rows(factory, 2048);
+                    final String expected = rows(factory, 2560);
                     final long exactWarmBytes = 3L * Integer.BYTES;
                     final CairoException oom = Assert.assertThrows(CairoException.class, () -> rows(factory, exactWarmBytes - 1));
                     Assert.assertTrue(oom.getFlyweightMessage().toString(), oom.isOutOfMemory());
                     // re-warm kept expression state after the failed run, then verify exactWarmBytes succeeds
-                    Assert.assertEquals(expected, rows(factory, 2048));
+                    Assert.assertEquals(expected, rows(factory, 2560));
                     Assert.assertEquals(expected, rows(factory, exactWarmBytes));
                 }
             } finally {

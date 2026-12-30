@@ -536,7 +536,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
 
                         int successes2049 = 0;
                         int ooms2049 = 0;
-                        for (long limit : new long[]{750_000L, 950_000L, 1_050_000L, 1_200_000L, 1_600_000L, 2_000_000L}) {
+                        for (long limit : new long[]{200_000L, 400_000L, 550_000L, 750_000L, 950_000L, 1_050_000L, 1_200_000L, 1_600_000L, 2_000_000L}) {
                             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
                             for (int run = 0; run < 8; run++) {
                                 final MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(
@@ -602,7 +602,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                     int successes60k = 0;
                     int ooms60k = 0;
                     try {
-                        for (long limit : new long[]{4_400_000L, 5_000_000L, 5_600_000L, 6_000_000L, 7_500_000L}) {
+                        for (long limit : new long[]{4_400_000L, 5_000_000L, 5_600_000L, 6_000_000L, 7_500_000L, 20_000_000L}) {
                             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
                             for (int run = 0; run < 3; run++) {
                                 final MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(
@@ -722,6 +722,7 @@ public class BatchM1OwnershipAndRfFixesTest extends AbstractCairoTest {
                                 context
                         );
                         engine.execute("INSERT INTO w SELECT '2030-01-01'::TIMESTAMP, 0, 'zz', 'zz', 0, 0", context);
+                        engine.execute("ALTER TABLE w ALTER COLUMN v SET PARQUET(PLAIN)", context);
                         engine.execute("ALTER TABLE w CONVERT PARTITION TO PARQUET WHERE ts < '2029-01-01'", context);
 
                         for (String keyCol : new String[]{"k", "t", "i", "l"}) {

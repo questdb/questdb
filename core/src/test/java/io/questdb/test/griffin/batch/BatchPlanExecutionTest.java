@@ -552,7 +552,8 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
             // sub-queries of converted families: one that each driver of the scan reads, one in a projection, a symbol IN
             // and a bound of the scan's intervals; runtime intervals, and table functions
             new PlanSplitShape("SELECT id, v FROM t WHERE v - 95 > (SELECT id % 7 FROM t LIMIT 1)", true, true),
-            new PlanSplitShape("SELECT id, v < (SELECT v FROM t LIMIT 3, 4) l FROM t WHERE id < 30", false, 1, true),
+            // uncorrelated SELECT scalar sub-queries lift into a single-generation CROSS JOIN
+            new PlanSplitShape("SELECT id, v < (SELECT v FROM t LIMIT 3, 4) l FROM t WHERE id < 30", false, 0, true),
             new PlanSplitShape("SELECT id FROM t WHERE k IN (SELECT k FROM t LIMIT 2) AND id < 40", false, 0, true),
             new PlanSplitShape("SELECT id, v FROM t WHERE ts < (SELECT ts FROM t LIMIT 5, 6)", false, 1, true),
             new PlanSplitShape("SELECT id, v FROM t WHERE ts < dateadd('y', 100, now()) AND id < 9", false, true),

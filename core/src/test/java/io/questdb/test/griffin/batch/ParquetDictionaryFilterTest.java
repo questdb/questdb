@@ -599,8 +599,16 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
     public void testSkipsPages() throws Exception {
         assertMemoryLeak(() -> {
             // 100 rows of a value, those of a row group among 100 of 0, 2, 4, ...; the writer puts the indexes of a row
-            // group into one page
-            createParquet("t", "LONG", "(x - 1) / 100 % 100 * 2");
+            // group into one page, and PLAIN + forced compression gives x many compressed pages per row group so
+            // DECOMPRESSED_PAGES == rowGroups proves untouched pages of x were skipped.
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_MIN_COMPRESSION_RATIO, "0.0");
+            try {
+                execute("CREATE TABLE t (x LONG PARQUET(PLAIN, LZ4_RAW), v LONG PARQUET(RLE_DICTIONARY), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO t SELECT x, (x - 1) / 100 % 100 * 2, timestamp_sequence('1970-01-01', 1_000_000) FROM long_sequence(" + ROWS + ")");
+                convert("t");
+            } finally {
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_MIN_COMPRESSION_RATIO, "1.2");
+            }
             final int rowGroups = ROWS / ROW_GROUP_ROWS;
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);

@@ -3559,6 +3559,7 @@ public class BatchEngineMemoryAndFaultTest extends AbstractBatchEngineTest {
     public void testMemoryFloorParquetDriversWaitForThePagesOfOthers() throws Exception {
         runParallel(4, (engine, compiler, context) -> {
             engine.execute(MEMORY_FLOOR_PAGES_TABLE, context);
+            engine.execute("ALTER TABLE t ALTER COLUMN id SET PARQUET(PLAIN)", context);
             engine.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
             final String sql = "SELECT id, rpad(id::VARCHAR, 1024, 'p')::VARCHAR p FROM t";
             final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);

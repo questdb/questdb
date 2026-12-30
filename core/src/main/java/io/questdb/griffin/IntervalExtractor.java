@@ -269,6 +269,18 @@ public final class IntervalExtractor implements Mutable {
                 || expression instanceof ColumnExpression column && !column.isDirectReference();
     }
 
+    private static boolean isMonotonicTimestampOperand(BoundExpression operand, int timestampColumnId) {
+        BoundExpression layer = LogicalPlans.skipIdentities(operand);
+        while (layer instanceof FunctionExpression call) {
+            final int index = call.getTimestampArgumentIndex();
+            if (index < 0) {
+                return false;
+            }
+            layer = LogicalPlans.skipIdentities(call.argumentAt(index));
+        }
+        return layer instanceof ColumnExpression column && column.getColumnId() == timestampColumnId;
+    }
+
     /**
      * A runtime DATE bound of a comparison, which the runtime interval model reads at the timestamp's precision at
      * execution. Runtime text a comparison of the timestamp reads arrives converted to the timestamp's type, see
@@ -982,6 +994,9 @@ public final class IntervalExtractor implements Mutable {
         if (searched == null || searched.size() != 2 || searched.getQuick(0) == Numbers.LONG_NULL) {
             return predicate;
         }
+        if (!isMonotonicTimestampOperand(predicate.argumentAt(0), timestampColumnId)) {
+            return predicate;
+        }
         final Function head = bounds.instantiate(predicate.argumentAt(0), monotonicInput(input, timestampColumnId), executionContext);
         Throwable failure = null;
         try {
@@ -1033,6 +1048,9 @@ public final class IntervalExtractor implements Mutable {
         if (!isTimestamp && outputType != ColumnType.INT && outputType != ColumnType.LONG
                 || !isTimestamp && (lo != null && (ColumnType.isTimestamp(lo.getDataType()) || lo instanceof CursorExpression)
                 || hi != null && (ColumnType.isTimestamp(hi.getDataType()) || hi instanceof CursorExpression))) {
+            return predicate;
+        }
+        if (!isMonotonicTimestampOperand(operand, timestampColumnId)) {
             return predicate;
         }
         Function head = bounds.instantiate(operand, monotonicInput(input, timestampColumnId), executionContext);

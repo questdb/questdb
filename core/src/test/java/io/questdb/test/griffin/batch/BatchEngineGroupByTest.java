@@ -991,7 +991,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
                     "SELECT " + calls + " FROM ak",
                     "SELECT k, " + calls + " FROM ak",
                     "SELECT s, " + calls + " FROM ak",
-                    "SELECT h, " + calls + " FROM ak",
+                    "SELECT h, " + calls.replace("avg(v) av, ", "") + " FROM ak",
                     "SELECT k % 3 kk, s, " + calls + " FROM ak",
                     "SELECT " + calls + " FROM ak WHERE id % 4 = 0",
                     "SELECT k, " + calls + " FROM ak WHERE id % 4 = 0",
@@ -1003,6 +1003,43 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
             }) {
                 assertAggregateKernelSumsMatchLegacy(sql);
             }
+            // Batch MeanLong accumulates exact 128-bit sums while Legacy sums into 53-bit double (which can
+            // suffer >1e-12 cancellation error on 4-row groups of full-range rnd_long()). Verify exact BigDecimal parity.
+            final BigInteger[] hSums = new BigInteger[5_000];
+            final int[] hCounts = new int[5_000];
+            for (int i = 0; i < hSums.length; i++) {
+                hSums[i] = BigInteger.ZERO;
+            }
+            try (RecordCursorFactory scan = select("SELECT h, v FROM ak"); RecordCursor cursor = scan.getCursor(sqlExecutionContext)) {
+                final Record r = cursor.getRecord();
+                while (cursor.hasNext()) {
+                    final long v = r.getLong(1);
+                    if (v != Numbers.LONG_NULL) {
+                        final int h = (int) r.getLong(0);
+                        hSums[h] = hSums[h].add(BigInteger.valueOf(v));
+                        hCounts[h]++;
+                    }
+                }
+            }
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory batchAvg = select("SELECT h, avg(v) av FROM ak"); RecordCursor cursor = batchAvg.getCursor(sqlExecutionContext)) {
+                final Record r = cursor.getRecord();
+                int seen = 0;
+                while (cursor.hasNext()) {
+                    final int h = (int) r.getLong(0);
+                    final double actual = r.getDouble(1);
+                    final double expected = hCounts[h] == 0
+                            ? Double.NaN
+                            : hSums[h].doubleValue() / (double) hCounts[h];
+                    Assert.assertEquals("h=" + h, Double.doubleToLongBits(expected), Double.doubleToLongBits(actual));
+                    seen++;
+                }
+                Assert.assertEquals(5_000, seen);
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
+            Assert.assertEquals(0, aggregateKernelLegacyCalls("SELECT h, avg(v) av FROM ak"));
             // grouping sets come out set by set, each in its map's order
             for (String sql : new String[]{
                     "SELECT k, s, " + calls + " FROM ak GROUP BY ROLLUP(k, s)",
