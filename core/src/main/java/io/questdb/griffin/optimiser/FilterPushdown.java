@@ -112,6 +112,9 @@ final class FilterPushdown implements OptimiserPass {
     // the root of each equivalence class of key columns to the index of its fact in equivalentFacts
     private final IntIntHashMap classFacts = new IntIntHashMap();
     private final IntList classFactNext = new IntList();
+    // per-column index over equivalentFacts[factBase..factCount) to eliminate O(N^2) duplicate checks
+    private final IntIntHashMap collectedFactHead = new IntIntHashMap(16, 0.5, -1);
+    private final IntList collectedFactNext = new IntList();
     private final ConjunctSplit conjunctSplit = new ConjunctSplit();
     private final OptimiserContext context;
     // the key columns that hold a fact or take a derived filter, see planEquivalentFilters()
@@ -124,6 +127,9 @@ final class FilterPushdown implements OptimiserPass {
     private final ObjList<BoundExpression> inputFactConjuncts = new ObjList<>();
     private final ObjList<ProjectPlan> inputFactProjects = new ObjList<>();
     private final ObjectPool<FilterPlan> filters;
+    // per-column index over equivalentTargets[targetBase..) to eliminate O(N^2) duplicate checks
+    private final IntIntHashMap plannedTargetHead = new IntIntHashMap(16, 0.5, -1);
+    private final IntList plannedTargetNext = new IntList();
     // the conjuncts under the guard of a guarded filter a split reads, and where each goes, see splitGuardedConjunctions()
     private final IntList guardedConjunctTargets = new IntList();
     private final ObjList<BoundExpression> guardedConjuncts = new ObjList<>();
@@ -327,8 +333,7 @@ final class FilterPushdown implements OptimiserPass {
         this.filters = filters;
         this.columnMap = columnMap;
         this.keyConjuncts = conjunct -> LogicalPlans.readsOnly(conjunct, columnMap);
-        this.stableConjuncts = conjunct -> LogicalPlans.isOrderIndependent(conjunct)
-                && !(this.context.isBatch() && SqlExecutionRequirements.isObserved(conjunct));
+        this.stableConjuncts = conjunct -> LogicalPlans.isOrderIndependent(conjunct) && !isBatchObserved(conjunct);
         this.joinConjunctTargets = joinConjunctTargets;
         this.transitiveFactOrigins = transitiveFactOrigins;
         this.transitiveFactNullRejections = transitiveFactNullRejections;
@@ -358,6 +363,10 @@ final class FilterPushdown implements OptimiserPass {
         guardedParts.clear();
         inputFactConjuncts.clear();
         inputFactProjects.clear();
+        collectedFactHead.clear();
+        collectedFactNext.clear();
+        plannedTargetHead.clear();
+        plannedTargetNext.clear();
         splitConjuncts.clear();
         splitJoin = null;
         splitMinBarrier = -1;
@@ -826,7 +835,7 @@ final class FilterPushdown implements OptimiserPass {
     private int joinConjunctTarget(BoundExpression conjunct, JoinPlan join, int lastInput) {
         final int source = joinSourceOrdinal(conjunct, join);
         return source >= 0 && (LogicalPlans.isOrderIndependent(conjunct) || isColumnValueComparison(conjunct))
-                && !(context.isBatch() && SqlExecutionRequirements.isObserved(conjunct))
+                && !isBatchObserved(conjunct)
                 && LogicalPlans.canPushJoinFilter(join, source, lastInput) ? source : -1;
     }
 
@@ -840,7 +849,7 @@ final class FilterPushdown implements OptimiserPass {
     private int outerStepTarget(BoundExpression conjunct, JoinPlan join, int position) {
         final int source = joinSourceOrdinal(conjunct, join);
         if (source < 0 || isUnstable(conjunct) || Fallibility.mayFailOnColumnValue(conjunct)
-                || context.isBatch() && SqlExecutionRequirements.isObserved(conjunct)) {
+                || isBatchObserved(conjunct)) {
             return -1;
         }
         final JoinInput step = join.getOrderedInputs().getQuick(position);
@@ -1306,6 +1315,14 @@ final class FilterPushdown implements OptimiserPass {
      * so equivalence-class propagation can apply them across join keys to sibling inputs.
      */
     private void collectInputFacts(JoinPlan join, int factBase, int directFactEnd) {
+        collectedFactHead.clear();
+        collectedFactNext.clear();
+        for (int f = factBase; f < directFactEnd; f++) {
+            final int colId = factColumnId(equivalentFacts.getQuick(f));
+            final int prev = collectedFactHead.get(colId);
+            collectedFactNext.add(prev);
+            collectedFactHead.put(colId, f);
+        }
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         for (int i = 0, n = ordered.size(); i < n; i++) {
             final JoinInput step = ordered.getQuick(i);
@@ -1318,6 +1335,8 @@ final class FilterPushdown implements OptimiserPass {
                 if (cur instanceof ProjectPlan project) {
                     inputFactProjects.add(project);
                     cur = project.getChild();
+                } else if (cur instanceof DistinctPlan || cur instanceof SortPlan || cur instanceof LimitPlan) {
+                    cur = cur.inputAt(0);
                 } else if (cur instanceof FilterPlan filter) {
                     inputFactConjuncts.clear();
                     LogicalPlans.collectConjuncts(filter.getPredicate(), inputFactConjuncts);
@@ -1340,19 +1359,10 @@ final class FilterPushdown implements OptimiserPass {
                         if (mappedId < 0) {
                             continue;
                         }
-                        boolean isAlreadyCollected = false;
-                        for (int f = factBase; f < directFactEnd; f++) {
-                            final BoundExpression existing = equivalentFacts.getQuick(f);
-                            if (existing instanceof FunctionExpression existCall
-                                    && factColumnId(existCall) == mappedId
-                                    && isSameColumnFact(existCall, mappedId, call, column.getColumnId())) {
-                                isAlreadyCollected = true;
-                                break;
-                            }
-                        }
-                        if (isAlreadyCollected) {
+                        if (hasIndexedFact(factBase, mappedId, call, column.getColumnId())) {
                             continue;
                         }
+                        final int newFactIdx = equivalentFacts.size();
                         if (mappedId == column.getColumnId()) {
                             equivalentFacts.add(call);
                         } else {
@@ -1360,6 +1370,8 @@ final class FilterPushdown implements OptimiserPass {
                             columnMap.put(column.getColumnId(), mappedId);
                             equivalentFacts.add(context.getRewriter().copyRemappedColumns(call, columnMap));
                         }
+                        collectedFactNext.add(collectedFactHead.get(mappedId));
+                        collectedFactHead.put(mappedId, newFactIdx);
                     }
                     inputFactConjuncts.clear();
                     cur = filter.getChild();
@@ -1369,6 +1381,19 @@ final class FilterPushdown implements OptimiserPass {
             }
             inputFactProjects.clear();
         }
+        collectedFactHead.clear();
+        collectedFactNext.clear();
+    }
+
+    private boolean hasIndexedFact(int factBase, int columnId, FunctionExpression call, int callColId) {
+        for (int f = collectedFactHead.get(columnId); f > -1; f = collectedFactNext.getQuick(f - factBase)) {
+            final BoundExpression existing = equivalentFacts.getQuick(f);
+            if (existing instanceof FunctionExpression existCall
+                    && isSameColumnFact(existCall, columnId, call, callColId)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean hasExistingFilterConjunct(LogicalPlan plan, BoundExpression predicate) {
@@ -1478,6 +1503,10 @@ final class FilterPushdown implements OptimiserPass {
         classFactNext.clear();
         visitedEquivalentColumns.clear();
         if (context.isBatch()) {
+            collectedFactHead.clear();
+            collectedFactNext.clear();
+            plannedTargetHead.clear();
+            plannedTargetNext.clear();
             for (int i = 1, n = ordered.size(); i < n; i++) {
                 transitiveJoinStepCount++;
                 final JoinInput step = ordered.getQuick(i);
@@ -1499,8 +1528,12 @@ final class FilterPushdown implements OptimiserPass {
             }
             final int localCount = factCount - factBase;
             classFactNext.setAll(localCount, -1);
+            collectedFactNext.setAll(localCount, -1);
             for (int f = factBase; f < factCount; f++) {
-                final int columnClass = keyColumns.classOf(factColumnId(equivalentFacts.getQuick(f)));
+                final int colId = factColumnId(equivalentFacts.getQuick(f));
+                collectedFactNext.setQuick(f - factBase, collectedFactHead.get(colId));
+                collectedFactHead.put(colId, f);
+                final int columnClass = keyColumns.classOf(colId);
                 final int keyIndex = classFacts.keyIndex(columnClass);
                 if (keyIndex > -1) {
                     classFacts.putAt(keyIndex, columnClass, f);
@@ -1555,13 +1588,15 @@ final class FilterPushdown implements OptimiserPass {
                                     || isAlreadyPlannedForColumn(targetBase, slaveId, (FunctionExpression) fact, factCol)) {
                                 continue;
                             }
-                            equivalentTargets.add(step);
-                            equivalentTargetFacts.add(fact);
-                            equivalentTargetIds.add(slaveId);
+                            recordPlannedTarget(targetBase, step, fact, slaveId);
                         }
                     }
                 }
             }
+            collectedFactHead.clear();
+            collectedFactNext.clear();
+            plannedTargetHead.clear();
+            plannedTargetNext.clear();
             return;
         }
         for (int f = factBase; f < factCount; f++) {
@@ -1602,13 +1637,21 @@ final class FilterPushdown implements OptimiserPass {
         }
     }
 
+    private void recordPlannedTarget(int targetBase, JoinInput target, BoundExpression fact, int columnId) {
+        final int idx = equivalentTargets.size();
+        equivalentTargets.add(target);
+        equivalentTargetFacts.add(fact);
+        equivalentTargetIds.add(columnId);
+        plannedTargetNext.add(plannedTargetHead.get(columnId));
+        plannedTargetHead.put(columnId, idx);
+        assert idx - targetBase == plannedTargetNext.size() - 1;
+    }
+
     private boolean isAlreadyPlannedForColumn(int targetBase, int columnId, FunctionExpression fact, int factCol) {
-        for (int i = targetBase, n = equivalentTargetIds.size(); i < n; i++) {
-            if (equivalentTargetIds.getQuick(i) == columnId) {
-                final FunctionExpression queued = (FunctionExpression) equivalentTargetFacts.getQuick(i);
-                if (isSameColumnFact(queued, factColumnId(queued), fact, factCol)) {
-                    return true;
-                }
+        for (int i = plannedTargetHead.get(columnId); i > -1; i = plannedTargetNext.getQuick(i - targetBase)) {
+            final FunctionExpression queued = (FunctionExpression) equivalentTargetFacts.getQuick(i);
+            if (isSameColumnFact(queued, factColumnId(queued), fact, factCol)) {
+                return true;
             }
         }
         return false;
@@ -1633,20 +1676,11 @@ final class FilterPushdown implements OptimiserPass {
                 continue;
             }
             final FunctionExpression factCall = (FunctionExpression) fact;
-            boolean isRedundant = false;
-            for (int e = head; e > -1; e = classFactNext.getQuick(e - factBase)) {
-                final BoundExpression own = equivalentFacts.getQuick(e);
-                if (factColumnId(own) == columnId && isSameColumnFact((FunctionExpression) own, columnId, factCall, factCol)) {
-                    isRedundant = true;
-                    break;
-                }
-            }
-            if (isRedundant || isAlreadyPlannedForColumn(targetBase, columnId, factCall, factCol)) {
+            if (hasIndexedFact(factBase, columnId, factCall, factCol)
+                    || isAlreadyPlannedForColumn(targetBase, columnId, factCall, factCol)) {
                 continue;
             }
-            equivalentTargets.add(target);
-            equivalentTargetFacts.add(fact);
-            equivalentTargetIds.add(columnId);
+            recordPlannedTarget(targetBase, target, fact, columnId);
         }
     }
 
@@ -2754,7 +2788,7 @@ final class FilterPushdown implements OptimiserPass {
         final boolean isMovable = !isObservedKept && movableTest.test(conjunct)
                 && !(isConjunctKept && context.isBatch() && Fallibility.mayFailOnColumnValue(conjunct));
         isConjunctKept |= !isMovable;
-        isObservedKept |= !isMovable && context.isBatch() && SqlExecutionRequirements.isObserved(conjunct);
+        isObservedKept |= !isMovable && isBatchObserved(conjunct);
         return isMovable;
     }
 
@@ -2866,7 +2900,7 @@ final class FilterPushdown implements OptimiserPass {
             final BoundExpression conjunct = tmpExpressions.getQuick(i);
             final int target = isObservedKept ? -1 : singleSourceTarget(conjunct, join, lastInput, isFallibleKept, minBarrier);
             isFallibleKept |= target < 0 && isUnstable(conjunct);
-            isObservedKept |= target < 0 && context.isBatch() && SqlExecutionRequirements.isObserved(conjunct);
+            isObservedKept |= target < 0 && isBatchObserved(conjunct);
             joinConjunctTargets.add(target);
         }
         tmpExpressions.clear();

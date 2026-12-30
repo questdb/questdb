@@ -180,7 +180,7 @@ final class PhysicalChoiceVerifier {
      * build, see {@link JoinInput#getHintedBuildSide}, its master only where no consumer reads the order of that master,
      * which any step records as an INNER one does.
      */
-    private static boolean isBuildSideSettled(JoinPlan join, int position, JoinInput step) {
+    private static boolean isBuildSideSettled(JoinPlan join, int position, JoinInput step, boolean isBatchEngine) {
         if (!step.isAlgorithmDecided()) {
             return true;
         }
@@ -193,7 +193,7 @@ final class PhysicalChoiceVerifier {
             return side == null;
         }
         final boolean isMasterRandomAccess = position > 0
-                && PhysicalProperties.masterSupportsRandomAccess(join, position) == PhysicalProperties.Capability.YES;
+                && (isBatchEngine || PhysicalProperties.masterSupportsRandomAccess(join, position) == PhysicalProperties.Capability.YES);
         if (PlanToFactoryRules.isOuterMasterHashable(step)) {
             return side == (isMasterRandomAccess && hinted == null ? BuildSide.SMALLER : BuildSide.SLAVE);
         }
@@ -948,7 +948,7 @@ final class PhysicalChoiceVerifier {
         if (scan != null && (!hasScanChoice || !isHintedTimeFrameScan(join, position, step, scan))) {
             return PlanVerifier.JOIN_ALGORITHM;
         }
-        if (!isBuildSideSettled(join, position, step)) {
+        if (!isBuildSideSettled(join, position, step, isBatchEngine)) {
             return PlanVerifier.JOIN_BUILD_SIDE;
         }
         // the join of the batch engine reads neither the key table of a later step nor a gate

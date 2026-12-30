@@ -24,16 +24,13 @@
 
 package io.questdb.griffin.optimiser;
 
-import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
-import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FillMode;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
@@ -44,7 +41,6 @@ import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
-import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
@@ -81,7 +77,6 @@ import org.jetbrains.annotations.Nullable;
  * each sort and hash build leaves out the columns that only their input itself reads.
  */
 final class ColumnPruning implements OptimiserPass {
-    private static final PlanVisitor UNSAFE_LEFT_JOIN_SUBTREE = ColumnPruning::checkLeftJoinSubtreeSafety;
     private final AggregateInputOrder aggregateInputOrder;
     private final IntHashSet aggregateReadIds = new IntHashSet();
     private final ObjList<LogicalPlan> alignedPath;
@@ -163,81 +158,11 @@ final class ColumnPruning implements OptimiserPass {
         this.tmpSchema = tmpSchema;
     }
 
-    private static TreeWalk checkLeftJoinSubtreeSafety(LogicalPlan node) {
-        if (node.isSharedProducer() || node instanceof SharedReadPlan
-                || node instanceof DomainReadPlan || node instanceof SourceReadPlan) {
-            return TreeWalk.STOP;
-        }
-        return switch (node) {
-            case ScanPlan _, DistinctPlan _, SortPlan _ -> TreeWalk.CONTINUE;
-            case FilterPlan f -> isUnsafeDropExpr(f.getPredicate()) ? TreeWalk.STOP : TreeWalk.CONTINUE;
-            case ProjectPlan p -> {
-                final ObjList<BoundExpression> exprs = p.getExpressions();
-                for (int i = 0, n = exprs.size(); i < n; i++) {
-                    if (isUnsafeDropExpr(exprs.getQuick(i))) {
-                        yield TreeWalk.STOP;
-                    }
-                }
-                yield TreeWalk.CONTINUE;
-            }
-            case AggregatePlan a -> {
-                final ObjList<BoundExpression> keys = a.getGroupingExpressions();
-                for (int i = 0, n = keys.size(); i < n; i++) {
-                    if (isUnsafeDropExpr(keys.getQuick(i))) {
-                        yield TreeWalk.STOP;
-                    }
-                }
-                final ObjList<FunctionExpression> aggs = a.getAggregates();
-                for (int i = 0, n = aggs.size(); i < n; i++) {
-                    if (isUnsafeDropExpr(aggs.getQuick(i))) {
-                        yield TreeWalk.STOP;
-                    }
-                }
-                yield TreeWalk.CONTINUE;
-            }
-            case LimitPlan l -> (isUnsafeDropExpr(l.getLo()) || isUnsafeDropExpr(l.getHi()))
-                    ? TreeWalk.STOP : TreeWalk.CONTINUE;
-            case JoinPlan j -> {
-                final ObjList<JoinInput> inputs = j.getInputs();
-                for (int i = 1, n = inputs.size(); i < n; i++) {
-                    final JoinInput s = inputs.getQuick(i);
-                    if (s.getUnnest() != null
-                            || isUnsafeDropExpr(s.getOnResidual())
-                            || isUnsafeDropExpr(s.getPostJoinFilter())
-                            || isUnsafeDropExpr(s.getKeyFilter())) {
-                        yield TreeWalk.STOP;
-                    }
-                }
-                yield TreeWalk.CONTINUE;
-            }
-            // Conservatively reject FunctionSourcePlan, WindowPlan, SampleByPlan, FillPlan, LatestByPlan,
-            // HorizonJoinPlan, WindowJoinPlan, SetOperationPlan, GuardedReadPlan, and any future operator.
-            default -> TreeWalk.STOP;
-        };
-    }
-
-    private static boolean isExactIntegralType(int type) {
-        return switch (ColumnType.tagOf(type)) {
-            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> true;
-            default -> false;
-        };
-    }
-
     /**
      * True when the plan passes the rows of its input through, or a subset of them, with the columns of its input.
      */
     private static boolean isRowSelection(LogicalPlan plan) {
         return plan instanceof FilterPlan || plan instanceof SortPlan || plan instanceof LimitPlan || plan instanceof LatestByPlan;
-    }
-
-    private static boolean isSafeToDropLeftJoinSubtree(LogicalPlan plan) {
-        return plan.walkTopDown(UNSAFE_LEFT_JOIN_SUBTREE);
-    }
-
-    private static boolean isUnsafeDropExpr(@Nullable BoundExpression expr) {
-        return expr != null && (Fallibility.mayFailOnColumnValue(expr)
-                || LogicalPlans.isVolatile(expr)
-                || SqlExecutionRequirements.isObserved(expr));
     }
 
     @Override
@@ -488,79 +413,6 @@ final class ColumnPruning implements OptimiserPass {
         return false;
     }
 
-    private boolean isUniqueOnKeys(LogicalPlan plan, ObjList<JoinKey> keys, OutputSchema masterOut, OutputSchema slaveOut) {
-        uniqueKeyIds.clear();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            final JoinKey key = keys.getQuick(i);
-            final int mIdx = masterOut.getColumnIndexById(key.getMasterColumnId());
-            final int sIdx = slaveOut.getColumnIndexById(key.getSlaveColumnId());
-            if (mIdx < 0 || sIdx < 0) {
-                return false;
-            }
-            final int mType = masterOut.getColumnType(mIdx);
-            final int sType = slaveOut.getColumnType(sIdx);
-            if (LogicalPlans.isFloatingPoint(mType) || LogicalPlans.isFloatingPoint(sType)) {
-                return false;
-            }
-            if (mType != sType && !(isExactIntegralType(mType) && isExactIntegralType(sType))) {
-                return false;
-            }
-            uniqueKeyIds.add(key.getSlaveColumnId());
-        }
-        LogicalPlan cur = plan;
-        while (true) {
-            if (cur instanceof ProjectPlan project) {
-                uniqueNextKeyIds.clear();
-                final OutputSchema out = project.getOutput();
-                final ObjList<BoundExpression> exprs = project.getExpressions();
-                for (int i = 0, n = out.getColumnCount(); i < n; i++) {
-                    if (uniqueKeyIds.contains(out.getColumnId(i))) {
-                        final BoundExpression e = LogicalPlans.skipIdentities(exprs.getQuick(i));
-                        if (e instanceof ColumnExpression col && !col.isCast()) {
-                            uniqueNextKeyIds.add(col.getColumnId());
-                        }
-                    }
-                }
-                uniqueKeyIds.clear();
-                uniqueKeyIds.addAll(uniqueNextKeyIds);
-                uniqueNextKeyIds.clear();
-                cur = project.getChild();
-            } else if (cur instanceof FilterPlan filter) {
-                cur = filter.getChild();
-            } else if (cur instanceof SortPlan sort) {
-                cur = sort.getChild();
-            } else {
-                break;
-            }
-        }
-        if (cur instanceof AggregatePlan agg) {
-            if (agg.hasGroupingSets()) {
-                return false;
-            }
-            final int keyCount = agg.getGroupingExpressions().size();
-            final OutputSchema out = agg.getOutput();
-            for (int i = 0; i < keyCount; i++) {
-                if (!uniqueKeyIds.contains(out.getColumnId(i))) {
-                    return false;
-                }
-            }
-            return true;
-        }
-        if (cur instanceof DistinctPlan distinct) {
-            final OutputSchema out = distinct.getOutput();
-            if (out.getColumnCount() == 0) {
-                return false;
-            }
-            for (int i = 0, n = out.getColumnCount(); i < n; i++) {
-                if (!uniqueKeyIds.contains(out.getColumnId(i))) {
-                    return false;
-                }
-            }
-            return true;
-        }
-        return false;
-    }
-
     private boolean isUnusedUniqueLeftJoinDroppable(JoinPlan join, int stepIndex) {
         if (!context.isBatch() || stepIndex <= 0 || join.isSharedProducer()) {
             return false;
@@ -581,10 +433,10 @@ final class ColumnPruning implements OptimiserPass {
                 return false;
             }
         }
-        if (!isUniqueOnKeys(step.getInput(), step.getKeys(), join.getOutput(), source)) {
+        if (!OptimiserPlanChecks.isUniqueOnKeys(step.getInput(), step.getKeys(), join.getOutput(), source, uniqueKeyIds, uniqueNextKeyIds)) {
             return false;
         }
-        return !isStepReferencedBySourceRead(step) && isSafeToDropLeftJoinSubtree(step.getInput());
+        return !isStepReferencedBySourceRead(step) && OptimiserPlanChecks.isSafeDroppableSubtree(step.getInput());
     }
 
     /**

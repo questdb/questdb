@@ -25,10 +25,14 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.griffin.plan.logical.AggregatePlan;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
+import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.PlanVisitor;
@@ -45,7 +49,7 @@ import io.questdb.std.ObjList;
 final class AggregateInputOrder {
     private static final PlanVisitor ORDERED_BRANCHES = AggregateInputOrder::markOrderedBranchAggregate;
 
-    private static boolean hasTemporalStep(JoinPlan join) {
+    static boolean hasTemporalStep(JoinPlan join) {
         final ObjList<JoinInput> ordered = LogicalPlans.orderedSteps(join);
         for (int i = 1, n = ordered.size(); i < n; i++) {
             if (ordered.getQuick(i).getJoinType().isTemporal()) {
@@ -53,6 +57,28 @@ final class AggregateInputOrder {
             }
         }
         return false;
+    }
+
+    static boolean isCountLimitOrderDroppable(LimitPlan limit) {
+        if (limit.isMaterialized() || limit.isSharedProducer()
+                || !(limit.getLo() instanceof ConstantExpression)
+                || limit.getHi() != null && !(limit.getHi() instanceof ConstantExpression)) {
+            return false;
+        }
+        return OptimiserPlanChecks.isSafeCountLimitSubtree(limit.getChild());
+    }
+
+    private static boolean isSafeCountProject(ProjectPlan project) {
+        if (project.isMaterialized() || project.isSharedProducer() || project.hasTimestampDeclaration()) {
+            return false;
+        }
+        final ObjList<BoundExpression> exprs = project.getExpressions();
+        for (int i = 0, n = exprs.size(); i < n; i++) {
+            if (OptimiserPlanChecks.isUnsafeExpr(exprs.getQuick(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean isUnorderedAggregate(AggregatePlan aggregate, boolean isBatch) {
@@ -82,10 +108,11 @@ final class AggregateInputOrder {
         return TreeWalk.CONTINUE;
     }
 
-    private LogicalPlan removeAggregateInputOrder(LogicalPlan plan, boolean isBatch, int requiredTimestampId) {
+    private LogicalPlan removeAggregateInputOrder(LogicalPlan plan, boolean isBatch, int requiredTimestampId, boolean isCountOnly) {
         switch (plan) {
             case SortPlan sort -> {
-                if (LogicalPlans.skipProjects(sort.getChild()) instanceof WindowPlan) {
+                if (sort.isSharedProducer() || sort.isMaterialized() || sort.isMarkoutHorizon()
+                        || LogicalPlans.skipProjects(sort.getChild()) instanceof WindowPlan) {
                     return plan;
                 }
                 if (requiredTimestampId >= 0
@@ -93,29 +120,50 @@ final class AggregateInputOrder {
                         && sort.getChild().getOutput().getTimestampColumnId() != requiredTimestampId) {
                     return plan;
                 }
-                return removeAggregateInputOrder(sort.getChild(), isBatch, requiredTimestampId);
+                return removeAggregateInputOrder(sort.getChild(), isBatch, requiredTimestampId, isCountOnly);
             }
             case WindowPlan window -> {
                 if (!LogicalPlans.isInputOrderIgnored(window)) {
                     return plan;
                 }
                 final LogicalPlan input = window.getChild();
-                final LogicalPlan replacement = removeAggregateInputOrder(input, isBatch, requiredTimestampId);
+                final LogicalPlan replacement = removeAggregateInputOrder(input, isBatch, requiredTimestampId, false);
                 if (replacement.getOutput().getTimestampColumnId() == input.getOutput().getTimestampColumnId()) {
                     window.replaceInput(0, replacement);
                 }
                 return plan;
             }
             case FilterPlan filter when LogicalPlans.isOrderTransparent(filter) -> {
-                filter.replaceInput(0, removeAggregateInputOrder(filter.getChild(), isBatch, requiredTimestampId));
+                filter.replaceInput(0, removeAggregateInputOrder(filter.getChild(), isBatch, requiredTimestampId, false));
                 return plan;
             }
             case ProjectPlan project when LogicalPlans.isOrderTransparent(project) -> {
                 final int childTsId = requiredTimestampId >= 0
                         ? LogicalPlans.projectedSourceColumnId(project, requiredTimestampId)
                         : -1;
-                if (hasReplacedWithUnorderedInput(project, isBatch, childTsId)) {
+                if (hasReplacedWithUnorderedInput(project, isBatch, childTsId, isCountOnly && isSafeCountProject(project))) {
                     LogicalPlans.deriveTimestamps(project);
+                }
+                return plan;
+            }
+            case DistinctPlan distinct when isBatch -> {
+                final int childTsId = LogicalPlans.isChildTimestampRequired(distinct, distinct.getChild(), requiredTimestampId >= 0)
+                        ? distinct.getChild().getOutput().getTimestampColumnId()
+                        : -1;
+                final LogicalPlan input = distinct.getChild();
+                final LogicalPlan replacement = removeAggregateInputOrder(input, true, childTsId, false);
+                if (replacement != input) {
+                    distinct.replaceInput(0, replacement);
+                    LogicalPlans.deriveNodeTimestamp(distinct);
+                }
+                return plan;
+            }
+            case LimitPlan limit when isBatch && isCountOnly && isCountLimitOrderDroppable(limit) -> {
+                final LogicalPlan input = limit.getChild();
+                final LogicalPlan replacement = removeAggregateInputOrder(input, true, requiredTimestampId, false);
+                if (replacement != input) {
+                    limit.replaceInput(0, replacement);
+                    LogicalPlans.deriveNodeTimestamp(limit);
                 }
                 return plan;
             }
@@ -129,7 +177,7 @@ final class AggregateInputOrder {
                         final LogicalPlan input = step.getInput();
                         if (input != null) {
                             final int inputTsId = i == 0 ? requiredTimestampId : -1;
-                            final LogicalPlan replacement = removeAggregateInputOrder(input, true, inputTsId);
+                            final LogicalPlan replacement = removeAggregateInputOrder(input, true, inputTsId, false);
                             if (replacement != input) {
                                 step.setInput(replacement);
                                 isChanged = true;
@@ -149,13 +197,12 @@ final class AggregateInputOrder {
             case SetOperationPlan union when union.getOperation().isUnion() -> {
                 for (int i = 0, n = union.inputCount(); i < n; i++) {
                     final LogicalPlan input = union.inputAt(i);
-                    union.replaceInput(input, removeAggregateInputOrder(input, isBatch, -1));
+                    union.replaceInput(input, removeAggregateInputOrder(input, isBatch, -1, false));
                 }
                 return plan;
             }
             default -> {
-                // LIMIT observes order, DISTINCT selects an implementation from it,
-                // and EXCEPT and INTERSECT designate their first branch's timestamp.
+                // LIMIT (except under pure count()), DISTINCT on LEGACY, and EXCEPT/INTERSECT stop propagation.
                 return plan;
             }
         }
@@ -164,10 +211,10 @@ final class AggregateInputOrder {
     /**
      * Returns whether the input or its designated timestamp changed.
      */
-    private boolean hasReplacedWithUnorderedInput(ProjectPlan project, boolean isBatch, int requiredTimestampId) {
+    private boolean hasReplacedWithUnorderedInput(ProjectPlan project, boolean isBatch, int requiredTimestampId, boolean isCountOnly) {
         final LogicalPlan input = project.getChild();
         final int timestampId = input.getOutput().getTimestampColumnId();
-        final LogicalPlan replacement = removeAggregateInputOrder(input, isBatch, requiredTimestampId);
+        final LogicalPlan replacement = removeAggregateInputOrder(input, isBatch, requiredTimestampId, isCountOnly);
         project.replaceInput(0, replacement);
         return input != replacement || timestampId != replacement.getOutput().getTimestampColumnId();
     }
@@ -186,7 +233,8 @@ final class AggregateInputOrder {
             final int requiredTs = LogicalPlans.isChildTimestampRequired(aggregate, aggregate.getChild(), false)
                     ? aggregate.getChild().getOutput().getTimestampColumnId()
                     : -1;
-            aggregate.replaceInput(0, removeAggregateInputOrder(aggregate.getChild(), isBatch, requiredTs));
+            aggregate.replaceInput(0, removeAggregateInputOrder(aggregate.getChild(), isBatch, requiredTs,
+                    isBatch && LogicalPlans.isCount(aggregate)));
         }
     }
 }

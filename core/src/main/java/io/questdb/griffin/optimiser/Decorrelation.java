@@ -71,6 +71,7 @@ import io.questdb.griffin.plan.logical.UnaryPlan;
 import io.questdb.griffin.plan.logical.UniqueColumnNames;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
+import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
@@ -628,11 +629,18 @@ final class Decorrelation implements OptimiserPass {
 
     /**
      * Drops a top-level constant positive LIMIT (and any sort beneath it without NULLS FIRST/LAST)
-     * from a correlated EXISTS / NOT EXISTS body when doing so cannot alter row errors or volatility.
+     * from a correlated EXISTS / NOT EXISTS body in the batch engine when doing so cannot alter row
+     * errors or volatility.
      */
     private void stripRedundantExistsLimit(JoinInput step) {
-        LogicalPlan plan = step.getInput();
-        if (!(plan instanceof LimitPlan limit) || !isExistencePreservingLimit(limit)) {
+        if (!context.isBatch()) {
+            return;
+        }
+        final LogicalPlan plan = step.getInput();
+        if (!(plan instanceof LimitPlan limit)
+                || limit.isMaterialized()
+                || limit.isSharedProducer()
+                || !isExistencePreservingLimit(limit)) {
             return;
         }
         if (hasFallibleOrVolatileSubtree(limit.getChild())) {
@@ -640,17 +648,32 @@ final class Decorrelation implements OptimiserPass {
         }
         LogicalPlan child = limit.getChild();
         if (child instanceof SortPlan sort) {
-            if (hasNullPlacement(sort)) {
-                return;
+            if (!hasNullPlacement(sort)
+                    && !sort.isMaterialized()
+                    && !sort.isSharedProducer()
+                    && !sort.isMarkoutHorizon()
+                    && !(LogicalPlans.skipProjects(sort.getChild()) instanceof WindowPlan)) {
+                child = sort.getChild();
             }
-            child = sort.getChild();
-        } else if (child instanceof ProjectPlan project && LogicalPlans.isColumnProjection(project)
-                && project.getChild() instanceof SortPlan sort) {
-            if (hasNullPlacement(sort)) {
-                return;
+        } else {
+            LogicalPlan cur = child;
+            while (cur instanceof ProjectPlan project) {
+                if (project.hasTimestampDeclaration() || project.isMaterialized() || project.isSharedProducer()) {
+                    break;
+                }
+                if (project.getChild() instanceof SortPlan sort) {
+                    if (!hasNullPlacement(sort)
+                            && !sort.isMaterialized()
+                            && !sort.isSharedProducer()
+                            && !sort.isMarkoutHorizon()
+                            && !(LogicalPlans.skipProjects(sort.getChild()) instanceof WindowPlan)) {
+                        project.replaceInput(0, sort.getChild());
+                        LogicalPlans.deriveTimestamps(child);
+                    }
+                    break;
+                }
+                cur = project.getChild();
             }
-            project.replaceInput(0, sort.getChild());
-            LogicalPlans.deriveNodeTimestamp(project);
         }
         step.setInput(child);
     }
@@ -949,10 +972,10 @@ final class Decorrelation implements OptimiserPass {
             final int conditionKeyCount = step.getKeys().size();
             final boolean isTrivialCondition = conditionKeyCount == 0 && isTrue(step.getOnResidual());
             if (isFiltering && isTrivialCondition) {
+                stripRedundantExistsLimit(step);
                 if (isRangeExistsRewritten(join, step)) {
                     return;
                 }
-                stripRedundantExistsLimit(step);
             }
             domains.addDecorrelatedStep(step);
             ctx.pickOuterRefSequence(step.getInput(), join);

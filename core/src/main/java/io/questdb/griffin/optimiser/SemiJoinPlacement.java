@@ -39,10 +39,14 @@ import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanRewriter;
 import io.questdb.griffin.plan.logical.PlanVisitor;
+import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.BitSet;
+import io.questdb.std.IntIntHashMap;
+import io.questdb.std.IntList;
+import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 
 /**
@@ -59,14 +63,21 @@ import io.questdb.std.ObjList;
 final class SemiJoinPlacement implements OptimiserPass {
     private static final PlanVisitor SOURCE_READS = plan -> plan instanceof SourceReadPlan ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private final OptimiserContext context;
+    private final IntIntHashMap dedupBucketHead = new IntIntHashMap(16, 0.5, -1);
+    private final IntList dedupBucketNext = new IntList();
+    private final ObjList<JoinInput> dedupKeptSteps = new ObjList<>();
     private final BitSet matchedKeptKeys = new BitSet();
     private final PlanMatcher matcher;
     private final ObservedFinder observedFinder = new ObservedFinder();
     private final PlanRewriter placements = this::placeSteps;
     private final JoinStepReads reads = new JoinStepReads();
-    private JoinInput sourceReadTarget;
-    private final PlanVisitor targetsStep = plan -> plan instanceof SourceReadPlan read && read.getSource() == sourceReadTarget
-            ? TreeWalk.STOP : TreeWalk.CONTINUE;
+    private final ObjHashSet<JoinInput> sourceReadTargets = new ObjHashSet<>();
+    private final PlanVisitor sourceReadCollector = plan -> {
+        if (plan instanceof SourceReadPlan read) {
+            sourceReadTargets.add(read.getSource());
+        }
+        return TreeWalk.CONTINUE;
+    };
 
     SemiJoinPlacement(OptimiserContext context) {
         this.context = context;
@@ -75,9 +86,12 @@ final class SemiJoinPlacement implements OptimiserPass {
 
     @Override
     public void clear() {
+        dedupBucketHead.clear();
+        dedupBucketNext.clear();
+        dedupKeptSteps.clear();
         matchedKeptKeys.clear();
         matcher.clear();
-        sourceReadTarget = null;
+        sourceReadTargets.clear();
     }
 
     @Override
@@ -99,8 +113,23 @@ final class SemiJoinPlacement implements OptimiserPass {
      * Whether the plan returns every row of a table or a table function.
      */
     private static boolean isUnfiltered(LogicalPlan plan) {
-        final LogicalPlan source = LogicalPlans.skipProjects(plan);
-        return source instanceof ScanPlan || source instanceof FunctionSourcePlan;
+        return isUnfiltered(plan, false);
+    }
+
+    private static boolean isUnfiltered(LogicalPlan plan, boolean isRejectFallibleProject) {
+        LogicalPlan cur = plan;
+        while (cur instanceof ProjectPlan project) {
+            if (isRejectFallibleProject) {
+                final ObjList<BoundExpression> exprs = project.getExpressions();
+                for (int i = 0, n = exprs.size(); i < n; i++) {
+                    if (Fallibility.mayFailOnColumnValue(exprs.getQuick(i))) {
+                        return false;
+                    }
+                }
+            }
+            cur = project.getChild();
+        }
+        return cur instanceof ScanPlan || cur instanceof FunctionSourcePlan;
     }
 
     /**
@@ -121,7 +150,7 @@ final class SemiJoinPlacement implements OptimiserPass {
      * step, which keeps them all, or an INNER or CROSS step over an unfiltered input, without a condition besides its
      * keys. The first step drops none of its rows when its input is unfiltered.
      */
-    private boolean isRowKeeping(ObjList<JoinInput> steps, int position, boolean isHinted) {
+    private boolean isRowKeeping(ObjList<JoinInput> steps, int position, boolean isHinted, boolean isBatchSelectiveSemi) {
         final JoinInput step = steps.getQuick(position);
         if (step.getPostJoinFilter() != null) {
             return false;
@@ -130,12 +159,13 @@ final class SemiJoinPlacement implements OptimiserPass {
             return false;
         }
         if (position == 0) {
-            return isUnfiltered(step.getInput());
+            return isUnfiltered(step.getInput(), isBatchSelectiveSemi);
         }
         return switch (step.getJoinType()) {
             case LEFT_OUTER -> step.getNullExtension() == JoinNullExtension.BY_KEYS;
             case ASOF, LT -> true;
-            case INNER, CROSS -> isHinted && step.getOnResidual() == null && isUnfiltered(step.getInput());
+            case INNER, CROSS -> (isHinted || isBatchSelectiveSemi) && step.getOnResidual() == null
+                    && isUnfiltered(step.getInput(), isBatchSelectiveSemi);
             default -> false;
         };
     }
@@ -144,14 +174,14 @@ final class SemiJoinPlacement implements OptimiserPass {
      * Whether the INNER or CROSS step at {@code position} may join only the rows of its input that a SEMI or ANTI step
      * over them keeps: nothing says that the steps before it leave out rows of the input.
      */
-    private boolean isFilterable(ObjList<JoinInput> steps, int position, boolean isHinted) {
+    private boolean isFilterable(ObjList<JoinInput> steps, int position, boolean isHinted, boolean isBatchSelectiveSemi) {
         final JoinInput target = steps.getQuick(position);
         if (target.getJoinType().isBarrier()
                 || context.isBatch() && (hasObservedCondition(target) || target.getInput() != null && observedFinder.hasObserved(target.getInput()))) {
             return false;
         }
         for (int i = 0; i < position; i++) {
-            if (!isRowKeeping(steps, i, isHinted)) {
+            if (!isRowKeeping(steps, i, isHinted, isBatchSelectiveSemi)) {
                 return false;
             }
         }
@@ -172,11 +202,39 @@ final class SemiJoinPlacement implements OptimiserPass {
                 && LogicalPlans.isResultStable(step.getInput(), context.isParallelGroupByEnabled(), null);
     }
 
+    private static int stepSignature(JoinInput step) {
+        int h = step.getJoinType().ordinal();
+        h = 31 * h + step.getNullExtension().ordinal();
+        final ObjList<JoinKey> keys = step.getKeys();
+        final int n = keys.size();
+        h = 31 * h + n;
+        int masterXor = 0;
+        for (int i = 0; i < n; i++) {
+            masterXor ^= keys.getQuick(i).getMasterColumnId();
+        }
+        h = 31 * h + masterXor;
+        LogicalPlan cur = step.getInput();
+        int depth = 0;
+        while (cur != null && cur.inputCount() == 1 && depth < 16) {
+            if (cur instanceof ProjectPlan project && LogicalPlans.isColumnProjection(project)) {
+                cur = project.getChild();
+                continue;
+            }
+            cur = cur.inputAt(0);
+            depth++;
+        }
+        if (cur instanceof ScanPlan scan) {
+            h = 31 * h + scan.getTableToken().getTableId();
+        } else if (cur != null) {
+            h = 31 * h + cur.getClass().getName().hashCode();
+        }
+        return h;
+    }
+
     private boolean isDuplicateFilteringStep(JoinInput kept, JoinInput candidate) {
         if (kept.getJoinType() != candidate.getJoinType()
                 || kept.getNullExtension() != candidate.getNullExtension()
-                || kept.getKeys().size() != candidate.getKeys().size()
-                || !isDeduplicableFilteringStep(candidate)) {
+                || kept.getKeys().size() != candidate.getKeys().size()) {
             return false;
         }
         matcher.clear();
@@ -209,22 +267,6 @@ final class SemiJoinPlacement implements OptimiserPass {
         return true;
     }
 
-    private boolean isReferencedBySourceRead(JoinPlan join, JoinInput target) {
-        sourceReadTarget = target;
-        try {
-            final ObjList<JoinInput> ordered = join.getOrderedInputs();
-            for (int i = 0, n = ordered.size(); i < n; i++) {
-                final JoinInput other = ordered.getQuick(i);
-                if (other != target && other.getInput() != null && !other.getInput().walkTopDown(targetsStep)) {
-                    return true;
-                }
-            }
-            return false;
-        } finally {
-            sourceReadTarget = null;
-        }
-    }
-
     private void deduplicateFilteringSteps(JoinPlan join) {
         if (!context.isBatch()) {
             return;
@@ -233,30 +275,60 @@ final class SemiJoinPlacement implements OptimiserPass {
         if (ordered.size() < 3) {
             return;
         }
-        for (int i = 1; i < ordered.size(); i++) {
-            final JoinInput kept = ordered.getQuick(i);
-            if (!isDeduplicableFilteringStep(kept)) {
-                continue;
+        sourceReadTargets.clear();
+        for (int i = 0, n = ordered.size(); i < n; i++) {
+            final LogicalPlan input = ordered.getQuick(i).getInput();
+            if (input != null) {
+                input.walkTopDown(sourceReadCollector);
             }
-            for (int j = i + 1; j < ordered.size(); ) {
-                final JoinInput cand = ordered.getQuick(j);
+        }
+        dedupBucketHead.clear();
+        dedupBucketNext.clear();
+        dedupKeptSteps.clear();
+        try {
+            for (int i = 1; i < ordered.size(); ) {
+                final JoinInput cand = ordered.getQuick(i);
                 if (cand.getJoinType().isMasterNulling()) {
-                    break;
+                    dedupBucketHead.clear();
+                    i++;
+                    continue;
                 }
-                if (isDuplicateFilteringStep(kept, cand) && !isReferencedBySourceRead(join, cand)) {
-                    matcher.replaceOthers();
-                    final OutputSchema joinOutput = join.getOutput();
-                    final OutputSchema candOutput = cand.getSourceOutput();
-                    for (int c = joinOutput.getColumnCount() - 1; c >= 0; c--) {
-                        if (candOutput.getColumnIndexById(joinOutput.getColumnId(c)) >= 0) {
-                            joinOutput.remove(c);
+                if (!isDeduplicableFilteringStep(cand)) {
+                    i++;
+                    continue;
+                }
+                final int sig = stepSignature(cand);
+                boolean isRemoved = false;
+                if (!sourceReadTargets.contains(cand)) {
+                    for (int idx = dedupBucketHead.get(sig); idx >= 0; idx = dedupBucketNext.getQuick(idx)) {
+                        if (isDuplicateFilteringStep(dedupKeptSteps.getQuick(idx), cand)) {
+                            matcher.replaceOthers();
+                            final OutputSchema joinOutput = join.getOutput();
+                            final OutputSchema candOutput = cand.getSourceOutput();
+                            for (int c = joinOutput.getColumnCount() - 1; c >= 0; c--) {
+                                if (candOutput.getColumnIndexById(joinOutput.getColumnId(c)) >= 0) {
+                                    joinOutput.remove(c);
+                                }
+                            }
+                            join.removeInput(cand);
+                            isRemoved = true;
+                            break;
                         }
                     }
-                    join.removeInput(cand);
-                } else {
-                    j++;
+                }
+                if (!isRemoved) {
+                    final int newIdx = dedupKeptSteps.size();
+                    dedupKeptSteps.add(cand);
+                    dedupBucketNext.add(dedupBucketHead.get(sig));
+                    dedupBucketHead.put(sig, newIdx);
+                    i++;
                 }
             }
+        } finally {
+            dedupBucketHead.clear();
+            dedupBucketNext.clear();
+            dedupKeptSteps.clear();
+            sourceReadTargets.clear();
         }
     }
 
@@ -270,13 +342,15 @@ final class SemiJoinPlacement implements OptimiserPass {
         if (!isMovable(step)) {
             return false;
         }
+        final boolean isBatchSelectiveSemi = context.isBatch() && !isUnfiltered(step.getInput());
         reads.of(join, position);
         final int lastRead = reads.getMaxPosition();
         int target = position;
-        while (target > Math.max(lastRead, 0) + 1 && isRowKeeping(steps, target - 1, isHinted)) {
+        while (target > Math.max(lastRead, 0) + 1 && isRowKeeping(steps, target - 1, isHinted, isBatchSelectiveSemi)) {
             target--;
         }
-        if (lastRead > 0 && target == lastRead + 1 && reads.getMinPosition() == lastRead && isFilterable(steps, lastRead, isHinted)) {
+        if (lastRead > 0 && target == lastRead + 1 && reads.getMinPosition() == lastRead
+                && isFilterable(steps, lastRead, isHinted, isBatchSelectiveSemi)) {
             final JoinInput source = steps.getQuick(lastRead);
             final JoinPlan filtered = context.joinOf(source.getInput(), step.getPosition());
             filtered.setRuntimeFilterHint(join.getRuntimeFilterHint());

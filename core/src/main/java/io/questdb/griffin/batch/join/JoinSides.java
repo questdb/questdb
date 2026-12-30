@@ -45,9 +45,9 @@ import org.jetbrains.annotations.Nullable;
  * probing segment owns them.
  */
 final class JoinSides implements PhysicalJoinBuild.SideChoice, QuietCloseable {
-    // What a build of as many rows costs, about 0.1 ms and a few megabytes, is a small loss when the slave turns out to
-    // have fewer. The build of a slave has no such bound.
-    static final int FEW_ROWS = 1 << 16;
+    // Only build an unfiltered master against a filtered slave of unknown post-filter size when
+    // the master is small enough that building it is cheap even if the slave filter is very selective.
+    static final int FEW_ROWS = 1 << 12;
     private final SegmentInput built;
     private final boolean isPlannedMasterBuilt;
     private final EitherInput.Rows master;
@@ -67,14 +67,25 @@ final class JoinSides implements PhysicalJoinBuild.SideChoice, QuietCloseable {
         this.probed = new Side(false);
     }
 
-    static boolean chooseMasterBuilt(long masterRows, long slaveRows, boolean isPlannedMasterBuilt) {
-        if (masterRows >= 0 && slaveRows >= 0) {
-            return isPlannedMasterBuilt ? masterRows <= slaveRows : masterRows < slaveRows;
+    static boolean chooseMasterBuilt(
+            long masterBound,
+            long masterReported,
+            long slaveReported,
+            long slaveBound,
+            boolean isPlannedMasterBuilt
+    ) {
+        if (masterBound >= 0 && slaveReported >= 0) {
+            return isPlannedMasterBuilt ? masterBound <= slaveReported : masterBound < slaveReported;
+        }
+        // When the master's exact row count is known and the slave already has a tighter row bound
+        // (e.g. an interval scan, LIMIT, or single-group aggregate), build the slave even if master <= FEW_ROWS.
+        if (masterReported >= 0 && slaveBound >= 0 && slaveBound < masterReported) {
+            return false;
         }
         if (isPlannedMasterBuilt) {
-            return !(slaveRows >= 0 && slaveRows <= FEW_ROWS);
+            return !(slaveReported >= 0 && slaveReported <= FEW_ROWS);
         }
-        return masterRows >= 0 && masterRows <= FEW_ROWS;
+        return masterBound >= 0 && masterBound <= FEW_ROWS;
     }
 
     @Override
@@ -105,7 +116,13 @@ final class JoinSides implements PhysicalJoinBuild.SideChoice, QuietCloseable {
     }
 
     private void choose(BatchOpen open) {
-        isMasterBuilt = chooseMasterBuilt(master.get().rowBound(), slave.get().preDynamicFilterReportedSize(), isPlannedMasterBuilt);
+        isMasterBuilt = chooseMasterBuilt(
+                master.get().rowBound(),
+                master.get().preDynamicFilterReportedSize(),
+                slave.get().preDynamicFilterReportedSize(),
+                slave.get().rowBound(),
+                isPlannedMasterBuilt
+        );
         isChosen = true;
     }
 

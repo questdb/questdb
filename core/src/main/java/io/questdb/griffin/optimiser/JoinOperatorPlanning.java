@@ -410,6 +410,11 @@ final class JoinOperatorPlanning implements Mutable {
         undecidedInputIndexes.add(inputIndex);
     }
 
+    private boolean isMasterHashable(JoinPlan join, int inputIndex) {
+        return context.isBatch()
+                || PhysicalProperties.masterSupportsRandomAccess(join, inputIndex) == PhysicalProperties.Capability.YES;
+    }
+
     /**
      * The rule that picks the input the light INNER hash join step at {@code inputIndex} hashes from the row counts of the
      * tables that bound its two inputs; null when its master, the first {@code inputIndex} ordered inputs, joins several
@@ -417,7 +422,7 @@ final class JoinOperatorPlanning implements Mutable {
      * row counts of their tables to the rule at each cursor open when it {@code isObserved}.
      */
     private @Nullable BuildSideRule buildSideRule(JoinPlan join, int inputIndex, JoinInput step, boolean isObserved) {
-        if (inputIndex != 1 || PhysicalProperties.masterSupportsRandomAccess(join, inputIndex) != PhysicalProperties.Capability.YES) {
+        if (inputIndex != 1 || !isMasterHashable(join, inputIndex)) {
             return null;
         }
         final LogicalPlan master = join.getOrderedInputs().getQuick(0).getInput();
@@ -940,7 +945,9 @@ final class JoinOperatorPlanning implements Mutable {
      * access and no leading hint places the step, and the slave otherwise.
      */
     private void planLightBuildSide(JoinPlan join, int inputIndex, JoinInput step) {
-        final PhysicalProperties.Capability isMasterRandomAccess = PhysicalProperties.masterSupportsRandomAccess(join, inputIndex);
+        final PhysicalProperties.Capability isMasterRandomAccess = context.isBatch()
+                ? PhysicalProperties.Capability.YES
+                : PhysicalProperties.masterSupportsRandomAccess(join, inputIndex);
         switch (step.getJoinType()) {
             case INNER -> {
                 if (isMasterRandomAccess == PhysicalProperties.Capability.NO) {
@@ -988,7 +995,8 @@ final class JoinOperatorPlanning implements Mutable {
             step.setAlgorithm(JoinInput.Algorithm.NESTED_LOOP);
         } else {
             final boolean isSlaveEmptied = PlanToFactoryRules.isSlaveEmptied(step);
-            if (!context.isFullFatJoins() && (isSlaveEmptied || RowCopyPlanning.isRandomAccessible(slave))) {
+            if (!context.isFullFatJoins() && (isSlaveEmptied || RowCopyPlanning.isRandomAccessible(slave)
+                    || context.isBatch() && PlanToFactoryRules.copyRejectedColumn(slave) < 0)) {
                 step.setAlgorithm(JoinInput.Algorithm.LIGHT_HASH);
                 if (!step.isMasterBuildHinted()) {
                     planLightBuildSide(join, inputIndex, step);
@@ -1127,7 +1135,7 @@ final class JoinOperatorPlanning implements Mutable {
             final JoinPlan join = outerLightJoins.getQuick(i);
             final int inputIndex = outerLightInputIndexes.getQuick(i);
             final JoinInput step = outerLightSteps.getQuick(i);
-            if (PhysicalProperties.masterSupportsRandomAccess(join, inputIndex) == PhysicalProperties.Capability.YES) {
+            if (isMasterHashable(join, inputIndex)) {
                 step.setBuildSide(BuildSide.SMALLER);
                 step.setSlaveNullKeyCheck(PlanToFactoryRules.isSlaveNullKeyChecked(step) ? nullKeyCheck(step, step.getInput().getOutput()) : null);
                 step.setMatchFilterScope(PlanToFactoryRules.matchFilterScope(join, inputIndex));
@@ -1256,7 +1264,7 @@ final class JoinOperatorPlanning implements Mutable {
         if (step.getHintedBuildSide() != null) {
             return step.getHintedBuildSide();
         }
-        if (PhysicalProperties.masterSupportsRandomAccess(join, inputIndex) != PhysicalProperties.Capability.YES) {
+        if (!isMasterHashable(join, inputIndex)) {
             return BuildSide.SLAVE;
         }
         return rule == null ? BuildSide.SMALLER

@@ -80,7 +80,13 @@ final class SerialJoinSides implements PhysicalJoinBuild.SideChoice, QuietClosea
     }
 
     private void choose(BatchOpen open) {
-        isMasterBuilt = JoinSides.chooseMasterBuilt(master.rowBound(), slave.preDynamicFilterReportedSize(), isPlannedMasterBuilt);
+        isMasterBuilt = JoinSides.chooseMasterBuilt(
+                master.rowBound(),
+                master.preDynamicFilterReportedSize(),
+                slave.preDynamicFilterReportedSize(),
+                slave.rowBound(),
+                isPlannedMasterBuilt
+        );
         isChosen = true;
     }
 
