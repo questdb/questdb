@@ -8,7 +8,9 @@ use crate::parquet_read::decode_progress::WantedRows;
 use crate::parquet_read::jni::{validate_jni_column_types, DecodeMode};
 use crate::parquet_read::meta::MAX_FOOTER_BYTES;
 use crate::parquet_read::page_index::FilePageIndex;
-use crate::parquet_read::row_groups::{file_source_of, FileSource, ParquetColumnIndex};
+use crate::parquet_read::row_groups::{
+    file_source_of, prefetch_mmap_rg_range, FileSource, ParquetColumnIndex,
+};
 use crate::parquet_read::{
     ColumnFilterPacked, ColumnMeta, DecodeContext, ParquetDecoder, RowGroupBuffers,
 };
@@ -244,9 +246,12 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
     prefetch_lookahead_rgs: i32,
 ) {
     if let Some(ctx) = unsafe { ctx.as_mut() } {
-        let clamped =
-            prefetch_lookahead_rgs.clamp(0, DecodeContext::MAX_PREFETCH_LOOKAHEAD_RGS as i32) as u8;
-        ctx.rebind(file_ptr, file_size, extents, page_index, clamped);
+        let mapped = if prefetch_lookahead_rgs < 0 {
+            DecodeContext::PREFETCH_SUPPRESSED
+        } else {
+            prefetch_lookahead_rgs.min(DecodeContext::MAX_PREFETCH_LOOKAHEAD_RGS as i32) as u8
+        };
+        ctx.rebind(file_ptr, file_size, extents, page_index, mapped);
     }
 }
 
@@ -891,6 +896,74 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
     _class: JClass,
 ) -> usize {
     size_of::<ColumnMeta>()
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref, clippy::too_many_arguments)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_prefetchRowGroupRange(
+    _env: JNIEnv,
+    _class: JClass,
+    decoder: *const ParquetDecoder,
+    file_ptr: *const u8,
+    file_size: u64,
+    columns: *const (ParquetColumnIndex, ColumnType),
+    column_count: u32,
+    rg_lo: i32,
+    rg_hi: i32,
+    max_bytes: i64,
+    is_backward: jni::sys::jboolean,
+) -> i64 {
+    if decoder.is_null()
+        || file_ptr.is_null()
+        || file_size == 0
+        || columns.is_null()
+        || column_count == 0
+        || rg_lo < 0
+        || rg_hi <= rg_lo
+        || max_bytes <= 0
+    {
+        return 0;
+    }
+    let Ok(file_len) = usize::try_from(file_size) else {
+        return 0;
+    };
+    if file_len > isize::MAX as usize {
+        return 0;
+    }
+    let col_len = column_count as usize;
+    if !col_len
+        .checked_mul(size_of::<(ParquetColumnIndex, ColumnType)>())
+        .is_some_and(|n| n <= isize::MAX as usize)
+    {
+        return 0;
+    }
+    let Ok(cap) = usize::try_from(max_bytes) else {
+        return 0;
+    };
+    // SAFETY: Java passes a live decoder, mapped file slice, and `column_count` column pairs,
+    // both verified to stay within `isize::MAX` bytes.
+    let decoder = unsafe { &*decoder };
+    let file_data = unsafe { slice::from_raw_parts(file_ptr, file_len) };
+    let cols = unsafe { slice::from_raw_parts(columns, col_len) };
+    let planned = prefetch_mmap_rg_range(
+        file_data,
+        rg_lo as usize,
+        rg_hi as usize,
+        decoder.row_group_count as usize,
+        is_backward != 0,
+        cols,
+        cap,
+        |rg, col| {
+            decoder
+                .metadata
+                .row_groups
+                .get(rg)?
+                .columns()
+                .get(col)
+                .map(|m| m.byte_range())
+        },
+    );
+    planned as i64
 }
 
 #[no_mangle]

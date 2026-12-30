@@ -52,6 +52,8 @@ import org.jetbrains.annotations.Nullable;
  */
 final class ChunkReads implements FileWindow.Listener {
     private final IntHashSet fullyReadColumns = new IntHashSet();
+    // columns already read for the rest of the claimed morsel in predicate-only (filter or prefilter) mode
+    private final IntHashSet readFilterColumns = new IntHashSet();
     private final ChunkScanHost scan;
     private final ExplicitReadWait wait;
     private SqlExecutionContext context;
@@ -142,6 +144,7 @@ final class ChunkReads implements FileWindow.Listener {
     private void prepareClaimStorage(@Nullable ChunkStorage prepared) {
         hasDecodedRowGroup = false;
         isFilterRead = false;
+        readFilterColumns.clear();
         isMorselRead = false;
         if (prepared != null || storage != null && storage.isShared()) {
             final ChunkStorage replaced = storage;
@@ -226,11 +229,22 @@ final class ChunkReads implements FileWindow.Listener {
 
     /**
      * Whether {@link #setMorselRead} told that the storage holds what the morsel needs of the columns that a window decodes:
-     * of those that the late filter reads first when {@code isFilterOnly}, whose windows read the payload of the rows they
-     * keep by themselves, or of every column.
+     * of those in {@code columns} when {@code isFilterOnly}, whose windows read the payload of the rows they keep by
+     * themselves, or of every column.
      */
-    boolean isMorselRead(boolean isFilterOnly) {
-        return isMorselRead || isFilterOnly && isFilterRead;
+    boolean isMorselRead(boolean isFilterOnly, @Nullable IntHashSet columns) {
+        if (isMorselRead) {
+            return true;
+        }
+        if (!isFilterOnly || !isFilterRead || columns == null || readFilterColumns.size() < columns.size()) {
+            return false;
+        }
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            if (!readFilterColumns.contains(columns.get(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -281,9 +295,10 @@ final class ChunkReads implements FileWindow.Listener {
         CairoException.rethrowCleanupFailure(releaseStorage(finish(null)));
     }
 
-    void setMorselRead(boolean isFilterOnly) {
-        if (isFilterOnly) {
+    void setMorselRead(boolean isFilterOnly, @Nullable IntHashSet columns) {
+        if (isFilterOnly && columns != null) {
             isFilterRead = true;
+            readFilterColumns.addAll(columns);
         } else {
             isMorselRead = true;
         }

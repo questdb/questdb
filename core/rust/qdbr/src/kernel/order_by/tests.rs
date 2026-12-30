@@ -2851,3 +2851,489 @@ fn p1_18_cached_symbol_order_avoids_text_sort_and_filter_limit_skip_full_prerank
     drop((filtered_keys, limit_keys, cached_keys, full_keys, alloc));
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+#[test]
+fn bar_prefilter_scan_covers_all_types_orders_nulls_floats_ties_and_tiers() {
+    use super::{BAR_PREFILTER_INACTIVE, BAR_PREFILTER_MATCH_ALL, BAR_PREFILTER_UNSUPPORTED};
+    use crate::kernel::simd::{Isa, Tier, WORD};
+
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+    let mut rng = StdRng::seed_from_u64(0xB4F1_7E21);
+    let tiers: Vec<Tier> = Isa::ALL
+        .iter()
+        .copied()
+        .filter(|isa| isa.is_supported())
+        .map(|isa| Tier::new(isa).unwrap())
+        .collect();
+
+    let orders = [
+        Order { is_desc: false, nulls_first: Some(true) },
+        Order { is_desc: false, nulls_first: Some(false) },
+        Order { is_desc: true, nulls_first: Some(true) },
+        Order { is_desc: true, nulls_first: Some(false) },
+    ];
+
+    // 1. LONG across all 4 (ASC/DESC x NULLS FIRST/LAST) x (LIMIT K / LIMIT -K), including
+    //    i64::MIN (NULL), i64::MIN+1, negative, 0, positive, i64::MAX, ties, absent, and renew().
+    for &order in &orders {
+        for is_first in [true, false] {
+            let mut train: Vec<Row> =
+                vec![vec![null_of(SqlType::LONG)], vec![null_of(SqlType::LONG)]];
+            for i in -15i64..=15 {
+                train.push(vec![long(i * 10)]);
+            }
+            let rel = Relation::new(vec![SqlType::LONG], train, 1, &mut rng);
+            let mut q = Query::new(rel, vec![(0, order)], vec![0]);
+            q.limit = Limit { rows: 5, is_first, is_presorted: false };
+            let mut ob = q.operator(1, &alloc).unwrap();
+
+            // Before compaction, bar is inactive.
+            let mut out = vec![0u32; 128 + WORD];
+            assert_eq!(ob.active_bar_word(), None);
+            assert_eq!(
+                ob.bar_prefilter_scan(&[], SqlType::LONG.code(), 0, false, &mut out)
+                    .unwrap(),
+                BAR_PREFILTER_INACTIVE
+            );
+
+            q.push(&ob, 0, 0, 0..33, &mut rng).unwrap();
+            assert!(ob.active_bar_word().is_some());
+
+            let nulls_go_first = order.nulls_first.unwrap();
+            let keep_le = order.is_desc != is_first;
+            let nulls_survive = nulls_go_first == is_first;
+            let bar_val: i64 = match (keep_le, nulls_survive) {
+                (true, true) => -130,
+                (true, false) => -110,
+                (false, true) => 130,
+                (false, false) => 110,
+            };
+
+            // Probe 77 rows (covers 2x32 SIMD + 13 tail lanes), including boundary ties & extremes.
+            let mut probe_vals: Vec<i64> = vec![
+                i64::MIN,
+                i64::MIN + 1,
+                bar_val - 1,
+                bar_val,
+                bar_val + 1,
+                0,
+                i64::MAX - 1,
+                i64::MAX,
+            ];
+            for i in -35i64..34 {
+                probe_vals.push(i * 5);
+            }
+            let expected: Vec<u32> = probe_vals
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &v)| {
+                    let hit = if v == i64::MIN {
+                        nulls_survive
+                    } else if keep_le {
+                        v <= bar_val
+                    } else {
+                        v >= bar_val
+                    };
+                    hit.then_some(idx as u32)
+                })
+                .collect();
+            let bytes: Vec<u8> = probe_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+            for &tier in &tiers {
+                out.fill(0xDEAD_BEEF);
+                let n = ob
+                    .bar_prefilter_scan_with_tier(
+                        tier,
+                        &bytes,
+                        SqlType::LONG.code(),
+                        probe_vals.len(),
+                        false,
+                        &mut out,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    n as usize,
+                    expected.len(),
+                    "tier={tier:?}, order={order:?}, is_first={is_first}"
+                );
+                assert_eq!(&out[..n as usize], &expected[..]);
+            }
+
+            // Absent column behaves identically to canonical NULL.
+            let absent_res = ob
+                .bar_prefilter_scan(&[], SqlType::LONG.code(), 50, true, &mut [])
+                .unwrap();
+            assert_eq!(
+                absent_res,
+                if nulls_survive {
+                    BAR_PREFILTER_MATCH_ALL
+                } else {
+                    0
+                }
+            );
+
+            // Bit-preserving LONG <-> TIMESTAMP/DATE scan compatibility works; INT is rejected.
+            let n_ts = ob
+                .bar_prefilter_scan(
+                    &bytes,
+                    SqlType::TIMESTAMP_MICRO.code(),
+                    probe_vals.len(),
+                    false,
+                    &mut out,
+                )
+                .unwrap();
+            assert_eq!(n_ts as usize, expected.len());
+            let n_date = ob
+                .bar_prefilter_scan(
+                    &bytes,
+                    SqlType::DATE.code(),
+                    probe_vals.len(),
+                    false,
+                    &mut out,
+                )
+                .unwrap();
+            assert_eq!(n_date as usize, expected.len());
+            assert_eq!(
+                ob.bar_prefilter_scan(
+                    &bytes,
+                    SqlType::INT.code(),
+                    probe_vals.len(),
+                    false,
+                    &mut out
+                )
+                .unwrap(),
+                BAR_PREFILTER_UNSUPPORTED
+            );
+
+            // renew() resets the bar back to inactive.
+            q.with_spec(1, |spec| unsafe { ob.renew(spec) }).unwrap();
+            assert_eq!(ob.active_bar_word(), None);
+        }
+    }
+
+    // 2. FLOAT and DOUBLE: -0.0 == +0.0, NaN and +/-Infinity treated as NULL, all 4 orders x is_first.
+    for &order in &orders {
+        for is_first in [true, false] {
+            let mut train_f64: Vec<Row> = vec![
+                vec![Some(f64::NAN.to_le_bytes().to_vec())],
+                vec![Some(f64::INFINITY.to_le_bytes().to_vec())],
+            ];
+            for i in -10..=10 {
+                train_f64.push(vec![Some((i as f64 * 2.5).to_le_bytes().to_vec())]);
+            }
+            let rel = Relation::new(vec![SqlType::DOUBLE], train_f64, 1, &mut rng);
+            let mut q = Query::new(rel, vec![(0, order)], vec![0]);
+            q.limit = Limit { rows: 5, is_first, is_presorted: false };
+            let ob = q.operator(1, &alloc).unwrap();
+            q.push(&ob, 0, 0, 0..23, &mut rng).unwrap();
+
+            let nulls_go_first = order.nulls_first.unwrap();
+            let keep_le = order.is_desc != is_first;
+            let nulls_survive = nulls_go_first == is_first;
+            let bar_val: f64 = match (keep_le, nulls_survive) {
+                (true, true) => -20.0,
+                (true, false) => -15.0,
+                (false, true) => 20.0,
+                (false, false) => 15.0,
+            };
+            let mut probe: Vec<f64> = vec![
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                -0.0,
+                0.0,
+                f64::MIN,
+                f64::MAX,
+                bar_val - 0.5,
+                bar_val,
+                bar_val + 0.5,
+            ];
+            for i in -30..30 {
+                probe.push(i as f64);
+            }
+            let expected: Vec<u32> = probe
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &v)| {
+                    let hit = if !v.is_finite() {
+                        nulls_survive
+                    } else if keep_le {
+                        v <= bar_val
+                    } else {
+                        v >= bar_val
+                    };
+                    hit.then_some(idx as u32)
+                })
+                .collect();
+            let bytes: Vec<u8> = probe.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut out = vec![0u32; probe.len() + WORD];
+            for &tier in &tiers {
+                let n = ob
+                    .bar_prefilter_scan_with_tier(
+                        tier,
+                        &bytes,
+                        SqlType::DOUBLE.code(),
+                        probe.len(),
+                        false,
+                        &mut out,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    n as usize,
+                    expected.len(),
+                    "DOUBLE tier={tier:?}, order={order:?}, is_first={is_first}"
+                );
+                assert_eq!(&out[..n as usize], &expected[..]);
+            }
+            assert_eq!(
+                ob.bar_prefilter_scan(&[], SqlType::DOUBLE.code(), 10, true, &mut [])
+                    .unwrap(),
+                if nulls_survive {
+                    BAR_PREFILTER_MATCH_ALL
+                } else {
+                    0
+                }
+            );
+            // FLOAT mismatch on DOUBLE key returns UNSUPPORTED.
+            assert_eq!(
+                ob.bar_prefilter_scan(&bytes, SqlType::FLOAT.code(), probe.len(), false, &mut out)
+                    .unwrap(),
+                BAR_PREFILTER_UNSUPPORTED
+            );
+        }
+    }
+
+    // 3. FLOAT, INT, SHORT, BYTE, IPV4, TIMESTAMP_NANO (including TIMESTAMP_MICRO vs TIMESTAMP_NANO rejection).
+    {
+        // FLOAT with -0.0 == 0.0 and NaN / Inf.
+        let train_f32: Vec<Row> = (-10..=20)
+            .map(|i| vec![Some((i as f32).to_le_bytes().to_vec())])
+            .collect();
+        let rel = Relation::new(vec![SqlType::FLOAT], train_f32, 1, &mut rng);
+        let mut q = Query::new(
+            rel,
+            vec![(0, Order { is_desc: false, nulls_first: Some(false) })],
+            vec![0],
+        );
+        q.limit = Limit { rows: 11, is_first: true, is_presorted: false }; // bar == 0.0!
+        let ob = q.operator(1, &alloc).unwrap();
+        q.push(&ob, 0, 0, 0..31, &mut rng).unwrap();
+        let probe_f32: Vec<f32> = vec![
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -1.0,
+            -0.0,
+            0.0,
+            f32::MIN_POSITIVE,
+            1.0,
+        ];
+        let mut probe_padded = probe_f32.clone();
+        probe_padded.extend((0..35).map(|i| (i as f32) - 5.0));
+        let bytes: Vec<u8> = probe_padded.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut out = vec![0u32; probe_padded.len() + WORD];
+        let expected: Vec<u32> = probe_padded
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &v)| (v.is_finite() && v <= 0.0).then_some(idx as u32))
+            .collect();
+        for &tier in &tiers {
+            let n = ob
+                .bar_prefilter_scan_with_tier(
+                    tier,
+                    &bytes,
+                    SqlType::FLOAT.code(),
+                    probe_padded.len(),
+                    false,
+                    &mut out,
+                )
+                .unwrap();
+            assert_eq!(&out[..n as usize], &expected[..]);
+        }
+    }
+    {
+        // INT, SHORT, BYTE, IPV4, TIMESTAMP_NANO.
+        // INT ASC NULLS LAST, limit 5 -> bar = 5
+        let train_i32: Vec<Row> = (1..=30i32)
+            .map(|i| vec![Some(i.to_le_bytes().to_vec())])
+            .collect();
+        let rel = Relation::new(vec![SqlType::INT], train_i32, 1, &mut rng);
+        let mut q = Query::new(
+            rel,
+            vec![(0, Order { is_desc: false, nulls_first: Some(false) })],
+            vec![0],
+        );
+        q.limit = Limit { rows: 5, is_first: true, is_presorted: false };
+        let ob = q.operator(1, &alloc).unwrap();
+        q.push(&ob, 0, 0, 0..30, &mut rng).unwrap();
+        let probe_i32: Vec<i32> = (0..45)
+            .map(|i| if i == 0 { i32::MIN } else { i - 2 })
+            .collect();
+        let bytes: Vec<u8> = probe_i32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut out = vec![0u32; probe_i32.len() + WORD];
+        let expected: Vec<u32> = probe_i32
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &v)| (v != i32::MIN && v <= 5).then_some(idx as u32))
+            .collect();
+        for &tier in &tiers {
+            let n = ob
+                .bar_prefilter_scan_with_tier(
+                    tier,
+                    &bytes,
+                    SqlType::INT.code(),
+                    probe_i32.len(),
+                    false,
+                    &mut out,
+                )
+                .unwrap();
+            assert_eq!(&out[..n as usize], &expected[..]);
+        }
+
+        // SHORT DESC, limit 5 -> bar = 26
+        let train_i16: Vec<Row> = (1..=30i16)
+            .map(|i| vec![Some(i.to_le_bytes().to_vec())])
+            .collect();
+        let rel = Relation::new(vec![SqlType::SHORT], train_i16, 1, &mut rng);
+        let mut q = Query::new(
+            rel,
+            vec![(0, Order { is_desc: true, nulls_first: None })],
+            vec![0],
+        );
+        q.limit = Limit { rows: 5, is_first: true, is_presorted: false };
+        let ob = q.operator(1, &alloc).unwrap();
+        q.push(&ob, 0, 0, 0..30, &mut rng).unwrap();
+        let probe_i16: Vec<i16> = (0..40).map(|i| i as i16).collect();
+        let bytes: Vec<u8> = probe_i16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let expected: Vec<u32> = probe_i16
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &v)| (v >= 26).then_some(idx as u32))
+            .collect();
+        for &tier in &tiers {
+            let n = ob
+                .bar_prefilter_scan_with_tier(
+                    tier,
+                    &bytes,
+                    SqlType::SHORT.code(),
+                    probe_i16.len(),
+                    false,
+                    &mut out,
+                )
+                .unwrap();
+            assert_eq!(&out[..n as usize], &expected[..]);
+        }
+
+        // BYTE ASC, limit 5 -> bar = 5
+        let train_i8: Vec<Row> = (1..=30i8).map(|i| vec![Some(vec![i as u8])]).collect();
+        let rel = Relation::new(vec![SqlType::BYTE], train_i8, 1, &mut rng);
+        let mut q = Query::new(rel, vec![(0, Order::default())], vec![0]);
+        q.limit = Limit { rows: 5, is_first: true, is_presorted: false };
+        let ob = q.operator(1, &alloc).unwrap();
+        q.push(&ob, 0, 0, 0..30, &mut rng).unwrap();
+        let probe_i8: Vec<i8> = (-50..=50).collect();
+        let bytes: Vec<u8> = probe_i8.iter().map(|&v| v as u8).collect();
+        let mut out_i8 = vec![0u32; probe_i8.len() + WORD];
+        let expected: Vec<u32> = probe_i8
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &v)| (v <= 5).then_some(idx as u32))
+            .collect();
+        for &tier in &tiers {
+            let n = ob
+                .bar_prefilter_scan_with_tier(
+                    tier,
+                    &bytes,
+                    SqlType::BYTE.code(),
+                    probe_i8.len(),
+                    false,
+                    &mut out_i8,
+                )
+                .unwrap();
+            assert_eq!(&out_i8[..n as usize], &expected[..]);
+        }
+
+        // IPV4 ASC NULLS LAST, limit 5 (unsigned 32-bit comparison above 0x8000_0000!)
+        let train_ip: Vec<Row> = (1..=30u32)
+            .map(|i| vec![Some((0x8000_0000u32 + i).to_le_bytes().to_vec())])
+            .collect();
+        let rel = Relation::new(vec![SqlType::IPV4], train_ip, 1, &mut rng);
+        let mut q = Query::new(
+            rel,
+            vec![(0, Order { is_desc: false, nulls_first: Some(false) })],
+            vec![0],
+        );
+        q.limit = Limit { rows: 5, is_first: true, is_presorted: false };
+        let ob = q.operator(1, &alloc).unwrap();
+        q.push(&ob, 0, 0, 0..30, &mut rng).unwrap();
+        let probe_ip: Vec<u32> = (0..40)
+            .map(|i| {
+                if i == 0 {
+                    0
+                } else if i == 1 {
+                    10
+                } else {
+                    0x8000_0000u32 + i
+                }
+            })
+            .collect();
+        let bytes: Vec<u8> = probe_ip.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let expected: Vec<u32> = probe_ip
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &v)| (v != 0 && v <= 0x8000_0005u32).then_some(idx as u32))
+            .collect();
+        for &tier in &tiers {
+            let n = ob
+                .bar_prefilter_scan_with_tier(
+                    tier,
+                    &bytes,
+                    SqlType::IPV4.code(),
+                    probe_ip.len(),
+                    false,
+                    &mut out,
+                )
+                .unwrap();
+            assert_eq!(&out[..n as usize], &expected[..]);
+        }
+
+        // TIMESTAMP_NANO rejects TIMESTAMP_MICRO scan column (scaling cast!), accepts TIMESTAMP_NANO & LONG.
+        let train_ns: Vec<Row> = (-15..=15i64)
+            .map(|i| vec![Some((i * 1_000_000).to_le_bytes().to_vec())])
+            .collect();
+        let rel = Relation::new(vec![SqlType::TIMESTAMP_NANO], train_ns, 1, &mut rng);
+        let mut q = Query::new(rel, vec![(0, Order::default())], vec![0]);
+        q.limit = Limit { rows: 5, is_first: true, is_presorted: false };
+        let ob = q.operator(1, &alloc).unwrap();
+        q.push(&ob, 0, 0, 0..31, &mut rng).unwrap();
+        let probe_ns: Vec<i64> = vec![-20_000_000, -11_000_000, 0];
+        let bytes: Vec<u8> = probe_ns.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(
+            ob.bar_prefilter_scan(
+                &bytes,
+                SqlType::TIMESTAMP_MICRO.code(),
+                probe_ns.len(),
+                false,
+                &mut out
+            )
+            .unwrap(),
+            BAR_PREFILTER_UNSUPPORTED
+        );
+        assert_eq!(
+            ob.bar_prefilter_scan(
+                &bytes,
+                SqlType::TIMESTAMP_NANO.code(),
+                probe_ns.len(),
+                false,
+                &mut out
+            )
+            .unwrap(),
+            2
+        );
+        assert_eq!(&out[..2], &[0u32, 1u32]);
+    }
+
+    drop(alloc);
+    assert_eq!(tas.rss_mem_used(), 0);
+}

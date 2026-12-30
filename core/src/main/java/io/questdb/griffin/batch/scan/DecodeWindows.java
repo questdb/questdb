@@ -216,15 +216,16 @@ final class DecodeWindows {
         final ParquetMorselDecoder decoder = storage.decoder();
         final long genBefore = decoder.getGeneration();
         final boolean allowBorrowed = source.chunks != null || source.backingPages() != null;
-        final boolean isBrief = source.scan.isBriefScan();
+        final int lookaheadRgs = source.scan.prefetchLookaheadRgs();
+        final long budgetBytes = source.scan.prefetchLookaheadBudgetBytes();
         beginDecode();
         PageFrameMemory memory;
         try {
-            memory = decoder.decode(source.morselFrame, columns, lo, hi, progress, allowBorrowed, isBrief);
+            memory = decoder.decode(source.morselFrame, columns, lo, hi, progress, allowBorrowed, lookaheadRgs, budgetBytes);
         } catch (CairoException e) {
             forgetPagesOver(e);
             beginDecode();
-            memory = decoder.decode(source.morselFrame, columns, lo, hi, progress, allowBorrowed, isBrief);
+            memory = decoder.decode(source.morselFrame, columns, lo, hi, progress, allowBorrowed, lookaheadRgs, budgetBytes);
         }
         if (decoder.getGeneration() != genBefore) {
             retainPages(storage);
@@ -243,7 +244,16 @@ final class DecodeWindows {
         final long genBefore = decoder.getGeneration();
         final boolean allowBorrowed = source.chunks != null || source.backingPages() != null;
         beginDecode();
-        final PageFrameMemory memory = decoder.decode(source.morselFrame, columns, lo, hi, progress, allowBorrowed, source.scan.isBriefScan());
+        final PageFrameMemory memory = decoder.decode(
+                source.morselFrame,
+                columns,
+                lo,
+                hi,
+                progress,
+                allowBorrowed,
+                source.scan.prefetchLookaheadRgs(),
+                source.scan.prefetchLookaheadBudgetBytes()
+        );
         if (decoder.getGeneration() != genBefore) {
             retainPages(storage);
         }
@@ -368,16 +378,17 @@ final class DecodeWindows {
         final FrameStorages.FrameStorage full = source.storages.takeSpare(true);
         full.isWindow = true;
         final boolean allowBorrowed = source.chunks != null || source.backingPages() != null;
-        final boolean isBrief = source.scan.isBriefScan();
         beginDecode();
         endProgress(isLastWindow && offset + partRows == windowRows);
         try {
             try {
-                payloadMemory = full.decoder().decode(source.morselFrame, columns, partLo, partHi, progress, allowBorrowed, isBrief);
+                // Only prefetch the active row group's payload on a dense-window fallback; never
+                // pull 32 upcoming RGs of wide skipped payload columns ahead of Phase-1 filtering.
+                payloadMemory = full.decoder().decode(source.morselFrame, columns, partLo, partHi, progress, allowBorrowed, 0, 0L);
             } catch (CairoException e) {
                 forgetPagesOver(e);
                 beginDecode();
-                payloadMemory = full.decoder().decode(source.morselFrame, columns, partLo, partHi, progress, allowBorrowed, isBrief);
+                payloadMemory = full.decoder().decode(source.morselFrame, columns, partLo, partHi, progress, allowBorrowed, 0, 0L);
             }
             retainPages(full);
         } catch (Throwable th) {
@@ -634,7 +645,7 @@ final class DecodeWindows {
                 // a window takes the rows its budget holds were each kept; a collecting late filter also keeps 8 B/row
                 // in LateFilterRows.rows
                 final boolean isPayload = source.lateFilter != null && source.lateFilter.isCollecting;
-                final boolean isPrefilter = !isPayload && source.scan.getScanPrefilter() != null;
+                final boolean isPrefilter = !isPayload && (source.scan.getScanPrefilter() != null || source.scan.getTopKOrderBy() != 0);
                 rowBytes += ((isPayload || isPrefilter) && payloadRowBytes > 0 ? payloadRowBytes : estimateRowBytes(columns))
                         + (isPayload ? Long.BYTES : 0);
             }

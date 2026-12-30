@@ -26,6 +26,7 @@ package io.questdb.griffin.batch.kernel;
 
 import java.lang.invoke.MethodHandle;
 
+import static java.lang.foreign.ValueLayout.JAVA_INT;
 import static java.lang.foreign.ValueLayout.JAVA_LONG;
 
 /**
@@ -85,7 +86,24 @@ public final class NativeOrderBy {
     public static final int FLAG_IS_REVERSED = 16;
     // the LIMIT keeps the last rows rather than the first
     public static final int FLAG_KEEPS_LAST = 1;
+    /**
+     * Return code of {@link #barPrefilterScan} when the atomic Top-K bar is not active yet.
+     */
+    public static final int BAR_PREFILTER_INACTIVE = -3;
+    private static final MethodHandle ACTIVE_BAR = NativeCalls.bindGetter("qdb_order_by_active_bar", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle BAR_BOUND = NativeCalls.bindGetter("qdb_order_by_bar_bound", JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle BAR_PREFILTER_SCAN = NativeCalls.bind(
+            "qdb_order_by_bar_prefilter_scan",
+            JAVA_LONG,
+            JAVA_LONG,
+            JAVA_LONG,
+            JAVA_LONG,
+            JAVA_INT,
+            JAVA_LONG,
+            JAVA_INT,
+            JAVA_LONG,
+            JAVA_LONG
+    );
     private static final MethodHandle CREATE = NativeCalls.bind("qdb_order_by_create", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle DESTROY = NativeCalls.bind("qdb_order_by_destroy", null, JAVA_LONG);
     private static final MethodHandle FAILURE = NativeCalls.bindGetter("qdb_order_by_failure", JAVA_LONG, JAVA_LONG);
@@ -108,6 +126,18 @@ public final class NativeOrderBy {
     }
 
     /**
+     * Reads the current atomic primary-key Top-K bar word into {@code outWord} (1 long) when the bar can eliminate
+     * rows on the first sort key, returning {@code true}; returns {@code false} otherwise.
+     */
+    public static boolean activeBar(long orderBy, long outWord) {
+        try {
+            return (long) ACTIVE_BAR.invokeExact(orderBy, outWord) == 1;
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
      * Reads the current atomic Top-K bar on the first sort key into {@code outBound} as two longs
      * ({@code [opFlags, boundBits]}) for Parquet row-group pruning, or returns {@code false} when no driver has
      * tightened the bar yet or the first key cannot be pruned via min/max statistics.
@@ -115,6 +145,40 @@ public final class NativeOrderBy {
     public static boolean barBound(long orderBy, long outBound) {
         try {
             return (long) BAR_BOUND.invokeExact(orderBy, outBound) == 1;
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Scans {@code rows} contiguous fixed-width values of the primary ORDER BY key at {@code dataAddr} (or canonical
+     * NULL for every row when {@code isAbsent} is true) against the current atomic Top-K bar, writing strictly
+     * ascending surviving row offsets {@code [0, rows)} into {@code outRowsAddr}.
+     *
+     * @return count {@code >= 0} of surviving offsets, {@code ScanPrefilter.MATCH_ALL} (-2),
+     * {@code ScanPrefilter.UNSUPPORTED} (-1), or {@link #BAR_PREFILTER_INACTIVE} (-3)
+     */
+    public static int barPrefilterScan(
+            long orderBy,
+            long dataAddr,
+            long dataSize,
+            int colType,
+            int rows,
+            boolean isAbsent,
+            long outRowsAddr,
+            long outCap
+    ) {
+        try {
+            return (int) NativeCalls.check((long) BAR_PREFILTER_SCAN.invokeExact(
+                    orderBy,
+                    dataAddr,
+                    dataSize,
+                    colType,
+                    (long) rows,
+                    isAbsent ? 1 : 0,
+                    outRowsAddr,
+                    outCap
+            ));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

@@ -10,7 +10,7 @@ use crate::parquet_read::jni::validate_jni_column_types;
 use crate::parquet_read::parquet_meta_decode::{
     decode_row_group, decode_row_group_filtered, list_missing, window_page_bytes, ColumnChunkSource,
 };
-use crate::parquet_read::row_groups::ParquetColumnIndex;
+use crate::parquet_read::row_groups::{prefetch_mmap_rg_range, ParquetColumnIndex};
 use crate::parquet_read::{DecodeContext, RowGroupBuffers};
 use jni::objects::JClass;
 use jni::JNIEnv;
@@ -24,6 +24,70 @@ use qdb_core::col_type::ColumnType;
 /// `PartitionDecoder` for compatibility with `PageFrameMemoryPool`.
 /// The `column_type` from Java is used for Symbol→Varchar and
 /// Varchar→VarcharSlice overrides; the base type comes from `_pm`.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref, clippy::too_many_arguments)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetPartitionDecoder_prefetchRowGroupRange(
+    _env: JNIEnv,
+    _class: JClass,
+    parquet_file_ptr: *const u8,
+    parquet_file_size: u64,
+    parquet_meta_reader_ptr: *const JniParquetMetaReader,
+    columns: *const (ParquetColumnIndex, ColumnType),
+    column_count: u32,
+    rg_lo: i32,
+    rg_hi: i32,
+    max_bytes: i64,
+    is_backward: jni::sys::jboolean,
+) -> i64 {
+    if parquet_file_ptr.is_null()
+        || parquet_file_size == 0
+        || parquet_meta_reader_ptr.is_null()
+        || columns.is_null()
+        || column_count == 0
+        || rg_lo < 0
+        || rg_hi <= rg_lo
+        || max_bytes <= 0
+    {
+        return 0;
+    }
+    let Ok(file_len) = usize::try_from(parquet_file_size) else {
+        return 0;
+    };
+    if file_len > isize::MAX as usize {
+        return 0;
+    }
+    let col_len = column_count as usize;
+    if !col_len
+        .checked_mul(std::mem::size_of::<(ParquetColumnIndex, ColumnType)>())
+        .is_some_and(|n| n <= isize::MAX as usize)
+    {
+        return 0;
+    }
+    let Ok(cap) = usize::try_from(max_bytes) else {
+        return 0;
+    };
+    // SAFETY: Java passes a live mapped file slice, live `JniParquetMetaReader`, and `column_count` pairs,
+    // both verified to stay within `isize::MAX` bytes.
+    let file_data = unsafe { slice::from_raw_parts(parquet_file_ptr, file_len) };
+    let meta = unsafe { &*parquet_meta_reader_ptr }.reader();
+    let cols = unsafe { slice::from_raw_parts(columns, col_len) };
+    let planned = prefetch_mmap_rg_range(
+        file_data,
+        rg_lo as usize,
+        rg_hi as usize,
+        meta.row_group_count() as usize,
+        is_backward != 0,
+        cols,
+        cap,
+        |rg, col| {
+            let block = meta.row_group(rg).ok()?;
+            let chunk = block.column_chunk(col).ok()?;
+            Some((chunk.byte_range_start, chunk.total_compressed))
+        },
+    );
+    planned as i64
+}
+
 #[no_mangle]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetPartitionDecoder_decodeRowGroup(
     mut env: JNIEnv,

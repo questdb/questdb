@@ -28,6 +28,7 @@ import io.questdb.griffin.batch.expr.NativeRun;
 import io.questdb.griffin.batch.scan.ScanAccess;
 import io.questdb.griffin.batch.join.RuntimeFilter;
 import io.questdb.griffin.batch.scan.IndexScan;
+import io.questdb.griffin.batch.scan.AbstractTableScan;
 import io.questdb.griffin.batch.scan.IoParquetScan;
 import io.questdb.griffin.batch.scan.MorselReader;
 import io.questdb.griffin.batch.scan.MorselScan;
@@ -1919,7 +1920,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
      * preserve the column's exact bit value and order, or returns -1 otherwise.
      */
     public int mapTopKPruneScanColumn(int outputColumn) {
-        if ((!(scan instanceof TableScan) && !(scan instanceof IoParquetScan)) || scan.isIndexed() || !canReadAhead || !rows.getTraits().isStream()
+        if (!(scan instanceof AbstractTableScan) || scan.isIndexed() || !canReadAhead || !rows.getTraits().isStream()
                 || rows.hasSecondInput() || hasPhases || handedInput != null) {
             return -1;
         }
@@ -1927,24 +1928,18 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     }
 
     public int getTopKPruneScanColumnType(int scanColumn) {
-        return scan instanceof TableScan tableScan
-                ? tableScan.getColumnType(scanColumn)
-                : ((IoParquetScan) scan).getColumnType(scanColumn);
+        return ((AbstractTableScan) scan).getColumnType(scanColumn);
     }
 
     public void setTopKPruner(long orderBy, int scanColumn, int scanColumnType) {
-        if (scan instanceof TableScan tableScan) {
+        if (scan instanceof AbstractTableScan tableScan) {
             tableScan.setTopKPruner(orderBy, scanColumn, scanColumnType);
-        } else if (scan instanceof IoParquetScan ioParquetScan) {
-            ioParquetScan.setTopKPruner(orderBy, scanColumn, scanColumnType);
         }
     }
 
     public void clearTopKPruner() {
-        if (scan instanceof TableScan tableScan) {
+        if (scan instanceof AbstractTableScan tableScan) {
             tableScan.clearTopKPruner();
-        } else if (scan instanceof IoParquetScan ioParquetScan) {
-            ioParquetScan.clearTopKPruner();
         }
     }
 

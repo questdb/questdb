@@ -29,6 +29,7 @@ import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.BufferOwner;
 import io.questdb.griffin.batch.ColumnView;
+import io.questdb.griffin.batch.kernel.NativeOrderBy;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.PageFrameMemory;
@@ -38,6 +39,7 @@ import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
+import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -70,6 +72,8 @@ final class RangeSelection extends RowSelection {
     private static final int SAMPLE_BATCHES = 4;
     // Sink-pushed prefilter switches to single-phase full decode once the smoothed hit rate stays at or above this threshold.
     private static final double PREFILTER_FRACTION_LIMIT = 0.25;
+    // Dynamic Top-K bar prefilter tolerates a higher hit rate when skipping wide variable-size payload columns (e.g. URL).
+    private static final double TOPK_VAR_SIZE_FRACTION_LIMIT = 0.50;
     private static final double PREFILTER_FRACTION_WEIGHT = 0.3;
     private static final int PREFILTER_MIN_DENSE_WINDOWS = 2;
     // Window size for SIMD ScanPrefilter over native mapped frames: large enough to amortize JNI and skip full
@@ -99,16 +103,25 @@ final class RangeSelection extends RowSelection {
     private final DirectIntList prefilterRows = new DirectIntList(0, MemoryTag.NATIVE_DEFAULT, true);
     // frame-relative surviving row offsets passed to Parquet filtered payload decoding
     private final DirectLongList prefilterKeptLongs = new DirectLongList(0, MemoryTag.NATIVE_DEFAULT, true);
+    // 1-long scratch holding the current atomic primary-key Top-K bar word
+    private final DirectLongList topKBarScratch = new DirectLongList(0, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
     private @Nullable ScanPrefilter activePrefilter;
+    private double activePrefilterFractionLimit = PREFILTER_FRACTION_LIMIT;
+    private long activeTopKBarWord;
+    private long denseTopKBarWord;
     // the rows the late filter examined and kept of the window it samples, or of the frame that decodes whole
     private int filterExamined;
     private int filterMatched;
+    private boolean hasDenseTopKBar;
+    private boolean isActiveTopKPrefilter;
     // whether the late filter has sampled a window of the execution
     private boolean isFilterSampled;
     // whether it kept few of the rows of the last window it sampled, or has sampled none
     private boolean isFilterSelective = true;
     // whether the dictionaries decided the whole filter and downstream consumes zero columns and zero row ids
     private boolean isDecidedCount;
+    // whether the last batch returned by next() came from a prefilter window (skip lateFilter selectivity sampling)
+    private boolean isLastBatchPrefiltered;
     // whether the last decoded window in windows held only prefilterColumns
     private boolean isLastWindowPrefilter;
     // whether activePrefilter's payload column set was initialized for a decoded (Parquet) morsel
@@ -123,6 +136,8 @@ final class RangeSelection extends RowSelection {
     private boolean isPrimaryTested;
     // whether the dictionaries of the claimed morsel had their say
     private boolean isTested;
+    // whether Top-K bar prefiltering reported UNSUPPORTED on the bound key column for this execution
+    private boolean isTopKPrefilterUnsupported;
     private int prefilterCol = -1;
     private int prefilterEmitted;
     private double prefilterHitFraction = -1.0;
@@ -258,10 +273,10 @@ final class RangeSelection extends RowSelection {
             source.frameMemory = null;
             return;
         }
-        if (filter == null && source.isDecoded && canUsePrefilter() && row < rowHi) {
-            openNonWindowedPrefilter();
+        if (source.isDecoded && canUsePrefilter() && row < rowHi && tryOpenNonWindowedPrefilter()) {
             return;
         }
+        isLastBatchPrefiltered = false;
         final IntHashSet columns = filter != null && beginFilterFrame(source.isDecoded, source.isWholeFrame()) ? filter.columns
                 : source.decodedColumns();
         if (columns != null) {
@@ -367,6 +382,7 @@ final class RangeSelection extends RowSelection {
         listedRows.close();
         prefilterRows.close();
         prefilterKeptLongs.close();
+        topKBarScratch.close();
         return failure;
     }
 
@@ -381,6 +397,7 @@ final class RangeSelection extends RowSelection {
         isPrimaryTested = false;
         isTested = false;
         isLastWindowPrefilter = false;
+        isLastBatchPrefiltered = false;
         resetPrefilterWindow();
         if (source.dictionaries != null) {
             source.dictionaries.forget();
@@ -499,6 +516,7 @@ final class RangeSelection extends RowSelection {
      */
     void reset() {
         row = rowHi = 0;
+        isLastBatchPrefiltered = false;
         resetPrefilterWindow();
     }
 
@@ -506,7 +524,7 @@ final class RangeSelection extends RowSelection {
      * Whether the late filter samples its selectivity in the frame, see {@link LateFilterSource#isSamplingFilterRows}.
      */
     boolean isSamplingFilterRows() {
-        return isSamplingFilter;
+        return isSamplingFilter && !isLastBatchPrefiltered;
     }
 
     /**
@@ -524,7 +542,7 @@ final class RangeSelection extends RowSelection {
      * them or not, in a frame it samples, see {@link LateFilterSource#sampleFilterRows}.
      */
     void sampleFilterRows(BatchView input, DirectIntList selection, boolean isFailed) {
-        if (isSamplingFilter) {
+        if (isSamplingFilter && !isLastBatchPrefiltered) {
             filterExamined += input.getRowCount();
             filterMatched += (int) selection.size();
             if (!isFailed) {
@@ -534,7 +552,7 @@ final class RangeSelection extends RowSelection {
     }
 
     boolean sampleAllFilterRows(BatchView input) {
-        if (isSamplingFilter) {
+        if (isSamplingFilter && !isLastBatchPrefiltered) {
             final int rowCount = input.getRowCount();
             filterExamined += rowCount;
             filterMatched += rowCount;
@@ -547,6 +565,7 @@ final class RangeSelection extends RowSelection {
         listedRows.setMemoryTracker(tracker);
         prefilterRows.setMemoryTracker(tracker);
         prefilterKeptLongs.setMemoryTracker(tracker);
+        topKBarScratch.setMemoryTracker(tracker);
         resetPrefilterExecution();
     }
 
@@ -699,56 +718,151 @@ final class RangeSelection extends RowSelection {
     }
 
     private boolean canUsePrefilter() {
-        if (source.lateFilter != null || source.dictionaries != null || source.secondaryDictionaries != null || isDecidedCount || isListed || isPrefilterDense) {
+        if (isDecidedCount || isListed) {
             return false;
         }
         if (!source.isDecoded && source.frameMemory == null) {
             return false;
         }
-        final ScanPrefilter currentPrefilter = source.scan.getScanPrefilter();
-        if (currentPrefilter == null) {
+        if (source.lateFilter == null && source.dictionaries == null && source.secondaryDictionaries == null) {
+            final ScanPrefilter currentPrefilter = source.scan.getScanPrefilter();
+            if (currentPrefilter != null) {
+                if (isPrefilterDense && activePrefilter == currentPrefilter && isLastPrefilterDecoded == source.isDecoded) {
+                    return false;
+                }
+                if (activePrefilter != currentPrefilter || isLastPrefilterDecoded != source.isDecoded) {
+                    if (activePrefilter != null && activePrefilter != currentPrefilter) {
+                        resetPrefilterExecution();
+                    }
+                    if (!initStaticPrefilter(currentPrefilter)) {
+                        return false;
+                    }
+                }
+                isActiveTopKPrefilter = false;
+                activePrefilterFractionLimit = PREFILTER_FRACTION_LIMIT;
+                return true;
+            }
             if (activePrefilter != null) {
                 resetPrefilterExecution();
             }
+        }
+        return source.isDecoded && canUseTopKPrefilter();
+    }
+
+    private boolean initStaticPrefilter(ScanPrefilter sp) {
+        final int col = sp.columnIndex();
+        final int colCount = source.metadata.getColumnCount();
+        if (col < 0 || col >= colCount) {
+            isPrefilterDense = true;
             return false;
         }
-        if (activePrefilter != currentPrefilter || isLastPrefilterDecoded != source.isDecoded) {
-            if (activePrefilter != null && activePrefilter != currentPrefilter) {
-                resetPrefilterExecution();
-            }
-            final ScanPrefilter sp = currentPrefilter;
-            final int col = sp.columnIndex();
-            final int colCount = source.metadata.getColumnCount();
-            if (col < 0 || col >= colCount) {
-                isPrefilterDense = true;
-                return false;
-            }
-            final @Nullable IntHashSet decoded = source.isDecoded ? decodedColumns() : null;
-            if (decoded != null && !decoded.contains(col)) {
-                isPrefilterDense = true;
-                return false;
-            }
-            final int colType = source.metadata.getColumnType(col);
-            if (ColumnType.isVarSize(colType) || ColumnType.pow2SizeOf(colType) < 0) {
-                isPrefilterDense = true;
-                return false;
-            }
-            prefilterColumns.clear();
-            prefilterColumns.add(col);
-            prefilterPayloadColumns.clear();
-            for (int i = 0; i < colCount; i++) {
-                if (i != col && (decoded == null || decoded.contains(i))) {
-                    prefilterPayloadColumns.add(i);
-                }
-            }
-            if (prefilterPayloadColumns.size() == 0) {
-                isPrefilterDense = true;
-                return false;
-            }
-            activePrefilter = sp;
-            prefilterCol = col;
-            isLastPrefilterDecoded = source.isDecoded;
+        final @Nullable IntHashSet decoded = source.isDecoded ? decodedColumns() : null;
+        if (decoded != null && !decoded.contains(col)) {
+            isPrefilterDense = true;
+            return false;
         }
+        final int colType = source.metadata.getColumnType(col);
+        if (ColumnType.isVarSize(colType) || ColumnType.pow2SizeOf(colType) < 0) {
+            isPrefilterDense = true;
+            return false;
+        }
+        prefilterColumns.clear();
+        prefilterColumns.add(col);
+        prefilterPayloadColumns.clear();
+        for (int i = 0; i < colCount; i++) {
+            if (i != col && (decoded == null || decoded.contains(i))) {
+                prefilterPayloadColumns.add(i);
+            }
+        }
+        if (prefilterPayloadColumns.size() == 0) {
+            isPrefilterDense = true;
+            return false;
+        }
+        activePrefilter = sp;
+        prefilterCol = col;
+        isLastPrefilterDecoded = source.isDecoded;
+        return true;
+    }
+
+    private boolean canUseTopKPrefilter() {
+        if (isTopKPrefilterUnsupported) {
+            return false;
+        }
+        final long orderBy = source.scan.getTopKOrderBy();
+        if (orderBy == 0) {
+            return false;
+        }
+        // Applied non-listed dictionary filters that dropped rows rely on contiguous range-batch bitmasks.
+        if (source.dictionaries != null && source.dictionaries.hasDroppedRows()) {
+            return false;
+        }
+        if (source.secondaryDictionaries != null && source.secondaryDictionaries.hasDroppedRows()) {
+            return false;
+        }
+        final int col = source.scan.getTopKScanColumn();
+        final int colCount = source.metadata.getColumnCount();
+        if (col < 0 || col >= colCount) {
+            isTopKPrefilterUnsupported = true;
+            return false;
+        }
+        final int colType = source.metadata.getColumnType(col);
+        if (ColumnType.isVarSize(colType) || ColumnType.pow2SizeOf(colType) < 0) {
+            isTopKPrefilterUnsupported = true;
+            return false;
+        }
+        // When lateFilter already decodes only the Top-K key column in Phase 1, do not duplicate that phase.
+        final LateFilterRows filter = source.lateFilter;
+        if (filter != null && filter.columns.size() == 1 && filter.columns.contains(col)) {
+            return false;
+        }
+        final @Nullable IntHashSet decoded = decodedColumns();
+        if (!AbstractTableScan.isTopKPrefilterPayloadEligible(source.metadata, col, decoded)) {
+            return false;
+        }
+        boolean hasVarSizePayload = false;
+        for (int i = 0; i < colCount; i++) {
+            if (i != col && (decoded == null || decoded.contains(i))
+                    && ColumnType.isVarSize(source.metadata.getColumnType(i))) {
+                hasVarSizePayload = true;
+                break;
+            }
+        }
+        try {
+            if (topKBarScratch.getCapacity() < 1) {
+                topKBarScratch.setCapacity(1);
+            }
+        } catch (CairoException e) {
+            if (e.isOutOfMemory()) {
+                return false;
+            }
+            throw e;
+        }
+        final long scratchAddr = topKBarScratch.getAddress();
+        if (!NativeOrderBy.activeBar(orderBy, scratchAddr)) {
+            return false;
+        }
+        final long barWord = Unsafe.getLong(scratchAddr);
+        if (hasDenseTopKBar) {
+            if (barWord == denseTopKBarWord) {
+                return false;
+            }
+            // Bar tightened further since dense backoff: reset EMA and re-engage automatically.
+            hasDenseTopKBar = false;
+            prefilterWindows = 0;
+            prefilterHitFraction = -1.0;
+        }
+        prefilterColumns.clear();
+        prefilterColumns.add(col);
+        prefilterPayloadColumns.clear();
+        for (int i = 0; i < colCount; i++) {
+            if (i != col && (decoded == null || decoded.contains(i))) {
+                prefilterPayloadColumns.add(i);
+            }
+        }
+        prefilterCol = col;
+        isActiveTopKPrefilter = true;
+        activeTopKBarWord = barWord;
+        activePrefilterFractionLimit = hasVarSizePayload ? TOPK_VAR_SIZE_FRACTION_LIMIT : PREFILTER_FRACTION_LIMIT;
         return true;
     }
 
@@ -758,38 +872,43 @@ final class RangeSelection extends RowSelection {
         }
     }
 
-    private void openNonWindowedPrefilter() {
+    private boolean tryOpenNonWindowedPrefilter() {
         ensureMmapPageIndex();
         source.frameMemory = source.decodeNonWindowed(prefilterColumns, row, rowHi);
         final int windowRows = rowHi - row;
         final int matched = scanPrefilterWindow(row, rowHi);
         if (matched == 0) {
             updatePrefilterFraction(0.0);
+            if (source.lateFilter != null) {
+                source.lateFilter.beginWindow(false, 0);
+            }
             row = rowHi;
-            return;
+            return true;
+        }
+        if (matched == NativeOrderBy.BAR_PREFILTER_INACTIVE) {
+            return false;
         }
         if (matched == ScanPrefilter.UNSUPPORTED) {
-            isPrefilterDense = true;
-            source.frameMemory = source.decodeNonWindowed(decodedColumns(), row, rowHi);
-            return;
+            markPrefilterUnsupported();
+            return false;
         }
         if (matched == ScanPrefilter.MATCH_ALL || matched == windowRows) {
             updatePrefilterFraction(1.0);
-            if (prefilterWindows >= PREFILTER_MIN_DENSE_WINDOWS && prefilterHitFraction >= PREFILTER_FRACTION_LIMIT) {
-                isPrefilterDense = true;
-            }
-            source.frameMemory = source.decodeNonWindowed(decodedColumns(), row, rowHi);
-            return;
+            maybeMarkPrefilterDense();
+            return false;
         }
         final double frac = (double) matched / windowRows;
         updatePrefilterFraction(frac);
-        if (frac >= PREFILTER_FRACTION_LIMIT) {
-            if (prefilterWindows >= PREFILTER_MIN_DENSE_WINDOWS && prefilterHitFraction >= PREFILTER_FRACTION_LIMIT) {
-                isPrefilterDense = true;
-            }
-            source.frameMemory = source.decodeNonWindowed(decodedColumns(), row, rowHi);
-            return;
+        if (frac >= activePrefilterFractionLimit) {
+            maybeMarkPrefilterDense();
+            return false;
         }
+        if (source.lateFilter != null) {
+            source.lateFilter.beginWindow(false, 0);
+        }
+        // ParquetMorselDecoder.decoded() binds rowGroupLo = frame.getParquetRowGroupLo() (not decodeLo = rgLo + row),
+        // so populateIncludedColumns() expects frame-relative [row, rowHi) offsets in prefilterKeptLongs — the exact
+        // same coordinate space that emitPrefilterSparseBatch() uses for keyStorage.rows and row IDs.
         fillPrefilterKeptLongs(row, matched);
         ((ParquetMorselDecoder) source.frameMemory).populateIncludedColumns(prefilterColumns, prefilterPayloadColumns, prefilterKeptLongs, false);
         source.retainDecodedPages();
@@ -797,6 +916,7 @@ final class RangeSelection extends RowSelection {
         prefilterEmitted = 0;
         prefilterWindowLo = row;
         prefilterWindowHi = rowHi;
+        return true;
     }
 
     /**
@@ -811,6 +931,10 @@ final class RangeSelection extends RowSelection {
         ensureMmapPageIndex();
         readWindow(lo, hi, prefilterColumns, true);
         CairoException.rethrowCleanupFailure(windows.releasePayload(null));
+        if (source.lateFilter != null) {
+            source.lateFilter.beginWindow(false, 0);
+            windows.countLate();
+        }
         source.frameMemory = windows.decode(prefilterColumns, lo, hi);
         isLastWindowPrefilter = true;
         final int matched = scanPrefilterWindow(lo, hi);
@@ -826,27 +950,28 @@ final class RangeSelection extends RowSelection {
         prefilterWindowLo = lo;
         prefilterWindowHi = hi;
         prefilterEmitted = 0;
+        if (matched == NativeOrderBy.BAR_PREFILTER_INACTIVE) {
+            windows.beginFullPayload();
+            prefilterState = PREFILTER_EMIT_FULL;
+            return true;
+        }
         if (matched == ScanPrefilter.UNSUPPORTED) {
-            isPrefilterDense = true;
+            markPrefilterUnsupported();
             windows.beginFullPayload();
             prefilterState = PREFILTER_EMIT_FULL;
             return true;
         }
         if (matched == ScanPrefilter.MATCH_ALL || matched == rows) {
             updatePrefilterFraction(1.0);
-            if (prefilterWindows >= PREFILTER_MIN_DENSE_WINDOWS && prefilterHitFraction >= PREFILTER_FRACTION_LIMIT) {
-                isPrefilterDense = true;
-            }
+            maybeMarkPrefilterDense();
             windows.beginFullPayload();
             prefilterState = PREFILTER_EMIT_FULL;
             return true;
         }
         final double frac = (double) matched / rows;
         updatePrefilterFraction(frac);
-        if (frac >= PREFILTER_FRACTION_LIMIT) {
-            if (prefilterWindows >= PREFILTER_MIN_DENSE_WINDOWS && prefilterHitFraction >= PREFILTER_FRACTION_LIMIT) {
-                isPrefilterDense = true;
-            }
+        if (frac >= activePrefilterFractionLimit) {
+            maybeMarkPrefilterDense();
             windows.beginFullPayload();
             prefilterState = PREFILTER_EMIT_FULL;
             return true;
@@ -855,6 +980,25 @@ final class RangeSelection extends RowSelection {
         windows.beginPayload(matched, rows);
         prefilterState = PREFILTER_EMIT_SPARSE;
         return true;
+    }
+
+    private void markPrefilterUnsupported() {
+        if (isActiveTopKPrefilter) {
+            isTopKPrefilterUnsupported = true;
+        } else {
+            isPrefilterDense = true;
+        }
+    }
+
+    private void maybeMarkPrefilterDense() {
+        if (prefilterWindows >= PREFILTER_MIN_DENSE_WINDOWS && prefilterHitFraction >= activePrefilterFractionLimit) {
+            if (isActiveTopKPrefilter) {
+                hasDenseTopKBar = true;
+                denseTopKBarWord = activeTopKBarWord;
+            } else {
+                isPrefilterDense = true;
+            }
+        }
     }
 
     private int scanPrefilterWindow(int lo, int hi) {
@@ -884,6 +1028,23 @@ final class RangeSelection extends RowSelection {
             if (prefilterRows.getCapacity() < neededCap) {
                 prefilterRows.setCapacity(neededCap);
             }
+        }
+        if (isActiveTopKPrefilter) {
+            final long orderBy = source.scan.getTopKOrderBy();
+            if (orderBy == 0) {
+                return NativeOrderBy.BAR_PREFILTER_INACTIVE;
+            }
+            final int cleanColType = ColumnType.setDesignatedTimestampBit(colType, false);
+            return NativeOrderBy.barPrefilterScan(
+                    orderBy,
+                    dataAddr,
+                    dataSize,
+                    cleanColType,
+                    rows,
+                    isAbsent,
+                    isAbsent ? 0L : prefilterRows.getAddress(),
+                    isAbsent ? 0L : prefilterRows.getCapacity()
+            );
         }
         return activePrefilter.scan(dataAddr, dataSize, colType, rows, isAbsent, prefilterRows);
     }
@@ -1084,7 +1245,14 @@ final class RangeSelection extends RowSelection {
         if (ids != null) {
             ids.mapIndexed(idRowsAddr, keyOwner);
         }
+        if (source.dictionaries != null && source.dictionaries.isApplied()) {
+            source.dictionaries.setKeptBatch();
+        }
+        if (source.secondaryDictionaries != null && source.secondaryDictionaries.isApplied()) {
+            source.secondaryDictionaries.setKeptBatch();
+        }
         output.setRowCount(count);
+        isLastBatchPrefiltered = true;
         prefilterEmitted += count;
         if (prefilterEmitted == size) {
             finishPrefilterWindow(isBackward);
@@ -1129,7 +1297,14 @@ final class RangeSelection extends RowSelection {
         if (ids != null) {
             ids.mapIdentity(first, step);
         }
+        if (source.dictionaries != null && source.dictionaries.isApplied()) {
+            source.dictionaries.setKeptBatch();
+        }
+        if (source.secondaryDictionaries != null && source.secondaryDictionaries.isApplied()) {
+            source.secondaryDictionaries.setKeptBatch();
+        }
         output.setRowCount(count);
+        isLastBatchPrefiltered = true;
         prefilterEmitted += count;
         if (prefilterEmitted == windowRows) {
             finishPrefilterWindow(isBackward);
@@ -1158,9 +1333,16 @@ final class RangeSelection extends RowSelection {
     void resetPrefilterExecution() {
         activePrefilter = null;
         prefilterCol = -1;
+        isActiveTopKPrefilter = false;
         isPrefilterDense = false;
+        isTopKPrefilterUnsupported = false;
+        hasDenseTopKBar = false;
+        denseTopKBarWord = 0;
+        activeTopKBarWord = 0;
+        activePrefilterFractionLimit = PREFILTER_FRACTION_LIMIT;
         isLastWindowPrefilter = false;
         isLastPrefilterDecoded = false;
+        isLastBatchPrefiltered = false;
         prefilterHitFraction = -1.0;
         prefilterWindows = 0;
         resetPrefilterWindow();
@@ -1238,6 +1420,7 @@ final class RangeSelection extends RowSelection {
         source.frameMemory = isListed ? windows.decodePackedColumns(listedRows, lo, lo + rows, columns, rows == rowHi - row)
                 : windows.decode(columns, lo, lo + rows);
         isLastWindowPrefilter = false;
+        isLastBatchPrefiltered = false;
     }
 
     /**
@@ -1287,7 +1470,7 @@ final class RangeSelection extends RowSelection {
      */
     private void readWindow(int lo, int hi, @Nullable IntHashSet columns, boolean isPredicateOnly) {
         final ChunkReads chunks = source.chunks;
-        if (chunks == null || chunks.isMorselRead(isPredicateOnly)) {
+        if (chunks == null || chunks.isMorselRead(isPredicateOnly, columns)) {
             return;
         }
         final boolean isMorsel = chunks.isReadingMorsel();
@@ -1301,7 +1484,7 @@ final class RangeSelection extends RowSelection {
             windows.read(columns, lo, hi);
         }
         if (isMorsel) {
-            chunks.setMorselRead(isPredicateOnly);
+            chunks.setMorselRead(isPredicateOnly, columns);
         }
     }
 

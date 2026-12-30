@@ -27,10 +27,13 @@ package io.questdb.griffin.batch.scan;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.BufferOwner;
 import io.questdb.griffin.batch.ColumnView;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableReaderSnapshot;
 import io.questdb.cairo.sql.ColumnMapping;
+import io.questdb.cairo.sql.MmapPrefetchCoordinator;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.std.IntHashSet;
 import org.jetbrains.annotations.Nullable;
 
@@ -103,6 +106,27 @@ interface MorselFrames {
     }
 
     /**
+     * Returns the native {@code OrderBy} handle when a Top-K sink pushed its dynamic bar down to this scan, or 0.
+     */
+    default long getTopKOrderBy() {
+        return 0;
+    }
+
+    /**
+     * Returns the scan column index of the primary Top-K sort key, or -1 when no Top-K pruner is bound.
+     */
+    default int getTopKScanColumn() {
+        return -1;
+    }
+
+    /**
+     * Returns the scan column type of the primary Top-K sort key, or {@link ColumnType#UNDEFINED}.
+     */
+    default int getTopKScanColumnType() {
+        return ColumnType.UNDEFINED;
+    }
+
+    /**
      * The snapshot of the table that the scan reads, or null when it reads no table.
      */
     @Nullable TableReaderSnapshot getSnapshot();
@@ -116,10 +140,24 @@ interface MorselFrames {
 
     /**
      * Whether the scan has a small row bound or brief consumer demand so cross-row-group {@code mmap} lookahead should
-     * be suppressed to avoid prefetching past early-stop limits.
+     * start at {@code 0} on the first row group and ramp up only if earlier row groups do not satisfy the limit.
      */
     default boolean isBriefScan() {
         return false;
+    }
+
+    /**
+     * Maximum number of upcoming row groups to prefetch ahead on {@code mmap}-backed Parquet scans.
+     */
+    default int prefetchLookaheadRgs() {
+        return isBriefScan() ? 0 : ParquetPartitionDecoder.DEFAULT_PREFETCH_LOOKAHEAD_RGS;
+    }
+
+    /**
+     * Byte budget for coordinated cross-worker {@code MADV_WILLNEED} read-ahead ahead of the active row group.
+     */
+    default long prefetchLookaheadBudgetBytes() {
+        return MmapPrefetchCoordinator.DEFAULT_LOOKAHEAD_BUDGET_BYTES;
     }
 
     default boolean isExternal() {

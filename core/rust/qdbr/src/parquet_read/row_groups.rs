@@ -3040,26 +3040,35 @@ impl ParquetDecoder {
 
         #[cfg(target_os = "linux")]
         {
-            if row_group_lo == 0
-                && (row_group_hi as usize).saturating_mul(2) >= rg_row_count
-                && rows_filter.len().saturating_mul(16) >= rg_row_count
+            if (FILL_NULLS || !rows_filter.is_empty())
+                && row_group_lo < row_group_hi
                 && !columns.is_empty()
             {
                 if let Ok(FileSource::File(file_data)) = file_source_of(ctx) {
-                    // Filtered/sparse decodes never look ahead into subsequent row groups.
-                    maybe_prefetch_row_groups(
+                    let page_index = self.get_or_init_page_index();
+                    maybe_prefetch_filtered_row_group(
                         ctx,
                         file_data,
-                        row_group_index as usize,
-                        self.row_group_count as usize,
-                        0,
-                        false,
                         columns,
-                        |rg, col| {
-                            self.metadata.row_groups[rg]
+                        row_group_lo as usize,
+                        row_group_hi as usize,
+                        FILL_NULLS,
+                        rows_filter,
+                        |col| {
+                            self.metadata.row_groups[row_group_index as usize]
                                 .columns()
                                 .get(col)
                                 .map(|m| m.byte_range())
+                        },
+                        |col, chunk_start, chunk_len| {
+                            self.resolve_offset_index(
+                                FileSource::File(file_data),
+                                page_index,
+                                row_group_index as usize,
+                                col,
+                                chunk_start,
+                                chunk_len,
+                            )
                         },
                     );
                 }
@@ -6003,18 +6012,21 @@ fn compare_signed_be_varlen(a: &[u8], b: &[u8]) -> cmp::Ordering {
     cmp::Ordering::Equal
 }
 
-/// Minimum file size (1 MiB) before `MADV_WILLNEED` prefetching activates on `mmap` scans.
+/// Minimum file size (1 MiB) before per-worker `MADV_WILLNEED` prefetching activates on `mmap` scans.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) const PREFETCH_MIN_FILE_BYTES: usize = 1024 * 1024;
-/// Minimum compressed column-chunk size (16 KiB) worth a `MADV_WILLNEED` hint.
+/// Minimum compressed column-chunk size (16 KiB) worth a per-worker `MADV_WILLNEED` hint.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) const PREFETCH_MIN_CHUNK_BYTES: usize = 16 * 1024;
 /// Upper bound on bytes prefetched for the current row group in a single call.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) const PREFETCH_MAX_CURRENT_RG_BYTES: usize = 64 * 1024 * 1024;
-/// Upper bound on cumulative lookahead bytes across upcoming row groups in a single call.
+/// Upper bound on cumulative lookahead bytes across upcoming row groups in a single per-worker call.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) const PREFETCH_MAX_LOOKAHEAD_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound on bytes prefetched in one coordinated cross-worker `MADV_WILLNEED` call.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const PREFETCH_MAX_COORDINATED_BYTES: usize = 64 * 1024 * 1024;
 
 #[cfg(any(target_os = "linux", test))]
 #[inline]
@@ -6032,13 +6044,15 @@ pub(crate) fn hash_prefetch_columns(columns: &[(ParquetColumnIndex, ColumnType)]
 pub(crate) fn prefetch_page_size() -> usize {
     static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
     *PAGE_SIZE.get_or_init(|| {
-        // SAFETY: sysconf(_SC_PAGESIZE) is a standard POSIX query with no pointer arguments.
-        let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if sz > 0 && (sz as usize).is_power_of_two() {
-            sz as usize
-        } else {
-            4096
+        #[cfg(unix)]
+        {
+            // SAFETY: sysconf(_SC_PAGESIZE) is a standard POSIX query with no pointer arguments.
+            let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if sz > 0 && (sz as usize).is_power_of_two() {
+                return sz as usize;
+            }
         }
+        4096
     })
 }
 
@@ -6077,7 +6091,33 @@ pub(crate) fn collect_coalesced_prefetch_ranges(
     max_bytes: usize,
     out: &mut Vec<(usize, usize)>,
 ) -> usize {
-    if file_len < PREFETCH_MIN_FILE_BYTES
+    collect_coalesced_prefetch_ranges_with_min(
+        file_len,
+        page_size,
+        PREFETCH_MIN_FILE_BYTES,
+        PREFETCH_MIN_CHUNK_BYTES,
+        chunks,
+        max_bytes,
+        out,
+    )
+}
+
+/// Parameterized variant of [`collect_coalesced_prefetch_ranges`] allowing callers (such as
+/// coordinated cross-worker prefetch and filtered `MADV_RANDOM` reads) to include chunks smaller
+/// than 16 KiB so small column chunks are coalesced and prefetched instead of taking synchronous
+/// 4 KiB page faults.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn collect_coalesced_prefetch_ranges_with_min(
+    file_len: usize,
+    page_size: usize,
+    min_file_bytes: usize,
+    min_chunk_bytes: usize,
+    chunks: impl Iterator<Item = (u64, u64)>,
+    max_bytes: usize,
+    out: &mut Vec<(usize, usize)>,
+) -> usize {
+    if file_len == 0
+        || file_len < min_file_bytes
         || max_bytes == 0
         || page_size == 0
         || !page_size.is_power_of_two()
@@ -6093,7 +6133,7 @@ pub(crate) fn collect_coalesced_prefetch_ranges(
         let Ok(len) = usize::try_from(chunk_len) else {
             continue;
         };
-        if len < PREFETCH_MIN_CHUNK_BYTES {
+        if len == 0 || len < min_chunk_bytes {
             continue;
         }
         let Some(end_offset) = offset.checked_add(len) else {
@@ -6134,6 +6174,274 @@ pub(crate) fn collect_coalesced_prefetch_ranges(
     added
 }
 
+/// Plans page-aligned `[start, end)` `MADV_WILLNEED` byte ranges for a filtered row-group read.
+/// When a column exposes a validated `OffsetIndex`, plans ONLY the dictionary page (if any) and
+/// the exact data pages intersecting `row_group_lo + rows_filter[i]` (or `[row_group_lo, row_group_hi)`
+/// when `is_fill_nulls` is true) so untouched pages are never prefetched. Falls back to the full
+/// column chunk when no `OffsetIndex` is available. Includes small chunks (`min_chunk_bytes = 1`)
+/// because `MADV_RANDOM` turns every un-prefetched chunk into a synchronous 4 KiB page fault.
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_filtered_mmap_prefetch_ranges(
+    file_len: usize,
+    page_size: usize,
+    columns: &[(ParquetColumnIndex, ColumnType)],
+    row_group_lo: usize,
+    row_group_hi: usize,
+    is_fill_nulls: bool,
+    rows_filter: &[i64],
+    get_chunk: impl Fn(usize) -> Option<(u64, u64)>,
+    get_offset_index: impl Fn(usize, u64, u64) -> Option<Arc<ValidatedOffsetIndex>>,
+    raw_ranges: &mut Vec<(u64, u64)>,
+    out: &mut Vec<(usize, usize)>,
+) -> usize {
+    out.clear();
+    raw_ranges.clear();
+    if file_len == 0
+        || columns.is_empty()
+        || row_group_lo >= row_group_hi
+        || (!is_fill_nulls && rows_filter.is_empty())
+    {
+        return 0;
+    }
+    for &(col, _) in columns {
+        let Ok(col_idx) = usize::try_from(col) else {
+            continue;
+        };
+        let Some((chunk_start, chunk_len)) = get_chunk(col_idx) else {
+            continue;
+        };
+        if chunk_len == 0 {
+            continue;
+        }
+        if let Some(oi) = get_offset_index(col_idx, chunk_start, chunk_len) {
+            if let Some(dict_range) = &oi.dict_range {
+                let dict_len = dict_range.end.saturating_sub(dict_range.start) as u64;
+                if dict_len > 0 {
+                    if let Some(abs_start) = chunk_start.checked_add(dict_range.start as u64) {
+                        raw_ranges.push((abs_start, dict_len));
+                    }
+                }
+            }
+            let pages = oi.pages.as_slice();
+            let row_bound = row_group_hi.min(oi.rg_row_count);
+            if !pages.is_empty() && row_group_lo < row_bound {
+                if is_fill_nulls {
+                    let first_page = pages.partition_point(|p| p.row_end() <= row_group_lo);
+                    for p in &pages[first_page..] {
+                        if p.first_row_index >= row_bound {
+                            break;
+                        }
+                        if let Some(abs_start) = chunk_start.checked_add(p.rel_offset as u64) {
+                            raw_ranges.push((abs_start, p.compressed_size as u64));
+                        }
+                    }
+                } else {
+                    let mut page_idx = 0usize;
+                    let mut last_emitted = usize::MAX;
+                    for &raw_row in rows_filter {
+                        let Ok(rel_row) = usize::try_from(raw_row) else {
+                            continue;
+                        };
+                        let Some(row) = row_group_lo.checked_add(rel_row) else {
+                            continue;
+                        };
+                        if row >= row_bound {
+                            continue;
+                        }
+                        if page_idx < pages.len() && row < pages[page_idx].first_row_index {
+                            // Non-monotonic caller safety: binary-search from start.
+                            page_idx = pages
+                                .partition_point(|p| p.row_end() <= row)
+                                .min(pages.len() - 1);
+                        } else if page_idx < pages.len() && row >= pages[page_idx].row_end() {
+                            // Advance monotonically via binary search over the remaining suffix.
+                            let rel = pages[page_idx + 1..].partition_point(|p| p.row_end() <= row);
+                            page_idx = (page_idx + 1 + rel).min(pages.len() - 1);
+                        }
+                        if page_idx < pages.len() {
+                            let p = &pages[page_idx];
+                            if row >= p.first_row_index
+                                && row < p.row_end()
+                                && page_idx != last_emitted
+                            {
+                                if let Some(abs_start) =
+                                    chunk_start.checked_add(p.rel_offset as u64)
+                                {
+                                    raw_ranges.push((abs_start, p.compressed_size as u64));
+                                }
+                                last_emitted = page_idx;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            raw_ranges.push((chunk_start, chunk_len));
+        }
+    }
+    collect_coalesced_prefetch_ranges_with_min(
+        file_len,
+        page_size,
+        1,
+        1,
+        raw_ranges.iter().copied(),
+        PREFETCH_MAX_CURRENT_RG_BYTES,
+        out,
+    )
+}
+
+/// Plans and issues Linux `MADV_WILLNEED` prefetching for a filtered row-group read on an
+/// `mmap`-backed file, using `OffsetIndex` page-level pruning when available.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn maybe_prefetch_filtered_row_group(
+    ctx: &mut DecodeContext,
+    file_data: &[u8],
+    columns: &[(ParquetColumnIndex, ColumnType)],
+    row_group_lo: usize,
+    row_group_hi: usize,
+    is_fill_nulls: bool,
+    rows_filter: &[i64],
+    get_chunk: impl Fn(usize) -> Option<(u64, u64)>,
+    get_offset_index: impl Fn(usize, u64, u64) -> Option<Arc<ValidatedOffsetIndex>>,
+) {
+    if file_data.is_empty()
+        || columns.is_empty()
+        || row_group_lo >= row_group_hi
+        || (!is_fill_nulls && rows_filter.is_empty())
+    {
+        return;
+    }
+    plan_filtered_mmap_prefetch_ranges(
+        file_data.len(),
+        prefetch_page_size(),
+        columns,
+        row_group_lo,
+        row_group_hi,
+        is_fill_nulls,
+        rows_filter,
+        get_chunk,
+        get_offset_index,
+        &mut ctx.prefetch_raw_ranges_scratch,
+        &mut ctx.prefetch_ranges_scratch,
+    );
+    issue_madvise_willneed(file_data, &ctx.prefetch_ranges_scratch);
+}
+
+/// Plans coalesced `MADV_WILLNEED` byte ranges for a half-open row-group range `[rg_lo, rg_hi)`
+/// across projected `columns`, including small column chunks (`min_chunk_bytes = 1`) and capping
+/// total planned bytes at `max_bytes.min(PREFETCH_MAX_COORDINATED_BYTES)`. Iterates in descending
+/// row-group order when `is_backward` is true so the active row group (`hi - 1`) is prioritized
+/// first under tight caps.
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_mmap_prefetch_rg_range(
+    file_len: usize,
+    page_size: usize,
+    rg_lo: usize,
+    rg_hi: usize,
+    row_group_count: usize,
+    is_backward: bool,
+    columns: &[(ParquetColumnIndex, ColumnType)],
+    max_bytes: usize,
+    get_rg_chunk: impl Fn(usize, usize) -> Option<(u64, u64)>,
+    out: &mut Vec<(usize, usize)>,
+) -> usize {
+    out.clear();
+    if file_len == 0 || columns.is_empty() || row_group_count == 0 || max_bytes == 0 {
+        return 0;
+    }
+    let lo = rg_lo.min(row_group_count);
+    let hi = rg_hi.min(row_group_count);
+    if lo >= hi {
+        return 0;
+    }
+    let cap = max_bytes.min(PREFETCH_MAX_COORDINATED_BYTES);
+    let mut remaining = cap;
+    let mut total_added = 0usize;
+    let count = hi - lo;
+    for step in 0..count {
+        if remaining == 0 {
+            break;
+        }
+        let rg = if is_backward {
+            hi - 1 - step
+        } else {
+            lo + step
+        };
+        let added = collect_coalesced_prefetch_ranges_with_min(
+            file_len,
+            page_size,
+            1,
+            1,
+            columns.iter().filter_map(|&(col, _)| {
+                usize::try_from(col).ok().and_then(|c| get_rg_chunk(rg, c))
+            }),
+            remaining,
+            out,
+        );
+        total_added = total_added.saturating_add(added);
+        remaining = remaining.saturating_sub(added);
+    }
+    coalesce_sorted_ranges(out, 0);
+    total_added
+}
+
+/// Plans and issues coalesced `MADV_WILLNEED` prefetching (on Linux) for a coordinated row-group
+/// range `[rg_lo, rg_hi)`, returning total planned bytes. Short-circuits immediately on non-Linux
+/// targets where `MADV_WILLNEED` is not issued.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prefetch_mmap_rg_range(
+    file_data: &[u8],
+    rg_lo: usize,
+    rg_hi: usize,
+    row_group_count: usize,
+    is_backward: bool,
+    columns: &[(ParquetColumnIndex, ColumnType)],
+    max_bytes: usize,
+    get_rg_chunk: impl Fn(usize, usize) -> Option<(u64, u64)>,
+) -> usize {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (
+            file_data,
+            rg_lo,
+            rg_hi,
+            row_group_count,
+            is_backward,
+            columns,
+            max_bytes,
+            get_rg_chunk,
+        );
+        0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let lo = rg_lo.min(row_group_count);
+        let hi = rg_hi.min(row_group_count);
+        if lo >= hi || file_data.is_empty() || columns.is_empty() || max_bytes == 0 {
+            return 0;
+        }
+        let init_cap = columns.len().saturating_mul(hi - lo).min(4096);
+        let mut ranges = Vec::with_capacity(init_cap);
+        let planned = plan_mmap_prefetch_rg_range(
+            file_data.len(),
+            prefetch_page_size(),
+            lo,
+            hi,
+            row_group_count,
+            is_backward,
+            columns,
+            max_bytes,
+            get_rg_chunk,
+            &mut ranges,
+        );
+        issue_madvise_willneed(file_data, &ranges);
+        planned
+    }
+}
+
 /// Plans and issues Linux `MADV_WILLNEED` prefetching for the given row group if the file
 /// size and `DecodeContext` deduplication checks pass.
 #[cfg(target_os = "linux")]
@@ -6148,6 +6456,9 @@ pub(crate) fn maybe_prefetch_row_groups(
     columns: &[(ParquetColumnIndex, ColumnType)],
     get_rg_chunk: impl Fn(usize, usize) -> Option<(u64, u64)>,
 ) {
+    if lookahead_rgs == DecodeContext::PREFETCH_SUPPRESSED {
+        return;
+    }
     let file_len = file_data.len();
     if file_len < PREFETCH_MIN_FILE_BYTES || columns.is_empty() {
         return;
@@ -9879,5 +10190,239 @@ mod range_bounds_tests {
         // Fully covered returns empty.
         subtract_sorted_ranges(&[(10, 20), (30, 40)], &[(0, 50)], &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn filtered_mmap_prefetch_uses_offset_index_and_handles_sparse_and_small_chunks() {
+        use crate::allocator::TestAllocatorState;
+        use crate::parquet_read::page_index::ValidatedPageLocation;
+
+        let long_ty = ColumnType::new(ColumnTypeTag::Long, 0);
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let mut pages = AcVec::new_in(alloc.clone());
+        // 4 pages of 4096 bytes each starting after a 4096-byte dict page at chunk_start = 8192.
+        // Page 0: rows 0..1000, Page 1: rows 1000..2000, Page 2: rows 2000..3000, Page 3: rows 3000..4000.
+        for p in 0..4usize {
+            pages
+                .push(ValidatedPageLocation {
+                    rel_offset: 4096 + p * 4096,
+                    compressed_size: 4096,
+                    first_row_index: p * 1000,
+                    row_count: 1000,
+                })
+                .unwrap();
+        }
+        let oi = Arc::new(ValidatedOffsetIndex {
+            dict_range: Some(0..4096),
+            pages,
+            rg_row_count: 4000,
+        });
+        // Column 0 has OffsetIndex at 8192 (len 20480); Column 1 has NO OffsetIndex at 65536 (small 2048B chunk).
+        let cols = [(0, long_ty), (1, long_ty)];
+        let rows_filter = [5i64, 3500i64]; // 0.05% selectivity (< 6.25%!) hitting ONLY Page 0 and Page 3.
+        let mut raw = Vec::new();
+        let mut out = Vec::new();
+        let planned = plan_filtered_mmap_prefetch_ranges(
+            256 * 1024,
+            4096,
+            &cols,
+            0,
+            4000,
+            false,
+            &rows_filter,
+            |col| match col {
+                0 => Some((8192, 20480)),
+                1 => Some((65536, 2048)), // < 16 KiB small chunk must NOT be skipped under MADV_RANDOM
+                _ => None,
+            },
+            |col, _, _| {
+                if col == 0 {
+                    Some(Arc::clone(&oi))
+                } else {
+                    None
+                }
+            },
+            &mut raw,
+            &mut out,
+        );
+        // Col 0: dict [8192, 12288) + Page 0 [12288, 16384) coalesce to [8192, 16384);
+        //        Pages 1 and 2 [16384, 24576) are STRICTLY SKIPPED;
+        //        Page 3 [24576, 28672) is prefetched.
+        // Col 1: small 2048B chunk [65536, 67584) is prefetched (no OffsetIndex fallback).
+        assert_eq!(out, vec![(8192, 16384), (24576, 28672), (65536, 67584)]);
+        assert_eq!(planned, 8192 + 4096 + 2048);
+
+        // H1 regression: non-zero `row_group_lo = 1500`, `row_group_hi = 3500` with 0-based
+        // relative `rows_filter = [10, 1600]` -> absolute rows 1510 (Page 1) and 3100 (Page 3),
+        // skipping Page 0 and Page 2; also verify `rel_row` past `row_group_hi` is ignored.
+        let shifted_filter = [10i64, 1600i64, 2500i64];
+        let shifted_planned = plan_filtered_mmap_prefetch_ranges(
+            256 * 1024,
+            4096,
+            &[(0, long_ty)],
+            1500,
+            3500,
+            false,
+            &shifted_filter,
+            |_| Some((8192, 20480)),
+            |_, _, _| Some(Arc::clone(&oi)),
+            &mut raw,
+            &mut out,
+        );
+        // dict [8192, 12288), Page 1 [16384, 20480), Page 3 [24576, 28672)
+        assert_eq!(out, vec![(8192, 12288), (16384, 20480), (24576, 28672)]);
+        assert_eq!(shifted_planned, 4096 * 3);
+
+        // H1 fill-nulls mode (`is_fill_nulls = true`, empty `rows_filter`): prefetches every page
+        // overlapping `[row_group_lo, row_group_hi) = [1000, 2500)` -> Pages 1 and 2 + dict.
+        let fill_planned = plan_filtered_mmap_prefetch_ranges(
+            256 * 1024,
+            4096,
+            &[(0, long_ty)],
+            1000,
+            2500,
+            true,
+            &[],
+            |_| Some((8192, 20480)),
+            |_, _, _| Some(Arc::clone(&oi)),
+            &mut raw,
+            &mut out,
+        );
+        // dict [8192, 12288) + Page 1 [16384, 20480) + Page 2 [20480, 24576) -> [8192, 12288), [16384, 24576)
+        assert_eq!(out, vec![(8192, 12288), (16384, 24576)]);
+        assert_eq!(fill_planned, 4096 * 3);
+    }
+
+    #[test]
+    fn coordinated_rg_range_prefetch_includes_small_chunks_and_caps_budget() {
+        let long_ty = ColumnType::new(ColumnTypeTag::Long, 0);
+        let cols = [(0, long_ty), (2, long_ty)];
+        let mut out = Vec::new();
+        let file_len = 256 * 1024 * 1024;
+        // Small 2 KiB chunks in RG 0..4 plus a large 40 MiB chunk in RG 4 & 5 to test 64 MiB cap.
+        let planned = plan_mmap_prefetch_rg_range(
+            file_len,
+            4096,
+            0,
+            6,
+            6,
+            false,
+            &cols,
+            PREFETCH_MAX_COORDINATED_BYTES,
+            |rg, col| match (rg, col) {
+                (0..=3, 0) => Some(((rg as u64) * 65536, 2048)), // < 16 KiB included
+                (0..=3, 2) => Some(((rg as u64) * 65536 + 32768, 4096)),
+                (4, 0) => Some((10 * 1024 * 1024, 40 * 1024 * 1024)),
+                (5, 0) => Some((60 * 1024 * 1024, 40 * 1024 * 1024)),
+                _ => None,
+            },
+            &mut out,
+        );
+        assert_eq!(planned, PREFETCH_MAX_COORDINATED_BYTES);
+        // Verify RG 0 small chunk [0, 2048) is present and RG 5 was truncated to cap.
+        assert_eq!(out[0], (0, 2048));
+        assert!(out.last().unwrap().1 <= file_len);
+
+        // H3 regression: 25 MiB/RG across 4 RGs hitting 64 MiB cap in BOTH forward and backward order.
+        // Forward [0, 4) prioritizes RG 0, RG 1, and partial RG 2 (never skipping RG 0).
+        // Backward [0, 4) prioritizes active RG 3, RG 2, and partial RG 1 (never starving active RG 3!).
+        let rg_size = 25usize * 1024 * 1024;
+        let stride = 32usize * 1024 * 1024;
+        let fwd_planned = plan_mmap_prefetch_rg_range(
+            file_len,
+            4096,
+            0,
+            4,
+            4,
+            false,
+            &[(0, long_ty)],
+            PREFETCH_MAX_COORDINATED_BYTES,
+            |rg, _| Some(((rg * stride) as u64, rg_size as u64)),
+            &mut out,
+        );
+        assert_eq!(fwd_planned, PREFETCH_MAX_COORDINATED_BYTES);
+        assert_eq!(
+            out,
+            vec![
+                (0, rg_size),
+                (stride, stride + rg_size),
+                (
+                    2 * stride,
+                    2 * stride + (PREFETCH_MAX_COORDINATED_BYTES - 2 * rg_size)
+                ),
+            ]
+        );
+
+        let bwd_planned = plan_mmap_prefetch_rg_range(
+            file_len,
+            4096,
+            0,
+            4,
+            4,
+            true,
+            &[(0, long_ty)],
+            PREFETCH_MAX_COORDINATED_BYTES,
+            |rg, _| Some(((rg * stride) as u64, rg_size as u64)),
+            &mut out,
+        );
+        assert_eq!(bwd_planned, PREFETCH_MAX_COORDINATED_BYTES);
+        assert_eq!(
+            out,
+            vec![
+                (
+                    stride,
+                    stride + (PREFETCH_MAX_COORDINATED_BYTES - 2 * rg_size)
+                ),
+                (2 * stride, 2 * stride + rg_size),
+                (3 * stride, 3 * stride + rg_size),
+            ]
+        );
+
+        // H4 regression: hostile `rg_hi = usize::MAX / 2` clamps safely with zero panic/OOM.
+        let dummy = [0u8; 4096];
+        let hostile_planned = prefetch_mmap_rg_range(
+            &dummy,
+            0,
+            usize::MAX / 2,
+            2,
+            false,
+            &cols,
+            PREFETCH_MAX_COORDINATED_BYTES,
+            |rg, _| if rg < 2 { Some((0, 4096)) } else { None },
+        );
+        assert!(hostile_planned <= 4096);
+
+        // Out-of-bounds rg range clamps cleanly and empty/reversed range returns 0.
+        assert_eq!(
+            plan_mmap_prefetch_rg_range(
+                file_len,
+                4096,
+                5,
+                5,
+                6,
+                false,
+                &cols,
+                1024 * 1024,
+                |_, _| Some((0, 4096)),
+                &mut out
+            ),
+            0
+        );
+        assert!(out.is_empty());
+
+        // DecodeContext::rebind preserves PREFETCH_SUPPRESSED on mmap files.
+        let mut ctx = DecodeContext::new(std::ptr::null(), 0);
+        ctx.rebind(
+            std::ptr::dangling(),
+            4096,
+            std::ptr::null(),
+            std::ptr::null(),
+            DecodeContext::PREFETCH_SUPPRESSED,
+        );
+        assert_eq!(
+            ctx.prefetch_lookahead_rgs,
+            DecodeContext::PREFETCH_SUPPRESSED
+        );
     }
 }

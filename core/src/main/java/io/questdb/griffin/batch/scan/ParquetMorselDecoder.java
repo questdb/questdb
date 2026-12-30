@@ -26,6 +26,7 @@ package io.questdb.griffin.batch.scan;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.ColumnMapping;
+import io.questdb.cairo.sql.MmapPrefetchCoordinator;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetColumnResolver;
@@ -33,6 +34,7 @@ import io.questdb.cairo.sql.ParquetFrameBuffers;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.griffin.engine.table.parquet.ParquetDecodeProgress;
 import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
+import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
@@ -327,6 +329,28 @@ final class ParquetMorselDecoder implements PageFrameMemory, QuietCloseable {
             boolean allowBorrowedData,
             boolean isBriefScan
     ) {
+        return decode(
+                frame,
+                columns,
+                frameRowLo,
+                frameRowHi,
+                progress,
+                allowBorrowedData,
+                isBriefScan ? 0 : ParquetPartitionDecoder.DEFAULT_PREFETCH_LOOKAHEAD_RGS,
+                MmapPrefetchCoordinator.DEFAULT_LOOKAHEAD_BUDGET_BYTES
+        );
+    }
+
+    PageFrameMemory decode(
+            MorselFrame frame,
+            @Nullable IntHashSet columns,
+            int frameRowLo,
+            int frameRowHi,
+            @Nullable ParquetDecodeProgress progress,
+            boolean allowBorrowedData,
+            int prefetchLookaheadRgs,
+            long prefetchBudgetBytes
+    ) {
         final int decodeLo = frame.toRowGroupRow(frameRowLo);
         final int decodeHi = frame.toRowGroupRow(frameRowHi);
         assert decodeLo < decodeHi;
@@ -338,7 +362,18 @@ final class ParquetMorselDecoder implements PageFrameMemory, QuietCloseable {
         try {
             resolver.openParquet(frame.getParquetDecoder(), columns);
             openBuffers();
-            buffers.decode(frame.getParquetRowGroup(), decodeLo, decodeHi, decodeLo - frame.getParquetRowGroupLo(), progress, allowBorrowedData, allowBorrowedData, isBriefScan);
+            buffers.decode(
+                    frame.getParquetRowGroup(),
+                    decodeLo,
+                    decodeHi,
+                    decodeLo - frame.getParquetRowGroupLo(),
+                    progress,
+                    allowBorrowedData,
+                    allowBorrowedData,
+                    prefetchLookaheadRgs,
+                    prefetchBudgetBytes,
+                    frame.getPrefetchCoordinator()
+            );
         } catch (Throwable th) {
             fail(th);
             throw th;

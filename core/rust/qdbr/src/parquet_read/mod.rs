@@ -26,6 +26,7 @@ mod plain_zero_copy_tests;
 mod room_tests;
 pub mod row_groups;
 pub mod slicer;
+mod snappy_simd;
 #[cfg(test)]
 mod top_rows_tests;
 
@@ -105,6 +106,9 @@ pub struct DecodeContext {
     /// Reusable scratch buffer holding coalesced `[start, end)` prefetch byte ranges.
     #[cfg(any(target_os = "linux", test))]
     pub(crate) prefetch_ranges_scratch: Vec<(usize, usize)>,
+    /// Reusable scratch buffer holding raw `(offset, len)` byte ranges for filtered prefetch planning.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) prefetch_raw_ranges_scratch: Vec<(u64, u64)>,
     /// Previous planned `[start, end)` ranges for `(prefetch_last_file_ptr, prefetch_last_file_size,
     /// prefetch_last_cols_hash)` so consecutive row-group lookaheads only issue `MADV_WILLNEED`
     /// on newly uncovered byte ranges.
@@ -117,7 +121,11 @@ pub struct DecodeContext {
 
 impl DecodeContext {
     pub const DEFAULT_PREFETCH_LOOKAHEAD_RGS: u8 = 2;
-    pub const MAX_PREFETCH_LOOKAHEAD_RGS: u8 = 4;
+    pub const MAX_PREFETCH_LOOKAHEAD_RGS: u8 = 32;
+    /// Sentinel value disabling per-worker `DecodeContext` prefetching when an outer
+    /// partition-level coordinator (e.g. `MmapPrefetchCoordinator`) already schedules
+    /// deduplicated cross-worker `MADV_WILLNEED` ranges.
+    pub const PREFETCH_SUPPRESSED: u8 = u8::MAX;
 
     pub fn new(file_ptr: *const u8, file_size: u64) -> Self {
         Self {
@@ -152,6 +160,8 @@ impl DecodeContext {
             #[cfg(any(target_os = "linux", test))]
             prefetch_ranges_scratch: Vec::new(),
             #[cfg(any(target_os = "linux", test))]
+            prefetch_raw_ranges_scratch: Vec::new(),
+            #[cfg(any(target_os = "linux", test))]
             prefetch_prev_ranges: Vec::new(),
             #[cfg(any(target_os = "linux", test))]
             prefetch_delta_scratch: Vec::new(),
@@ -185,10 +195,12 @@ impl DecodeContext {
         self.varchar_slice_buf_pool.release();
         self.varchar_slice_page_bufs_scratch.clear();
         self.varchar_slice_dict_bufs_scratch.clear();
-        self.prefetch_lookahead_rgs = if extents.is_null() {
-            prefetch_lookahead_rgs.min(Self::MAX_PREFETCH_LOOKAHEAD_RGS)
-        } else {
+        self.prefetch_lookahead_rgs = if !extents.is_null() {
             0
+        } else if prefetch_lookahead_rgs == Self::PREFETCH_SUPPRESSED {
+            Self::PREFETCH_SUPPRESSED
+        } else {
+            prefetch_lookahead_rgs.min(Self::MAX_PREFETCH_LOOKAHEAD_RGS)
         };
         #[cfg(any(target_os = "linux", test))]
         {

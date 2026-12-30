@@ -13,10 +13,12 @@ use crate::parquet_read::decode_column::{
 use crate::parquet_read::decode_progress::{ChunkState, WantedRows, WindowDecode};
 use crate::parquet_read::dictionary_filter::FilterChunk;
 use crate::parquet_read::page_index::ValidatedOffsetIndex;
-#[cfg(target_os = "linux")]
-use crate::parquet_read::row_groups::maybe_prefetch_row_groups;
 use crate::parquet_read::row_groups::{
     decode_records_top_rows, has_no_null_sentinel, plan_decode_conversion, post_convert, DecodeAs,
+};
+#[cfg(target_os = "linux")]
+use crate::parquet_read::row_groups::{
+    maybe_prefetch_filtered_row_group, maybe_prefetch_row_groups,
 };
 use crate::parquet_read::{DecodeContext, RowGroupBuffers, VarcharSliceBufGuard};
 use parquet2::compression::Compression;
@@ -1327,6 +1329,41 @@ pub fn decode_row_group_filtered<const FILL_NULLS: bool>(
     if column_offset == 0 {
         row_group_bufs.reset_trailing_slots(col_pairs.len());
         row_group_bufs.mmap_referenced = false;
+    }
+
+    #[cfg(target_os = "linux")]
+    if (FILL_NULLS || !filtered_rows.is_empty())
+        && row_group_lo < row_group_hi
+        && !col_pairs.is_empty()
+    {
+        if let ColumnChunkSource::File(file_data) = source {
+            let page_index_ptr = ctx.page_index;
+            maybe_prefetch_filtered_row_group(
+                ctx,
+                file_data,
+                col_pairs,
+                row_group_lo,
+                row_group_hi,
+                FILL_NULLS,
+                filtered_rows,
+                |col_idx| {
+                    let meta = rg_block.column_chunk(col_idx).ok()?;
+                    Some((meta.byte_range_start, meta.total_compressed))
+                },
+                |col_idx, chunk_start, chunk_len| {
+                    // SAFETY: `ctx.page_index` is null or points to a live `FilePageIndex` for this call.
+                    let pi = unsafe { page_index_ptr.as_ref() }?;
+                    pi.get_or_load_offset_index_from_file(
+                        row_group_index,
+                        col_idx,
+                        file_data,
+                        chunk_start,
+                        chunk_len,
+                        rg_row_count,
+                    )
+                },
+            );
+        }
     }
 
     let mut decoded = 0usize;

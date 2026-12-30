@@ -196,7 +196,9 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
                  ColumnType.INT,
                  ColumnType.SHORT,
                  ColumnType.BYTE,
-                 ColumnType.IPv4 -> true;
+                 ColumnType.IPv4,
+                 ColumnType.FLOAT,
+                 ColumnType.DOUBLE -> true;
             default -> false;
         };
         if (!isSupportedTag) {

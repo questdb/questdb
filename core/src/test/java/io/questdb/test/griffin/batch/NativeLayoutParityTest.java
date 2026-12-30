@@ -44,6 +44,7 @@ import io.questdb.griffin.batch.kernel.NativeTablePages;
 import io.questdb.griffin.batch.kernel.NativeTimeJoins;
 import io.questdb.griffin.batch.kernel.NativeWindow;
 import io.questdb.griffin.batch.kernel.NativeWindowJoins;
+import io.questdb.griffin.batch.scan.ScanPrefilter;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -77,7 +78,7 @@ public class NativeLayoutParityTest {
     private static final Pattern ASSERT_LAYOUT_PATTERN = Pattern.compile("assert_layout!\\s*\\((.*?)\\);", Pattern.DOTALL);
     private static final Pattern FIELD_OFFSET_PATTERN = Pattern.compile("(\\w+)\\s*=\\s*(\\d+)");
     private static final Pattern JAVA_CONST_INT_PATTERN = Pattern.compile("(?:public|private|protected)?\\s*static\\s+final\\s+(?:int|long)\\s+(\\w+)\\s*=\\s*(\\d+)[L]?;");
-    private static final Pattern RUST_PUB_CONST_INT_PATTERN = Pattern.compile("pub(?:\\(crate\\))?\\s+const\\s+(\\w+)\\s*:\\s*(?:i32|u32|u64|usize|i64)\\s*=\\s*(0x[0-9a-fA-F_]+|\\d[0-9_]*)");
+    private static final Pattern RUST_PUB_CONST_INT_PATTERN = Pattern.compile("pub(?:\\(crate\\))?\\s+const\\s+(\\w+)\\s*:\\s*(?:i32|u32|u64|usize|i64)\\s*=\\s*(-?0x[0-9a-fA-F_]+|-?\\d[0-9_]*)");
 
     @Test
     public void testAllJniSizeExportsMatchJavaConstants() {
@@ -718,6 +719,12 @@ public class NativeLayoutParityTest {
         assertRustMatchCode(pipeFfiSrc, "Step::FilterCount", NativePipelines.KIND_FILTER_COUNT);
         Assert.assertTrue("expected self.kind == " + NativePipelines.KIND_GROUP_PUSH + " for Step::GroupPush",
                 pipeFfiSrc.contains("self.kind == " + NativePipelines.KIND_GROUP_PUSH));
+
+        // Top-K dynamic bar prefilter sentinel return codes (order_by/mod.rs)
+        final Map<String, Long> orderByConsts = parseRustPubConsts(kernelRs.resolve("order_by/mod.rs"));
+        Assert.assertEquals(Long.valueOf(ScanPrefilter.UNSUPPORTED), orderByConsts.get("BAR_PREFILTER_UNSUPPORTED"));
+        Assert.assertEquals(Long.valueOf(ScanPrefilter.MATCH_ALL), orderByConsts.get("BAR_PREFILTER_MATCH_ALL"));
+        Assert.assertEquals(Long.valueOf(NativeOrderBy.BAR_PREFILTER_INACTIVE), orderByConsts.get("BAR_PREFILTER_INACTIVE"));
     }
 
     private static void assertRustMatchBlockCode(String rustSrc, String variant, int expectedCode) {

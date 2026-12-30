@@ -840,6 +840,53 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
     }
 
     @Override
+    public boolean isMmapBacked() {
+        return ptr != 0 && fileAddr != 0 && extentsAddr == 0;
+    }
+
+    @Override
+    public int getRowGroupCount() {
+        return ptr != 0 ? metadata.getRowGroupCount() : -1;
+    }
+
+    @Override
+    public long getRowGroupColumnsCompressedBytes(int rowGroupIndex, DirectIntList columns) {
+        if (ptr == 0 || rowGroupIndex < 0 || rowGroupIndex >= metadata.getRowGroupCount()) {
+            return -1L;
+        }
+        final int colCount = metadata.getColumnCount();
+        long sum = 0L;
+        for (long i = 0, n = columns.size(); i < n; i += 2) {
+            final int colIdx = columns.get(i);
+            if (colIdx >= 0 && colIdx < colCount) {
+                final long sz = chunkSize(ptr, rowGroupIndex, colIdx);
+                if (sz > 0) {
+                    sum = sum > Long.MAX_VALUE - sz ? Long.MAX_VALUE : sum + sz;
+                }
+            }
+        }
+        return sum;
+    }
+
+    @Override
+    public long prefetchRowGroupRange(DirectIntList columns, int rgLo, int rgHi, long maxBytes, boolean isBackward) {
+        if (!isMmapBacked() || columns.size() == 0 || rgLo >= rgHi || maxBytes <= 0) {
+            return 0L;
+        }
+        return prefetchRowGroupRange(
+                ptr,
+                fileAddr,
+                fileSize,
+                columns.getAddress(),
+                (int) (columns.size() / 2),
+                rgLo,
+                rgHi,
+                maxBytes,
+                isBackward
+        );
+    }
+
+    @Override
     public void setPrefetchLookaheadRgs(int maxLookaheadRgs) {
         if (extentsAddr != 0) {
             return;
@@ -1056,6 +1103,18 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
         assert ptr != 0;
         return rowGroupMinTimestamp(ptr, fileAddr, fileSize, rowGroupIndex, timestampColumnIndex);
     }
+
+    private static native long prefetchRowGroupRange(
+            long decoderPtr,
+            long filePtr,
+            long fileSize,
+            long columnsPtr,
+            int columnCount,
+            int rgLo,
+            int rgHi,
+            long maxBytes,
+            boolean isBackward
+    );
 
     private static native boolean areRowGroupsInTimestampOrder(long decoderPtr, int timestampColumnIndex);
 

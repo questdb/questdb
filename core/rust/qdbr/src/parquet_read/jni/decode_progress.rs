@@ -162,8 +162,11 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetParti
     max_lookahead_rgs: jni::sys::jint,
 ) {
     if let Some(ctx) = unsafe { ctx.as_mut() } {
-        ctx.prefetch_lookahead_rgs =
-            max_lookahead_rgs.clamp(0, DecodeContext::MAX_PREFETCH_LOOKAHEAD_RGS as i32) as u8;
+        ctx.prefetch_lookahead_rgs = if max_lookahead_rgs < 0 {
+            DecodeContext::PREFETCH_SUPPRESSED
+        } else {
+            max_lookahead_rgs.min(DecodeContext::MAX_PREFETCH_LOOKAHEAD_RGS as i32) as u8
+        };
     }
 }
 

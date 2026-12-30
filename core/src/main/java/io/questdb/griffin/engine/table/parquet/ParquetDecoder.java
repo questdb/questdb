@@ -437,9 +437,42 @@ public interface ParquetDecoder extends DecodeResourceReleaser {
     /**
      * Hints the maximum number of upcoming row groups to prefetch ahead via {@code MADV_WILLNEED} on
      * {@code mmap}-backed sequential scans. Passing {@code 0} disables cross-row-group lookahead for brief or
-     * small-LIMIT early-stop scans.
+     * small-LIMIT early-stop scans; passing {@code -1} suppresses per-worker {@code MADV_WILLNEED} when a
+     * cross-worker coordinator already issued deduplicated read-ahead for this row group.
      */
     default void setPrefetchLookaheadRgs(int maxLookaheadRgs) {
+    }
+
+    /**
+     * Whether this decoder reads directly from a mapped file ({@code mmap}) rather than explicit-IO
+     * extents or remote storage.
+     */
+    default boolean isMmapBacked() {
+        return false;
+    }
+
+    /**
+     * Returns the number of row groups in this Parquet file, or {@code -1} when unavailable.
+     */
+    default int getRowGroupCount() {
+        return -1;
+    }
+
+    /**
+     * Returns the sum of compressed bytes of {@code columns} (`[parquetColIdx, type]` pairs) in
+     * {@code rowGroupIndex} without performing I/O or JNI, or {@code -1} when unavailable.
+     */
+    default long getRowGroupColumnsCompressedBytes(int rowGroupIndex, DirectIntList columns) {
+        return -1L;
+    }
+
+    /**
+     * Issues coalesced {@code MADV_WILLNEED} read-ahead for {@code columns} across row groups
+     * {@code [rgLo, rgHi)} capped at {@code maxBytes} on {@code mmap}-backed decoders. When
+     * {@code isBackward} is true, prioritizes the highest row group ({@code rgHi - 1}) first.
+     */
+    default long prefetchRowGroupRange(DirectIntList columns, int rgLo, int rgHi, long maxBytes, boolean isBackward) {
+        return 0L;
     }
 
     /**

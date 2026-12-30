@@ -67,6 +67,7 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
      */
     public static final long LOCAL_RESOURCE_TAG = Long.MIN_VALUE;
     public static final int DEFAULT_PREFETCH_LOOKAHEAD_RGS = 2;
+    public static final int PREFETCH_LOOKAHEAD_SUPPRESSED = -1;
     private static final long LOCAL_READ_GAP_BYTES = 64L * 1024;
     private static final long LOCAL_RESOURCE_HEADER_BYTES = 16;
     // 4 KiB-aligned < 2 GiB cap matching Files_read on POSIX/Windows so O_DIRECT stays aligned.
@@ -1341,6 +1342,54 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
     }
 
     @Override
+    public boolean isMmapBacked() {
+        return parquetAddr != 0 && extentsAddr == 0;
+    }
+
+    @Override
+    public int getRowGroupCount() {
+        return parquetMetaReader.getRowGroupCount();
+    }
+
+    @Override
+    public long getRowGroupColumnsCompressedBytes(int rowGroupIndex, DirectIntList columns) {
+        final int rgCount = parquetMetaReader.getRowGroupCount();
+        if (rowGroupIndex < 0 || rowGroupIndex >= rgCount) {
+            return -1L;
+        }
+        final int colCount = parquetMetaReader.getColumnCount();
+        long sum = 0L;
+        for (long i = 0, n = columns.size(); i < n; i += 2) {
+            final int colIdx = columns.get(i);
+            if (colIdx >= 0 && colIdx < colCount) {
+                final long sz = parquetMetaReader.getChunkSize(rowGroupIndex, colIdx);
+                if (sz > 0) {
+                    sum = sum > Long.MAX_VALUE - sz ? Long.MAX_VALUE : sum + sz;
+                }
+            }
+        }
+        return sum;
+    }
+
+    @Override
+    public long prefetchRowGroupRange(DirectIntList columns, int rgLo, int rgHi, long maxBytes, boolean isBackward) {
+        if (!isMmapBacked() || columns.size() == 0 || rgLo >= rgHi || maxBytes <= 0) {
+            return 0L;
+        }
+        return prefetchRowGroupRange(
+                parquetAddr,
+                parquetSize,
+                parquetMetaReader.getOrCreateNativeReaderPtr(),
+                columns.getAddress(),
+                (int) (columns.size() >>> 1),
+                rgLo,
+                rgHi,
+                maxBytes,
+                isBackward
+        );
+    }
+
+    @Override
     public void setPrefetchLookaheadRgs(int maxLookaheadRgs) {
         if (extentsAddr != 0) {
             return;
@@ -1368,6 +1417,18 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
     public static native void setDictColumns(long decodeContextPtr, long wordsAddr, int wordCount);
 
     public static native void setPrefetchLookaheadRgs(long decodeContextPtr, int maxLookaheadRgs);
+
+    private static native long prefetchRowGroupRange(
+            long parquetFilePtr,
+            long parquetFileSize,
+            long parquetMetaReaderPtr,
+            long columnsPtr,
+            int columnCount,
+            int rgLo,
+            int rgHi,
+            long maxBytes,
+            boolean isBackward
+    );
 
     static native void setCopiesVarcharSlices(long decodeContextPtr, boolean isCopying);
 

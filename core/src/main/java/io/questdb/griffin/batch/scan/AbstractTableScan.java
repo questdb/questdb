@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.batch.scan;
 
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.batch.RowRetention;
@@ -36,13 +37,18 @@ import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
+
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Shared state and final helpers for table scans ({@link TableScan} and {@link IoTableScan}):
  * schema/direction configuration, row-limit bounds, dictionary hints, dynamic runtime-filter
  * delegation, Tier-1 timestamp peeking, and {@link PlanAnalysis} scan stats recording.
  */
-abstract class AbstractTableScan implements MorselScan, MorselFrames, RowRetention {
+public abstract class AbstractTableScan implements MorselScan, MorselFrames, RowRetention {
+    private static final AtomicLong GLOBAL_IO_ROW_GROUP_PREFETCHES = new AtomicLong();
+
     protected final @Nullable IntList columnIndexes;
     protected final boolean isBackward;
     // a partition splits into frames as for one driver, see PhysicalTableScan#fixFrames
@@ -63,6 +69,9 @@ abstract class AbstractTableScan implements MorselScan, MorselFrames, RowRetenti
     protected long rowsLeft;
     protected volatile @Nullable ScanPrefilter scanPrefilter;
     protected long skipLeft;
+    protected volatile long topKOrderBy;
+    protected int topKScanColumn = -1;
+    protected int topKScanColumnType = ColumnType.UNDEFINED;
 
     AbstractTableScan(RecordMetadata metadata, @Nullable IntList columnIndexes, boolean isBackward, boolean isFrameSplitFixed) {
         this.metadata = metadata;
@@ -82,6 +91,85 @@ abstract class AbstractTableScan implements MorselScan, MorselFrames, RowRetenti
 
     @Override
     public final @Nullable ScanPrefilter getScanPrefilter() { return scanPrefilter; }
+
+    @Override
+    public final long getTopKOrderBy() { return topKOrderBy; }
+
+    @Override
+    public final int getTopKScanColumn() { return topKScanColumn; }
+
+    @Override
+    public final int getTopKScanColumnType() { return topKScanColumnType; }
+
+    public int getColumnType(int columnIndex) {
+        return metadata.getColumnType(columnIndex);
+    }
+
+    public synchronized void setTopKPruner(long orderBy, int scanColumn, int scanColumnType) {
+        topKScanColumn = scanColumn;
+        topKScanColumnType = scanColumnType;
+        topKOrderBy = orderBy;
+    }
+
+    public synchronized void clearTopKPruner() {
+        topKOrderBy = 0;
+        topKScanColumn = -1;
+        topKScanColumnType = ColumnType.UNDEFINED;
+    }
+
+    /**
+     * Whether Top-K row-level bar prefiltering pays for {@code keyCol} over {@code decodedColumns}
+     * (all columns when null): requires a fixed-width key plus at least one variable-size column or
+     * two or more payload columns so single fixed-width tie-break queries stay single-pass.
+     */
+    static boolean isTopKPrefilterPayloadEligible(
+            RecordMetadata metadata,
+            int keyCol,
+            @Nullable IntHashSet decodedColumns
+    ) {
+        final int colCount = metadata.getColumnCount();
+        if (keyCol < 0 || keyCol >= colCount) {
+            return false;
+        }
+        final int keyType = metadata.getColumnType(keyCol);
+        if (ColumnType.isVarSize(keyType) || ColumnType.pow2SizeOf(keyType) < 0) {
+            return false;
+        }
+        if (decodedColumns != null && !decodedColumns.contains(keyCol)) {
+            return false;
+        }
+        int payloadCount = 0;
+        for (int i = 0; i < colCount; i++) {
+            if (i != keyCol && (decodedColumns == null || decodedColumns.contains(i))) {
+                if (ColumnType.isVarSize(metadata.getColumnType(i))) {
+                    return true;
+                }
+                payloadCount++;
+                if (payloadCount >= 2) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    protected final boolean isTopKPrefilterEligible() {
+        return topKOrderBy != 0 && isTopKPrefilterPayloadEligible(metadata, topKScanColumn, earlyColumns());
+    }
+
+    @TestOnly
+    public static void resetGlobalIoRowGroupPrefetches() {
+        GLOBAL_IO_ROW_GROUP_PREFETCHES.set(0);
+    }
+
+    @TestOnly
+    public static long getGlobalIoRowGroupPrefetches() {
+        return GLOBAL_IO_ROW_GROUP_PREFETCHES.get();
+    }
+
+    static void recordIoRowGroupPrefetch() {
+        GLOBAL_IO_ROW_GROUP_PREFETCHES.incrementAndGet();
+    }
 
     @Override
     public final boolean hasRuntimeFilters() { return runtimeFilters.hasFilters(); }

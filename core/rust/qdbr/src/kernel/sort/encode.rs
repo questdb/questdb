@@ -736,8 +736,13 @@ impl Direction {
     }
 
     #[inline(always)]
-    fn word(self, value: u64) -> u64 {
+    pub(crate) fn word(self, value: u64) -> u64 {
         (value ^ self.flip).wrapping_add(self.step) & self.field
+    }
+
+    #[inline(always)]
+    pub(crate) fn parts(self) -> (u64, u64, u64) {
+        (self.flip, self.step, self.field)
     }
 
     /// The value of which [`Direction::word`] made `word`.

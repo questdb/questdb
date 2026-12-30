@@ -1,0 +1,307 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.cairo.sql;
+
+import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
+import io.questdb.std.DirectIntList;
+import io.questdb.std.LongList;
+import io.questdb.std.ObjList;
+import org.jetbrains.annotations.TestOnly;
+
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Coordinates cross-worker {@code MADV_WILLNEED} read-ahead for a single {@code mmap}-backed
+ * Parquet partition or file so concurrent workers advance shared per-column-set coverage bitmasks
+ * up to a bounded byte budget instead of issuing overlapping {@code madvise()} syscalls on adjacent
+ * row groups.
+ */
+public final class MmapPrefetchCoordinator {
+    /**
+     * Default lookahead byte budget (64 MiB) maintained ahead of the active row-group frontier
+     * across projected columns on sequential scans.
+     */
+    public static final long DEFAULT_LOOKAHEAD_BUDGET_BYTES = 64L << 20;
+    /**
+     * Default upper bound on row groups prefetched ahead of the active row group when chunk
+     * sizes are small (so narrow columns accumulate up to {@link #DEFAULT_LOOKAHEAD_BUDGET_BYTES}).
+     */
+    public static final int DEFAULT_MAX_LOOKAHEAD_RGS = 32;
+    /**
+     * Fallback per-RG compressed size estimate (4 MiB) when a decoder does not expose O(1)
+     * in-memory chunk sizes; Rust still clamps actual {@code MADV_WILLNEED} bytes strictly to
+     * {@code maxBytes}.
+     */
+    private static final long FALLBACK_RG_BYTES = 4L << 20;
+    /**
+     * Bounded number of distinct projected column sets tracked concurrently per partition so
+     * alternating Phase-1 / Phase-2 column sets never wipe each other's prefetched masks.
+     */
+    private static final int MAX_TRACKED_COLUMN_SETS = 8;
+
+    private static final AtomicLong GLOBAL_PREFETCH_CALLS = new AtomicLong();
+    private static final AtomicLong GLOBAL_PREFETCHED_RGS = new AtomicLong();
+    private static final AtomicInteger GLOBAL_MAX_LOOKAHEAD_OBSERVED = new AtomicInteger();
+
+    private final LongList slotHashes = new LongList(MAX_TRACKED_COLUMN_SETS);
+    private final ObjList<LongList> slotMasks = new ObjList<>(MAX_TRACKED_COLUMN_SETS);
+    private boolean isBackward;
+    private int nextEvictSlot;
+    private int rgCount;
+    private int slotCount;
+
+    @TestOnly
+    public static void resetGlobalCounters() {
+        GLOBAL_PREFETCH_CALLS.set(0);
+        GLOBAL_PREFETCHED_RGS.set(0);
+        GLOBAL_MAX_LOOKAHEAD_OBSERVED.set(0);
+    }
+
+    @TestOnly
+    public static long getGlobalPrefetchCalls() {
+        return GLOBAL_PREFETCH_CALLS.get();
+    }
+
+    @TestOnly
+    public static long getGlobalPrefetchedRgs() {
+        return GLOBAL_PREFETCHED_RGS.get();
+    }
+
+    @TestOnly
+    public static int getGlobalMaxLookaheadObserved() {
+        return GLOBAL_MAX_LOOKAHEAD_OBSERVED.get();
+    }
+
+    private static long hashColumns(DirectIntList parquetColumns) {
+        long hash = 0xcbf2_9ce4_8422_2325L ^ (parquetColumns.size() >>> 1);
+        for (long i = 0, n = parquetColumns.size(); i < n; i += 2) {
+            hash ^= parquetColumns.get(i) & 0xFFFF_FFFFL;
+            hash *= 0x0100_0000_01b3L;
+        }
+        return hash;
+    }
+
+    private static long estimateRgBytes(ParquetDecoder decoder, int rg, DirectIntList parquetColumns) {
+        final long bytes = decoder.getRowGroupColumnsCompressedBytes(rg, parquetColumns);
+        return bytes > 0 ? bytes : FALLBACK_RG_BYTES;
+    }
+
+    private static void clearMask(LongList mask) {
+        for (int i = 0, n = mask.size(); i < n; i++) {
+            mask.setQuick(i, 0L);
+        }
+    }
+
+    private static boolean isPrefetched(LongList mask, int rg) {
+        final int word = rg >>> 6;
+        return word < mask.size() && (mask.getQuick(word) & (1L << (rg & 63))) != 0L;
+    }
+
+    private static void markPrefetchedRange(LongList mask, int lo, int hi) {
+        if (lo >= hi) {
+            return;
+        }
+        final int neededWords = ((hi - 1) >>> 6) + 1;
+        while (mask.size() < neededWords) {
+            mask.add(0L);
+        }
+        for (int r = lo; r < hi; r++) {
+            final int word = r >>> 6;
+            mask.setQuick(word, mask.getQuick(word) | (1L << (r & 63)));
+        }
+    }
+
+    public synchronized void reset(int rowGroupCount, boolean isBackward) {
+        this.rgCount = Math.max(0, rowGroupCount);
+        this.isBackward = isBackward;
+        this.slotCount = 0;
+        this.nextEvictSlot = 0;
+        for (int i = 0, n = slotMasks.size(); i < n; i++) {
+            clearMask(slotMasks.getQuick(i));
+        }
+    }
+
+    private LongList resolveMask(long hash) {
+        for (int i = 0; i < slotCount; i++) {
+            if (slotHashes.getQuick(i) == hash) {
+                return slotMasks.getQuick(i);
+            }
+        }
+        if (slotCount < MAX_TRACKED_COLUMN_SETS) {
+            final int idx = slotCount++;
+            if (idx < slotHashes.size()) {
+                slotHashes.setQuick(idx, hash);
+            } else {
+                slotHashes.add(hash);
+            }
+            final LongList mask;
+            if (idx < slotMasks.size()) {
+                mask = slotMasks.getQuick(idx);
+                clearMask(mask);
+            } else {
+                mask = new LongList();
+                slotMasks.add(mask);
+            }
+            return mask;
+        }
+        final int idx = nextEvictSlot;
+        nextEvictSlot = (nextEvictSlot + 1) % MAX_TRACKED_COLUMN_SETS;
+        slotHashes.setQuick(idx, hash);
+        final LongList mask = slotMasks.getQuick(idx);
+        clearMask(mask);
+        return mask;
+    }
+
+    /**
+     * Claims the next unprefetched row-group range ahead of {@code rg} up to
+     * {@code lookaheadRgs} / {@code lookaheadBudgetBytes} and issues a single coalesced
+     * {@code MADV_WILLNEED} batch outside the lock.
+     *
+     * @return the number of newly prefetched row groups (0 when already covered by a peer worker)
+     */
+    public int prefetchForDecode(
+            ParquetDecoder decoder,
+            DirectIntList parquetColumns,
+            int rg,
+            int lookaheadRgs,
+            long lookaheadBudgetBytes
+    ) {
+        if (!decoder.isMmapBacked() || parquetColumns.size() == 0 || rg < 0) {
+            return 0;
+        }
+        final int clampedLookahead = Math.max(0, Math.min(lookaheadRgs, DEFAULT_MAX_LOOKAHEAD_RGS));
+        final long effectiveCap = Math.min(Math.max(0L, lookaheadBudgetBytes), DEFAULT_LOOKAHEAD_BUDGET_BYTES);
+        final long hash = hashColumns(parquetColumns);
+
+        int claimLo = 0;
+        int claimHi = 0;
+        boolean backward;
+
+        synchronized (this) {
+            final int totalRgs = this.rgCount > 0 ? this.rgCount : decoder.getRowGroupCount();
+            if (totalRgs <= 0 || rg >= totalRgs) {
+                return 0;
+            }
+            if (this.rgCount <= 0) {
+                this.rgCount = totalRgs;
+            }
+            backward = this.isBackward;
+            final LongList mask = resolveMask(hash);
+            if (!backward) {
+                final int maxTargetHi = Math.min(totalRgs, rg + 1 + clampedLookahead);
+                if (!isPrefetched(mask, rg)) {
+                    claimLo = rg;
+                    int hi = rg + 1;
+                    long plannedBytes = estimateRgBytes(decoder, rg, parquetColumns);
+                    while (hi < maxTargetHi && plannedBytes < effectiveCap && !isPrefetched(mask, hi)) {
+                        final long sz = estimateRgBytes(decoder, hi, parquetColumns);
+                        if (sz > effectiveCap - plannedBytes) {
+                            break;
+                        }
+                        plannedBytes += sz;
+                        hi++;
+                    }
+                    claimHi = hi;
+                } else {
+                    long coveredBytes = 0L;
+                    int cursor = rg + 1;
+                    while (cursor < maxTargetHi && coveredBytes < effectiveCap && isPrefetched(mask, cursor)) {
+                        final long sz = estimateRgBytes(decoder, cursor, parquetColumns);
+                        coveredBytes = sz > effectiveCap - coveredBytes ? effectiveCap : coveredBytes + sz;
+                        cursor++;
+                    }
+                    claimLo = cursor;
+                    int hi = cursor;
+                    while (hi < maxTargetHi && coveredBytes < effectiveCap && !isPrefetched(mask, hi)) {
+                        final long sz = estimateRgBytes(decoder, hi, parquetColumns);
+                        if (sz > effectiveCap - coveredBytes) {
+                            break;
+                        }
+                        coveredBytes += sz;
+                        hi++;
+                    }
+                    claimHi = hi;
+                }
+            } else {
+                final int minTargetLo = Math.max(0, rg - clampedLookahead);
+                if (!isPrefetched(mask, rg)) {
+                    claimHi = rg + 1;
+                    int lo = rg;
+                    long plannedBytes = estimateRgBytes(decoder, rg, parquetColumns);
+                    while (lo > minTargetLo && plannedBytes < effectiveCap && !isPrefetched(mask, lo - 1)) {
+                        final long sz = estimateRgBytes(decoder, lo - 1, parquetColumns);
+                        if (sz > effectiveCap - plannedBytes) {
+                            break;
+                        }
+                        lo--;
+                        plannedBytes += sz;
+                    }
+                    claimLo = lo;
+                } else {
+                    long coveredBytes = 0L;
+                    int cursor = rg - 1;
+                    while (cursor >= minTargetLo && coveredBytes < effectiveCap && isPrefetched(mask, cursor)) {
+                        final long sz = estimateRgBytes(decoder, cursor, parquetColumns);
+                        coveredBytes = sz > effectiveCap - coveredBytes ? effectiveCap : coveredBytes + sz;
+                        cursor--;
+                    }
+                    claimHi = cursor + 1;
+                    int lo = claimHi;
+                    while (lo > minTargetLo && coveredBytes < effectiveCap && !isPrefetched(mask, lo - 1)) {
+                        final long sz = estimateRgBytes(decoder, lo - 1, parquetColumns);
+                        if (sz > effectiveCap - coveredBytes) {
+                            break;
+                        }
+                        lo--;
+                        coveredBytes += sz;
+                    }
+                    claimLo = lo;
+                }
+            }
+            markPrefetchedRange(mask, claimLo, claimHi);
+        }
+
+        final int count = claimHi - claimLo;
+        if (count <= 0) {
+            return 0;
+        }
+        GLOBAL_PREFETCH_CALLS.incrementAndGet();
+        GLOBAL_PREFETCHED_RGS.addAndGet(count);
+        updateMaxLookahead(clampedLookahead);
+        final long maxBytes = count == 1 ? DEFAULT_LOOKAHEAD_BUDGET_BYTES : effectiveCap;
+        decoder.prefetchRowGroupRange(parquetColumns, claimLo, claimHi, maxBytes, backward);
+        return count;
+    }
+
+    private static void updateMaxLookahead(int value) {
+        while (true) {
+            final int cur = GLOBAL_MAX_LOOKAHEAD_OBSERVED.get();
+            if (value <= cur || GLOBAL_MAX_LOOKAHEAD_OBSERVED.compareAndSet(cur, value)) {
+                return;
+            }
+        }
+    }
+}

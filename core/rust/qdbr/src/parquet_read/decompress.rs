@@ -9,7 +9,9 @@
 //! target byte prefix has been produced, allowing aux-only `DELTA_LENGTH_BYTE_ARRAY` scans
 //! to skip decompressing 95-98% of UTF-8 string payload bytes.
 
-use crate::parquet::error::{fmt_err, ParquetResult};
+use crate::kernel::simd::Tier;
+use crate::parquet::error::{fmt_err, ParquetError, ParquetResult};
+use crate::parquet_read::snappy_simd::{snappy_decompress_uninit, SnappyError};
 use std::ffi::{c_char, c_int};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -245,6 +247,119 @@ pub(crate) fn lz4_decompress_partial(
     buffer: &mut Vec<u8>,
 ) -> ParquetResult<usize> {
     lz4_decompress_into(
+        levels,
+        values,
+        expected_size,
+        target_values_len,
+        true,
+        buffer,
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn snappy_error_to_parquet(err: SnappyError) -> ParquetError {
+    match err {
+        SnappyError::EmptyInput => fmt_err!(Layout, "snappy: empty compressed block"),
+        SnappyError::InvalidVarint => {
+            fmt_err!(Layout, "snappy: invalid uncompressed length varint")
+        }
+        SnappyError::DeclaredLengthMismatch { declared, expected } => fmt_err!(
+            Layout,
+            "snappy: the page has {} bytes instead of {}",
+            declared,
+            expected
+        ),
+        SnappyError::Truncated => fmt_err!(Layout, "snappy: truncated compressed stream"),
+        SnappyError::TrailingInput => {
+            fmt_err!(Layout, "snappy: trailing bytes after decoded block")
+        }
+        SnappyError::InvalidOffset => fmt_err!(Layout, "snappy: invalid back-reference offset"),
+        SnappyError::OutputOverflow => fmt_err!(Layout, "snappy: decoded output exceeds page size"),
+    }
+}
+
+/// Decompresses a `SNAPPY` page directly into spare capacity behind `levels` using the SIMD
+/// Snappy fast path, either completely (`is_partial == false`) or stopping after
+/// `target_values_len` bytes (`is_partial == true`).
+fn snappy_decompress_into(
+    levels: &[u8],
+    values: &[u8],
+    expected_size: usize,
+    target_values_len: usize,
+    is_partial: bool,
+    buffer: &mut Vec<u8>,
+) -> ParquetResult<usize> {
+    debug_assert!(levels.len() <= expected_size);
+    let expected_values = expected_size - levels.len();
+    let target = if is_partial {
+        target_values_len.min(expected_values)
+    } else {
+        expected_values
+    };
+    let total_len = levels
+        .len()
+        .checked_add(target)
+        .ok_or_else(|| fmt_err!(Layout, "snappy: target size overflow"))?;
+    reserve_buffer(buffer, total_len)?;
+    buffer.clear();
+    buffer.extend_from_slice(levels);
+    if target == 0 && values.is_empty() && expected_values == 0 {
+        return Ok(levels.len());
+    }
+    let output = &mut buffer.spare_capacity_mut()[..target];
+    // SAFETY: `output` points to `target` writable bytes in `buffer`'s spare capacity and does
+    // not overlap `values`. `snappy_decompress_uninit` writes strictly within `output[..target]`.
+    let written = unsafe {
+        snappy_decompress_uninit(
+            Tier::detect(),
+            values,
+            output.as_mut_ptr().cast(),
+            expected_values,
+            target,
+            is_partial,
+        )
+    }
+    .map_err(|err| {
+        buffer.clear();
+        snappy_error_to_parquet(err)
+    })?;
+    if written != target {
+        buffer.clear();
+        return Err(fmt_err!(
+            Layout,
+            "snappy: the page has {} bytes instead of {}",
+            written,
+            expected_values
+        ));
+    }
+    let new_len = levels.len() + written;
+    // SAFETY: `levels` plus `written == target` bytes were initialized by `snappy_decompress_uninit`.
+    unsafe { buffer.set_len(new_len) };
+    Ok(new_len)
+}
+
+/// Decompresses a full `SNAPPY` page directly into spare capacity behind `levels`.
+pub(crate) fn snappy_decompress_page(
+    levels: &[u8],
+    values: &[u8],
+    size: usize,
+    buffer: &mut Vec<u8>,
+) -> ParquetResult<()> {
+    snappy_decompress_into(levels, values, size, size - levels.len(), false, buffer)?;
+    Ok(())
+}
+
+/// Partially decompresses the first `target_values_len` bytes of a `SNAPPY` page payload into
+/// `buffer` after `levels`.
+pub(crate) fn snappy_decompress_partial(
+    levels: &[u8],
+    values: &[u8],
+    expected_size: usize,
+    target_values_len: usize,
+    buffer: &mut Vec<u8>,
+) -> ParquetResult<usize> {
+    snappy_decompress_into(
         levels,
         values,
         expected_size,
@@ -588,6 +703,62 @@ mod tests {
             4_096,
             &mut buf,
             &mut zstd_dctx,
+        )
+        .is_err());
+        assert!(buf.is_empty());
+    }
+
+    fn compressed_snappy(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        compress(CompressionOptions::Snappy, data, &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn snappy_full_and_partial_decompress_prefix_and_corrupt() {
+        let levels = [0xA5u8, 0x5A, 0x3C, 0xC3];
+        let payload: Vec<u8> = (0..262_144usize)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8)
+            .collect();
+        let expected_size = levels.len() + payload.len();
+        let snappy_comp = compressed_snappy(&payload);
+
+        let mut buf = Vec::new();
+        for target in [0usize, 1, 64, 4_096, 16_384, payload.len()] {
+            let n =
+                snappy_decompress_partial(&levels, &snappy_comp, expected_size, target, &mut buf)
+                    .unwrap();
+            assert_eq!(n, levels.len() + target);
+            assert_eq!(&buf[..levels.len()], &levels);
+            assert_eq!(&buf[levels.len()..n], &payload[..target]);
+        }
+
+        // Full decompress matches payload verbatim.
+        snappy_decompress_page(&levels, &snappy_comp, expected_size, &mut buf).unwrap();
+        assert_eq!(&buf[..levels.len()], &levels);
+        assert_eq!(&buf[levels.len()..], payload.as_slice());
+
+        // Corrupt / lying size / truncated streams fail cleanly and clear buffer.
+        let err =
+            snappy_decompress_page(&levels, &snappy_comp, expected_size + 1, &mut buf).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("snappy: the page has 262144 bytes instead of 262145"),
+            "{err}"
+        );
+        assert!(buf.is_empty());
+
+        assert!(
+            snappy_decompress_partial(&levels, &[0xFFu8; 32], expected_size, 4_096, &mut buf)
+                .is_err()
+        );
+        assert!(buf.is_empty());
+        assert!(snappy_decompress_partial(
+            &levels,
+            &snappy_comp[..snappy_comp.len() / 2],
+            expected_size,
+            payload.len(),
+            &mut buf,
         )
         .is_err());
         assert!(buf.is_empty());

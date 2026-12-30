@@ -100,10 +100,10 @@ use crate::kernel::order_by::rows::{Places, Shape, StoredRows};
 use crate::kernel::per_driver::PerDriver;
 use crate::kernel::progress::Progress;
 use crate::kernel::row_store::RowBatch;
-use crate::kernel::simd::Tier;
+use crate::kernel::simd::{dispatch, has_any, RowList, Simd, SimdTask, Tier, WORD};
 use crate::kernel::sort::driver::{Limit, Refs};
 use crate::kernel::sort::encode::{Direction, Input};
-use crate::kernel::sort::keys::{flags, KeyDesc, Kind, SortKeys, GROWING};
+use crate::kernel::sort::keys::{flags, Key, KeyDesc, Kind, SortKeys, GROWING};
 use crate::kernel::sort::{Output, Sort};
 use crate::kernel::BATCH_ROWS;
 use crate::parquet_read::{
@@ -111,8 +111,20 @@ use crate::parquet_read::{
 };
 use std::mem::{replace, MaybeUninit};
 use std::ops::Range;
+use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
+use std::simd::num::{SimdInt, SimdUint};
+use std::simd::{u16x32, u32x16, u64x8, u8x64, Select};
 use std::slice;
 use std::sync::OnceLock;
+
+/// Return code of [`OrderBy::bar_prefilter_scan`] when the primary key type is unsupported or
+/// incompatible with the scan column type. Matches `ScanPrefilter.UNSUPPORTED`.
+pub const BAR_PREFILTER_UNSUPPORTED: i64 = -1;
+/// Return code of [`OrderBy::bar_prefilter_scan`] when an absent column's canonical NULL survives
+/// the Top-K bar so every row in the window matches. Matches `ScanPrefilter.MATCH_ALL`.
+pub const BAR_PREFILTER_MATCH_ALL: i64 = -2;
+/// Return code of [`OrderBy::bar_prefilter_scan`] when the atomic Top-K bar has not tightened yet.
+pub const BAR_PREFILTER_INACTIVE: i64 = -3;
 
 /// The bits of a reference that count the rows of a group.
 const ROW_BITS: u32 = 36;
@@ -743,6 +755,135 @@ impl OrderBy {
         }
     }
 
+    /// Returns the current atomic primary-key Top-K bar word (shifted to the primary key's bit
+    /// width) when the bar can actually eliminate rows on the first sort key, or `None` when no
+    /// driver has tightened the bar yet, the key type is unsupported, or the inclusive bound spans
+    /// the entire domain of the primary key.
+    pub fn active_bar_word(&self) -> Option<u64> {
+        if self.is_reversed || self.limit.rows == u64::MAX || self.limit.rows == 0 {
+            return None;
+        }
+        let word = self.sort.bar_word()?;
+        let key = self.keys.keys().first()?;
+        let spec = BarPrefilterSpec::from_key(key)?;
+        let bar_key = word >> (64 - spec.bits);
+        let field = u64::MAX >> (64 - spec.bits);
+        if (self.limit.is_first && bar_key == field) || (!self.limit.is_first && bar_key == 0) {
+            return None;
+        }
+        Some(bar_key)
+    }
+
+    /// Evaluates the current atomic Top-K bar predicate inclusively (`<=` for `LIMIT K`, `>=` for
+    /// `LIMIT -K`) over `rows` contiguous fixed-width values of the primary `ORDER BY` key (or
+    /// canonical NULL for every row when `is_absent` is true), writing strictly ascending
+    /// surviving row offsets `0..rows` into `out`.
+    ///
+    /// Uses the exact same key encoding as [`crate::kernel::sort::encode`] so `ASC`/`DESC`,
+    /// `NULLS FIRST`/`NULLS LAST`, `LIMIT K`/`LIMIT -K`, multi-key ties, `-0.0`, `NaN`, and
+    /// `+/-Infinity` match SQL `ORDER BY` semantics bit for bit.
+    pub fn bar_prefilter_scan(
+        &self,
+        bytes: &[u8],
+        col_type: i32,
+        rows: usize,
+        is_absent: bool,
+        out: &mut [u32],
+    ) -> KernelResult<i64> {
+        self.bar_prefilter_scan_with_tier(self.tier, bytes, col_type, rows, is_absent, out)
+    }
+
+    pub(crate) fn bar_prefilter_scan_with_tier(
+        &self,
+        tier: Tier,
+        bytes: &[u8],
+        col_type: i32,
+        rows: usize,
+        is_absent: bool,
+        out: &mut [u32],
+    ) -> KernelResult<i64> {
+        if self.is_reversed || self.limit.rows == u64::MAX || self.limit.rows == 0 {
+            return Ok(BAR_PREFILTER_INACTIVE);
+        }
+        let Some(key) = self.keys.keys().first() else {
+            return Ok(BAR_PREFILTER_UNSUPPORTED);
+        };
+        let Some(spec) = BarPrefilterSpec::from_key(key) else {
+            return Ok(BAR_PREFILTER_UNSUPPORTED);
+        };
+        if !spec.is_compatible_col_type(key.ty, SqlType::of(col_type)) {
+            return Ok(BAR_PREFILTER_UNSUPPORTED);
+        }
+        let Some(bar_key) = self.active_bar_word() else {
+            return Ok(BAR_PREFILTER_INACTIVE);
+        };
+        if rows == 0 {
+            return Ok(0);
+        }
+        if rows > u32::MAX as usize {
+            return Err(KernelError::invalid(
+                "bar prefilter row count overflows u32",
+            ));
+        }
+        let is_first = self.limit.is_first;
+        if is_absent {
+            let encoded = spec.encode_absent();
+            let survives = if is_first {
+                encoded <= bar_key
+            } else {
+                encoded >= bar_key
+            };
+            return Ok(if survives { BAR_PREFILTER_MATCH_ALL } else { 0 });
+        }
+        let width = spec.bits / 8;
+        let needed_bytes = rows
+            .checked_mul(width)
+            .ok_or_else(|| KernelError::invalid("bar prefilter byte count overflow"))?;
+        if bytes.len() < needed_bytes {
+            return Err(KernelError::invalid(
+                "bar prefilter data buffer shorter than rows * width",
+            ));
+        }
+        let required_out = rows
+            .checked_add(WORD)
+            .ok_or_else(|| KernelError::invalid("bar prefilter output capacity overflow"))?;
+        if out.len() < required_out {
+            return Err(KernelError::invalid(
+                "bar prefilter output buffer smaller than rows + WORD",
+            ));
+        }
+        let (flip, step, _) = spec.dir.parts();
+        let data = &bytes[..needed_bytes];
+        let matched = if is_first {
+            dispatch(
+                tier,
+                BarPrefilterScan::<true> {
+                    kind: spec.kind,
+                    bytes: data,
+                    rows,
+                    flip,
+                    step,
+                    bar_key,
+                    out,
+                },
+            )
+        } else {
+            dispatch(
+                tier,
+                BarPrefilterScan::<false> {
+                    kind: spec.kind,
+                    bytes: data,
+                    rows,
+                    flip,
+                    step,
+                    bar_key,
+                    out,
+                },
+            )
+        };
+        Ok(matched as i64)
+    }
+
     /// Whether the order may need a row of the morsel `morsel`, or of a later one, that no driver
     /// pushed, once each driver ended its input: not where the LIMIT ends an input in the order
     /// of the first key before it. A row whose key failed was not pushed.
@@ -1241,4 +1382,473 @@ fn reference(group: u64, row: u64, rows: usize) -> KernelResult<u64> {
 #[cold]
 fn broken() -> KernelError {
     KernelError::invalid("a sort goes on after a push that failed halfway")
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum BarPrefilterKind {
+    Int64,
+    Int32,
+    Int16,
+    Int8,
+    Float32,
+    Float64,
+}
+
+#[derive(Copy, Clone)]
+struct BarPrefilterSpec {
+    kind: BarPrefilterKind,
+    bits: usize,
+    dir: Direction,
+    absent_raw: u64,
+}
+
+impl BarPrefilterSpec {
+    fn from_key(key: &Key) -> Option<Self> {
+        if key.offset != 0 {
+            return None;
+        }
+        match (key.kind, key.ty.tag()) {
+            (Kind::Signed, tag::LONG | tag::TIMESTAMP | tag::DATE) => Some(Self {
+                kind: BarPrefilterKind::Int64,
+                bits: 64,
+                dir: Direction::of(key, 64, 1 << 63),
+                absent_raw: i64::MIN as u64,
+            }),
+            (Kind::Signed, tag::INT) => Some(Self {
+                kind: BarPrefilterKind::Int32,
+                bits: 32,
+                dir: Direction::of(key, 32, 1 << 31),
+                absent_raw: i32::MIN as u32 as u64,
+            }),
+            (Kind::Signed, tag::SHORT) => Some(Self {
+                kind: BarPrefilterKind::Int16,
+                bits: 16,
+                dir: Direction::of(key, 16, 1 << 15),
+                absent_raw: 0,
+            }),
+            (Kind::Signed, tag::BYTE) => Some(Self {
+                kind: BarPrefilterKind::Int8,
+                bits: 8,
+                dir: Direction::of(key, 8, 1 << 7),
+                absent_raw: 0,
+            }),
+            (Kind::Unsigned, tag::IPV4) => Some(Self {
+                kind: BarPrefilterKind::Int32,
+                bits: 32,
+                dir: Direction::of(key, 32, 0),
+                absent_raw: 0,
+            }),
+            (Kind::Float, tag::FLOAT) => Some(Self {
+                kind: BarPrefilterKind::Float32,
+                bits: 32,
+                dir: Direction::of(key, 32, 0),
+                absent_raw: 0,
+            }),
+            (Kind::Double, tag::DOUBLE) => Some(Self {
+                kind: BarPrefilterKind::Float64,
+                bits: 64,
+                dir: Direction::of(key, 64, 0),
+                absent_raw: 0,
+            }),
+            _ => None,
+        }
+    }
+
+    fn is_compatible_col_type(self, key_ty: SqlType, col_ty: SqlType) -> bool {
+        if col_ty == key_ty {
+            return true;
+        }
+        matches!(
+            (col_ty.tag(), key_ty.tag()),
+            (tag::LONG, tag::TIMESTAMP | tag::DATE) | (tag::TIMESTAMP | tag::DATE, tag::LONG)
+        )
+    }
+
+    fn encode_absent(self) -> u64 {
+        // For Float32/Float64, NaN maps to pre-direction key 0 (matching `sort/encode.rs`).
+        self.dir.word(self.absent_raw)
+    }
+}
+
+#[inline(always)]
+unsafe fn read_u64x8_unaligned(ptr: *const u8) -> u64x8 {
+    // SAFETY: caller guarantees at least 64 readable bytes at `ptr`.
+    u64x8::from_array(unsafe { (ptr as *const [u64; 8]).read_unaligned() })
+}
+
+#[inline(always)]
+unsafe fn read_u32x16_unaligned(ptr: *const u8) -> u32x16 {
+    // SAFETY: caller guarantees at least 64 readable bytes at `ptr`.
+    u32x16::from_array(unsafe { (ptr as *const [u32; 16]).read_unaligned() })
+}
+
+#[inline(always)]
+unsafe fn read_u16x32_unaligned(ptr: *const u8) -> u16x32 {
+    // SAFETY: caller guarantees at least 64 readable bytes at `ptr`.
+    u16x32::from_array(unsafe { (ptr as *const [u16; 32]).read_unaligned() })
+}
+
+#[inline(always)]
+unsafe fn read_u8x64_unaligned(ptr: *const u8) -> u8x64 {
+    // SAFETY: caller guarantees at least 64 readable bytes at `ptr`.
+    u8x64::from_array(unsafe { (ptr as *const [u8; 64]).read_unaligned() })
+}
+
+#[inline(always)]
+fn encode_f32_scalar(v: u32) -> u32 {
+    const EXPONENT: u32 = 0x7F80_0000;
+    const SIGN_F32: u32 = 1 << 31;
+    let v = if v == SIGN_F32 { 0 } else { v };
+    let key = v ^ (((v as i32) >> 31) as u32 | SIGN_F32);
+    if v & EXPONENT == EXPONENT {
+        0
+    } else {
+        key
+    }
+}
+
+#[inline(always)]
+fn encode_f64_scalar(v: u64) -> u64 {
+    const EXPONENT: u64 = 0x7FF0_0000_0000_0000;
+    const SIGN_F64: u64 = 1 << 63;
+    let v = if v == SIGN_F64 { 0 } else { v };
+    let key = v ^ (((v as i64) >> 63) as u64 | SIGN_F64);
+    if v & EXPONENT == EXPONENT {
+        0
+    } else {
+        key
+    }
+}
+
+#[inline(always)]
+fn encode_f32_simd(x: u32x16) -> u32x16 {
+    let v_zero = u32x16::splat(0);
+    let v_sign = u32x16::splat(1u32 << 31);
+    let v_exp = u32x16::splat(0x7F80_0000);
+    let v_shift = std::simd::i32x16::splat(31);
+    let v = x.simd_eq(v_sign).select(v_zero, x);
+    let mask = (v.cast::<i32>() >> v_shift).cast::<u32>() | v_sign;
+    let enc = v ^ mask;
+    (v & v_exp).simd_eq(v_exp).select(v_zero, enc)
+}
+
+#[inline(always)]
+fn encode_f64_simd(x: u64x8) -> u64x8 {
+    let v_zero = u64x8::splat(0);
+    let v_sign = u64x8::splat(1u64 << 63);
+    let v_exp = u64x8::splat(0x7FF0_0000_0000_0000);
+    let v_shift = std::simd::i64x8::splat(63);
+    let v = x.simd_eq(v_sign).select(v_zero, x);
+    let mask = (v.cast::<i64>() >> v_shift).cast::<u64>() | v_sign;
+    let enc = v ^ mask;
+    (v & v_exp).simd_eq(v_exp).select(v_zero, enc)
+}
+
+struct BarPrefilterScan<'a, const IS_FIRST: bool> {
+    kind: BarPrefilterKind,
+    bytes: &'a [u8],
+    rows: usize,
+    flip: u64,
+    step: u64,
+    bar_key: u64,
+    out: &'a mut [u32],
+}
+
+impl<const IS_FIRST: bool> SimdTask for BarPrefilterScan<'_, IS_FIRST> {
+    type Output = usize;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> usize {
+        let Self { kind, bytes, rows, flip, step, bar_key, out } = self;
+        let ptr = bytes.as_ptr();
+        let mut list = RowList::from_row(0, out);
+        let full = rows & !31;
+
+        match kind {
+            BarPrefilterKind::Int64 => {
+                let v_flip = u64x8::splat(flip);
+                let v_step = u64x8::splat(step);
+                let v_bar = u64x8::splat(bar_key);
+                let mut i = 0usize;
+                while i < full {
+                    // SAFETY: `i + 32 <= rows` and `bytes.len() >= rows * 8`.
+                    let (x0, x1, x2, x3) = unsafe {
+                        let b = ptr.add(i * 8);
+                        (
+                            read_u64x8_unaligned(b),
+                            read_u64x8_unaligned(b.add(64)),
+                            read_u64x8_unaligned(b.add(128)),
+                            read_u64x8_unaligned(b.add(192)),
+                        )
+                    };
+                    let k0 = (x0 ^ v_flip) + v_step;
+                    let k1 = (x1 ^ v_flip) + v_step;
+                    let k2 = (x2 ^ v_flip) + v_step;
+                    let k3 = (x3 ^ v_flip) + v_step;
+                    let (m0, m1, m2, m3) = if IS_FIRST {
+                        (
+                            k0.simd_le(v_bar),
+                            k1.simd_le(v_bar),
+                            k2.simd_le(v_bar),
+                            k3.simd_le(v_bar),
+                        )
+                    } else {
+                        (
+                            k0.simd_ge(v_bar),
+                            k1.simd_ge(v_bar),
+                            k2.simd_ge(v_bar),
+                            k3.simd_ge(v_bar),
+                        )
+                    };
+                    if has_any((m0 | m1) | (m2 | m3)) {
+                        let bits = m0.to_bitmask()
+                            | (m1.to_bitmask() << 8)
+                            | (m2.to_bitmask() << 16)
+                            | (m3.to_bitmask() << 24);
+                        list.put(simd, bits, i);
+                    }
+                    i += 32;
+                }
+                if full < rows {
+                    let mut tail_bits = 0u64;
+                    let mut r = full;
+                    while r < rows {
+                        // SAFETY: `r < rows` and `bytes.len() >= rows * 8`.
+                        let v = unsafe { (ptr.add(r * 8) as *const u64).read_unaligned() };
+                        let k = (v ^ flip).wrapping_add(step);
+                        let hit = if IS_FIRST { k <= bar_key } else { k >= bar_key };
+                        tail_bits |= (hit as u64) << (r - full);
+                        r += 1;
+                    }
+                    if tail_bits != 0 {
+                        list.put(simd, tail_bits, full);
+                    }
+                }
+            }
+            BarPrefilterKind::Int32 => {
+                let f32_mask = flip as u32;
+                let s32_mask = step as u32;
+                let b32 = bar_key as u32;
+                let v_flip = u32x16::splat(f32_mask);
+                let v_step = u32x16::splat(s32_mask);
+                let v_bar = u32x16::splat(b32);
+                let mut i = 0usize;
+                while i < full {
+                    // SAFETY: `i + 32 <= rows` and `bytes.len() >= rows * 4`.
+                    let (x0, x1) = unsafe {
+                        let b = ptr.add(i * 4);
+                        (read_u32x16_unaligned(b), read_u32x16_unaligned(b.add(64)))
+                    };
+                    let k0 = (x0 ^ v_flip) + v_step;
+                    let k1 = (x1 ^ v_flip) + v_step;
+                    let (m0, m1) = if IS_FIRST {
+                        (k0.simd_le(v_bar), k1.simd_le(v_bar))
+                    } else {
+                        (k0.simd_ge(v_bar), k1.simd_ge(v_bar))
+                    };
+                    if has_any(m0 | m1) {
+                        let bits = m0.to_bitmask() | (m1.to_bitmask() << 16);
+                        list.put(simd, bits, i);
+                    }
+                    i += 32;
+                }
+                if full < rows {
+                    let mut tail_bits = 0u64;
+                    let mut r = full;
+                    while r < rows {
+                        // SAFETY: `r < rows` and `bytes.len() >= rows * 4`.
+                        let v = unsafe { (ptr.add(r * 4) as *const u32).read_unaligned() };
+                        let k = (v ^ f32_mask).wrapping_add(s32_mask);
+                        let hit = if IS_FIRST { k <= b32 } else { k >= b32 };
+                        tail_bits |= (hit as u64) << (r - full);
+                        r += 1;
+                    }
+                    if tail_bits != 0 {
+                        list.put(simd, tail_bits, full);
+                    }
+                }
+            }
+            BarPrefilterKind::Int16 => {
+                let f16_mask = flip as u16;
+                let s16_mask = step as u16;
+                let b16 = bar_key as u16;
+                let v_flip = u16x32::splat(f16_mask);
+                let v_step = u16x32::splat(s16_mask);
+                let v_bar = u16x32::splat(b16);
+                let mut i = 0usize;
+                while i < full {
+                    // SAFETY: `i + 32 <= rows` and `bytes.len() >= rows * 2`.
+                    let x0 = unsafe { read_u16x32_unaligned(ptr.add(i * 2)) };
+                    let k0 = (x0 ^ v_flip) + v_step;
+                    let m0 = if IS_FIRST {
+                        k0.simd_le(v_bar)
+                    } else {
+                        k0.simd_ge(v_bar)
+                    };
+                    if has_any(m0) {
+                        list.put(simd, m0.to_bitmask(), i);
+                    }
+                    i += 32;
+                }
+                if full < rows {
+                    let mut tail_bits = 0u64;
+                    let mut r = full;
+                    while r < rows {
+                        // SAFETY: `r < rows` and `bytes.len() >= rows * 2`.
+                        let v = unsafe { (ptr.add(r * 2) as *const u16).read_unaligned() };
+                        let k = (v ^ f16_mask).wrapping_add(s16_mask);
+                        let hit = if IS_FIRST { k <= b16 } else { k >= b16 };
+                        tail_bits |= (hit as u64) << (r - full);
+                        r += 1;
+                    }
+                    if tail_bits != 0 {
+                        list.put(simd, tail_bits, full);
+                    }
+                }
+            }
+            BarPrefilterKind::Int8 => {
+                let f8_mask = flip as u8;
+                let s8_mask = step as u8;
+                let b8 = bar_key as u8;
+                let v_flip = u8x64::splat(f8_mask);
+                let v_step = u8x64::splat(s8_mask);
+                let v_bar = u8x64::splat(b8);
+                let full64 = rows & !63;
+                let mut i = 0usize;
+                while i < full64 {
+                    // SAFETY: `i + 64 <= rows` and `bytes.len() >= rows`.
+                    let x0 = unsafe { read_u8x64_unaligned(ptr.add(i)) };
+                    let k0 = (x0 ^ v_flip) + v_step;
+                    let m0 = if IS_FIRST {
+                        k0.simd_le(v_bar)
+                    } else {
+                        k0.simd_ge(v_bar)
+                    };
+                    if has_any(m0) {
+                        list.put(simd, m0.to_bitmask(), i);
+                    }
+                    i += 64;
+                }
+                if full64 < rows {
+                    let mut tail_bits = 0u64;
+                    let mut r = full64;
+                    while r < rows {
+                        // SAFETY: `r < rows` and `bytes.len() >= rows`.
+                        let v = unsafe { *ptr.add(r) };
+                        let k = (v ^ f8_mask).wrapping_add(s8_mask);
+                        let hit = if IS_FIRST { k <= b8 } else { k >= b8 };
+                        tail_bits |= (hit as u64) << (r - full64);
+                        r += 1;
+                    }
+                    if tail_bits != 0 {
+                        list.put(simd, tail_bits, full64);
+                    }
+                }
+            }
+            BarPrefilterKind::Float32 => {
+                let f32_mask = flip as u32;
+                let s32_mask = step as u32;
+                let b32 = bar_key as u32;
+                let v_flip = u32x16::splat(f32_mask);
+                let v_step = u32x16::splat(s32_mask);
+                let v_bar = u32x16::splat(b32);
+                let mut i = 0usize;
+                while i < full {
+                    // SAFETY: `i + 32 <= rows` and `bytes.len() >= rows * 4`.
+                    let (x0, x1) = unsafe {
+                        let b = ptr.add(i * 4);
+                        (read_u32x16_unaligned(b), read_u32x16_unaligned(b.add(64)))
+                    };
+                    let k0 = (encode_f32_simd(x0) ^ v_flip) + v_step;
+                    let k1 = (encode_f32_simd(x1) ^ v_flip) + v_step;
+                    let (m0, m1) = if IS_FIRST {
+                        (k0.simd_le(v_bar), k1.simd_le(v_bar))
+                    } else {
+                        (k0.simd_ge(v_bar), k1.simd_ge(v_bar))
+                    };
+                    if has_any(m0 | m1) {
+                        let bits = m0.to_bitmask() | (m1.to_bitmask() << 16);
+                        list.put(simd, bits, i);
+                    }
+                    i += 32;
+                }
+                if full < rows {
+                    let mut tail_bits = 0u64;
+                    let mut r = full;
+                    while r < rows {
+                        // SAFETY: `r < rows` and `bytes.len() >= rows * 4`.
+                        let v = unsafe { (ptr.add(r * 4) as *const u32).read_unaligned() };
+                        let k = (encode_f32_scalar(v) ^ f32_mask).wrapping_add(s32_mask);
+                        let hit = if IS_FIRST { k <= b32 } else { k >= b32 };
+                        tail_bits |= (hit as u64) << (r - full);
+                        r += 1;
+                    }
+                    if tail_bits != 0 {
+                        list.put(simd, tail_bits, full);
+                    }
+                }
+            }
+            BarPrefilterKind::Float64 => {
+                let v_flip = u64x8::splat(flip);
+                let v_step = u64x8::splat(step);
+                let v_bar = u64x8::splat(bar_key);
+                let mut i = 0usize;
+                while i < full {
+                    // SAFETY: `i + 32 <= rows` and `bytes.len() >= rows * 8`.
+                    let (x0, x1, x2, x3) = unsafe {
+                        let b = ptr.add(i * 8);
+                        (
+                            read_u64x8_unaligned(b),
+                            read_u64x8_unaligned(b.add(64)),
+                            read_u64x8_unaligned(b.add(128)),
+                            read_u64x8_unaligned(b.add(192)),
+                        )
+                    };
+                    let k0 = (encode_f64_simd(x0) ^ v_flip) + v_step;
+                    let k1 = (encode_f64_simd(x1) ^ v_flip) + v_step;
+                    let k2 = (encode_f64_simd(x2) ^ v_flip) + v_step;
+                    let k3 = (encode_f64_simd(x3) ^ v_flip) + v_step;
+                    let (m0, m1, m2, m3) = if IS_FIRST {
+                        (
+                            k0.simd_le(v_bar),
+                            k1.simd_le(v_bar),
+                            k2.simd_le(v_bar),
+                            k3.simd_le(v_bar),
+                        )
+                    } else {
+                        (
+                            k0.simd_ge(v_bar),
+                            k1.simd_ge(v_bar),
+                            k2.simd_ge(v_bar),
+                            k3.simd_ge(v_bar),
+                        )
+                    };
+                    if has_any((m0 | m1) | (m2 | m3)) {
+                        let bits = m0.to_bitmask()
+                            | (m1.to_bitmask() << 8)
+                            | (m2.to_bitmask() << 16)
+                            | (m3.to_bitmask() << 24);
+                        list.put(simd, bits, i);
+                    }
+                    i += 32;
+                }
+                if full < rows {
+                    let mut tail_bits = 0u64;
+                    let mut r = full;
+                    while r < rows {
+                        // SAFETY: `r < rows` and `bytes.len() >= rows * 8`.
+                        let v = unsafe { (ptr.add(r * 8) as *const u64).read_unaligned() };
+                        let k = (encode_f64_scalar(v) ^ flip).wrapping_add(step);
+                        let hit = if IS_FIRST { k <= bar_key } else { k >= bar_key };
+                        tail_bits |= (hit as u64) << (r - full);
+                        r += 1;
+                    }
+                    if tail_bits != 0 {
+                        list.put(simd, tail_bits, full);
+                    }
+                }
+            }
+        }
+        list.count()
+    }
 }

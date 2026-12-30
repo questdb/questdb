@@ -27,6 +27,7 @@ package io.questdb.griffin.batch.scan;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypeDriver;
 import io.questdb.cairo.TableReader;
+import io.questdb.cairo.sql.MmapPrefetchCoordinator;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PageFrameMemory;
@@ -68,6 +69,7 @@ public final class MorselFrame implements PageFrameMemory {
     private byte format = -1;
     private long frameSize;
     private @Nullable ParquetDecoder parquetDecoder;
+    private @Nullable MmapPrefetchCoordinator prefetchCoordinator;
     private int parquetRowGroup;
     private int parquetRowGroupHi;
     private int parquetRowGroupLo;
@@ -185,6 +187,7 @@ public final class MorselFrame implements PageFrameMemory {
         frameSize = other.frameSize;
         rowIdOffset = other.rowIdOffset;
         parquetDecoder = null;
+        prefetchCoordinator = null;
         parquetRowGroup = -1;
         parquetRowGroupLo = -1;
         parquetRowGroupHi = -1;
@@ -201,6 +204,7 @@ public final class MorselFrame implements PageFrameMemory {
         frameSize = atomic.getFrameSize();
         rowIdOffset = atomic.getRowIdOffset();
         parquetDecoder = null;
+        prefetchCoordinator = null;
         parquetRowGroup = -1;
         parquetRowGroupLo = -1;
         parquetRowGroupHi = -1;
@@ -226,6 +230,7 @@ public final class MorselFrame implements PageFrameMemory {
         frameSize = sliceHi - sliceLo;
         rowIdOffset = Rows.toRowID(partitionIndex, sliceLo);
         parquetDecoder = null;
+        prefetchCoordinator = null;
         parquetRowGroup = -1;
         parquetRowGroupLo = -1;
         parquetRowGroupHi = -1;
@@ -279,6 +284,7 @@ public final class MorselFrame implements PageFrameMemory {
         format = -1;
         serial = -1;
         parquetDecoder = null;
+        prefetchCoordinator = null;
     }
 
     /**
@@ -299,6 +305,14 @@ public final class MorselFrame implements PageFrameMemory {
 
     public ParquetDecoder getParquetDecoder() {
         return parquetDecoder;
+    }
+
+    public @Nullable MmapPrefetchCoordinator getPrefetchCoordinator() {
+        return prefetchCoordinator;
+    }
+
+    void setPrefetchCoordinator(@Nullable MmapPrefetchCoordinator prefetchCoordinator) {
+        this.prefetchCoordinator = prefetchCoordinator;
     }
 
     public int getParquetRowGroup() {
@@ -350,6 +364,7 @@ public final class MorselFrame implements PageFrameMemory {
         frameSize = frame.getPartitionHi() - frame.getPartitionLo();
         rowIdOffset = Rows.toRowID(frame.getPartitionIndex(), frame.getPartitionLo());
         parquetDecoder = frame.getParquetDecoder();
+        prefetchCoordinator = null;
         parquetRowGroup = frame.getParquetRowGroup();
         parquetRowGroupLo = frame.getParquetRowGroupLo();
         parquetRowGroupHi = frame.getParquetRowGroupHi();
@@ -382,6 +397,7 @@ public final class MorselFrame implements PageFrameMemory {
         frameSize = rowGroupHi - rowGroupLo;
         this.rowIdOffset = rowIdOffset;
         parquetDecoder = decoder;
+        prefetchCoordinator = null;
         parquetRowGroup = rowGroup;
         parquetRowGroupLo = rowGroupLo;
         parquetRowGroupHi = rowGroupHi;

@@ -189,6 +189,32 @@ public class ParquetFrameBuffers implements QuietCloseable {
             boolean allowUnalignedBorrowedData,
             boolean isBriefScan
     ) {
+        decode(
+                rowGroup,
+                rowLo,
+                rowHi,
+                frameRowLo,
+                progress,
+                allowBorrowedData,
+                allowUnalignedBorrowedData,
+                isBriefScan ? 0 : ParquetPartitionDecoder.DEFAULT_PREFETCH_LOOKAHEAD_RGS,
+                MmapPrefetchCoordinator.DEFAULT_LOOKAHEAD_BUDGET_BYTES,
+                null
+        );
+    }
+
+    public void decode(
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            int frameRowLo,
+            @Nullable ParquetDecodeProgress progress,
+            boolean allowBorrowedData,
+            boolean allowUnalignedBorrowedData,
+            int prefetchLookaheadRgs,
+            long prefetchBudgetBytes,
+            @Nullable MmapPrefetchCoordinator prefetchCoordinator
+    ) {
         if (rowLo < 0 || rowHi < rowLo) {
             throw CairoException.nonCritical()
                     .put("invalid parquet decode row range [rowGroup=").put(rowGroup)
@@ -210,8 +236,16 @@ public class ParquetFrameBuffers implements QuietCloseable {
             if (dictWords != null) {
                 decoder.setDictColumns(dictWords);
             }
-            if (isBriefScan) {
-                decoder.setPrefetchLookaheadRgs(0);
+            final boolean isCoordinated = prefetchCoordinator != null && decoder.isMmapBacked();
+            if (isCoordinated) {
+                prefetchCoordinator.prefetchForDecode(decoder, parquetColumns, rowGroup, prefetchLookaheadRgs, prefetchBudgetBytes);
+            }
+            final int effectiveLookahead = isCoordinated
+                    ? ParquetPartitionDecoder.PREFETCH_LOOKAHEAD_SUPPRESSED
+                    : prefetchLookaheadRgs;
+            final boolean isLookaheadOverridden = effectiveLookahead != ParquetPartitionDecoder.DEFAULT_PREFETCH_LOOKAHEAD_RGS;
+            if (isLookaheadOverridden) {
+                decoder.setPrefetchLookaheadRgs(effectiveLookahead);
             }
             try {
                 if (allowBorrowedData) {
@@ -231,7 +265,7 @@ public class ParquetFrameBuffers implements QuietCloseable {
                     }
                 }
             } finally {
-                if (isBriefScan) {
+                if (isLookaheadOverridden) {
                     decoder.setPrefetchLookaheadRgs(ParquetPartitionDecoder.DEFAULT_PREFETCH_LOOKAHEAD_RGS);
                 }
                 if (dictWords != null) {

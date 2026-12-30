@@ -27,6 +27,7 @@ package io.questdb.griffin.batch.scan;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.read.FileTask;
@@ -35,6 +36,7 @@ import io.questdb.cairo.read.IoPartition;
 import io.questdb.cairo.read.ParquetFile;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.griffin.engine.table.ParquetFilterState;
+import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.engine.table.TablePageFrameCursor;
 import io.questdb.std.DirectLongList;
@@ -105,6 +107,9 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
     // where the timestamp of the row group's first row would lie, of which the block holds only its own rows
     private @Nullable DirectLongList syncBufMeta;
     private @Nullable DirectLongList syncPlannedRanges;
+    private @Nullable DirectLongList topKBoundScratch;
+    private @Nullable DirectLongList topKFilterList;
+    private long topKSkippedRowGroups;
     private long timestampAddress;
     private long timestampHi;
     private long timestampLo;
@@ -123,6 +128,8 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
         indexTask = Misc.free(indexTask);
         syncBufMeta = Misc.free(syncBufMeta);
         syncPlannedRanges = Misc.free(syncPlannedRanges);
+        topKBoundScratch = Misc.free(topKBoundScratch);
+        topKFilterList = Misc.free(topKFilterList);
         timestamps = Misc.free(timestamps);
     }
 
@@ -158,7 +165,7 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
     }
 
     long getSkippedRowGroups() {
-        return filterState.getSkippedRowGroups();
+        return filterState.getSkippedRowGroups() + topKSkippedRowGroups;
     }
 
     /**
@@ -254,6 +261,10 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
                 if (filterState.canSkipRowGroup(partition.getPartitionIndex(), rowGroup, metadata)) {
                     continue;
                 }
+                if (canSkipByTopKBar(rowGroup, metadata, true)) {
+                    topKSkippedRowGroups++;
+                    continue;
+                }
                 if (!isFullyInInterval) {
                     isSearching = true;
                 }
@@ -292,6 +303,7 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
             final boolean hasFilters = filterState.hasFilterList();
             final boolean wantsIndex = hasFilters || hasRfPages || scan.isLateRead()
                     || scan.getScanPrefilter() != null
+                    || scan.isTopKPrefilterEligible()
                     || rgLocalLo > 0 || rgLocalHi < getRowGroupRows();
             final boolean needsPageIndex = needsSlice || (wantsIndex
                     && (metadata.getPageIndexPtr() != 0 || filterState.projectedRowGroupBytes(metadata, rowGroup) >= MIN_IO_PAGE_INDEX_RG_BYTES));
@@ -400,7 +412,7 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
                 || target.isBriefConsumer() || scan.isMemoryLimited() || !scan.getQueue().isAsync()) {
             return;
         }
-        final int mode = scan.copyPrefetchColumns(partition.getPartitionIndex(), aheadColumns);
+        final int mode = scan.copyPrefetchColumns(partition.getPartitionIndex(), metadata, aheadColumns);
         if (mode == IoTableScan.PREFETCH_NONE) {
             return;
         }
@@ -418,6 +430,7 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
                     scan.earlyColumns(), -1);
             final long bytes = storage.window.getCapacity();
             storage.readAhead(mode == IoTableScan.PREFETCH_ALL ? null : aheadColumns);
+            AbstractTableScan.recordIoRowGroupPrefetch();
             ahead = storage;
             aheadRowGroup = nextRg;
             aheadHeldBytes = scan.holdRowGroup(bytes);
@@ -459,6 +472,7 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
         this.tracker = tracker;
         this.metrics = metrics;
         this.isPageIndexOom = false;
+        this.topKSkippedRowGroups = 0;
         final int timestampIndex = reader.getMetadata().getTimestampIndex();
         timestampMapping.clear();
         timestampTypes.clear();
@@ -488,12 +502,15 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
         failure = filterState.releaseExecution(failure, true);
         failure = Misc.freeBestEffort(failure, syncBufMeta);
         failure = Misc.freeBestEffort(failure, syncPlannedRanges);
+        failure = Misc.freeBestEffort(failure, topKBoundScratch);
+        failure = Misc.freeBestEffort(failure, topKFilterList);
         if (syncBufMeta != null) {
             syncBufMeta.setMemoryTracker(null);
         }
         if (syncPlannedRanges != null) {
             syncPlannedRanges.setMemoryTracker(null);
         }
+        topKSkippedRowGroups = 0;
         isSlicingActive = false;
         metadata = null;
         partition = null;
@@ -640,7 +657,7 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
                 lo = hi;
                 hi = lo + size;
             }
-            if (lo >= Math.min(hi, partRows) || filterState.canSkipRowGroupStateless(rg, metadata)) {
+            if (lo >= Math.min(hi, partRows) || filterState.canSkipRowGroupStateless(rg, metadata) || canSkipByTopKBar(rg, metadata, false)) {
                 continue;
             }
             if (hasInterval) {
@@ -690,6 +707,54 @@ final class IoRowGroups implements FileWindow.Listener, QuietCloseable {
             target.countReads(searched);
             CairoException.rethrowCleanupFailure(searched.letGo(null));
         }
+    }
+
+    private int resolveTopKParquetColumnIndex(ParquetMetaFileReader meta) {
+        final int scanCol = scan.getTopKScanColumn();
+        if (scanCol < 0) {
+            return -1;
+        }
+        final ColumnMapping mapping = scan.getColumnMapping();
+        final int writerIdx = mapping.getWriterIndex(scanCol);
+        final int origIdx = mapping.getOriginalWriterIndex(scanCol);
+        for (int f = 0, metaCols = meta.getColumnCount(); f < metaCols; f++) {
+            final int colId = meta.getColumnId(f);
+            if (colId == writerIdx || (origIdx >= 0 && colId == origIdx)) {
+                return f;
+            }
+        }
+        return -1;
+    }
+
+    private boolean canSkipByTopKBar(int rg, ParquetMetaFileReader meta, boolean isCounted) {
+        final long orderBy = scan.getTopKOrderBy();
+        final int scanCol = scan.getTopKScanColumn();
+        final int scanColType = scan.getTopKScanColumnType();
+        if (orderBy == 0 || scanCol < 0 || scan.hasRowBounds() || rg < 0 || rg >= meta.getRowGroupCount()) {
+            return false;
+        }
+        final int pqColIdx = resolveTopKParquetColumnIndex(meta);
+        if (pqColIdx < 0) {
+            return false;
+        }
+        if (ColumnType.setDesignatedTimestampBit(meta.getColumnType(pqColIdx), false)
+                != ColumnType.setDesignatedTimestampBit(scanColType, false)) {
+            return false;
+        }
+        try {
+            if (topKBoundScratch == null) {
+                topKBoundScratch = new DirectLongList(2, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+            }
+            topKBoundScratch.reopen();
+            topKBoundScratch.setPos(2);
+            if (topKFilterList == null) {
+                topKFilterList = new DirectLongList(ParquetRowGroupFilter.LONGS_PER_FILTER, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+            }
+            topKFilterList.reopen();
+        } catch (CairoException ignored) {
+            return false;
+        }
+        return TableScan.evalTopKBarSkip(orderBy, pqColIdx, scanColType, rg, meta, topKBoundScratch, topKFilterList, isCounted);
     }
 
     private long timestampAt(IoMorselReader target, int row) {

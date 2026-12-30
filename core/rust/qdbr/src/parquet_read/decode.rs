@@ -25,8 +25,8 @@ use crate::parquet_read::decoders::{
     F32_MAX_SAFE_FOR_I32, F32_MAX_SAFE_FOR_I64, F64_MAX_SAFE_FOR_I64,
 };
 use crate::parquet_read::decompress::{
-    lz4_decompress_page, lz4_decompress_partial, record_partial_decompress, zstd_decompress_page,
-    zstd_decompress_partial,
+    lz4_decompress_page, lz4_decompress_partial, record_partial_decompress, snappy_decompress_page,
+    snappy_decompress_partial, zstd_decompress_page, zstd_decompress_partial,
 };
 use crate::parquet_read::page::{
     split_buffer, DataPage, DictPage, LevelPosition, StoredPage, ValuePosition,
@@ -4315,6 +4315,9 @@ pub(super) fn decompress_page(
     if compression == Compression::Zstd && size > levels.len() {
         return zstd_decompress_page(levels, values, size, buffer, zstd_dctx);
     }
+    if compression == Compression::Snappy && size > levels.len() {
+        return snappy_decompress_page(levels, values, size, buffer);
+    }
     parquet2::compression::decompress_page_with_zstd_dctx(
         compression,
         levels,
@@ -4452,7 +4455,10 @@ pub(super) fn decompress_stored_aux_only<'a>(
         ));
     }
     if page.page.encoding() != Encoding::DeltaLengthByteArray
-        || !matches!(page.compression, Compression::Lz4Raw | Compression::Zstd)
+        || !matches!(
+            page.compression,
+            Compression::Lz4Raw | Compression::Zstd | Compression::Snappy
+        )
         || page.page.descriptor.max_rep_level != 0
     {
         return Ok((
@@ -4518,6 +4524,13 @@ pub(super) fn decompress_stored_aux_only<'a>(
                 target,
                 decompress_buffer,
                 zstd_dctx,
+            )?,
+            Compression::Snappy => snappy_decompress_partial(
+                levels,
+                compressed_values,
+                page.uncompressed_size,
+                target,
+                decompress_buffer,
             )?,
             _ => unreachable!(),
         };

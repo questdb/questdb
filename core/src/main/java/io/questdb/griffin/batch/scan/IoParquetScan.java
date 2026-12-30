@@ -177,9 +177,6 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     private @Nullable DirectLongList tmpSliceRanges;
     private @Nullable DirectLongList topKBoundScratch;
     private @Nullable DirectLongList topKFilterList;
-    private volatile long topKOrderBy;
-    private int topKScanColumn = -1;
-    private int topKScanColumnType;
     private volatile @Nullable MemoryTracker tracker;
 
     public IoParquetScan(
@@ -397,22 +394,6 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
     @Override
     public ColumnMapping getColumnMapping() {
         return columnMapping;
-    }
-
-    public int getColumnType(int columnIndex) {
-        return metadata.getColumnType(columnIndex);
-    }
-
-    public synchronized void setTopKPruner(long orderBy, int scanColumn, int scanColumnType) {
-        topKScanColumn = scanColumn;
-        topKScanColumnType = scanColumnType;
-        topKOrderBy = orderBy;
-    }
-
-    public synchronized void clearTopKPruner() {
-        topKOrderBy = 0;
-        topKScanColumn = -1;
-        topKScanColumnType = ColumnType.UNDEFINED;
     }
 
     @Override
@@ -855,6 +836,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
             final boolean isSliceNeeded = isSlicingActive && rgSize >= 2L * parquetPageIndexMinSliceRows;
             final boolean isPageIndexWanted = hasFilters || isLateRead || isSliceNeeded
                     || scanPrefilter != null
+                    || isTopKPrefilterEligible()
                     || skipLeft > 0 || rowsLeft < rgSize;
             final boolean isPageIndexNeeded = isSliceNeeded || (isPageIndexWanted
                     && (ioFile.hasCachedTail() || projectedRowGroupBytes(decoder, rg) >= MIN_IO_PAGE_INDEX_RG_BYTES));
@@ -1516,16 +1498,37 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
 
     private int copyPrefetchColumns(IntHashSet target) {
         synchronized (prefetchColumns) {
+            final boolean isTopKPrefilter = isTopKPrefilterEligible();
             if (isPrefetchAllColumns) {
-                return scanPrefilter != null ? PREFETCH_NONE : PREFETCH_ALL;
+                return scanPrefilter != null || isTopKPrefilter ? PREFETCH_NONE : PREFETCH_ALL;
             }
             if (prefetchColumns.size() > 0) {
+                if (isTopKPrefilter) {
+                    // Suppress ahead prefetch when the subset includes any wide variable-size column
+                    // (e.g. WHERE URL LIKE read before the bar tightened); keep narrow fixed-width
+                    // prefetch (such as the Top-K key column) active for overlapped async I/O.
+                    final ParquetFileDecoder decoder = ioFile != null ? ioFile.getDecoder() : null;
+                    if (decoder == null || containsVarSizeFileColumn(decoder, prefetchColumns)) {
+                        return PREFETCH_NONE;
+                    }
+                }
                 target.clear();
                 target.addAll(prefetchColumns);
                 return PREFETCH_SUBSET;
             }
             return PREFETCH_NONE;
         }
+    }
+
+    private static boolean containsVarSizeFileColumn(ParquetFileDecoder decoder, IntHashSet fileCols) {
+        final int colCount = decoder.getColumnCount();
+        for (int i = 0, n = fileCols.size(); i < n; i++) {
+            final int colIdx = fileCols.get(i);
+            if (colIdx >= 0 && colIdx < colCount && ColumnType.isVarSize(decoder.getColumnType(colIdx))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void finishOpen(SqlExecutionContext executionContext) throws SqlException {
@@ -1700,6 +1703,7 @@ public final class IoParquetScan extends AbstractTableScan implements ChunkScanH
             storage.openRowGroup(aheadListener, ioFile, nextRg, target.getColumnResolver(), null, -1);
             final long bytes = storage.window.getCapacity();
             storage.readAhead(prefetchMode == PREFETCH_ALL ? null : aheadColumns);
+            recordIoRowGroupPrefetch();
             ahead = storage;
             aheadRowGroup = nextRg;
             aheadHeldBytes = holdRowGroup(bytes);

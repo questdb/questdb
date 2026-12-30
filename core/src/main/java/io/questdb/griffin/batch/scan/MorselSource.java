@@ -37,6 +37,7 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.idx.AbstractPostingIndexReader;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.ColumnMapping;
+import io.questdb.cairo.sql.MmapPrefetchCoordinator;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PageFrameCursor;
@@ -692,10 +693,23 @@ public final class MorselSource extends MorselReaderBase {
      * each key.
      */
     void claim(PageFrame frame, int serial, boolean isDecoded, int rowLo, int rowHi, long frameScanOffset) {
+        claim(frame, serial, isDecoded, rowLo, rowHi, frameScanOffset, null);
+    }
+
+    void claim(
+            PageFrame frame,
+            int serial,
+            boolean isDecoded,
+            int rowLo,
+            int rowHi,
+            long frameScanOffset,
+            @Nullable MmapPrefetchCoordinator prefetchCoordinator
+    ) {
         // the decoders of the storages and the measures of windows map the columns that open() copies from the scan
         assert addressCache == null : "a source that views the frames of an operator's address cache claims no morsel";
         clearCoalesced();
         morselFrame.of(frame, serial);
+        morselFrame.setPrefetchCoordinator(prefetchCoordinator);
         claimed(serial, isDecoded, rowLo, rowHi, frameScanOffset);
     }
 
@@ -1165,7 +1179,16 @@ public final class MorselSource extends MorselReaderBase {
         final long genBefore = decoder.getGeneration();
         final BufferOwner pages = backingPages();
         final boolean allowBorrowed = chunks == null && pages != null;
-        final PageFrameMemory memory = decoder.decode(morselFrame, columns, lo, hi, null, allowBorrowed, scan.isBriefScan());
+        final PageFrameMemory memory = decoder.decode(
+                morselFrame,
+                columns,
+                lo,
+                hi,
+                null,
+                allowBorrowed,
+                scan.prefetchLookaheadRgs(),
+                scan.prefetchLookaheadBudgetBytes()
+        );
         if (decoder.getGeneration() != genBefore) {
             storage.retainPages(pages != null && decoder.isMmapReferenced() ? pages : null);
         }

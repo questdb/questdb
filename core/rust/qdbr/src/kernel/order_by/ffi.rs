@@ -291,6 +291,22 @@ extern "C" fn qdb_order_by_read_locators(
     })
 }
 
+/// Writes the current atomic primary-key Top-K bar word into `out_word` (1 x u64) when active,
+/// returning 1; returns 0 otherwise.
+#[no_mangle]
+extern "C" fn qdb_order_by_active_bar(order_by: *const Operator, out_word: *mut u64) -> i64 {
+    // SAFETY: Java passes a live operator (reading atomic Bar lock-free while drivers push)
+    // and an aligned 1-u64 output buffer.
+    read(CONTEXT, || unsafe {
+        let out = slice_at_mut(out_word, 1, "active bar word")?;
+        let Some(word) = operator(order_by)?.active_bar_word() else {
+            return Ok(0i64);
+        };
+        out[0] = word;
+        Ok(1i64)
+    })
+}
+
 /// Writes `[op_flags, bound_bits]` into `out_bound` (2 x u64) when the atomic Top-K bar yields a
 /// safe Parquet row-group pruning bound on the first key, returning 1; returns 0 otherwise.
 #[no_mangle]
@@ -305,6 +321,47 @@ extern "C" fn qdb_order_by_bar_bound(order_by: *const Operator, out_bound: *mut 
         out[0] = op_flags as u64;
         out[1] = bound_bits;
         Ok(1i64)
+    })
+}
+
+/// Scans `rows` contiguous fixed-width values of the primary ORDER BY key at `data` (or canonical
+/// NULL when `is_absent != 0`) against the current atomic Top-K bar, writing strictly ascending
+/// surviving row offsets `0..rows` into `out_rows`, see [`OrderBy::bar_prefilter_scan`].
+#[no_mangle]
+extern "C" fn qdb_order_by_bar_prefilter_scan(
+    order_by: *const Operator,
+    data: *const u8,
+    data_size: i64,
+    col_type: i32,
+    rows: i64,
+    is_absent: i32,
+    out_rows: *mut u32,
+    out_cap: i64,
+) -> i64 {
+    // SAFETY: Java passes a live operator and readable/writable memory buffers valid for the call.
+    read(CONTEXT, || unsafe {
+        let ob = operator(order_by)?;
+        let rows_usize = size(rows, "rows")?;
+        let absent = is_absent != 0;
+        let bytes = if absent || rows_usize == 0 {
+            &[]
+        } else {
+            let len = size(data_size, "data size")?;
+            if data.is_null() && len > 0 {
+                return Err(KernelError::invalid("bar prefilter data pointer is null"));
+            }
+            if len == 0 {
+                &[]
+            } else {
+                std::slice::from_raw_parts(data, len)
+            }
+        };
+        let out = if absent || rows_usize == 0 {
+            &mut []
+        } else {
+            slice_at_mut(out_rows, size(out_cap, "output capacity")?, "output rows")?
+        };
+        ob.bar_prefilter_scan(bytes, col_type, rows_usize, absent, out)
     })
 }
 

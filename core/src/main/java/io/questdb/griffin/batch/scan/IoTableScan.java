@@ -527,6 +527,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
             directEndpointReadBytes = 0;
             isSinkAdmitting = false;
             scanPrefilter = null;
+            clearTopKPruner();
             if (activeAnalysis != null) {
                 hasAnalyzedDirectIo = false;
             }
@@ -1530,21 +1531,36 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
      * Copies the columns to prefetch for {@code partitionIndex} into {@code target}, returning {@link #PREFETCH_NONE},
      * {@link #PREFETCH_SUBSET}, or {@link #PREFETCH_ALL}.
      */
-    int copyPrefetchColumns(int partitionIndex, IntHashSet target) {
+    int copyPrefetchColumns(int partitionIndex, ParquetMetaFileReader meta, IntHashSet target) {
         synchronized (prefetchColumns) {
             if (prefetchPartitionIndex != partitionIndex) {
                 return PREFETCH_NONE;
             }
+            final boolean isTopKPrefilter = isTopKPrefilterEligible();
             if (isPrefetchAllColumns) {
-                return scanPrefilter != null ? PREFETCH_NONE : PREFETCH_ALL;
+                return scanPrefilter != null || isTopKPrefilter ? PREFETCH_NONE : PREFETCH_ALL;
             }
             if (prefetchColumns.size() > 0) {
+                if (isTopKPrefilter && containsVarSizeFileColumn(meta, prefetchColumns)) {
+                    return PREFETCH_NONE;
+                }
                 target.clear();
                 target.addAll(prefetchColumns);
                 return PREFETCH_SUBSET;
             }
             return PREFETCH_NONE;
         }
+    }
+
+    private static boolean containsVarSizeFileColumn(ParquetMetaFileReader meta, IntHashSet fileCols) {
+        final int colCount = meta.getColumnCount();
+        for (int i = 0, n = fileCols.size(); i < n; i++) {
+            final int colIdx = fileCols.get(i);
+            if (colIdx >= 0 && colIdx < colCount && ColumnType.isVarSize(meta.getColumnType(colIdx))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override
@@ -1593,6 +1609,10 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
                 prefetchColumns.addAll(columns);
             }
         }
+    }
+
+    boolean hasRowBounds() {
+        return skipLeft != 0 || rowLo != 0 || rowHi != Long.MAX_VALUE;
     }
 
     boolean isDirectIo() {
@@ -2244,6 +2264,7 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
         directEndpointReadBytes = 0;
         isSinkAdmitting = false;
         scanPrefilter = null;
+        clearTopKPruner();
         failure = chunkStorages.release(failure);
         resetHeldRowGroupState();
         tracker = null;
