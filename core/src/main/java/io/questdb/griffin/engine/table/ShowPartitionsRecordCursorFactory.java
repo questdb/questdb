@@ -346,8 +346,12 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
                     isDeltaSelfContained = deltaStats.getBaseSource().getKind() == PartitionFrameSource.DELTA;
                     // A Delta base replacement leaves _txn as it was: the catalog's base says where reads go.
                     isRemotelyServed = deltaStats.getBaseSource().getKind() == PartitionFrameSource.REMOTE_PARQUET;
-                    if (isDeltaSelfContained) {
+                    if (isDeltaParquet) {
+                        isParquet = true;
+                        isComposite = false;
+                    } else if (isDeltaSelfContained) {
                         isParquet = false;
+                        hasParquetGenerated = false;
                         isComposite = false;
                     }
                 }

@@ -8665,7 +8665,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             final int columnCount = metadata.getColumnCount();
             for (int i = 0, n = txWriter.getPartitionCount(); i < n; i++) {
                 final long partitionSize = txWriter.getPartitionSize(i);
-                if (partitionSize < 1) {
+                if (partitionSize < 1 && !txWriter.getPartitionHasDelta(i)) {
                     continue;
                 }
                 final long partitionTimestamp = txWriter.getPartitionTimestampByIndex(i);
