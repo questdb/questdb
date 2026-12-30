@@ -45,6 +45,11 @@ import org.jetbrains.annotations.Nullable;
 
 
 public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkipper, QuietCloseable {
+    public static final int STAT_NEED_COUNT = 1;
+    public static final int STAT_NEED_MIN = 1 << 1;
+    public static final int STAT_NEED_MAX = 1 << 2;
+    public static final int STAT_REQUEST_INTS = 3;
+    public static final int STAT_RESULT_LONGS = 4;
     private static final long COLUMNS_PTR_OFFSET;
     private static final long COLUMN_COUNT_OFFSET;
     private final static long COLUMN_IDS_OFFSET;
@@ -84,6 +89,19 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             long pageIndexPtr,
             int prefetchLookaheadRgs
     );
+
+    public boolean aggregateColumnStats(DirectIntList requests, DirectLongList results) {
+        assert ptr != 0;
+        assert requests.size() % STAT_REQUEST_INTS == 0;
+        final int count = (int) (requests.size() / STAT_REQUEST_INTS);
+        if (count == 0) {
+            return true;
+        }
+        results.clear();
+        results.ensureCapacity((long) count * STAT_RESULT_LONGS);
+        results.setPos((long) count * STAT_RESULT_LONGS);
+        return aggregateColumnStats0(ptr, requests.getAddress(), count, results.getAddress());
+    }
 
     public boolean areRowGroupsInTimestampOrder(int timestampColumnIndex) {
         assert ptr != 0;
@@ -1351,6 +1369,13 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             long fileSize,
             int rowGroupIndex,
             int timestampColumnIndex
+    ) throws CairoException;
+
+    private static native boolean aggregateColumnStats0(
+            long decoderPtr,
+            long requestsPtr,
+            int requestCount,
+            long resultsPtr
     ) throws CairoException;
 
     private static native long rowGroupMinTimestamp(

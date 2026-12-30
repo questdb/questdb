@@ -190,8 +190,16 @@ public final class MorselSource extends MorselReaderBase {
         this.selection = range;
     }
 
+    ColumnMapping columnMapping() {
+        return columnMapping;
+    }
+
     long getPendingWarmByteLimit() {
         return pendingWarmByteLimit;
+    }
+
+    boolean isMorsel() {
+        return isMorsel;
     }
 
     boolean isStoragesOpen() {
@@ -268,9 +276,10 @@ public final class MorselSource extends MorselReaderBase {
             return;
         }
         frameMemory = null;
+        range.finishNativeLate();
         final boolean isWindowed = windows.end();
         CairoException.rethrowCleanupFailure(releaseCandidates(windows.releasePayload(null)));
-        if (isStoragesOpen) {
+        if (isStoragesOpen && (isDecoded || selection != range)) {
             storages.finish(
                     isWindowed || selection instanceof StreamedRowsSelection || selection instanceof CoveredSelection,
                     windows.getProgress()
@@ -563,6 +572,7 @@ public final class MorselSource extends MorselReaderBase {
         if (isStoragesOpen) {
             storages.freeSpareMemory();
         }
+        range.freeNativeSparseMemory();
     }
 
     @Override
@@ -571,11 +581,12 @@ public final class MorselSource extends MorselReaderBase {
         if (isStoragesOpen) {
             storages.freeWarmStorages();
         }
+        range.freeNativeSparseWarm();
     }
 
     @Override
     public boolean hasSpareMemory() {
-        return isStoragesOpen || windows.hasProgress();
+        return isStoragesOpen || windows.hasProgress() || range.hasNativeSparseMemory();
     }
 
     /**
@@ -588,6 +599,7 @@ public final class MorselSource extends MorselReaderBase {
         if (isStoragesOpen) {
             storages.releaseSpareMemory();
         }
+        range.releaseNativeSparseMemory();
     }
 
     @Override
@@ -653,6 +665,7 @@ public final class MorselSource extends MorselReaderBase {
     @Override
     protected void forgetLateDecision() {
         range.resetPrefilterExecution();
+        range.finishNativeLate();
         if (lateFilter != null) {
             frameMemory = null;
             if (isStoragesOpen) {
@@ -661,6 +674,11 @@ public final class MorselSource extends MorselReaderBase {
             }
             range.resetFilterSamples();
         }
+    }
+
+    @Override
+    protected void onLateFilterClosed() {
+        range.finishNativeLate();
     }
 
     /**
@@ -881,6 +899,13 @@ public final class MorselSource extends MorselReaderBase {
      */
     void publish(int columnIndex, int decodedRowHi, ColumnView view, PageFrameMemory memory, FrameStorages.FrameStorage source, @Nullable BufferOwner owner) {
         final int type = metadata.getColumnType(columnIndex);
+        if (!isDecoded) {
+            final @Nullable IntHashSet scanAuxOnly = scan.auxOnlyColumns();
+            if (scanAuxOnly != null && scanAuxOnly.contains(columnIndex)) {
+                publishNativeAuxOnly(columnIndex, view, memory);
+                return;
+            }
+        }
         if (isDecoded) {
             final ConvertedColumns converted = source.convertedColumns;
             final long conversions = converted.getConversionCount();
@@ -981,13 +1006,20 @@ public final class MorselSource extends MorselReaderBase {
      * {@code first} on by {@code step}. The frame memory holds the {@code columns} alone, unless null.
      */
     void publishRange(int first, int step, int rowCount, int decodedRowHi, @Nullable IntHashSet columns) {
+        publishRange(first, step, rowCount, decodedRowHi, columns, false);
+    }
+
+    void publishRange(int first, int step, int rowCount, int decodedRowHi, @Nullable IntHashSet columns, boolean isPredicateOnly) {
         final PageFrameMemory memory = frameMemory;
         final FrameStorages.FrameStorage storage = isStoragesOpen ? storages.storage() : null;
         final BufferOwner owner = isMorsel ? storage : null;
+        final boolean hasNativeAuxOnly = !isDecoded && isPredicateOnly && lateFilter != null && lateFilter.auxOnlyColumns != null;
         for (int i = 0, n = batch.getColumnCount(); i < n; i++) {
             final ColumnView view = batch.getColumn(i);
             if (columns != null && !columns.contains(i)) {
                 view.ofAbsent();
+            } else if (hasNativeAuxOnly && lateFilter.isAuxOnly(i)) {
+                publishNativeAuxOnly(i, view, memory);
             } else {
                 publish(i, decodedRowHi, view, memory, storage, owner);
             }
@@ -998,6 +1030,22 @@ public final class MorselSource extends MorselReaderBase {
             ids.mapIdentity(first, step);
         }
         batch.setRowCount(rowCount);
+    }
+
+    private void publishNativeAuxOnly(int columnIndex, ColumnView view, PageFrameMemory memory) {
+        final long auxAddress = memory.getAuxPageAddress(columnIndex);
+        if (auxAddress == 0) {
+            view.ofAbsent();
+            return;
+        }
+        view.of(ColumnView.LAYOUT_VARCHAR, 0, 0, auxAddress, memory.getAuxPageSize(columnIndex), null);
+        view.isNativePage = true;
+        view.markAuxOnly();
+        if (snapshotPages != null) {
+            view.setDataOwner(snapshotPages);
+        } else {
+            view.markLasting();
+        }
     }
 
     /**
@@ -1085,6 +1133,7 @@ public final class MorselSource extends MorselReaderBase {
         if (isStoragesOpen) {
             storages.keepMemory();
         }
+        range.keepNativeSparseMemory();
         frameMemory = null;
         morselFrame.forget();
         range.reset();

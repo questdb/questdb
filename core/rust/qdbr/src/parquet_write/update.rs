@@ -30,11 +30,12 @@ use crate::parquet::qdb_metadata::{
 };
 use crate::parquet_metadata::convert::RowGroupDedupSort;
 use crate::parquet_metadata::types::{SeqTxn, DEDUP_SORT_VERSION_UNSET};
-use crate::parquet_write::file::{create_row_group, WriteOptions};
+use crate::parquet_write::file::{
+    create_row_group_with_compression, pre_encode_compression, WriteOptions, WriterCompression,
+};
 use crate::parquet_write::schema::{
     to_compressions, to_encodings, to_parquet_schema, Column, Partition,
 };
-use parquet2::compression::CompressionOptions;
 use parquet2::encoding::uleb128;
 use parquet2::metadata::{FileMetaData, KeyValue, SchemaDescriptor, SortingColumn};
 use parquet2::read::{read_metadata_with_footer_bytes, read_metadata_with_size};
@@ -113,7 +114,7 @@ pub struct ParquetUpdater {
     reader: File,
     read_file_size: u64,
     parquet_file: ParquetFile<File>,
-    compression_options: CompressionOptions,
+    compression_options: WriterCompression,
     row_group_size: Option<usize>,
     data_page_size: Option<usize>,
     raw_array_encoding: bool,
@@ -250,7 +251,7 @@ impl ParquetUpdater {
         sorting_columns: Option<Vec<SortingColumn>>,
         write_statistics: bool,
         raw_array_encoding: bool,
-        compression_options: CompressionOptions,
+        compression_options: impl Into<WriterCompression>,
         row_group_size: Option<usize>,
         data_page_size: Option<usize>,
         bloom_filter_fpp: f64,
@@ -475,7 +476,7 @@ impl ParquetUpdater {
             reader,
             read_file_size,
             parquet_file,
-            compression_options,
+            compression_options: compression_options.into(),
             raw_array_encoding,
             row_group_size,
             data_page_size,
@@ -924,13 +925,14 @@ impl ParquetUpdater {
         let topped = self.with_kept_column_tops(partition, row_offset)?;
         let partition = topped.as_ref().unwrap_or(partition);
         let options = self.row_group_options();
-        let (row_group, bloom_hashes, is_chunk_ascii) = create_row_group(
+        let (row_group, bloom_hashes, is_chunk_ascii) = create_row_group_with_compression(
             partition,
             0,
             row_count,
             self.parquet_file.schema().fields(),
             &to_encodings(partition),
             options,
+            self.compression_options,
             &to_compressions(partition),
             &self.bloom_filter_columns,
             false,
@@ -1041,13 +1043,14 @@ impl ParquetUpdater {
         let topped = self.with_kept_column_tops(partition, row_offset)?;
         let partition = topped.as_ref().unwrap_or(partition);
         let options = self.row_group_options();
-        let (row_group, bloom_hashes, is_chunk_ascii) = create_row_group(
+        let (row_group, bloom_hashes, is_chunk_ascii) = create_row_group_with_compression(
             partition,
             0,
             row_count,
             self.parquet_file.schema().fields(),
             &to_encodings(partition),
             options,
+            self.compression_options,
             &to_compressions(partition),
             &self.bloom_filter_columns,
             false,
@@ -1807,18 +1810,20 @@ impl ParquetUpdater {
             })
             .collect();
         let options = self.row_group_options();
-        let (changed_iter, changed_bloom_hashes, is_changed_chunk_ascii) = create_row_group(
-            partition,
-            0,
-            row_count,
-            changed_schema.fields(),
-            &to_encodings(partition),
-            options,
-            &to_compressions(partition),
-            &changed_bloom_columns,
-            false,
-            true, // check_ascii
-        )?;
+        let (changed_iter, changed_bloom_hashes, is_changed_chunk_ascii) =
+            create_row_group_with_compression(
+                partition,
+                0,
+                row_count,
+                changed_schema.fields(),
+                &to_encodings(partition),
+                options,
+                self.compression_options,
+                &to_compressions(partition),
+                &changed_bloom_columns,
+                false,
+                true, // check_ascii
+            )?;
         self.track_varchar_all_ascii(partition, &is_changed_chunk_ascii);
         for (&target_pos, &is_ascii) in changed_target_positions.iter().zip(&is_changed_chunk_ascii)
         {
@@ -2315,7 +2320,7 @@ impl ParquetUpdater {
     fn row_group_options(&self) -> WriteOptions {
         WriteOptions {
             write_statistics: self.parquet_file.options().write_statistics,
-            compression: self.compression_options,
+            compression: pre_encode_compression(self.compression_options),
             version: self.parquet_file.options().version,
             row_group_size: self.row_group_size,
             data_page_size: self.data_page_size,
@@ -3279,7 +3284,9 @@ mod tests {
     use super::adjust_column_chunk_offsets;
     use crate::parquet::qdb_metadata::{QdbMeta, QDB_META_KEY};
     use crate::parquet_write::file::DEFAULT_BLOOM_FILTER_FPP;
-    use crate::parquet_write::file::{create_row_group, ParquetWriter, WriteOptions};
+    use crate::parquet_write::file::{
+        create_row_group, ParquetWriter, WriteOptions, WriterCompression,
+    };
     use crate::parquet_write::schema::{
         to_compressions, to_encodings, to_parquet_schema, Column, ParquetEncodingConfig, Partition,
     };
@@ -6330,7 +6337,7 @@ mod tests {
             min_compression_ratio: 0.0,
         };
         let bloom_filter_columns: HashSet<usize> = HashSet::new();
-        let compressions: Vec<Option<CompressionOptions>> = vec![None];
+        let compressions: Vec<Option<WriterCompression>> = vec![None];
 
         // Helper: run create_row_group for the given partition+field+encoding
         // under panic-catch (the bug pre-fix manifested as panic, not Err).
@@ -6340,7 +6347,7 @@ mod tests {
             encoding: Encoding,
             row_count: usize,
             options: WriteOptions,
-            compressions: &[Option<CompressionOptions>],
+            compressions: &[Option<WriterCompression>],
             bloom_filter_columns: &HashSet<usize>,
         ) -> Result<crate::parquet::error::ParquetResult<()>, Box<dyn std::any::Any + Send>>
         {
@@ -12032,6 +12039,168 @@ mod tests {
             .map(i32::from_le_bytes)
             .collect();
         assert_eq!(decoded, vec![11, 22]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_updater_auto_compression_o3_append() -> Result<(), Box<dyn Error>> {
+        use crate::allocator::TestAllocatorState;
+        use parquet2::compression::{Compression as Pq2Compression, ZstdLevel};
+
+        fn encode_varchar_buffers(values: &[&str]) -> (Vec<u8>, Vec<[u8; 16]>) {
+            let mut data = Vec::new();
+            let mut aux = Vec::with_capacity(values.len());
+            for s in values {
+                let bytes = s.as_bytes();
+                let mut entry = [0u8; 16];
+                let ascii_bit = u8::from(s.is_ascii()) << 1;
+                if bytes.len() <= 9 {
+                    entry[0] = ((bytes.len() as u8) << 4) | 0b01 | ascii_bit;
+                    entry[1..1 + bytes.len()].copy_from_slice(bytes);
+                } else {
+                    let offset = data.len() as u64;
+                    data.extend_from_slice(bytes);
+                    let header = ((bytes.len() as u32) << 4) | u32::from(ascii_bit);
+                    entry[0..4].copy_from_slice(&header.to_le_bytes());
+                    entry[4..10].copy_from_slice(&bytes[..6]);
+                    entry[10..16].copy_from_slice(&offset.to_le_bytes()[..6]);
+                }
+                aux.push(entry);
+            }
+            (data, aux)
+        }
+
+        fn build_partition(
+            ts: &[i64],
+            wide_data: &[u8],
+            wide_aux: &[[u8; 16]],
+            small_data: &[u8],
+            small_aux: &[[u8; 16]],
+        ) -> Partition {
+            let n = ts.len();
+            Partition {
+                table: "t".to_string(),
+                columns: vec![
+                    Column::from_raw_data(
+                        0,
+                        "ts",
+                        ColumnTypeTag::Timestamp.into_type().code(),
+                        0,
+                        n,
+                        ts.as_ptr() as *const u8,
+                        std::mem::size_of_val(ts),
+                        null(),
+                        0,
+                        null(),
+                        0,
+                        true,
+                        true,
+                        0,
+                    )
+                    .unwrap(),
+                    Column::from_raw_data(
+                        1,
+                        "wide",
+                        ColumnTypeTag::Varchar.into_type().code(),
+                        0,
+                        n,
+                        wide_data.as_ptr(),
+                        wide_data.len(),
+                        wide_aux.as_ptr() as *const u8,
+                        wide_aux.len() * 16,
+                        null(),
+                        0,
+                        false,
+                        false,
+                        0,
+                    )
+                    .unwrap(),
+                    Column::from_raw_data(
+                        2,
+                        "small",
+                        ColumnTypeTag::Varchar.into_type().code(),
+                        0,
+                        n,
+                        small_data.as_ptr(),
+                        small_data.len(),
+                        small_aux.as_ptr() as *const u8,
+                        small_aux.len() * 16,
+                        null(),
+                        0,
+                        false,
+                        false,
+                        0,
+                    )
+                    .unwrap(),
+                ],
+            }
+        }
+
+        let n = 1_000usize;
+        let ts0: Vec<i64> = (0..n).map(|i| i as i64 * 1_000).collect();
+        let ts1: Vec<i64> = (0..n).map(|i| (n + i) as i64 * 1_000).collect();
+        let wide_owned: Vec<String> = (0..n)
+            .map(|i| {
+                format!("https://updater.example.com/o3/merge/row_{i:06}/payload?mode=auto&ver=1")
+            })
+            .collect();
+        let wide_refs: Vec<&str> = wide_owned.iter().map(String::as_str).collect();
+        let small_refs: Vec<&str> = vec!["ok"; n];
+
+        let (wide_data, wide_aux) = encode_varchar_buffers(&wide_refs);
+        let (small_data, small_aux) = encode_varchar_buffers(&small_refs);
+        let p0 = build_partition(&ts0, &wide_data, &wide_aux, &small_data, &small_aux);
+        let p1 = build_partition(&ts1, &wide_data, &wide_aux, &small_data, &small_aux);
+
+        let mut tmp = tempfile::NamedTempFile::new()?;
+        ParquetWriter::new(tmp.as_file_mut())
+            .with_compression(WriterCompression::Auto(ZstdLevel::try_new(1)?))
+            .finish(p0)?;
+
+        let file_len = tmp.as_file().metadata()?.len();
+        let reader = tmp.reopen()?;
+        let writer = tmp.reopen()?;
+        let alloc_state = TestAllocatorState::new();
+        let mut updater = super::ParquetUpdater::new(
+            alloc_state.allocator(),
+            reader,
+            file_len,
+            writer,
+            file_len,
+            None,
+            true,
+            false,
+            WriterCompression::Auto(ZstdLevel::try_new(1)?),
+            None,
+            None,
+            DEFAULT_BLOOM_FILTER_FPP,
+            0.0,
+            None,
+            0,
+            0,
+            -1,
+            SeqTxn::UNSET,
+        )?;
+        updater.insert_row_group(&p1, 1, 0)?;
+        updater.end(None)?;
+
+        let verify_file = tmp.reopen()?;
+        let verify_len = verify_file.metadata()?.len();
+        let metadata = read_metadata_with_size(&mut &verify_file, verify_len)?;
+        assert_eq!(metadata.row_groups.len(), 2);
+        for rg in &metadata.row_groups {
+            let cols = rg.columns();
+            assert_eq!(cols[0].compression(), Pq2Compression::Lz4Raw); // ts
+            assert_eq!(cols[1].compression(), Pq2Compression::Zstd); // wide varchar >= 32 KiB
+            assert_eq!(cols[2].compression(), Pq2Compression::Lz4Raw); // small dict varchar < 32 KiB
+        }
+
+        let bytes: Bytes = std::fs::read(tmp.path())?.into();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)?
+            .with_batch_size(4_096)
+            .build()?;
+        let total_rows: usize = reader.map(|b| b.unwrap().num_rows()).sum();
+        assert_eq!(total_rows, n * 2);
         Ok(())
     }
 }

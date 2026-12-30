@@ -46,6 +46,7 @@ use crate::kernel::expr::adaptive::{Adaptive, Traits};
 use crate::kernel::expr::eval::{arg_at, Batch, Evaluator, Memory, SelId, BLENDED_WORK};
 use crate::kernel::expr::input::{self, ColumnDesc, VARCHAR_NULL};
 use crate::kernel::expr::keyed;
+pub(crate) use crate::kernel::expr::ops::pattern::like::{extract_page_pattern, PageTextMatcher};
 use crate::kernel::expr::ops::ranges::{self, BoundSpec, DirectIntTest, DirectTest, Test};
 use crate::kernel::expr::program::{flags, volatility, Program};
 use crate::kernel::expr::registers;

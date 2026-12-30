@@ -69,6 +69,8 @@ public final class MmapPrefetchCoordinator {
     private final LongList slotHashes = new LongList(MAX_TRACKED_COLUMN_SETS);
     private final ObjList<LongList> slotMasks = new ObjList<>(MAX_TRACKED_COLUMN_SETS);
     private boolean isBackward;
+    private volatile long lookaheadBudgetBytes = DEFAULT_LOOKAHEAD_BUDGET_BYTES;
+    private volatile int lookaheadRgs = DEFAULT_MAX_LOOKAHEAD_RGS;
     private int nextEvictSlot;
     private int rgCount;
     private int slotCount;
@@ -134,13 +136,35 @@ public final class MmapPrefetchCoordinator {
         }
     }
 
+    public long getLookaheadBudgetBytes() {
+        return lookaheadBudgetBytes;
+    }
+
+    public int getLookaheadRgs() {
+        return lookaheadRgs;
+    }
+
     public synchronized void reset(int rowGroupCount, boolean isBackward) {
         this.rgCount = Math.max(0, rowGroupCount);
         this.isBackward = isBackward;
+        this.lookaheadRgs = DEFAULT_MAX_LOOKAHEAD_RGS;
+        this.lookaheadBudgetBytes = DEFAULT_LOOKAHEAD_BUDGET_BYTES;
         this.slotCount = 0;
         this.nextEvictSlot = 0;
         for (int i = 0, n = slotMasks.size(); i < n; i++) {
             clearMask(slotMasks.getQuick(i));
+        }
+    }
+
+    public void setLookahead(int lookaheadRgs, long lookaheadBudgetBytes) {
+        final int clampedRgs = Math.max(0, Math.min(lookaheadRgs, DEFAULT_MAX_LOOKAHEAD_RGS));
+        final long clampedBudget = Math.min(Math.max(0L, lookaheadBudgetBytes), DEFAULT_LOOKAHEAD_BUDGET_BYTES);
+        if (this.lookaheadRgs == clampedRgs && this.lookaheadBudgetBytes == clampedBudget) {
+            return;
+        }
+        synchronized (this) {
+            this.lookaheadRgs = clampedRgs;
+            this.lookaheadBudgetBytes = clampedBudget;
         }
     }
 
@@ -176,6 +200,17 @@ public final class MmapPrefetchCoordinator {
     }
 
     /**
+     * Claims the next unprefetched row-group range ahead of {@code rg} using the coordinator's
+     * current lookahead configuration read atomically under the coordinator lock, and issues a
+     * single coalesced {@code MADV_WILLNEED} batch outside the lock.
+     *
+     * @return the number of newly prefetched row groups (0 when already covered by a peer worker)
+     */
+    public int prefetchForDecode(ParquetDecoder decoder, DirectIntList parquetColumns, int rg) {
+        return prefetchForDecode0(decoder, parquetColumns, rg, true, 0, 0L);
+    }
+
+    /**
      * Claims the next unprefetched row-group range ahead of {@code rg} up to
      * {@code lookaheadRgs} / {@code lookaheadBudgetBytes} and issues a single coalesced
      * {@code MADV_WILLNEED} batch outside the lock.
@@ -189,18 +224,33 @@ public final class MmapPrefetchCoordinator {
             int lookaheadRgs,
             long lookaheadBudgetBytes
     ) {
+        return prefetchForDecode0(decoder, parquetColumns, rg, false, lookaheadRgs, lookaheadBudgetBytes);
+    }
+
+    private int prefetchForDecode0(
+            ParquetDecoder decoder,
+            DirectIntList parquetColumns,
+            int rg,
+            boolean useConfiguredLookahead,
+            int explicitLookaheadRgs,
+            long explicitLookaheadBudgetBytes
+    ) {
         if (!decoder.isMmapBacked() || parquetColumns.size() == 0 || rg < 0) {
             return 0;
         }
-        final int clampedLookahead = Math.max(0, Math.min(lookaheadRgs, DEFAULT_MAX_LOOKAHEAD_RGS));
-        final long effectiveCap = Math.min(Math.max(0L, lookaheadBudgetBytes), DEFAULT_LOOKAHEAD_BUDGET_BYTES);
         final long hash = hashColumns(parquetColumns);
 
         int claimLo = 0;
         int claimHi = 0;
         boolean backward;
+        final int clampedLookahead;
+        final long effectiveCap;
 
         synchronized (this) {
+            final int rawLookahead = useConfiguredLookahead ? this.lookaheadRgs : explicitLookaheadRgs;
+            final long rawBudget = useConfiguredLookahead ? this.lookaheadBudgetBytes : explicitLookaheadBudgetBytes;
+            clampedLookahead = Math.max(0, Math.min(rawLookahead, DEFAULT_MAX_LOOKAHEAD_RGS));
+            effectiveCap = Math.min(Math.max(0L, rawBudget), DEFAULT_LOOKAHEAD_BUDGET_BYTES);
             final int totalRgs = this.rgCount > 0 ? this.rgCount : decoder.getRowGroupCount();
             if (totalRgs <= 0 || rg >= totalRgs) {
                 return 0;

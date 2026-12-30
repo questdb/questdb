@@ -33,7 +33,10 @@ import io.questdb.griffin.batch.BatchTraits;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.DriverSegment;
+import io.questdb.griffin.batch.ExecutionMemory;
+import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.expr.NativeRun;
+import io.questdb.griffin.batch.scan.ScanAccess;
 import io.questdb.griffin.batch.window.RowPartitioning;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -41,6 +44,8 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.Misc;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -53,6 +58,7 @@ final class HashGroupBy implements BatchOperator {
     private final @Nullable FusedGroupConsumer fusedConsumer;
     private final @Nullable GroupOutput fusedOutput;
     private final HashGroups groups;
+    private final @Nullable ParquetMetadataAgg parquetMetadataAgg;
     private final @Nullable HashGroupsReader reader;
     private final @Nullable DriverSegment segment;
     private final GroupSpec spec;
@@ -60,8 +66,11 @@ final class HashGroupBy implements BatchOperator {
     private long emittedRows;
     // no batch refers to the memory of the groups
     private boolean hasCopies;
+    private boolean isDirectMetadataEmitted;
+    private boolean isDirectMetadataResult;
     private boolean isFusedComplete;
     private boolean isFusedFinished;
+    private boolean isGroupsOpen;
     // per-morsel execution restarts groups on the next morsel, so batches must own their VARCHAR texts
     private boolean isKeepingTexts;
     // the upstream source whose morsel ordinals delimit single-driver morsel-ordered accumulation, or null
@@ -69,19 +78,23 @@ final class HashGroupBy implements BatchOperator {
     private int part;
     // the parts of the complete groups, or -1 before
     private int partCount;
+    private @Nullable MemoryTracker tracker;
 
     /**
      * {@code segment}: the segment whose drivers group the rows, or null. Takes {@code groups}.
      * {@code isKeepingTexts}: when true (per-morsel execution), each emitted batch copies external VARCHAR
      * texts into its own arena so restarting {@code groups} for the next morsel cannot overwrite leased texts.
      */
-    HashGroupBy(HashGroups groups, @Nullable DriverSegment segment, boolean isKeepingTexts) {
+    HashGroupBy(HashGroups groups, @Nullable DriverSegment segment, boolean isKeepingTexts, @Nullable ExecutionMemory memory) {
         this.groups = groups;
         this.segment = segment;
         this.spec = groups.getSpec();
         this.fusedConsumer = groups.getFusedConsumer();
         this.isKeepingTexts = isKeepingTexts;
         this.hasCopies = isKeepingTexts || !spec.hasReadVarSizeColumns();
+        this.parquetMetadataAgg = spec.isParquetMetadataAgg() && !isKeepingTexts && fusedConsumer == null
+                ? new ParquetMetadataAgg(spec, memory)
+                : null;
         if (fusedConsumer != null) {
             this.reader = null;
             this.fusedOutput = new GroupOutput(spec);
@@ -107,11 +120,27 @@ final class HashGroupBy implements BatchOperator {
     public void beginOpen(SymbolTableSource input, long inputSize, BatchOpen open) throws SqlException {
         final SqlExecutionContext executionContext = open.getExecutionContext();
         circuitBreaker = executionContext.getCircuitBreaker();
+        tracker = executionContext.getMemoryTracker();
         morselSource = spec.isMorselOrdered() && segment == null ? open.getInputSource() : null;
         partCount = -1;
         emittedRows = 0;
         isFusedComplete = false;
         isFusedFinished = false;
+        isDirectMetadataResult = false;
+        isDirectMetadataEmitted = false;
+        isGroupsOpen = false;
+        if (parquetMetadataAgg != null) {
+            final ScanAccess access = segment != null ? segment : open.getInputScanAccess();
+            if (access != null && parquetMetadataAgg.tryRead(access, executionContext)) {
+                isDirectMetadataResult = true;
+                final PlanAnalysis analysis = PlanAnalysis.of(executionContext);
+                if (analysis != null) {
+                    analysis.addRows(groups, 1);
+                }
+                return;
+            }
+        }
+        isGroupsOpen = true;
         final SymbolTableSource symSource = segment != null ? segment : input;
         if (segment != null) {
             groups.open(open, symSource, segment.getActiveDriverCount(), segment.retainsNativePages(), segment.rowBound(), segment.hasHandedInput());
@@ -131,8 +160,14 @@ final class HashGroupBy implements BatchOperator {
 
     @Override
     public void close() {
-        CairoException.rethrowCleanupFailure(release(null));
-        groups.close();
+        Throwable failure = release(null);
+        failure = Misc.freeBestEffort(failure, parquetMetadataAgg);
+        try {
+            groups.close();
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     /**
@@ -147,7 +182,7 @@ final class HashGroupBy implements BatchOperator {
 
     @Override
     public @Nullable NativeRun.GroupPushTarget asGroupPushTarget() {
-        return segment == null && !isKeepingTexts && morselSource == null && groups.needsInput() ? groups.asGroupPushTarget() : null;
+        return !isDirectMetadataResult && segment == null && !isKeepingTexts && morselSource == null && groups.needsInput() ? groups.asGroupPushTarget() : null;
     }
 
     @Override
@@ -165,6 +200,16 @@ final class HashGroupBy implements BatchOperator {
     @Override
     public Progress finish(BatchView output) {
         circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+        if (isDirectMetadataResult) {
+            assert parquetMetadataAgg != null;
+            if (isDirectMetadataEmitted) {
+                output.setRowCount(0);
+                return Progress.FINISHED;
+            }
+            isDirectMetadataEmitted = true;
+            parquetMetadataAgg.emit(output, tracker);
+            return Progress.FINISHED;
+        }
         if (fusedConsumer != null) {
             return finishFused(output);
         }
@@ -236,6 +281,9 @@ final class HashGroupBy implements BatchOperator {
 
     @Override
     public SymbolTable getSymbolTable(int columnIndex) {
+        if (isDirectMetadataResult) {
+            return null;
+        }
         if (fusedConsumer != null) {
             assert fusedOutput != null;
             return fusedConsumer.getSymbolTable(columnIndex, fusedOutput);
@@ -246,6 +294,9 @@ final class HashGroupBy implements BatchOperator {
 
     @Override
     public SymbolTable newSymbolTable(int columnIndex) {
+        if (isDirectMetadataResult) {
+            return null;
+        }
         if (fusedConsumer != null) {
             assert fusedOutput != null;
             return fusedConsumer.newSymbolTable(columnIndex, fusedOutput);
@@ -256,7 +307,7 @@ final class HashGroupBy implements BatchOperator {
 
     @Override
     public boolean prepareInput() {
-        return groups.needsInput();
+        return !isDirectMetadataResult && groups.needsInput();
     }
 
     @Override
@@ -283,17 +334,27 @@ final class HashGroupBy implements BatchOperator {
     @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
         morselSource = null;
+        tracker = null;
+        isDirectMetadataResult = false;
+        isDirectMetadataEmitted = false;
+        if (parquetMetadataAgg != null) {
+            failure = parquetMetadataAgg.release(failure);
+        }
         if (segment != null) {
             // the drivers stop before their groups go
             failure = segment.release(failure);
         }
-        if (fusedOutput != null) {
-            failure = fusedOutput.release(failure);
-        } else {
-            assert reader != null;
-            failure = reader.release(failure);
+        if (isGroupsOpen) {
+            isGroupsOpen = false;
+            if (fusedOutput != null) {
+                failure = fusedOutput.release(failure);
+            } else {
+                assert reader != null;
+                failure = reader.release(failure);
+            }
+            failure = groups.release(failure);
         }
-        return groups.release(failure);
+        return failure;
     }
 
     @Override
@@ -320,6 +381,6 @@ final class HashGroupBy implements BatchOperator {
 
     @Override
     public BatchTraits traits() {
-        return fusedConsumer instanceof FusedGroupConsumer.TopN ? FUSED_TOPN_TRAITS : BatchTraits.BLOCKING;
+        return fusedConsumer instanceof FusedGroupConsumer.TopN || parquetMetadataAgg != null ? FUSED_TOPN_TRAITS : BatchTraits.BLOCKING;
     }
 }

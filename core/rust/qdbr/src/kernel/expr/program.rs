@@ -62,6 +62,7 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Texts;
+use crate::kernel::expr::cse::{self, Cse};
 use crate::kernel::expr::errors::Failures;
 use crate::kernel::expr::eval::{Batch, Evaluator, Memory};
 use crate::kernel::expr::filter::{self, Conjunct};
@@ -223,6 +224,7 @@ pub struct Program {
     conjuncts: AcVec<Conjunct>,
     layout: Layout,
     scratch: Scratch,
+    cse: Cse,
     /// Whether a row of a root can fail on a value, excluding pure symbol
     /// dictionary interning.
     can_fail_row: bool,
@@ -249,7 +251,7 @@ impl Program {
     /// Finds out how the instructions evaluate best: which of them values by symbol key,
     /// which once for an execution, in which order, and where each writes its values. Each
     /// step reads what the ones before it found.
-    fn plan(&mut self, allocator: &QdbAllocator) -> KernelResult<()> {
+    fn plan(&mut self, builder_flags: &[u8], allocator: &QdbAllocator) -> KernelResult<()> {
         self.sites = keyed::sites(self, allocator)?;
         for (site, &Site { instr, .. }) in self.sites.iter().enumerate() {
             self.instrs[instr as usize].site = Some(site as u16);
@@ -263,6 +265,8 @@ impl Program {
         self.conjuncts = filter::conjuncts(self, allocator)?;
         self.outputs = output::roots(self, allocator)?;
         self.assign_arenas(allocator)?;
+        self.cse = cse::analyze(self, builder_flags, allocator)?;
+        self.propagate_cse_compactable(allocator)?;
         output::mark_writers(self)?;
         let (layout, rooms) = registers::assign(self, allocator)?;
         self.layout = layout;
@@ -285,28 +289,55 @@ impl Program {
                 instrs[root as usize].is_compactable = false;
             }
         }
-        // the readers of a value come after it
-        for at in (0..instrs.len()).rev() {
-            let (op, is_compactable) = (instrs[at].op, instrs[at].is_compactable);
-            let instr_args = args_of(args, &instrs[at]);
-            let arg_count = instr_args.len();
-            for (index, &arg) in instr_args.iter().enumerate() {
-                instrs[arg as usize].is_compactable &= match op {
-                    Op::Kernel(kernel) | Op::Guarded { kernel, .. } => kernel.takes_compact,
-                    // its value is that of the argument
-                    Op::Ref => is_compactable,
-                    // the first argument is the value that every REF names
-                    Op::Let => index == 0 || is_compactable,
-                    // CASE, CHOOSE and COALESCE accept compact and wide decimal arms alike:
-                    // they write compact when compactable and every active arm fits in 64 bits,
-                    // and widen compact arms on the fly otherwise.
-                    Op::Case { has_else } => index % 2 == 1 || (has_else && index + 1 == arg_count),
-                    Op::Choose { .. } => index >= 1,
-                    Op::Coalesce => true,
-                    _ => false,
-                };
+        propagate_compactable_down(instrs, args);
+    }
+
+    /// Intersects `is_compactable` across same-width CSE slot members so a compact
+    /// producer never feeds a statically non-compactable consumer of the same type.
+    fn propagate_cse_compactable(&mut self, allocator: &QdbAllocator) -> KernelResult<()> {
+        let Self { instrs, args, cse, .. } = self;
+        if cse.is_empty() {
+            return Ok(());
+        }
+        let mut slot_compact = AcVec::with_capacity_in(cse.slot_count(), allocator.clone())?;
+        slot_compact.resize(cse.slot_count(), true)?;
+        let mut slot_same_width = AcVec::with_capacity_in(cse.slot_count(), allocator.clone())?;
+        slot_same_width.resize(cse.slot_count(), true)?;
+        for (at, instr) in instrs.iter().enumerate() {
+            if let Some(slot) = cse.slot_of(at as u16) {
+                let producer_ty = instrs[cse.producer(slot) as usize].ty;
+                if instr.ty != producer_ty {
+                    slot_same_width[slot as usize] = false;
+                }
             }
         }
+        loop {
+            slot_compact.fill(true);
+            for (at, instr) in instrs.iter().enumerate() {
+                if let Some(slot) = cse.slot_of(at as u16) {
+                    if slot_same_width[slot as usize] {
+                        slot_compact[slot as usize] &= instr.is_compactable;
+                    }
+                }
+            }
+            let mut changed = false;
+            for (at, instr) in instrs.iter_mut().enumerate() {
+                if let Some(slot) = cse.slot_of(at as u16) {
+                    if slot_same_width[slot as usize]
+                        && instr.is_compactable
+                        && !slot_compact[slot as usize]
+                    {
+                        instr.is_compactable = false;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+            propagate_compactable_down(instrs, args);
+        }
+        Ok(())
     }
 
     /// Gives the texts that hold for an execution, and those of each VARCHAR output, an
@@ -480,6 +511,12 @@ impl Program {
         &self.scratch
     }
 
+    /// Compile-time Common Subexpression Elimination plan for this program.
+    #[inline(always)]
+    pub fn cse(&self) -> &Cse {
+        &self.cse
+    }
+
     /// Whether a row of a root can fail, see [`Instr::can_fail`]. A constant
     /// root reads no row.
     pub fn can_fail(&self) -> bool {
@@ -564,6 +601,32 @@ impl Program {
             .ok()
             .and_then(|at| Some((at, self.preparations.get(at)?)))
             .ok_or_else(|| KernelError::invalid(format!("instruction {instr} prepares no kernel")))
+    }
+}
+
+/// Propagates `is_compactable` downward from every reader to its operands.
+fn propagate_compactable_down(instrs: &mut [Instr], args: &[u16]) {
+    // the readers of a value come after it
+    for at in (0..instrs.len()).rev() {
+        let (op, is_compactable) = (instrs[at].op, instrs[at].is_compactable);
+        let instr_args = args_of(args, &instrs[at]);
+        let arg_count = instr_args.len();
+        for (index, &arg) in instr_args.iter().enumerate() {
+            instrs[arg as usize].is_compactable &= match op {
+                Op::Kernel(kernel) | Op::Guarded { kernel, .. } => kernel.takes_compact,
+                // its value is that of the argument
+                Op::Ref => is_compactable,
+                // the first argument is the value that every REF names
+                Op::Let => index == 0 || is_compactable,
+                // CASE, CHOOSE and COALESCE accept compact and wide decimal arms alike:
+                // they write compact when compactable and every active arm fits in 64 bits,
+                // and widen compact arms on the fly otherwise.
+                Op::Case { has_else } => index % 2 == 1 || (has_else && index + 1 == arg_count),
+                Op::Choose { .. } => index >= 1,
+                Op::Coalesce => true,
+                _ => false,
+            };
+        }
     }
 }
 
@@ -712,6 +775,11 @@ impl Written {
 
 impl Claim for Written {}
 
+/// Transient per-instruction flags held by [`Builder`] while parsing so [`Instr`] keeps its
+/// compact 80-byte size.
+pub(crate) const BUILD_CAN_FAIL_ROW: u8 = 1;
+pub(crate) const BUILD_IMPURE: u8 = 2;
+
 struct Builder {
     allocator: QdbAllocator,
     /// The conversions the resolution of the current instruction asks for,
@@ -720,9 +788,9 @@ struct Builder {
     /// The final indexes of the current instruction's arguments.
     converted: AcVec<u16>,
     instrs: AcVec<Instr>,
-    /// Per-instruction `can_fail_row` flags kept transiently while building,
-    /// parallel to `instrs` so [`Instr`] keeps its compact 80-byte size.
-    can_fail_rows: AcVec<bool>,
+    /// Per-instruction transient flags ([`BUILD_CAN_FAIL_ROW`], [`BUILD_IMPURE`]),
+    /// parallel to `instrs`.
+    builder_flags: AcVec<u8>,
     args: AcVec<u16>,
     imms: AcVec<i64>,
     constants: RefCell<AcVec<Constant>>,
@@ -736,7 +804,7 @@ impl Builder {
             conversions: AcVec::new_in(allocator.clone()),
             converted: AcVec::new_in(allocator.clone()),
             instrs: AcVec::new_in(allocator.clone()),
-            can_fail_rows: AcVec::new_in(allocator.clone()),
+            builder_flags: AcVec::new_in(allocator.clone()),
             args: AcVec::new_in(allocator.clone()),
             imms: AcVec::new_in(allocator.clone()),
             constants: RefCell::new(AcVec::new_in(allocator.clone())),
@@ -805,7 +873,7 @@ impl Builder {
 
         // the conversions of arguments come on top
         self.instrs = AcVec::with_capacity_in(instr_count, self.allocator.clone())?;
-        self.can_fail_rows = AcVec::with_capacity_in(instr_count, self.allocator.clone())?;
+        self.builder_flags = AcVec::with_capacity_in(instr_count, self.allocator.clone())?;
         self.args = AcVec::with_capacity_in(args, self.allocator.clone())?;
         self.imms = AcVec::with_capacity_in(imms, self.allocator.clone())?;
         self.conversions = AcVec::with_capacity_in(most_args, self.allocator.clone())?;
@@ -926,7 +994,9 @@ impl Builder {
         }
         let can_fail_row = roots.iter().any(|&root| {
             let at = root as usize;
-            self.can_fail_rows.get(at).copied().unwrap_or(false)
+            self.builder_flags
+                .get(at)
+                .is_some_and(|&f| f & BUILD_CAN_FAIL_ROW != 0)
                 && self
                     .instrs
                     .get(at)
@@ -949,9 +1019,10 @@ impl Builder {
             conjuncts: AcVec::new_in(self.allocator.clone()),
             layout: Layout::new(self.allocator.clone()),
             scratch: Scratch::default(),
+            cse: Cse::empty(self.allocator.clone()),
             can_fail_row,
         };
-        program.plan(&self.allocator)?;
+        program.plan(&self.builder_flags, &self.allocator)?;
         Ok(program)
     }
 
@@ -1112,7 +1183,7 @@ impl Builder {
                 setup_scope = setup_scope.max(arg.scope);
             } else if !matches!(op, Op::Ref) {
                 can_fail |= arg.can_fail;
-                can_fail_row |= self.can_fail_rows[arg_index as usize];
+                can_fail_row |= self.builder_flags[arg_index as usize] & BUILD_CAN_FAIL_ROW != 0;
                 work = work.saturating_add(arg.work);
                 if arg.op.is_list() {
                     return Err(KernelError::invalid(format!(
@@ -1129,6 +1200,10 @@ impl Builder {
             work = 1;
         }
         let null_check_flag = self.null_check_flag(raw, &self.converted, can_fail);
+        let is_impure = matches!(
+            raw.name,
+            "SYSTEM_CLOCK" | "TIMESTAMP_SEQUENCE" | "LIST" | "PROBE"
+        );
         let instr = self.push(
             Instr {
                 op,
@@ -1152,6 +1227,7 @@ impl Builder {
                 room: Room::None,
             },
             can_fail_row,
+            is_impure,
         )?;
         self.prepare(op, instr, setup_scope, raw.name)?;
         Ok(instr)
@@ -1369,7 +1445,7 @@ impl Builder {
         let imms = [source.code() as i64, conversion.mode as i64];
         let op = self.folded(arg, conversion.target, &imms, op)?;
         let from = self.source(arg)?;
-        let from_can_fail_row = self.can_fail_rows[arg as usize];
+        let from_can_fail_row = self.builder_flags[arg as usize] & BUILD_CAN_FAIL_ROW != 0;
         let from_flags = from.flags;
         let (
             first_arg,
@@ -1445,6 +1521,7 @@ impl Builder {
                 room: Room::None,
             },
             can_fail_row,
+            false,
         )?;
         // a conversion prepares from its argument, or from its type and mode alone
         let setup_scope = if op.is_setup(0) {
@@ -1516,14 +1593,16 @@ impl Builder {
         Ok((self.imms.len() - imms.len()) as u32)
     }
 
-    fn push(&mut self, instr: Instr, can_fail_row: bool) -> KernelResult<u16> {
+    fn push(&mut self, instr: Instr, can_fail_row: bool, is_impure: bool) -> KernelResult<u16> {
         let index = self.instrs.len();
         if index >= MAX_INSTRUCTIONS {
             return Err(KernelError::invalid(format!(
                 "expression program exceeds {MAX_INSTRUCTIONS} instructions"
             )));
         }
-        self.can_fail_rows.push(can_fail_row)?;
+        let bits = (if can_fail_row { BUILD_CAN_FAIL_ROW } else { 0 })
+            | (if is_impure { BUILD_IMPURE } else { 0 });
+        self.builder_flags.push(bits)?;
         self.instrs.push(instr)?;
         Ok(index as u16)
     }

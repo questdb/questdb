@@ -71,6 +71,7 @@ abstract class MorselReaderBase implements MorselReader, LateFilterSource {
     @Override
     public final void closeLateFilter() {
         lateFilter = null;
+        onLateFilterClosed();
     }
 
     @Override
@@ -183,6 +184,9 @@ abstract class MorselReaderBase implements MorselReader, LateFilterSource {
      * what the reader read for them.
      */
     protected abstract void forgetLateDecision();
+
+    protected void onLateFilterClosed() {
+    }
 
     /**
      * Begins an execution: batches of the plan's rows, the symbol tables of the scan, and the pages of

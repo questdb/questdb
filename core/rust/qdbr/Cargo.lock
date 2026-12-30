@@ -1388,6 +1388,7 @@ dependencies = [
  "libc",
  "log",
  "lz4",
+ "memchr",
  "memmap2",
  "nonmax",
  "num-traits",

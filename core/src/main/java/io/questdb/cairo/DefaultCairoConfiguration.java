@@ -1067,7 +1067,7 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
 
     @Override
     public int getPartitionEncoderParquetCompressionCodec() {
-        return ParquetCompression.COMPRESSION_LZ4_RAW;
+        return ParquetCompression.COMPRESSION_AUTO;
     }
 
     @Override

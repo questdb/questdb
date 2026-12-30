@@ -1991,7 +1991,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     testHttpClient.assertGet(
                             "/exp",
                             "{\"query\":\"SELECT * FROM codec_zstd_test\"," +
-                                    "\"error\":\"invalid compression codec[lzo], expected one of: uncompressed, snappy, gzip, brotli, zstd, lz4_raw\"," +
+                                    "\"error\":\"invalid compression codec[lzo], expected one of: uncompressed, snappy, gzip, brotli, zstd, lz4_raw, auto\"," +
                                     "\"position\":0}",
                             params,
                             null,
@@ -2002,7 +2002,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     testHttpClient.assertGet(
                             "/exp",
                             "{\"query\":\"SELECT * FROM codec_zstd_test\"," +
-                                    "\"error\":\"invalid compression codec[lz4], expected one of: uncompressed, snappy, gzip, brotli, zstd, lz4_raw\"," +
+                                    "\"error\":\"invalid compression codec[lz4], expected one of: uncompressed, snappy, gzip, brotli, zstd, lz4_raw, auto\"," +
                                     "\"position\":0}",
                             params,
                             null,
@@ -2094,6 +2094,61 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testParquetExportCompressionCodecAuto() throws Exception {
+        getExportTester()
+                .run((engine, sqlExecutionContext) -> {
+                    engine.execute(
+                            "CREATE TABLE codec_auto_test AS (" +
+                                    "SELECT x, 'https://example.com/events/path/item_' || lpad(x::VARCHAR, 64, 'a') AS url, " +
+                                    "100.0 + x * 0.01 AS val FROM long_sequence(1_000))",
+                            sqlExecutionContext
+                    );
+                    final String query = "SELECT * FROM codec_auto_test";
+                    try (DirectUtf8Sink sink = new DirectUtf8Sink(16_384)) {
+                        HttpClient.Request reqAuto = testHttpClient.getHttpClient().newRequest("localhost", 9001);
+                        reqAuto.GET().url("/exp")
+                                .query("query", query)
+                                .query("fmt", "parquet")
+                                .query("compression_codec", "auto");
+                        Assert.assertEquals("200", testHttpClient.reqToSink(reqAuto, sink, null, null, null, null));
+                        final int autoSize = sink.size();
+                        assertParquetMatchesQuery(engine, sqlExecutionContext, sink, query, "exp_auto.parquet", null);
+
+                        sink.clear();
+                        HttpClient.Request reqAutoL3 = testHttpClient.getHttpClient().newRequest("localhost", 9001);
+                        reqAutoL3.GET().url("/exp")
+                                .query("query", query)
+                                .query("fmt", "parquet")
+                                .query("compression_codec", "auto")
+                                .query("compression_level", "3");
+                        Assert.assertEquals("200", testHttpClient.reqToSink(reqAutoL3, sink, null, null, null, null));
+                        assertParquetMatchesQuery(engine, sqlExecutionContext, sink, query, "exp_auto_l3.parquet", null);
+
+                        sink.clear();
+                        HttpClient.Request reqLz4 = testHttpClient.getHttpClient().newRequest("localhost", 9001);
+                        reqLz4.GET().url("/exp")
+                                .query("query", query)
+                                .query("fmt", "parquet")
+                                .query("compression_codec", "lz4_raw");
+                        Assert.assertEquals("200", testHttpClient.reqToSink(reqLz4, sink, null, null, null, null));
+                        final int lz4Size = sink.size();
+                        Assert.assertTrue(
+                                "AUTO (" + autoSize + "B) should compress wide VARCHAR smaller than LZ4_RAW (" + lz4Size + "B)",
+                                autoSize < lz4Size
+                        );
+                    }
+
+                    params.clear();
+                    params.put("fmt", "parquet");
+                    params.put("query", query);
+                    params.put("compression_codec", "auto");
+                    params.put("compression_level", "0");
+                    String expectedError = "{\"query\":\"SELECT * FROM codec_auto_test\",\"error\":\"AUTO compression level must be between 1 and 22\",\"position\":0}";
+                    testHttpClient.assertGet("/exp", expectedError, params, null, null);
+                });
+    }
+
+    @Test
     public void testParquetExportCompressionCodecZstd() throws Exception {
         getExportTester()
                 .run((engine, sqlExecutionContext) -> {
@@ -2102,7 +2157,9 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     params.put("fmt", "parquet");
                     params.put("compression_codec", "zstd");
                     params.put("compression_level", "9");
-                    testHttpClient.assertGetParquet("/exp", 410, params, "SELECT * FROM codec_zstd_test");
+                    // Single-shot ZSTD_compressCCtx pledges srcSize (setting Single_Segment_Flag
+                    // and clamping windowLog), shrinking this 5-row Parquet export from 410B to 404B.
+                    testHttpClient.assertGetParquet("/exp", 404, params, "SELECT * FROM codec_zstd_test");
                 });
     }
 
@@ -2135,11 +2192,13 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
 
                     params.put("compression_codec", "zstd");
                     params.put("compression_level", "5");
-                    testHttpClient.assertGetParquet("/exp", 410, params, "SELECT * FROM level_valid_test");
+                    // Single-shot ZSTD_compressCCtx pledges srcSize, matching level 15's 404B output.
+                    testHttpClient.assertGetParquet("/exp", 404, params, "SELECT * FROM level_valid_test");
 
                     params.put("compression_codec", "zstd");
                     params.put("compression_level", "15");
-                    testHttpClient.assertGetParquet("/exp", 404, params, "SELECT * FROM level_valid_test");
+                    // Single-shot ZSTD_compressCCtx with pledged srcSize shrinks level 15 from 404B to 396B.
+                    testHttpClient.assertGetParquet("/exp", 396, params, "SELECT * FROM level_valid_test");
                 });
     }
 
@@ -2570,7 +2629,7 @@ public class ExpParquetExportTest extends AbstractBootstrapTest {
                     params.put("query", "SELECT * FROM codec_invalid_test");
                     params.put("fmt", "parquet");
                     params.put("compression_codec", "invalid_codec");
-                    String expectedError = "{\"query\":\"SELECT * FROM codec_invalid_test\",\"error\":\"invalid compression codec[invalid_codec], expected one of: uncompressed, snappy, gzip, brotli, zstd, lz4_raw\",\"position\":0}";
+                    String expectedError = "{\"query\":\"SELECT * FROM codec_invalid_test\",\"error\":\"invalid compression codec[invalid_codec], expected one of: uncompressed, snappy, gzip, brotli, zstd, lz4_raw, auto\",\"position\":0}";
                     testHttpClient.assertGet("/exp", expectedError, params, null, null);
                 });
     }

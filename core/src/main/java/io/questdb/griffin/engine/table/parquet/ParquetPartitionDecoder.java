@@ -68,8 +68,14 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
     public static final long LOCAL_RESOURCE_TAG = Long.MIN_VALUE;
     public static final int DEFAULT_PREFETCH_LOOKAHEAD_RGS = 2;
     public static final int PREFETCH_LOOKAHEAD_SUPPRESSED = -1;
+    private static final AtomicLong GLOBAL_PAGE_INDEX_FOOTER_PREFETCH_BYTES = new AtomicLong();
+    private static final AtomicLong GLOBAL_PAGE_INDEX_FOOTER_PREFETCH_CALLS = new AtomicLong();
+    private static final AtomicLong GLOBAL_PAGE_INDEX_TAIL_PREFETCH_BYTES = new AtomicLong();
+    private static final AtomicLong GLOBAL_PAGE_INDEX_TAIL_PREFETCH_CALLS = new AtomicLong();
     private static final long LOCAL_READ_GAP_BYTES = 64L * 1024;
     private static final long LOCAL_RESOURCE_HEADER_BYTES = 16;
+    // Cap per-partition footer and page-index tail MADV_WILLNEED to avoid over-reading pathological/corrupt gaps.
+    private static final long MAX_PAGE_INDEX_TAIL_PREFETCH_BYTES = 16L << 20;
     // 4 KiB-aligned < 2 GiB cap matching Files_read on POSIX/Windows so O_DIRECT stays aligned.
     private static final long MAX_READ_CHUNK_BYTES = 0x7FFF_F000L;
     private static final AtomicLong NEXT_LOCAL_FILE_ID = new AtomicLong(1);
@@ -756,28 +762,41 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
         if (parquetMetaReader.hasAttemptedPageIndex()) {
             return parquetMetaReader.getPageIndexPtr();
         }
-        if (parquetAddr == 0 || parquetSize <= 0 || !parquetMetaReader.isOpen()) {
+        if (!isMmapBacked() || parquetSize <= 0 || !parquetMetaReader.isOpen()) {
             return 0;
         }
-        final long footerOff = parquetMetaReader.getParquetFooterOffset();
-        final long footerLen = parquetMetaReader.getParquetFooterLength();
-        if (footerOff < 0 || footerLen <= 0 || footerOff > parquetSize - footerLen) {
-            parquetMetaReader.markPageIndexAttempted();
-            return 0;
+        synchronized (parquetMetaReader) {
+            if (parquetMetaReader.hasAttemptedPageIndex()) {
+                return parquetMetaReader.getPageIndexPtr();
+            }
+            if (!isMmapBacked() || parquetSize <= 0 || !parquetMetaReader.isOpen()) {
+                return 0;
+            }
+            final long footerOff = parquetMetaReader.getParquetFooterOffset();
+            final long footerLen = parquetMetaReader.getParquetFooterLength();
+            if (footerOff < 0 || footerLen <= 0 || footerOff > parquetSize - footerLen) {
+                parquetMetaReader.markPageIndexAttempted();
+                return 0;
+            }
+            prefetchMmapFooter(parquetAddr + footerOff, Math.min(footerLen, MAX_PAGE_INDEX_TAIL_PREFETCH_BYTES));
+            // TableReader owns this mmap decoder and caches the parsed FilePageIndex across queries until the reader
+            // closes, so charge it under NATIVE_TABLE_READER rather than query-scoped NATIVE_PARQUET_PARTITION_DECODER.
+            final long ptr = parquetMetaReader.createPageIndexFromFooter(
+                    Unsafe.getNativeAllocator(MemoryTag.NATIVE_TABLE_READER),
+                    parquetAddr + footerOff,
+                    footerLen
+            );
+            if (ptr != 0) {
+                try {
+                    prefetchMmapPageIndexTail(footerOff);
+                } finally {
+                    parquetMetaReader.attachPageIndex(ptr);
+                }
+            } else {
+                parquetMetaReader.markPageIndexAttempted();
+            }
+            return parquetMetaReader.getPageIndexPtr();
         }
-        // TableReader owns this mmap decoder and caches the parsed FilePageIndex across queries until the reader
-        // closes, so charge it under NATIVE_TABLE_READER rather than query-scoped NATIVE_PARQUET_PARTITION_DECODER.
-        final long ptr = parquetMetaReader.createPageIndexFromFooter(
-                Unsafe.getNativeAllocator(MemoryTag.NATIVE_TABLE_READER),
-                parquetAddr + footerOff,
-                footerLen
-        );
-        if (ptr != 0) {
-            parquetMetaReader.attachPageIndex(ptr);
-        } else {
-            parquetMetaReader.markPageIndexAttempted();
-        }
-        return parquetMetaReader.getPageIndexPtr();
     }
 
     public int pruneRowGroupPages(
@@ -1403,6 +1422,34 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
     }
 
     @TestOnly
+    public static long getGlobalPageIndexFooterPrefetchBytes() {
+        return GLOBAL_PAGE_INDEX_FOOTER_PREFETCH_BYTES.get();
+    }
+
+    @TestOnly
+    public static long getGlobalPageIndexFooterPrefetchCalls() {
+        return GLOBAL_PAGE_INDEX_FOOTER_PREFETCH_CALLS.get();
+    }
+
+    @TestOnly
+    public static long getGlobalPageIndexTailPrefetchBytes() {
+        return GLOBAL_PAGE_INDEX_TAIL_PREFETCH_BYTES.get();
+    }
+
+    @TestOnly
+    public static long getGlobalPageIndexTailPrefetchCalls() {
+        return GLOBAL_PAGE_INDEX_TAIL_PREFETCH_CALLS.get();
+    }
+
+    @TestOnly
+    public static void resetGlobalPageIndexPrefetchCounters() {
+        GLOBAL_PAGE_INDEX_FOOTER_PREFETCH_CALLS.set(0);
+        GLOBAL_PAGE_INDEX_FOOTER_PREFETCH_BYTES.set(0);
+        GLOBAL_PAGE_INDEX_TAIL_PREFETCH_CALLS.set(0);
+        GLOBAL_PAGE_INDEX_TAIL_PREFETCH_BYTES.set(0);
+    }
+
+    @TestOnly
     public static native long getPartialDecompressedBytes();
 
     @TestOnly
@@ -1441,6 +1488,44 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
             final long rawAddr = resource & ~LOCAL_RESOURCE_TAG;
             final long rawSize = Unsafe.getLong(rawAddr);
             Unsafe.free(rawAddr, rawSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, tracker);
+        }
+    }
+
+    private static void prefetchMmapFooter(long address, long len) {
+        if (address != 0 && len > 0) {
+            GLOBAL_PAGE_INDEX_FOOTER_PREFETCH_CALLS.incrementAndGet();
+            GLOBAL_PAGE_INDEX_FOOTER_PREFETCH_BYTES.addAndGet(len);
+            Files.madviseWillNeed(address, len);
+        }
+    }
+
+    private void prefetchMmapPageIndexTail(long footerOff) {
+        if (!isMmapBacked() || footerOff <= 0 || footerOff > parquetSize) {
+            return;
+        }
+        long maxChunkEnd = 0;
+        final int rgCount = parquetMetaReader.getRowGroupCount();
+        final int colCount = parquetMetaReader.getColumnCount();
+        for (int rg = 0; rg < rgCount; rg++) {
+            for (int c = 0; c < colCount; c++) {
+                final long off = parquetMetaReader.getChunkOffset(rg, c);
+                final long sz = parquetMetaReader.getChunkSize(rg, c);
+                if (off > 0 && sz > 0 && off <= footerOff && sz <= footerOff - off) {
+                    final long end = off + sz;
+                    if (end > maxChunkEnd) {
+                        maxChunkEnd = end;
+                    }
+                }
+            }
+        }
+        if (maxChunkEnd > 0 && maxChunkEnd < footerOff) {
+            final long tailStart = Math.max(maxChunkEnd, footerOff - MAX_PAGE_INDEX_TAIL_PREFETCH_BYTES);
+            final long tailLen = footerOff - tailStart;
+            if (tailLen > 0) {
+                GLOBAL_PAGE_INDEX_TAIL_PREFETCH_CALLS.incrementAndGet();
+                GLOBAL_PAGE_INDEX_TAIL_PREFETCH_BYTES.addAndGet(tailLen);
+                Files.madviseWillNeed(parquetAddr + tailStart, tailLen);
+            }
         }
     }
 
@@ -1636,14 +1721,32 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
     private long ensureLocalFd() {
         if (localFd == -1) {
             assert localFilesFacade != null && localPath != null;
-            localFd = isLocalDirectIo
+            final long openedFd = isLocalDirectIo
                     ? localFilesFacade.openRODirect(localPath.$())
                     : localFilesFacade.openRONoCache(localPath.$());
-            if (localFd < 0) {
-                localFd = -1;
+            if (openedFd < 0) {
                 throw CairoException.critical(localFilesFacade.errno())
                         .put("could not open local parquet file [path=").put(localPath).put(']');
             }
+            if (!isLocalDirectIo) {
+                // Parquet interleaves column chunks per row group; disable blind kernel readahead
+                // so explicit preads do not drag unprojected adjacent columns off disk while keeping
+                // OS page cache hits intact.
+                try {
+                    localFilesFacade.fadvise(openedFd, 0, 0, Files.POSIX_FADV_RANDOM);
+                } catch (Throwable th) {
+                    if (!localFilesFacade.close(openedFd)) {
+                        Misc.foldCleanupFailure(
+                                th,
+                                CairoException.critical(localFilesFacade.errno())
+                                        .put("could not close local parquet file [path=").put(localPath)
+                                        .put(", fd=").put(openedFd).put(']')
+                        );
+                    }
+                    throw th;
+                }
+            }
+            localFd = openedFd;
         }
         return localFd;
     }

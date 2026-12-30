@@ -561,6 +561,19 @@ public final class Files {
     }
 
     /**
+     * Hints to Linux that {@code [address, address + len)} will be accessed in random order
+     * ({@code POSIX_MADV_RANDOM} / {@code MADV_RANDOM}), suppressing blind kernel readahead
+     * while preserving explicit {@code MADV_WILLNEED} prefetch. Unlike {@link #madvise}, this
+     * hint is non-destructive and safe on shared {@link MmapCache} mappings without requiring
+     * single-use ownership. No-op off Linux.
+     */
+    public static void madviseRandom(long address, long len) {
+        if (POSIX_MADV_RANDOM > -1 && address != 0 && len > 0) {
+            madvise0(address, len, POSIX_MADV_RANDOM);
+        }
+    }
+
+    /**
      * Asks the kernel to read the file pages behind {@code [address, address + len)} of a
      * mapping into the page cache, and returns without waiting for them. Unlike
      * {@link #madvise}, this changes no state of the mapping, so it applies to mappings that

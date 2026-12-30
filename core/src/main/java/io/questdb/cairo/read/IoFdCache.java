@@ -239,11 +239,43 @@ public final class IoFdCache implements QuietCloseable {
      * {@link CachedFd} and must release it via {@link CachedFd#release(Throwable)}.
      */
     public CachedFd openOrAcquire(FilesFacade ff, LPSZ path, boolean isDirect, @Nullable String tableDirName, long callerStatBuf) {
+        return openOrAcquire(ff, path, isDirect, tableDirName, callerStatBuf, false);
+    }
+
+    /**
+     * Attempts to acquire a validated cached descriptor for {@code (path, isDirect)}, opening the
+     * file and populating the cache on a miss. When {@code !isDirect && isRandomAccess}, advises
+     * {@link Files#POSIX_FADV_RANDOM} once on the newly opened descriptor so Linux kernel readahead
+     * does not drag unprojected columns off disk for multi-column interleaved files (Parquet) while
+     * leaving native single-column descriptors untouched.
+     */
+    public CachedFd openOrAcquire(
+            FilesFacade ff,
+            LPSZ path,
+            boolean isDirect,
+            @Nullable String tableDirName,
+            long callerStatBuf,
+            boolean isRandomAccess
+    ) {
         final CachedFd cached = tryAcquire(ff, path, isDirect, callerStatBuf);
         if (cached != null) {
             return cached;
         }
         final long fd = IoTableReader.open(ff, path, isDirect);
+        if (!isDirect && isRandomAccess) {
+            try {
+                ff.fadvise(fd, 0, 0, Files.POSIX_FADV_RANDOM);
+            } catch (Throwable th) {
+                if (!ff.close(fd)) {
+                    Misc.foldCleanupFailure(
+                            th,
+                            CairoException.critical(ff.errno())
+                                    .put("could not close column file [fd=").put(fd).put(']')
+                    );
+                }
+                throw th;
+            }
+        }
         misses.incrementAndGet();
         final CachedFd fresh = new CachedFd(ff, fd);
         if (isEnabled(ff)) {
@@ -261,7 +293,7 @@ public final class IoFdCache implements QuietCloseable {
      * using the cache's internal stat buffer.
      */
     public CachedFd openOrAcquire(FilesFacade ff, LPSZ path, boolean isDirect, @Nullable String tableDirName) {
-        return openOrAcquire(ff, path, isDirect, tableDirName, 0);
+        return openOrAcquire(ff, path, isDirect, tableDirName, 0, false);
     }
 
     /**

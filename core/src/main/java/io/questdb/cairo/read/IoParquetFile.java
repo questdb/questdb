@@ -403,6 +403,23 @@ public final class IoParquetFile implements ChunkSource {
             }
             throw CairoException.critical(errno).put("could not open read-only [file=").put(filePath).put(']');
         }
+        if (!isDirect) {
+            // Parquet interleaves column chunks per row group; disable blind kernel readahead
+            // so explicit preads do not drag unprojected adjacent columns off disk while keeping
+            // OS page cache hits intact.
+            try {
+                ff.fadvise(fd, 0, 0, Files.POSIX_FADV_RANDOM);
+            } catch (Throwable th) {
+                if (!ff.close(fd)) {
+                    Misc.foldCleanupFailure(
+                            th,
+                            CairoException.critical(ff.errno())
+                                    .put("could not close parquet file [path=").put(filePath).put(", fd=").put(fd).put(']')
+                    );
+                }
+                throw th;
+            }
+        }
         return fd;
     }
 

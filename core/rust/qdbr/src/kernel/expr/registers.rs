@@ -149,6 +149,13 @@ struct Planner<'a> {
     /// The instructions whose register no other shares, as they do not evaluate in the
     /// order of the tree. Empty while there is none.
     is_pinned: AcVec<bool>,
+    /// Remaining live CSE consumers for each non-cross-conjunct CSE producer instruction.
+    /// Empty when the program has no such CSE slots.
+    cse_refs: AcVec<u16>,
+    /// Whether a CSE producer's own tree reader already released it while consumers remained.
+    cse_deferred: AcVec<bool>,
+    /// True while planning batch registers (`plan_batch`), false during `plan_ahead`.
+    is_batch: bool,
     registers: Bytes,
     columns: Bytes,
     /// Makes the room of an instruction from its bytes in `registers`.
@@ -169,6 +176,9 @@ impl<'a> Planner<'a> {
             layout: Layout::new(allocator.clone()),
             rooms,
             is_pinned: AcVec::new_in(allocator.clone()),
+            cse_refs: AcVec::new_in(allocator.clone()),
+            cse_deferred: AcVec::new_in(allocator.clone()),
+            is_batch: false,
             registers: Bytes::new(allocator),
             columns: Bytes::new(allocator),
             room: Room::Register,
@@ -222,6 +232,28 @@ impl<'a> Planner<'a> {
                 self.pin(call.instr)?;
             }
         }
+        let cse = program.cse();
+        if !cse.is_empty() {
+            for at in 0..program.instrs().len() as u16 {
+                let Some(slot) = cse.slot_of(at) else {
+                    continue;
+                };
+                if cse.is_cross_conjunct(slot) {
+                    // Cross-conjunct filter slots may populate/read in any adaptive order.
+                    self.pin(at)?;
+                } else {
+                    let producer = cse.producer(slot);
+                    if at != producer {
+                        if self.cse_refs.is_empty() {
+                            self.cse_refs.resize(self.rooms.len(), 0)?;
+                            self.cse_deferred.resize(self.rooms.len(), false)?;
+                        }
+                        self.cse_refs[producer as usize] += 1;
+                    }
+                }
+            }
+        }
+        self.is_batch = true;
         for &root in program.roots() {
             self.plan(root)?;
             let instr = program.instr(root as usize)?;
@@ -235,6 +267,7 @@ impl<'a> Planner<'a> {
             }
             self.release(root)?;
         }
+        self.is_batch = false;
         self.layout.row_bytes = self.registers.end as usize;
         self.layout.column_bytes = self.columns.end as usize;
         Ok(())
@@ -344,6 +377,35 @@ impl<'a> Planner<'a> {
     }
 
     fn free(&mut self, at: u16) -> KernelResult<()> {
+        if self.is_batch && !self.cse_refs.is_empty() {
+            // Keep a CSE producer's register alive until all its CSE consumers have
+            // been released as well.
+            if self.cse_refs[at as usize] > 0 {
+                self.cse_deferred[at as usize] = true;
+            } else {
+                self.free_room(at)?;
+            }
+            let cse = self.program.cse();
+            if let Some(slot) = cse.slot_of(at) {
+                if !cse.is_cross_conjunct(slot) {
+                    let producer = cse.producer(slot);
+                    if at != producer {
+                        let refs = &mut self.cse_refs[producer as usize];
+                        debug_assert!(*refs > 0);
+                        *refs -= 1;
+                        if *refs == 0 && self.cse_deferred[producer as usize] {
+                            self.cse_deferred[producer as usize] = false;
+                            self.free_room(producer)?;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        self.free_room(at)
+    }
+
+    fn free_room(&mut self, at: u16) -> KernelResult<()> {
         if self.is_pinned(at) {
             return Ok(());
         }

@@ -52,9 +52,19 @@ final class IoParquetMorselReader implements MorselReader, LateFilterSource {
     private final ExplicitReadWait readWait = new ExplicitReadWait();
     private final MorselSource rowGroupSource;
     private final IoParquetScan scan;
+    private int claimedRowGroup = -1;
     private SqlExecutionContext context;
     private long enoughRows = Long.MAX_VALUE;
+    private boolean hadAnyBatch;
+    private boolean hadLateFilterCollect;
+    private boolean hadLatePayloadRead;
+    private boolean isClaimedFullRowGroup;
+    private boolean isLateFilterCounted;
+    private boolean isLateFilterDetached;
     private boolean isWaitingRowGroupMemory;
+    private @Nullable LateFilterRows lateFilter;
+    private @Nullable MemoryTracker lateFilterTracker;
+    private long prevChunkReadBytes;
     private int rowGroupSerial;
 
     IoParquetMorselReader(CairoConfiguration configuration, IoParquetScan scan, int batchRowCount, boolean isFirst) {
@@ -73,6 +83,16 @@ final class IoParquetMorselReader implements MorselReader, LateFilterSource {
     public void beginOpen(BatchOpen batchOpen) throws SqlException {
         context = batchOpen.getExecutionContext();
         enoughRows = Long.MAX_VALUE;
+        markLateFilterInactive();
+        lateFilter = null;
+        lateFilterTracker = null;
+        isLateFilterDetached = false;
+        claimedRowGroup = -1;
+        isClaimedFullRowGroup = false;
+        hadAnyBatch = false;
+        hadLateFilterCollect = false;
+        hadLatePayloadRead = false;
+        prevChunkReadBytes = 0;
         chunkReads.open(context);
         rowGroupSource.beginOpen(batchOpen);
         scan.addOpenReader();
@@ -98,6 +118,10 @@ final class IoParquetMorselReader implements MorselReader, LateFilterSource {
 
     @Override
     public void closeLateFilter() {
+        markLateFilterInactive();
+        lateFilter = null;
+        lateFilterTracker = null;
+        isLateFilterDetached = false;
         rowGroupSource.closeLateFilter();
     }
 
@@ -120,6 +144,28 @@ final class IoParquetMorselReader implements MorselReader, LateFilterSource {
             rowGroupSource.freeSpareMemory();
         }
         CairoException.rethrowCleanupFailure(chunkReads.finish(null));
+        if (isClaimedFullRowGroup) {
+            final long rgReadBytes = chunkReads.getReadBytes() - prevChunkReadBytes;
+            if (lateFilter != null && !isLateFilterDetached) {
+                scan.recordLateReadSample(
+                        claimedRowGroup,
+                        lateFilter.columns,
+                        rgReadBytes,
+                        hadAnyBatch,
+                        hadLateFilterCollect,
+                        hadLatePayloadRead
+                );
+            }
+            if (rgReadBytes > 0) {
+                scan.recordFullRowGroupFallbackPrefetch(
+                        claimedRowGroup,
+                        rgReadBytes,
+                        lateFilter != null ? lateFilter.columns : null
+                );
+            }
+        }
+        claimedRowGroup = -1;
+        isClaimedFullRowGroup = false;
     }
 
     @Override
@@ -180,7 +226,14 @@ final class IoParquetMorselReader implements MorselReader, LateFilterSource {
     @Override
     public @Nullable BatchView next() {
         readWait.endPending();
-        return rowGroupSource.next();
+        final BatchView batch = rowGroupSource.next();
+        if (batch != null) {
+            hadAnyBatch = true;
+            if (lateFilter != null && !isLateFilterDetached && lateFilter.isCollecting) {
+                hadLateFilterCollect = true;
+            }
+        }
+        return batch;
     }
 
     @Override
@@ -195,8 +248,15 @@ final class IoParquetMorselReader implements MorselReader, LateFilterSource {
 
     @Override
     public void openLateFilter(LateFilterRows filter, @Nullable MemoryTracker memoryTracker) {
-        if (scan.isLateRead()) {
+        this.lateFilter = filter;
+        this.lateFilterTracker = memoryTracker;
+        if (scan.isLateRead() && !scan.isLateReadCollapsed()) {
+            isLateFilterDetached = false;
             rowGroupSource.openLateFilter(filter, memoryTracker);
+            markLateFilterActive();
+        } else {
+            isLateFilterDetached = true;
+            markLateFilterInactive();
         }
         filter.open(this, memoryTracker);
     }
@@ -226,6 +286,7 @@ final class IoParquetMorselReader implements MorselReader, LateFilterSource {
 
     @Override
     public void readFilterPayload(DirectLongList rows) {
+        hadLatePayloadRead = true;
         rowGroupSource.readFilterPayload(rows);
     }
 
@@ -244,8 +305,18 @@ final class IoParquetMorselReader implements MorselReader, LateFilterSource {
         } catch (Throwable th) {
             failure = Misc.foldCleanupFailure(failure, th);
         }
+        markLateFilterInactive();
         context = null;
         enoughRows = Long.MAX_VALUE;
+        lateFilter = null;
+        lateFilterTracker = null;
+        isLateFilterDetached = false;
+        claimedRowGroup = -1;
+        isClaimedFullRowGroup = false;
+        hadAnyBatch = false;
+        hadLateFilterCollect = false;
+        hadLatePayloadRead = false;
+        prevChunkReadBytes = 0;
         return failure;
     }
 
@@ -257,7 +328,16 @@ final class IoParquetMorselReader implements MorselReader, LateFilterSource {
 
     @Override
     public void rewindFilter() {
+        if (lateFilter != null && isLateFilterDetached && scan.isLateRead() && !scan.isLateReadCollapsed()) {
+            isLateFilterDetached = false;
+            rowGroupSource.openLateFilter(lateFilter, lateFilterTracker);
+            lateFilter.open(this, lateFilterTracker);
+            markLateFilterActive();
+        }
         rowGroupSource.rewindFilter();
+        if (lateFilter != null) {
+            lateFilter.reset();
+        }
     }
 
     @Override
@@ -299,6 +379,19 @@ final class IoParquetMorselReader implements MorselReader, LateFilterSource {
             int sliceHi,
             long rowIdOffset
     ) {
+        if (lateFilter != null && !isLateFilterDetached && scan.isLateReadCollapsed()) {
+            rowGroupSource.rewindFilter();
+            rowGroupSource.closeLateFilter();
+            lateFilter.reset();
+            isLateFilterDetached = true;
+            markLateFilterInactive();
+        }
+        claimedRowGroup = rowGroup;
+        isClaimedFullRowGroup = sliceLo == 0 && sliceHi == file.getDecoder().metadata().getRowGroupSize(rowGroup);
+        prevChunkReadBytes = chunkReads.getReadBytes();
+        hadAnyBatch = false;
+        hadLateFilterCollect = false;
+        hadLatePayloadRead = false;
         rowGroupSource.claimRowGroup(
                 chunkReads.claim(file, rowGroup, prefetched, getColumnResolver()),
                 rowGroup,
@@ -348,5 +441,19 @@ final class IoParquetMorselReader implements MorselReader, LateFilterSource {
 
     void wake() {
         readWait.wake();
+    }
+
+    private void markLateFilterActive() {
+        if (!isLateFilterCounted) {
+            isLateFilterCounted = true;
+            scan.incrementActiveLateFilter();
+        }
+    }
+
+    private void markLateFilterInactive() {
+        if (isLateFilterCounted) {
+            isLateFilterCounted = false;
+            scan.decrementActiveLateFilter();
+        }
     }
 }

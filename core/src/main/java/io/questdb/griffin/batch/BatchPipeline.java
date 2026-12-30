@@ -26,6 +26,7 @@ package io.questdb.griffin.batch;
 
 import io.questdb.griffin.batch.expr.NativeRun;
 import io.questdb.griffin.batch.join.RuntimeFilter;
+import io.questdb.griffin.batch.scan.ParquetStatsRequest;
 import io.questdb.griffin.batch.scan.ScanAccess;
 import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -503,6 +504,28 @@ public final class BatchPipeline extends StageChain implements BatchSource {
         @Override
         public @Nullable TableScan frameScan() {
             return traits.isColumnSelection() ? scan().frameScan() : null;
+        }
+
+        @Override
+        public boolean tryReadParquetColumnStats(
+                ParquetStatsRequest request,
+                SqlExecutionCircuitBreaker circuitBreaker,
+                @Nullable MemoryTracker tracker
+        ) {
+            if (!traits.isProjection() || !traits.canReadAhead()) {
+                return false;
+            }
+            for (int s = stageCount - 1; s >= 0; s--) {
+                final BatchTraits stageTraits = operators.getQuick(s).traits();
+                for (int i = 0, n = request.getColumnCount(); i < n; i++) {
+                    final int mapped = stageTraits.inputColumn(request.getMappedColumn(i));
+                    if (mapped < 0) {
+                        return false;
+                    }
+                    request.setMappedColumn(i, mapped);
+                }
+            }
+            return scan().tryReadParquetColumnStats(request, circuitBreaker, tracker);
         }
 
         @Override

@@ -62,7 +62,7 @@ use crate::kernel::sort::run::{sort_run, KeyOrder, Scratch};
 use crate::parquet::error::{fmt_err, ParquetError, ParquetErrorExt, ParquetResult};
 use crate::parquet::io::FromRawFdI32Ext;
 use crate::parquet_write::file::{
-    compression_from_i64, version_from_i32, ChunkedWriter, ParquetWriter,
+    version_from_i32, writer_compression_from_i64, ChunkedWriter, ParquetWriter, WriterCompression,
 };
 use crate::parquet_write::schema::{
     build_column_infos_from_partition, to_compressions, to_encodings, to_parquet_schema, Column,
@@ -2655,7 +2655,7 @@ impl DirectParquetSink {
             ));
         }
 
-        let compression = compression_from_i64(opts.compression_codec)
+        let compression = writer_compression_from_i64(opts.compression_codec)
             .with_context(|_| "CompressionCodec".to_string())?;
         let version = version_from_i32(opts.version)?;
         let bloom_filter_cols = collect_bloom_filter_cols(&self.specs);
@@ -2841,7 +2841,7 @@ impl DirectParquetSink {
             return Ok(results);
         }
 
-        let compression = compression_from_i64(opts.compression_codec)
+        let compression = writer_compression_from_i64(opts.compression_codec)
             .with_context(|_| "CompressionCodec".to_string())?;
         let version = version_from_i32(opts.version)?;
         let bloom_filter_cols = collect_bloom_filter_cols(&self.specs);
@@ -3835,7 +3835,7 @@ fn encode_spilled_runs_parquet(
         ));
     }
 
-    let compression = compression_from_i64(opts.compression_codec)
+    let compression = writer_compression_from_i64(opts.compression_codec)
         .with_context(|_| "CompressionCodec".to_string())?;
     let version = version_from_i32(opts.version)?;
     let bloom_filter_cols = collect_bloom_filter_cols(specs);
@@ -4418,7 +4418,7 @@ fn open_streamed_partition_writer(
     dest_path: &str,
     parquet_meta_fd: i32,
     ts_col_idx: usize,
-    compression: parquet2::compression::CompressionOptions,
+    compression: WriterCompression,
     version: parquet2::write::Version,
     bloom_filter_cols: &HashSet<usize>,
     opts: DirectEncodeOptions,
@@ -4599,7 +4599,7 @@ fn write_sorted_partition_parquet(
     remapped_syms: &[Option<AcVec<i32>>],
     dest_path: &Path,
     parquet_meta_fd: i32,
-    compression: parquet2::compression::CompressionOptions,
+    compression: WriterCompression,
     version: parquet2::write::Version,
     bloom_filter_cols: &HashSet<usize>,
     opts: DirectEncodeOptions,
@@ -7553,5 +7553,269 @@ mod tests {
         }
 
         assert_eq!(state.rss_mem_used(), 0, "cancelled spill must leak 0 bytes");
+    }
+
+    #[test]
+    fn test_direct_sink_auto_compression_encode_stream_and_spilled() {
+        use parquet2::compression::Compression as Pq2Compression;
+
+        let state = TestAllocatorState::new();
+        let alloc = state.allocator();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let ts_type = ColumnType::new(ColumnTypeTag::Timestamp, 0);
+        let dbl_type = ColumnType::new(ColumnTypeTag::Double, 0);
+        let vc_type = ColumnType::new(ColumnTypeTag::Varchar, 0);
+        let specs = vec![
+            ColSpec {
+                name: "ts".into(),
+                col_id: 0,
+                col_type: ts_type,
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: true,
+                fixed_size: 8,
+            },
+            ColSpec {
+                name: "smooth_dbl".into(),
+                col_id: 1,
+                col_type: dbl_type,
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+                fixed_size: 8,
+            },
+            ColSpec {
+                name: "wide_vc".into(),
+                col_id: 2,
+                col_type: vc_type,
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+                fixed_size: 0,
+            },
+            ColSpec {
+                name: "small_vc".into(),
+                col_id: 3,
+                col_type: vc_type,
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+                fixed_size: 0,
+            },
+        ];
+
+        let n = 1_000usize;
+        let base_ts = 19_723i64 * DAY_MICROS as i64;
+        let ts_vals: Vec<i64> = (0..n).map(|i| base_ts + i as i64 * 1_000).collect();
+        let dbl_vals: Vec<f64> = (0..n).map(|i| 1000.0 + i as f64 * 0.00125).collect();
+        let wide_owned: Vec<String> = (0..n)
+            .map(|i| {
+                format!(
+                    "https://direct-sink.example.com/ingest/2026/event_{i:06}?region=eu&batch=1"
+                )
+            })
+            .collect();
+        let small_owned: Vec<String> = (0..n).map(|i| format!("k{i:04}")).collect();
+
+        let make_slice_aux = |strs: &[String]| -> Vec<[u8; 16]> {
+            strs.iter()
+                .map(|s| {
+                    let b = s.as_bytes();
+                    let mut entry = [0u8; 16];
+                    let header: u32 = ((b.len() as u32) << 4) | (HEADER_FLAG_ASCII as u32);
+                    entry[0..4].copy_from_slice(&header.to_le_bytes());
+                    entry[8..16].copy_from_slice(&(b.as_ptr() as u64).to_le_bytes());
+                    entry
+                })
+                .collect()
+        };
+        let wide_aux = make_slice_aux(&wide_owned);
+        let small_aux = make_slice_aux(&small_owned);
+        let make_vc_desc = |aux: &[[u8; 16]]| ColumnDesc {
+            layout: LAYOUT_VARCHAR_SLICE,
+            col_type: vc_type.code(),
+            data_ptr: 0,
+            data_size: 0,
+            aux_ptr: aux.as_ptr() as u64,
+            aux_size: (aux.len() * 16) as u64,
+            index_ptr: 0,
+            identity_start: 0,
+            identity_step: 1,
+            errors_ptr: 0,
+            error_count: 0,
+            symbols_or_dict: 0,
+            slice_pages: 0,
+            slice_pages_count: 0,
+        };
+        let descs = [
+            fixed_desc(ts_type, ts_vals.as_ptr() as *const u8, n * 8),
+            fixed_desc(dbl_type, dbl_vals.as_ptr() as *const u8, n * 8),
+            make_vc_desc(&wide_aux),
+            make_vc_desc(&small_aux),
+        ];
+
+        let opts_auto = DirectEncodeOptions {
+            compression_codec: 8, // WRITER_COMPRESSION_AUTO (default ZSTD level 1)
+            statistics_enabled: true,
+            raw_array_encoding: false,
+            row_group_size: Some(100_000),
+            data_page_size: None,
+            version: 1,
+            bloom_filter_fpp: 0.01,
+            min_compression_ratio: 1.2,
+            seq_txn: 0,
+        };
+
+        // 1. Standard encode_all_partitions path with AUTO.
+        {
+            let mut sink = DirectParquetSink::new(
+                alloc.clone(),
+                "auto_direct".into(),
+                specs.clone(),
+                0,
+                PARTITION_BY_DAY,
+                false,
+                TS_SCALE_IDENTITY,
+                HashSet::new(),
+            )
+            .unwrap();
+            assert_eq!(sink.append_batch(&descs, n).unwrap(), APPEND_OK);
+            let out_path = tmp.path().join("auto_normal.parquet");
+            let out_str = out_path.to_string_lossy().into_owned();
+            let target = PartitionEncodeTarget {
+                partition_idx: 0,
+                parquet_meta_fd: -1,
+                dest_path_ptr: out_str.as_ptr() as u64,
+                dest_path_len: out_str.len() as i32,
+                _pad: 0,
+            };
+            let res = sink
+                .encode_all_partitions(&[target], &[], opts_auto, None)
+                .unwrap();
+            assert_eq!(res[0].row_count, n as i64);
+
+            let bytes = std::fs::read(&out_path).unwrap();
+            let meta = parquet2::read::read_metadata(&mut std::io::Cursor::new(&bytes)).unwrap();
+            let cols = meta.row_groups[0].columns();
+            assert_eq!(cols[0].compression(), Pq2Compression::Lz4Raw); // ts
+            assert_eq!(cols[1].compression(), Pq2Compression::Lz4Raw); // smooth_dbl
+            assert_eq!(cols[2].compression(), Pq2Compression::Zstd); // wide_vc (>= 32 KiB)
+            assert_eq!(cols[3].compression(), Pq2Compression::Lz4Raw); // small_vc (< 32 KiB)
+            let dbl_encs = &cols[1].column_chunk().meta_data.as_ref().unwrap().encodings;
+            assert!(
+                dbl_encs.contains(&parquet2::encoding::Encoding::ByteStreamSplit.into()),
+                "smooth_dbl must use BYTE_STREAM_SPLIT in direct_sink under AUTO"
+            );
+        }
+
+        // 2. Streaming flush_stream_chunk path with AUTO(3).
+        {
+            let mut sink = DirectParquetSink::new(
+                alloc.clone(),
+                "auto_stream".into(),
+                specs.clone(),
+                0,
+                PARTITION_BY_DAY,
+                false,
+                TS_SCALE_IDENTITY,
+                HashSet::new(),
+            )
+            .unwrap();
+            assert_eq!(sink.append_batch(&descs, n).unwrap(), APPEND_OK);
+            let out_path = tmp.path().join("auto_stream.parquet");
+            let out_str = out_path.to_string_lossy().into_owned();
+            let mut opts_auto3 = opts_auto;
+            opts_auto3.compression_codec = (3i64 << 32) | 8;
+            let res = sink
+                .flush_partition_chunk(0, &out_str, -1, &[], opts_auto3, true, None)
+                .unwrap();
+            assert_eq!(res.row_count, n as i64);
+
+            let bytes = std::fs::read(&out_path).unwrap();
+            let meta = parquet2::read::read_metadata(&mut std::io::Cursor::new(&bytes)).unwrap();
+            let cols = meta.row_groups[0].columns();
+            assert_eq!(cols[0].compression(), Pq2Compression::Lz4Raw);
+            assert_eq!(cols[1].compression(), Pq2Compression::Lz4Raw);
+            assert_eq!(cols[2].compression(), Pq2Compression::Zstd);
+            assert_eq!(cols[3].compression(), Pq2Compression::Lz4Raw);
+        }
+
+        // 3. Spilled multi-worker merge path (encode_spilled_runs_parquet) with AUTO.
+        {
+            let spill_dir = tmp.path().join("auto_spill");
+            let out_dir = tmp.path().join("auto_spill_out");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let (mut workers, fx) =
+                build_spilled_workers(&alloc, &spill_dir, 16 * 1024 * 1024, 2, &[2_000, 2_000]);
+            let (handles, by_part_ts) = finalize_workers_to_spill_runs(&mut workers, None).unwrap();
+            drop(workers);
+
+            let dest_strs: Vec<String> = (0..fx.part_ts_order.len())
+                .map(|p| {
+                    out_dir
+                        .join(format!("spilled_{p}.parquet"))
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            let targets: Vec<PartitionEncodeTarget> = dest_strs
+                .iter()
+                .enumerate()
+                .map(|(p, s)| PartitionEncodeTarget {
+                    partition_idx: p as i32,
+                    parquet_meta_fd: -1,
+                    dest_path_ptr: s.as_ptr() as u64,
+                    dest_path_len: s.len() as i32,
+                    _pad: 0,
+                })
+                .collect();
+            let sym_desc = SymbolEncodeDesc {
+                col_idx: 1,
+                not_null_hint: 0,
+                values_ptr: fx.sym_vals_bytes.as_ptr() as u64,
+                values_size: fx.sym_vals_bytes.len() as u64,
+                offsets_ptr: fx.sym_offsets.as_ptr() as u64,
+                symbol_count: fx.sym_offsets.len() as u64,
+                remap_ptr: 0,
+                remap_len: 0,
+            };
+            let results = encode_spilled_runs_parquet(
+                &alloc,
+                "auto_spilled",
+                &fx.specs,
+                0,
+                &handles,
+                by_part_ts,
+                &fx.part_ts_order,
+                Some(&fx.worker_sym_remaps),
+                &targets,
+                &[sym_desc],
+                opts_auto,
+                false,
+                None,
+            )
+            .unwrap();
+            assert!(!results.is_empty());
+            for (r, p_str) in results.iter().zip(dest_strs.iter()) {
+                assert!(r.row_count > 0);
+                let bytes = std::fs::read(p_str).unwrap();
+                let meta =
+                    parquet2::read::read_metadata(&mut std::io::Cursor::new(&bytes)).unwrap();
+                let cols = meta.row_groups[0].columns();
+                // Fixed-width + SYMBOL columns stay LZ4_RAW (or Uncompressed if high-entropy).
+                assert_ne!(cols[0].compression(), Pq2Compression::Zstd);
+                assert_ne!(cols[1].compression(), Pq2Compression::Zstd);
+                assert_ne!(cols[2].compression(), Pq2Compression::Zstd);
+                assert_ne!(cols[3].compression(), Pq2Compression::Zstd);
+                assert_ne!(cols[4].compression(), Pq2Compression::Zstd);
+            }
+        }
+
+        assert_eq!(
+            state.rss_mem_used(),
+            0,
+            "AUTO direct sink tests must leak 0 bytes"
+        );
     }
 }

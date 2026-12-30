@@ -779,6 +779,8 @@ pub(crate) struct DeltaLengthValues<'a, const MAX: u32> {
     valid: usize,
     /// How many values the page has from the first one of the pack on.
     left: usize,
+    /// Total non-null values declared by the delta-binary-packed length header.
+    total_values: usize,
 }
 
 /// The lengths of up to `BATCH_PACKS` packs.
@@ -815,7 +817,8 @@ impl<'a, const MAX: u32> DeltaLengthValues<'a, MAX> {
         } else {
             (PACK, PACK)
         };
-        let left = miniblocks.value_count().saturating_add(PACK - 1).max(PACK);
+        let total_values = miniblocks.value_count();
+        let left = total_values.saturating_add(PACK - 1).max(PACK);
         Ok(Self {
             data,
             logical_len,
@@ -829,7 +832,143 @@ impl<'a, const MAX: u32> DeltaLengthValues<'a, MAX> {
             index,
             valid,
             left,
+            total_values,
         })
+    }
+
+    /// Total non-null values declared by the `DELTA_BINARY_PACKED` length header.
+    #[inline(always)]
+    pub(crate) fn total_values(&self) -> usize {
+        self.total_values
+    }
+
+    /// Locates the start of the concatenated string payload bytes in `data` by jumping past all
+    /// `DELTA_BINARY_PACKED` length blocks in O(miniblocks) while validating bitwidths, without
+    /// unpacking any lengths. Must be called on a freshly constructed `DeltaLengthValues`.
+    pub(crate) fn locate_validated(&mut self) -> ParquetResult<usize> {
+        if self.total_values == 0 {
+            self.is_located = true;
+            self.end = self.data.len();
+            return Ok(self.data.len());
+        }
+        let start = self.packs.end_offset_validated()?;
+        if start > self.logical_len {
+            return Err(outside_page());
+        }
+        self.offsets[PACK - 1] = start;
+        self.end = start.saturating_add(self.lengths[PACK - 1] as usize);
+        self.is_located = true;
+        self.valid = self.count_valid();
+        Ok(start)
+    }
+
+    /// Returns the byte offset in `data` where the next unread value starts.
+    #[inline(always)]
+    pub(crate) fn current_byte_offset(&self) -> usize {
+        self.offsets.get(self.index).copied().unwrap_or(self.end)
+    }
+
+    /// Advances `*cur_val` (bounded by `val_hi`) until finding the value `v` whose payload byte
+    /// span `[row_start, row_end)` in `data` contains `abs_byte_off` (`row_start <= abs_byte_off
+    /// < row_end`). Skips full 32-value packs whose cumulative end is `<= abs_byte_off` using SIMD
+    /// delta decode + horizontal sum without computing per-row offsets. Leaves `*cur_val` and
+    /// `self` positioned at `v + 1`.
+    pub(crate) fn locate_byte_offset(
+        &mut self,
+        abs_byte_off: usize,
+        cur_val: &mut usize,
+        val_hi: usize,
+    ) -> ParquetResult<Option<(usize, usize, usize)>> {
+        debug_assert!(self.is_located);
+        while *cur_val < val_hi {
+            if self.index < PACK {
+                let avail = (PACK - self.index).min(val_hi - *cur_val);
+                let end_idx = self.index + avail;
+                if end_idx > self.valid {
+                    self.check(end_idx)?;
+                }
+                let last_end = self.offsets[end_idx - 1] + self.lengths[end_idx - 1] as usize;
+                if last_end <= abs_byte_off {
+                    *cur_val += avail;
+                    self.index = end_idx;
+                    continue;
+                }
+                for i in self.index..end_idx {
+                    let row_start = self.offsets[i];
+                    let row_end = row_start + self.lengths[i] as usize;
+                    if row_end > abs_byte_off {
+                        let v = *cur_val + (i - self.index);
+                        *cur_val = v + 1;
+                        self.index = i + 1;
+                        return Ok(Some((v, row_start, row_end)));
+                    }
+                }
+                *cur_val += avail;
+                self.index = end_idx;
+                continue;
+            }
+            if self.left <= PACK {
+                return Err(not_enough_values());
+            }
+            let last = self.lengths[PACK - 1];
+            let (data, num_bits, min_delta, _) = self.packs.next_miniblock_chunk(1)?;
+            // SAFETY: `self.lengths` holds `PACK` `u32` elements (same layout as `i32`).
+            unsafe {
+                decode_i32_chunk(
+                    self.tier,
+                    data,
+                    num_bits,
+                    min_delta as i32,
+                    last as i32,
+                    1,
+                    self.lengths.as_mut_ptr().cast::<i32>(),
+                );
+            }
+            self.before = last;
+            self.left = self.left.saturating_sub(PACK);
+            if self.left >= PACK && val_hi - *cur_val >= PACK {
+                let (sum, bits) = sum_and_or_lengths(self.tier, &self.lengths);
+                if bits <= MAX {
+                    if let Some(new_end) = usize::try_from(sum)
+                        .ok()
+                        .and_then(|s| self.end.checked_add(s))
+                        .filter(|&e| e <= self.logical_len)
+                    {
+                        if new_end <= abs_byte_off {
+                            self.end = new_end;
+                            self.index = PACK;
+                            self.valid = PACK;
+                            *cur_val += PACK;
+                            continue;
+                        }
+                        let mut off = self.end;
+                        for (&length, slot) in self.lengths.iter().zip(&mut self.offsets) {
+                            *slot = off;
+                            off += length as usize;
+                        }
+                        self.end = new_end;
+                        self.index = 0;
+                        self.valid = PACK;
+                        continue;
+                    }
+                }
+            }
+            let mut end = self.end;
+            let mut bits = 0u32;
+            for (&length, slot) in self.lengths.iter().zip(&mut self.offsets) {
+                *slot = end;
+                end = end.saturating_add(length as usize);
+                bits |= length;
+            }
+            self.end = end;
+            self.index = 0;
+            self.valid = if bits <= MAX && end <= self.logical_len && self.left >= PACK {
+                PACK
+            } else {
+                self.count_valid()
+            };
+        }
+        Ok(None)
     }
 
     /// Finds where the bytes of the first value start.
@@ -3554,5 +3693,207 @@ mod tests {
             "  Aux-only constant-len (SIMD fill):   {aux_const_us:.1} us ({:.2}x)",
             full_var_us / aux_const_us
         );
+    }
+
+    /// Encodes `strings` as `DELTA_LENGTH_BYTE_ARRAY` with configurable `miniblocks_per_block`
+    /// (e.g. `4` for foreign Parquet writers with 32-value miniblocks inside 128-value blocks).
+    fn encode_dlba_with_miniblocks(strings: &[&str], miniblocks_per_block: u64) -> Vec<u8> {
+        let block_size: u64 = 128;
+        let mb_values = (block_size / miniblocks_per_block) as usize;
+        assert!(mb_values.is_multiple_of(32));
+        let lengths: Vec<i32> = strings.iter().map(|s| s.len() as i32).collect();
+        let mut buf = Vec::new();
+        encode_uleb128(block_size, &mut buf);
+        encode_uleb128(miniblocks_per_block, &mut buf);
+        encode_uleb128(lengths.len() as u64, &mut buf);
+        encode_zigzag_leb128(lengths.first().copied().unwrap_or(0) as i64, &mut buf);
+        if lengths.len() > 1 {
+            let deltas: Vec<i32> = lengths.windows(2).map(|w| w[1] - w[0]).collect();
+            let mut i = 0;
+            while i < deltas.len() {
+                let block_end = (i + block_size as usize).min(deltas.len());
+                let block_deltas = &deltas[i..block_end];
+                let min_delta = *block_deltas.iter().min().unwrap();
+                encode_zigzag_leb128(min_delta as i64, &mut buf);
+                let mut padded = vec![0i32; block_size as usize];
+                for (j, &d) in block_deltas.iter().enumerate() {
+                    padded[j] = d - min_delta;
+                }
+                let mut bitwidths = Vec::with_capacity(miniblocks_per_block as usize);
+                for mb in 0..miniblocks_per_block as usize {
+                    let slice = &padded[mb * mb_values..(mb + 1) * mb_values];
+                    let max_val = *slice.iter().max().unwrap() as u32;
+                    let bits = if max_val == 0 {
+                        0u8
+                    } else {
+                        32 - max_val.leading_zeros() as u8
+                    };
+                    bitwidths.push(bits);
+                }
+                buf.extend_from_slice(&bitwidths);
+                for (mb, &bits) in bitwidths.iter().enumerate() {
+                    let mb_start = mb * mb_values;
+                    if i + mb_start >= deltas.len() {
+                        break;
+                    }
+                    for pack in 0..(mb_values / 32) {
+                        let start = mb_start + pack * 32;
+                        buf.extend_from_slice(&bitpack32(&padded[start..start + 32], bits));
+                    }
+                }
+                i += block_size as usize;
+            }
+        }
+        for s in strings {
+            buf.extend_from_slice(s.as_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn locate_validated_and_locate_byte_offset_pack_boundaries_and_corrupt() {
+        let tier = Tier::detect();
+        // Empty page (value_count = 0).
+        let empty = encode_delta_length_byte_array(&[]);
+        let mut dv = DeltaLengthValues::<{ i32::MAX as u32 }>::try_new(&empty, tier).unwrap();
+        assert_eq!(dv.total_values(), 0);
+        assert_eq!(dv.locate_validated().unwrap(), empty.len());
+        let mut cur = 0;
+        assert_eq!(dv.locate_byte_offset(0, &mut cur, 0).unwrap(), None);
+
+        // Test every critical pack/block boundary under both QuestDB (1 miniblock/block) and
+        // foreign (4 miniblocks/block) DLBA layouts, plus constant-length (num_bits == 0) runs.
+        for miniblocks in [1u64, 4u64] {
+            for is_const_len in [false, true] {
+                for &n in &[1usize, 2, 31, 32, 33, 34, 63, 64, 65, 128, 129, 130, 260] {
+                    let owned: Vec<String> = (0..n)
+                        .map(|i| {
+                            if is_const_len {
+                                format!("{i:05}")
+                            } else if i % 11 == 0 {
+                                String::new()
+                            } else {
+                                format!("v{i}_{}", "a".repeat((i * 7) % 19))
+                            }
+                        })
+                        .collect();
+                    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+                    let buf = encode_dlba_with_miniblocks(&refs, miniblocks);
+
+                    let mut expected_spans = Vec::with_capacity(n);
+                    let payload_start = {
+                        let mut probe =
+                            DeltaLengthValues::<{ i32::MAX as u32 }>::try_new(&buf, tier).unwrap();
+                        assert_eq!(probe.total_values(), n);
+                        probe.locate_validated().unwrap()
+                    };
+                    let mut off = payload_start;
+                    for s in &owned {
+                        let end = off + s.len();
+                        assert_eq!(&buf[off..end], s.as_bytes());
+                        expected_spans.push((off, end));
+                        off = end;
+                    }
+                    assert_eq!(off, buf.len());
+
+                    // Sweep multiple val_lo and val_hi slices across pack boundaries.
+                    let val_los: Vec<usize> = [0, 1, 31, 32, 33, 34, 64, 65]
+                        .into_iter()
+                        .filter(|&lo| lo < n)
+                        .collect();
+                    for val_lo in val_los {
+                        for val_hi in [n, (val_lo + 1).min(n), (val_lo + 33).min(n)] {
+                            let mut dv =
+                                DeltaLengthValues::<{ i32::MAX as u32 }>::try_new(&buf, tier)
+                                    .unwrap();
+                            let start = dv.locate_validated().unwrap();
+                            assert_eq!(start, payload_start);
+                            if val_lo > 0 {
+                                dv.skip(val_lo).unwrap();
+                            }
+                            assert_eq!(
+                                dv.current_byte_offset(),
+                                expected_spans[val_lo].0,
+                                "mb={miniblocks} const={is_const_len} n={n} val_lo={val_lo}"
+                            );
+                            // Probe non-empty values inside [val_lo, val_hi) at both start and end-1.
+                            for use_last_byte in [false, true] {
+                                let mut dv2 =
+                                    DeltaLengthValues::<{ i32::MAX as u32 }>::try_new(&buf, tier)
+                                        .unwrap();
+                                dv2.locate_validated().unwrap();
+                                if val_lo > 0 {
+                                    dv2.skip(val_lo).unwrap();
+                                }
+                                let mut cur = val_lo;
+                                let mut stride = 1usize;
+                                let mut v = val_lo;
+                                while v < val_hi {
+                                    let (s, e) = expected_spans[v];
+                                    if s < e {
+                                        let probe_off = if use_last_byte { e - 1 } else { s };
+                                        let found = dv2
+                                            .locate_byte_offset(probe_off, &mut cur, val_hi)
+                                            .unwrap();
+                                        assert_eq!(
+                                            found,
+                                            Some((v, s, e)),
+                                            "mb={miniblocks} const={is_const_len} n={n} slice={val_lo}..{val_hi} v={v}"
+                                        );
+                                        assert_eq!(cur, v + 1);
+                                    }
+                                    v += stride;
+                                    stride = (stride % 37) + 1;
+                                }
+                                // A byte offset past val_hi must cleanly return Ok(None).
+                                let past = expected_spans[val_hi - 1].1;
+                                assert_eq!(
+                                    dv2.locate_byte_offset(past, &mut cur, val_hi).unwrap(),
+                                    None
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Corrupt / hostile DLBA buffers: truncated packed miniblocks, invalid bitwidth (> 32),
+        // truncated payload, negative length.
+        let sample_owned: Vec<String> = (0..40).map(|i| "x".repeat((i * 5) % 17 + 1)).collect();
+        let sample_refs: Vec<&str> = sample_owned.iter().map(String::as_str).collect();
+        let good = encode_delta_length_byte_array(&sample_refs);
+        let good_payload_start = {
+            let mut dv = DeltaLengthValues::<{ i32::MAX as u32 }>::try_new(&good, tier).unwrap();
+            dv.locate_validated().unwrap()
+        };
+        // Truncate anywhere inside the packed miniblock lengths section -> try_new or
+        // locate_validated must fail cleanly.
+        for cut in 5..good_payload_start {
+            if let Ok(mut dv) =
+                DeltaLengthValues::<{ i32::MAX as u32 }>::try_new(&good[..cut], tier)
+            {
+                assert!(dv.locate_validated().is_err(), "cut={cut}");
+            }
+        }
+        // Invalid bitwidth byte (> 32) in the first block's bitwidths array -> locate_validated fails.
+        let mut bad_bw = good.clone();
+        // Header: block_size(2) + miniblocks(1) + count(1) + first_val(1) + min_delta(1) = 6 -> bitwidth at [6]
+        bad_bw[6] = 33;
+        let mut dv = DeltaLengthValues::<{ i32::MAX as u32 }>::try_new(&bad_bw, tier).unwrap();
+        assert!(dv.locate_validated().is_err());
+        // Corrupt length exceeding page size.
+        let bad_len = encode_delta_length_byte_array_raw(&[100, 100, 100], b"short");
+        let mut dv = DeltaLengthValues::<{ i32::MAX as u32 }>::try_new(&bad_len, tier).unwrap();
+        let start = dv.locate_validated().unwrap();
+        let mut cur = 0;
+        assert!(dv.locate_byte_offset(start, &mut cur, 3).is_err());
+
+        // Negative length (> MAX).
+        let neg_len = encode_delta_length_byte_array_raw(&[5, -1, 5], b"1234567890");
+        let mut dv = DeltaLengthValues::<{ i32::MAX as u32 }>::try_new(&neg_len, tier).unwrap();
+        let start = dv.locate_validated().unwrap();
+        let mut cur = 0;
+        assert!(dv.locate_byte_offset(start + 6, &mut cur, 3).is_err());
     }
 }

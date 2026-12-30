@@ -230,6 +230,11 @@ public class ExportModel implements ExecutionModel, Mutable, Sinkable {
                         compressionLevel = ZSTD_MIN_COMPRESSION_LEVEL;
                     }
                     break;
+                case ParquetCompression.COMPRESSION_AUTO:
+                    if (compressionLevel < 0 || compressionLevel > ZSTD_MAX_COMPRESSION_LEVEL) {
+                        compressionLevel = 0;
+                    }
+                    break;
             }
         }
     }

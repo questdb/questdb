@@ -652,6 +652,91 @@ final class IoTableScan extends AbstractTableScan implements SymbolTableSource, 
     }
 
     @Override
+    public boolean tryReadParquetColumnStats(
+            ParquetStatsRequest request,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            @Nullable MemoryTracker tracker
+    ) {
+        if (hasRuntimeFilters() || isClaimBackward != isBackward
+                || intervals != null
+                || rowLo != 0 || rowHi != Long.MAX_VALUE
+                || partition != null || search != null || hasClaimedPartition
+                || reader == null || reader.hasAnyDelta() || reader.getTxFile().hasDeltaState()
+                || reader.hasCatalogPartitions()
+                || rowGroups.isPruning()) {
+            return false;
+        }
+        final ObjList<PushdownFilterCondition> pushdown = frames.getPushdownFilterConditions();
+        if (pushdown != null && pushdown.size() > 0) {
+            return false;
+        }
+        circuitBreaker.statefulThrowExceptionIfTripped();
+        final int partCount = ioReader.getPartitionCount();
+        long totalExpectedRows = 0;
+        for (int p = 0; p < partCount; p++) {
+            if ((p & 1023) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTripped();
+            }
+            final long partRows = reader.getPartitionRowCountFromMetadata(p);
+            if (partRows < 0) {
+                return false;
+            }
+            if (partRows > 0) {
+                if (reader.getPartitionFormatFromMetadata(p) != PartitionFormat.PARQUET) {
+                    return false;
+                }
+                final long next = totalExpectedRows + partRows;
+                if (next < totalExpectedRows) {
+                    return false;
+                }
+                totalExpectedRows = next;
+            }
+        }
+        if (!request.verifyTableColumns(reader.getMetadata(), columnIndexes)) {
+            return false;
+        }
+        if (totalExpectedRows == 0) {
+            request.setEmptyResult();
+            return true;
+        }
+        final FilesFacade ff = configuration.getFilesFacade();
+        final Path path = getEndpointPath();
+        final ParquetFile pq = new ParquetFile(ff);
+        Throwable failure = null;
+        try {
+            for (int p = 0; p < partCount; p++) {
+                circuitBreaker.statefulThrowExceptionIfTripped();
+                final long partRows = reader.getPartitionRowCountFromMetadata(p);
+                if (partRows == 0) {
+                    continue;
+                }
+                readParquetEndpointMetadata(path, pq, p);
+                final boolean folded = request.foldPartitionMeta(pq.getMetadata(), reader.getMetadata(), columnIndexes, partRows);
+                final CairoException closeErr = pq.close();
+                if (closeErr != null) {
+                    throw closeErr;
+                }
+                if (!folded) {
+                    return false;
+                }
+            }
+        } catch (Throwable th) {
+            failure = th;
+            throw th;
+        } finally {
+            Throwable cleanup = failure;
+            final CairoException pqErr = pq.close();
+            if (pqErr != null) {
+                cleanup = Misc.foldCleanupFailure(cleanup, pqErr);
+            }
+            if (failure == null && cleanup != null) {
+                CairoException.rethrowCleanupFailure(cleanup);
+            }
+        }
+        return request.getTotalRows() == totalExpectedRows;
+    }
+
+    @Override
     public boolean tryReadTimestampEndpoints(
             long[] out,
             TableScan.ParquetSliceScratch sliceScratch,

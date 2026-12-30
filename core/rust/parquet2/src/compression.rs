@@ -104,15 +104,8 @@ pub fn compress(
         )),
         #[cfg(feature = "zstd")]
         CompressionOptions::Zstd(level) => {
-            use std::io::Write;
             let level = level.map(|v| v.compression_level()).unwrap_or_default();
-
-            let mut encoder = zstd::Encoder::new(output_buf, level)?;
-            encoder.write_all(input_buf)?;
-            match encoder.finish() {
-                Ok(_) => Ok(()),
-                Err(e) => Err(e.into()),
-            }
+            zstd_pages::compress(level, input_buf, output_buf)
         }
         #[cfg(not(feature = "zstd"))]
         CompressionOptions::Zstd(_) => Err(Error::FeatureNotActive(
@@ -387,17 +380,116 @@ mod lz4_pages {
 mod zstd_pages {
     use std::cell::RefCell;
 
-    use zstd::zstd_safe::{get_error_name, DCtx, WriteBuf};
+    use zstd::zstd_safe::{compress_bound, get_error_name, CCtx, DCtx, WriteBuf};
 
     use super::check_size;
     use crate::error::{Error, Result};
+
+    /// Maximum ZSTD compression level eligible for the thread-local `CCtx` cache.
+    /// Level 0 means libzstd's default (level 3), which is <= 6. High levels (7..=22)
+    /// grow a `ZSTD_CCtx`'s internal hash/chain tables to 16-128 MiB permanently per
+    /// OS thread, so they allocate a short-lived `CCtx` and drop it immediately.
+    const MAX_CACHED_COMPRESS_LEVEL: i32 = 6;
+
+    /// Maximum uncompressed page size eligible for the thread-local `CCtx` cache (4 MiB).
+    /// Larger buffers could expand the cached context's window/match-finder tables
+    /// permanently per OS thread, so they use a short-lived `CCtx` instead.
+    const MAX_CACHED_COMPRESS_INPUT_BYTES: usize = 4 * 1024 * 1024;
 
     thread_local! {
         /// The context of the pages this thread decompresses, about 100 KB that it keeps from page to
         /// page: a context of its own for each page costs as much as the decompression of a small one.
         static CONTEXT: RefCell<Option<DCtx<'static>>> = const { RefCell::new(None) };
+        /// The context of the pages this thread compresses, reused across normal-sized pages
+        /// at fast/medium levels (`level <= 6` and `input.len() <= 4 MiB`, staying ~512 KiB-2 MiB
+        /// per thread) to avoid allocating and freeing a `ZSTD_CCtx` on every page.
+        static COMPRESS_CONTEXT: RefCell<Option<CCtx<'static>>> = const { RefCell::new(None) };
         #[cfg(test)]
         pub(super) static CREATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        #[cfg(test)]
+        pub(super) static COMPRESS_CREATED: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+        #[cfg(test)]
+        pub(super) static EPHEMERAL_COMPRESS_CREATED: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    /// Compresses `input` into `output` using the provided reusable compression context.
+    ///
+    /// Uses `ZSTD_compressCCtx` (via [`CCtx::compress`]), which passes `input.len()` as the
+    /// pledged source size so libzstd writes `frameContentSize`, auto-clamps `windowLog` to
+    /// fit the page, keeps content checksum disabled, and resets session state on return
+    /// (including after errors).
+    pub(super) fn compress_with_cctx<C: WriteBuf + ?Sized>(
+        context: &mut CCtx<'static>,
+        level: i32,
+        input: &[u8],
+        output: &mut C,
+    ) -> Result<usize> {
+        context
+            .compress(output, input, level)
+            .map_err(|code| Error::oos(format!("zstd: {}", get_error_name(code))))
+    }
+
+    /// Compresses `input` into `output` using the thread-local cached [`CCtx`], dropping the
+    /// cached context on any compression error so a failed call never poisons subsequent pages.
+    ///
+    /// Synchronous, non-reentrant call: no `RefCell` borrow escapes this function, making it
+    /// safe on QuestDB worker threads and JNI-pinned virtual/carrier threads alike.
+    pub(super) fn compress_cached_into<C: WriteBuf + ?Sized>(
+        level: i32,
+        input: &[u8],
+        output: &mut C,
+    ) -> Result<usize> {
+        COMPRESS_CONTEXT
+            .try_with(|cell| {
+                let mut slot = cell.borrow_mut();
+                let context = match slot.as_mut() {
+                    Some(context) => context,
+                    None => slot.insert(create_cctx()?),
+                };
+                let res = compress_with_cctx(context, level, input, output);
+                if res.is_err() {
+                    // Drop the cached context on error so a failed call never poisons
+                    // subsequent pages on this thread.
+                    slot.take();
+                }
+                res
+            })
+            .map_err(|_| Error::oos("zstd: the thread is ending"))?
+    }
+
+    /// Appends a ZSTD-compressed frame of `input` directly onto `output`.
+    ///
+    /// Reuses the thread-local [`CCtx`] when `level <= 6` and `input.len() <= 4 MiB` so
+    /// per-thread C-heap memory stays bounded (~512 KiB-2 MiB) across worker pools; high
+    /// levels (`> 6`) or oversized buffers (`> 4 MiB`) use an ephemeral `CCtx` that is
+    /// dropped on return to prevent permanent multi-gigabyte RSS bloat.
+    pub(super) fn compress(level: i32, input: &[u8], output: &mut Vec<u8>) -> Result<()> {
+        let start = output.len();
+        output.try_reserve(compress_bound(input.len()))?;
+        let mut cursor = std::io::Cursor::new(&mut *output);
+        cursor.set_position(start as u64);
+
+        if level <= MAX_CACHED_COMPRESS_LEVEL && input.len() <= MAX_CACHED_COMPRESS_INPUT_BYTES {
+            compress_cached_into(level, input, &mut cursor)?;
+        } else {
+            let mut context = create_ephemeral_cctx()?;
+            compress_with_cctx(&mut context, level, input, &mut cursor)?;
+        }
+        Ok(())
+    }
+
+    fn create_cctx() -> Result<CCtx<'static>> {
+        #[cfg(test)]
+        COMPRESS_CREATED.with(|created| created.set(created.get() + 1));
+        CCtx::try_create().ok_or_else(|| Error::oos("zstd: cannot allocate a context"))
+    }
+
+    fn create_ephemeral_cctx() -> Result<CCtx<'static>> {
+        #[cfg(test)]
+        EPHEMERAL_COMPRESS_CREATED.with(|created| created.set(created.get() + 1));
+        CCtx::try_create().ok_or_else(|| Error::oos("zstd: cannot allocate a context"))
     }
 
     /// Decompresses the frames of `input`, which have `size` bytes, straight into `output`,
@@ -816,6 +908,190 @@ mod tests {
             Err("File out of specification: lz4: the page has 10000 bytes instead of 10001".into()),
             read(10_001)
         );
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_cctx_is_reused_across_levels_and_writes_frame_content_size() {
+        std::thread::spawn(|| {
+            let levels = [
+                None,
+                Some(ZstdLevel::try_new(1).unwrap()),
+                Some(ZstdLevel::try_new(3).unwrap()),
+                Some(ZstdLevel::try_new(6).unwrap()),
+            ];
+            let sizes = [0usize, 1, 7, 10_000, 262_144, 512_000];
+            for level in levels {
+                for size in sizes {
+                    let data = (0..size)
+                        .map(|x| ((x * 31) % 251) as u8)
+                        .collect::<Vec<_>>();
+                    let mut compressed = Vec::new();
+                    compress(CompressionOptions::Zstd(level), &data, &mut compressed).unwrap();
+
+                    // ZSTD_compressCCtx pledges srcSize -> frameContentSize is written
+                    // and checksum flag (FHD bit 2) stays disabled.
+                    assert_eq!(
+                        zstd::zstd_safe::get_frame_content_size(&compressed).unwrap(),
+                        Some(size as u64),
+                        "level={level:?}, size={size}"
+                    );
+                    assert!(compressed.len() >= 5);
+                    let fhd = compressed[4];
+                    assert_eq!(
+                        fhd & 0x04,
+                        0,
+                        "content checksum must stay disabled (level={level:?}, size={size})"
+                    );
+                    // For pages <= window size (including 256 KiB), libzstd sets Single_Segment_Flag
+                    // (FHD bit 5), omitting the window descriptor and clamping windowSize == srcSize.
+                    if size <= 262_144 {
+                        assert_ne!(
+                            fhd & 0x20,
+                            0,
+                            "expected Single_Segment_Flag for {size}-byte page (level={level:?})"
+                        );
+                    }
+
+                    let mut output = vec![0; size];
+                    decompress(Compression::Zstd, &compressed, &mut output).unwrap();
+                    assert_eq!(data, output);
+                }
+            }
+            assert_eq!(1, zstd_pages::COMPRESS_CREATED.with(std::cell::Cell::get));
+            assert_eq!(
+                0,
+                zstd_pages::EPHEMERAL_COMPRESS_CREATED.with(std::cell::Cell::get)
+            );
+            assert_eq!(1, zstd_pages::CREATED.with(std::cell::Cell::get));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_high_level_and_oversized_inputs_use_ephemeral_cctx() {
+        // Guard against permanent multi-GiB RSS bloat on OS worker pools:
+        // level > 6 or input > 4 MiB must use a short-lived ephemeral CCtx
+        // and leave the thread-local cache untouched.
+        std::thread::spawn(|| {
+            let small = bytes(16_384);
+            for level in [7, 12, 19] {
+                let mut compressed = Vec::new();
+                compress(
+                    CompressionOptions::Zstd(Some(ZstdLevel::try_new(level).unwrap())),
+                    &small,
+                    &mut compressed,
+                )
+                .unwrap();
+                assert_eq!(
+                    zstd::zstd_safe::get_frame_content_size(&compressed).unwrap(),
+                    Some(small.len() as u64)
+                );
+                let mut out = vec![0; small.len()];
+                decompress(Compression::Zstd, &compressed, &mut out).unwrap();
+                assert_eq!(small, out);
+            }
+            assert_eq!(0, zstd_pages::COMPRESS_CREATED.with(std::cell::Cell::get));
+            assert_eq!(
+                3,
+                zstd_pages::EPHEMERAL_COMPRESS_CREATED.with(std::cell::Cell::get)
+            );
+
+            // Oversized (> 4 MiB) at level 1 also uses an ephemeral CCtx.
+            let oversized = vec![0x5Au8; 4 * 1024 * 1024 + 1];
+            let mut compressed = Vec::new();
+            compress(
+                CompressionOptions::Zstd(Some(ZstdLevel::try_new(1).unwrap())),
+                &oversized,
+                &mut compressed,
+            )
+            .unwrap();
+            assert_eq!(
+                zstd::zstd_safe::get_frame_content_size(&compressed).unwrap(),
+                Some(oversized.len() as u64)
+            );
+            let mut out = vec![0; oversized.len()];
+            decompress(Compression::Zstd, &compressed, &mut out).unwrap();
+            assert_eq!(oversized, out);
+            assert_eq!(0, zstd_pages::COMPRESS_CREATED.with(std::cell::Cell::get));
+            assert_eq!(
+                4,
+                zstd_pages::EPHEMERAL_COMPRESS_CREATED.with(std::cell::Cell::get)
+            );
+
+            // Subsequent normal call (level 1, <= 4 MiB) populates the thread-local cache once.
+            let mut normal_out = Vec::new();
+            compress(
+                CompressionOptions::Zstd(Some(ZstdLevel::try_new(1).unwrap())),
+                &small,
+                &mut normal_out,
+            )
+            .unwrap();
+            assert_eq!(1, zstd_pages::COMPRESS_CREATED.with(std::cell::Cell::get));
+            assert_eq!(
+                4,
+                zstd_pages::EPHEMERAL_COMPRESS_CREATED.with(std::cell::Cell::get)
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_cctx_recovers_after_error_and_preserves_prefix() {
+        std::thread::spawn(|| {
+            let data = bytes(10_000);
+
+            // Force a dstSize_tooSmall failure on the thread-local cached CCtx and verify
+            // the "zstd: " error prefix and that the failed context is dropped/recreated.
+            let mut tiny = [0u8; 1];
+            let err = zstd_pages::compress_cached_into(1, &data, &mut tiny)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("zstd: Destination buffer is too small"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(1, zstd_pages::COMPRESS_CREATED.with(std::cell::Cell::get));
+
+            // Next call recreates a clean cached CCtx and preserves prefix bytes untouched.
+            let prefix = [0xDE, 0xAD, 0xBE, 0xEF, 0x42];
+            let mut prefixed = prefix.to_vec();
+            compress(
+                CompressionOptions::Zstd(Some(ZstdLevel::try_new(1).unwrap())),
+                &data,
+                &mut prefixed,
+            )
+            .unwrap();
+            assert_eq!(&prefixed[..prefix.len()], &prefix);
+            let mut decompressed = vec![0; data.len()];
+            decompress(
+                Compression::Zstd,
+                &prefixed[prefix.len()..],
+                &mut decompressed,
+            )
+            .unwrap();
+            assert_eq!(data, decompressed);
+            assert_eq!(2, zstd_pages::COMPRESS_CREATED.with(std::cell::Cell::get));
+
+            // A third call reuses that recreated CCtx without creating another.
+            let mut out2 = Vec::new();
+            compress(
+                CompressionOptions::Zstd(Some(ZstdLevel::try_new(3).unwrap())),
+                &data,
+                &mut out2,
+            )
+            .unwrap();
+            let mut decompressed2 = vec![0; data.len()];
+            decompress(Compression::Zstd, &out2, &mut decompressed2).unwrap();
+            assert_eq!(data, decompressed2);
+            assert_eq!(2, zstd_pages::COMPRESS_CREATED.with(std::cell::Cell::get));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

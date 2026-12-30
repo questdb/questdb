@@ -33,6 +33,7 @@ import io.questdb.griffin.batch.scan.IoParquetScan;
 import io.questdb.griffin.batch.scan.MorselReader;
 import io.questdb.griffin.batch.scan.MorselScan;
 import io.questdb.griffin.batch.scan.MorselSource;
+import io.questdb.griffin.batch.scan.ParquetStatsRequest;
 import io.questdb.griffin.batch.scan.ScanPrefilter;
 import io.questdb.griffin.batch.scan.TableScan;
 import io.questdb.cairo.CairoConfiguration;
@@ -1842,6 +1843,25 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     @Override
     public @Nullable TableScan frameScan() {
         return isFrameColumnSelection ? scan.getFrameScan() : null;
+    }
+
+    @Override
+    public boolean tryReadParquetColumnStats(
+            ParquetStatsRequest request,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            @Nullable MemoryTracker tracker
+    ) {
+        if (!isFrameProjection || !canReadAhead) {
+            return false;
+        }
+        for (int i = 0, n = request.getColumnCount(); i < n; i++) {
+            final int mapped = getFrameColumnIndex(request.getMappedColumn(i));
+            if (mapped < 0) {
+                return false;
+            }
+            request.setMappedColumn(i, mapped);
+        }
+        return scan.tryReadParquetColumnStats(request, circuitBreaker, tracker);
     }
 
     @Override

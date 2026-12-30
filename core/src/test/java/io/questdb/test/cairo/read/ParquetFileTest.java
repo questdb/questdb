@@ -26,11 +26,15 @@ package io.questdb.test.cairo.read;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.AbstractPartitionFrameCursorFactory;
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.FullPartitionFrameCursorFactory;
 import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.read.FileReadPool;
+import io.questdb.cairo.read.FileReadQueue;
 import io.questdb.cairo.read.IoFdCache;
 import io.questdb.cairo.read.IoPartition;
 import io.questdb.cairo.read.IoTableReader;
@@ -38,6 +42,9 @@ import io.questdb.cairo.read.ParquetFile;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.table.ParquetFooterCache;
+import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
+import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
+import io.questdb.std.DirectIntList;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
@@ -48,7 +55,9 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -58,8 +67,10 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.FileTime;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -593,6 +604,459 @@ public class ParquetFileTest extends AbstractCairoTest {
                 Assert.assertEquals("2 Parquet partitions x (buffered + direct) = 4 cached FDs", 4, sharedCache.getSize());
                 Assert.assertEquals("buffered and direct readers must share 2 _pm metadata entries", 2, sharedCache.getParquetMetaSize());
                 Assert.assertTrue("expected shared _pm cache hits", sharedCache.getParquetMetaHits() > 0);
+            }
+        });
+    }
+
+    @Test
+    public void testParquetFadviseRandomOnlyForBufferedParquetNotNativeOrDirect() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE pq_fadvise_mix AS (
+                        SELECT x::LONG id,
+                               ('v_' || x)::VARCHAR v,
+                               ('2024-01-01'::TIMESTAMP + ((x - 1) / 200) * 86_400_000_000L + ((x - 1) % 200) * 1_000_000L)::TIMESTAMP ts
+                        FROM long_sequence(400)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+            // Partition 0 (2024-01-01) is Parquet; Partition 1 (2024-01-02) stays native (.d and .i column files).
+            execute("ALTER TABLE pq_fadvise_mix CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+
+            final IntList cols = new IntList();
+            cols.add(0);
+            cols.add(1);
+            cols.add(2);
+
+            final CopyOnWriteArrayList<long[]> fadviseRecords = new CopyOnWriteArrayList<>();
+            final AtomicLong lastParquetDataFd = new AtomicLong(-1);
+            final AtomicBoolean allowCache = new AtomicBoolean(false);
+            final AtomicBoolean throwOnFadvise = new AtomicBoolean(false);
+            final AtomicBoolean failCloseAfterFadvise = new AtomicBoolean(false);
+            final AtomicLong closedAfterFadviseFd = new AtomicLong(-1);
+
+            final FilesFacade spyFf = new TestFilesFacadeImpl() {
+                @Override
+                public boolean close(long fd) {
+                    final boolean closed = super.close(fd);
+                    if (throwOnFadvise.get() && fd == lastParquetDataFd.get()) {
+                        closedAfterFadviseFd.set(fd);
+                        if (failCloseAfterFadvise.get()) {
+                            return false;
+                        }
+                    }
+                    return closed;
+                }
+
+                @Override
+                public void fadvise(long fd, long offset, long len, int advise) {
+                    fadviseRecords.add(new long[]{fd, offset, len, advise});
+                    if (throwOnFadvise.get()) {
+                        throw new RuntimeException("injected parquet fadvise failure");
+                    }
+                    super.fadvise(fd, offset, len, advise);
+                }
+
+                @Override
+                public boolean isCachingSafe() {
+                    return allowCache.get();
+                }
+
+                @Override
+                public long openRONoCache(LPSZ name) {
+                    final long fd = super.openRONoCache(name);
+                    if (Utf8s.endsWithAscii(name, PARQUET_PARTITION_NAME)) {
+                        lastParquetDataFd.set(fd);
+                    }
+                    return fd;
+                }
+            };
+
+            final CairoConfiguration spyCfg = new DefaultTestCairoConfiguration(root) {
+                @Override
+                public FilesFacade getFilesFacade() {
+                    return spyFf;
+                }
+            };
+
+            try (
+                    TableReader metaReader = getReader("pq_fadvise_mix");
+                    FullPartitionFrameCursorFactory frames = new FullPartitionFrameCursorFactory(
+                            metaReader.getTableToken(),
+                            metaReader.getMetadataVersion(),
+                            TestUtils.tableDescriptor(metaReader.getMetadata()),
+                            PartitionFrameCursorFactory.ORDER_ASC,
+                            null,
+                            false
+                    );
+                    IoTableReader ioReader = new IoTableReader(spyCfg)
+            ) {
+                final AbstractPartitionFrameCursorFactory.Snapshot snapshot = new AbstractPartitionFrameCursorFactory.Snapshot();
+                frames.setSnapshotColumns(cols, true);
+                frames.setSnapshot(snapshot);
+                final TableReader tr = frames.openReader(sqlExecutionContext, cols);
+                try {
+                    // 1. Uncached buffered opens: Parquet partition calls fadvise(dataFd, 0, 0, POSIX_FADV_RANDOM)
+                    //    once (NOT on _pm); native partition (.d and .i files) calls fadvise ZERO times.
+                    allowCache.set(false);
+                    ioReader.setFdCache(null);
+                    ioReader.of(tr, cols, false, false, null);
+
+                    final IoPartition pqUncached = ioReader.acquirePartition(0);
+                    try {
+                        pqUncached.checkFiles();
+                        Assert.assertEquals(1, fadviseRecords.size());
+                        final long[] rec = fadviseRecords.get(0);
+                        Assert.assertEquals(lastParquetDataFd.get(), rec[0]);
+                        Assert.assertEquals(pqUncached.getParquetFile().getFd(), rec[0]);
+                        Assert.assertEquals(0L, rec[1]);
+                        Assert.assertEquals(0L, rec[2]);
+                        Assert.assertEquals(io.questdb.std.Files.POSIX_FADV_RANDOM, rec[3]);
+                    } finally {
+                        pqUncached.release();
+                    }
+
+                    fadviseRecords.clear();
+                    final IoPartition nativeUncached = ioReader.acquirePartition(1);
+                    try {
+                        nativeUncached.checkFiles();
+                        Assert.assertEquals("native partition columns must never receive POSIX_FADV_RANDOM", 0, fadviseRecords.size());
+                    } finally {
+                        nativeUncached.release();
+                    }
+                    ioReader.clear();
+
+                    // 2. Uncached direct_io opens: neither Parquet nor native partition calls fadvise.
+                    fadviseRecords.clear();
+                    ioReader.of(tr, cols, false, true, null);
+                    final IoPartition pqDirect = ioReader.acquirePartition(0);
+                    try {
+                        pqDirect.checkFiles();
+                    } finally {
+                        pqDirect.release();
+                    }
+                    final IoPartition nativeDirect = ioReader.acquirePartition(1);
+                    try {
+                        nativeDirect.checkFiles();
+                    } finally {
+                        nativeDirect.release();
+                    }
+                    Assert.assertEquals("direct_io opens must never call fadvise", 0, fadviseRecords.size());
+                    ioReader.clear();
+
+                    // 3. Fault injection on uncached buffered open: fadvise failure closes opened Parquet fd
+                    //    cleanly (and folds close failure if close also fails) without leaking fd or metadata.
+                    for (boolean failClose : new boolean[]{false, true}) {
+                        fadviseRecords.clear();
+                        lastParquetDataFd.set(-1);
+                        closedAfterFadviseFd.set(-1);
+                        throwOnFadvise.set(true);
+                        failCloseAfterFadvise.set(failClose);
+                        ioReader.of(tr, cols, false, false, null);
+                        final IoPartition failed = ioReader.acquirePartition(0);
+                        try {
+                            final RuntimeException err = Assert.assertThrows(RuntimeException.class, failed::checkFiles);
+                            Assert.assertEquals("injected parquet fadvise failure", err.getMessage());
+                            Assert.assertTrue(lastParquetDataFd.get() >= 0);
+                            Assert.assertEquals(lastParquetDataFd.get(), closedAfterFadviseFd.get());
+                            Assert.assertEquals(-1L, failed.getParquetFile().getFd());
+                            if (failClose) {
+                                Assert.assertEquals(1, err.getSuppressed().length);
+                                Assert.assertTrue(err.getSuppressed()[0] instanceof CairoException);
+                                TestUtils.assertContains(((CairoException) err.getSuppressed()[0]).getFlyweightMessage(), "could not close parquet file");
+                            } else {
+                                Assert.assertEquals(0, err.getSuppressed().length);
+                            }
+                        } finally {
+                            throwOnFadvise.set(false);
+                            failCloseAfterFadvise.set(false);
+                            failed.release();
+                        }
+                        ioReader.clear();
+                    }
+
+                    // 4. Cached IoFdCache path (POSIX): cold buffered Parquet open advises once; warm hits
+                    //    (both sync via queue and openWithCache hit) do NOT repeat fadvise; cached native
+                    //    column opens and cached direct_io Parquet opens NEVER call fadvise.
+                    if (!Os.isWindows()) {
+                        allowCache.set(true);
+                        fadviseRecords.clear();
+                        lastParquetDataFd.set(-1);
+                        try (IoFdCache fdCache = new IoFdCache(16);
+                             FileReadPool pool = new FileReadPool(spyFf, 2, fdCache)) {
+                            final FileReadQueue queue = pool.acquireQueue();
+                            try {
+                                ioReader.setFdCache(fdCache);
+                                ioReader.of(tr, cols, false, false, null);
+
+                                // Cold Parquet open populates IoFdCache and calls fadvise once.
+                                final IoPartition p0Cold = ioReader.acquirePartition(0);
+                                final long cachedParquetFd;
+                                try {
+                                    p0Cold.checkFiles();
+                                    cachedParquetFd = p0Cold.getParquetFile().getFd();
+                                    Assert.assertEquals(1, fadviseRecords.size());
+                                    final long[] rec = fadviseRecords.get(0);
+                                    Assert.assertEquals(cachedParquetFd, rec[0]);
+                                    Assert.assertEquals(0L, rec[1]);
+                                    Assert.assertEquals(0L, rec[2]);
+                                    Assert.assertEquals(io.questdb.std.Files.POSIX_FADV_RANDOM, rec[3]);
+                                } finally {
+                                    p0Cold.release();
+                                }
+
+                                // Warm open via openWithCache (queue == null) reuses cached FD with zero extra fadvise.
+                                final IoPartition p0Warm = ioReader.acquirePartition(0);
+                                try {
+                                    p0Warm.checkFiles();
+                                    Assert.assertEquals(cachedParquetFd, p0Warm.getParquetFile().getFd());
+                                    Assert.assertEquals("warm cache hit must not repeat fadvise", 1, fadviseRecords.size());
+                                } finally {
+                                    p0Warm.release();
+                                }
+
+                                // Warm native partition open populates IoFdCache for .d and .i with zero fadvise calls.
+                                final IoPartition p1NativeCold = ioReader.acquirePartition(1);
+                                try {
+                                    p1NativeCold.checkFiles();
+                                    Assert.assertEquals("cached native column opens must never call fadvise", 1, fadviseRecords.size());
+                                } finally {
+                                    p1NativeCold.release();
+                                }
+                                ioReader.clear();
+
+                                // Warm sync hit via FileReadQueue (tryOpenFromCache) reuses cached FD with zero extra fadvise.
+                                ioReader.of(tr, cols, false, false, queue);
+                                final IoPartition p0Sync = ioReader.acquirePartition(0);
+                                try {
+                                    Assert.assertNull("warm Parquet hit must complete synchronously", p0Sync.getPendingOpen());
+                                    p0Sync.checkFiles();
+                                    Assert.assertEquals(cachedParquetFd, p0Sync.getParquetFile().getFd());
+                                    Assert.assertEquals(1, fadviseRecords.size());
+                                } finally {
+                                    p0Sync.release();
+                                }
+                                ioReader.clear();
+
+                                // Direct_io Parquet open through the same IoFdCache never calls fadvise.
+                                ioReader.of(tr, cols, false, true, null);
+                                final IoPartition p0DirectCached = ioReader.acquirePartition(0);
+                                try {
+                                    p0DirectCached.checkFiles();
+                                    Assert.assertNotEquals(cachedParquetFd, p0DirectCached.getParquetFile().getFd());
+                                    Assert.assertEquals("cached direct_io Parquet open must not call fadvise", 1, fadviseRecords.size());
+                                } finally {
+                                    p0DirectCached.release();
+                                }
+                                ioReader.clear();
+
+                                // Cached openWithCache fault injection: when fadvise throws on a cold miss,
+                                // opened data.parquet fd is closed, freshMeta is released without memory leak,
+                                // and nothing is published into IoFdCache.
+                                fdCache.clear();
+                                for (boolean failClose : new boolean[]{false, true}) {
+                                    fadviseRecords.clear();
+                                    lastParquetDataFd.set(-1);
+                                    closedAfterFadviseFd.set(-1);
+                                    throwOnFadvise.set(true);
+                                    failCloseAfterFadvise.set(failClose);
+                                    ioReader.of(tr, cols, false, false, null);
+                                    final IoPartition failedCached = ioReader.acquirePartition(0);
+                                    try {
+                                        final RuntimeException err = Assert.assertThrows(RuntimeException.class, failedCached::checkFiles);
+                                        Assert.assertEquals("injected parquet fadvise failure", err.getMessage());
+                                        Assert.assertTrue(lastParquetDataFd.get() >= 0);
+                                        Assert.assertEquals(lastParquetDataFd.get(), closedAfterFadviseFd.get());
+                                        Assert.assertEquals(-1L, failedCached.getParquetFile().getFd());
+                                        Assert.assertEquals(0, fdCache.getSize());
+                                        Assert.assertEquals(0, fdCache.getParquetMetaSize());
+                                        if (failClose) {
+                                            Assert.assertEquals(1, err.getSuppressed().length);
+                                            Assert.assertTrue(err.getSuppressed()[0] instanceof CairoException);
+                                            TestUtils.assertContains(((CairoException) err.getSuppressed()[0]).getFlyweightMessage(), "could not close column file");
+                                        } else {
+                                            Assert.assertEquals(0, err.getSuppressed().length);
+                                        }
+                                    } finally {
+                                        throwOnFadvise.set(false);
+                                        failCloseAfterFadvise.set(false);
+                                        failedCached.release();
+                                    }
+                                    ioReader.clear();
+                                }
+                            } finally {
+                                queue.close();
+                            }
+                        }
+                    }
+                } finally {
+                    tr.releaseFrameCursor();
+                    Misc.free(snapshot);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testParquetPartitionDecoderLocalFileFadviseRandom() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE pq_dec_fadvise AS (
+                        SELECT x::LONG id,
+                               ('v_' || x)::VARCHAR v,
+                               ('2024-01-01'::TIMESTAMP + x * 1_000_000L)::TIMESTAMP ts
+                        FROM long_sequence(250)
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+            execute("INSERT INTO pq_dec_fadvise VALUES (999, 'tail', '2024-01-02T00:00:00.000000Z')");
+            execute("ALTER TABLE pq_dec_fadvise CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+
+            final java.nio.file.Path tableDir = java.nio.file.Path.of(root, engine.verifyTableName("pq_dec_fadvise").getDirName());
+            final java.nio.file.Path pqPath;
+            try (Stream<java.nio.file.Path> walk = Files.walk(tableDir)) {
+                pqPath = walk.filter(p -> p.getFileName().toString().equals(PARQUET_PARTITION_NAME)).findFirst().orElseThrow();
+            }
+            final java.nio.file.Path pmPath = pqPath.resolveSibling(TableUtils.PARQUET_METADATA_FILE_NAME);
+            final byte[] pmBytes = Files.readAllBytes(pmPath);
+            final long pqSize = Files.size(pqPath);
+
+            final long pmAddr = Unsafe.malloc(pmBytes.length, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            try {
+                for (int i = 0; i < pmBytes.length; i++) {
+                    Unsafe.getUnsafe().putByte(pmAddr + i, pmBytes[i]);
+                }
+
+                final CopyOnWriteArrayList<long[]> fadviseRecords = new CopyOnWriteArrayList<>();
+                final AtomicLong lastNoCacheFd = new AtomicLong(-1);
+                final AtomicLong lastClosedFd = new AtomicLong(-1);
+                final AtomicBoolean failOpen = new AtomicBoolean(false);
+                final AtomicBoolean throwOnFadvise = new AtomicBoolean(false);
+                final AtomicBoolean failCloseOnThrow = new AtomicBoolean(false);
+
+                final FilesFacade spyFf = new TestFilesFacadeImpl() {
+                    @Override
+                    public boolean close(long fd) {
+                        lastClosedFd.set(fd);
+                        final boolean closed = super.close(fd);
+                        if (throwOnFadvise.get() && failCloseOnThrow.get()) {
+                            return false;
+                        }
+                        return closed;
+                    }
+
+                    @Override
+                    public void fadvise(long fd, long offset, long len, int advise) {
+                        fadviseRecords.add(new long[]{fd, offset, len, advise});
+                        if (throwOnFadvise.get()) {
+                            throw new RuntimeException("injected local decoder fadvise failure");
+                        }
+                        super.fadvise(fd, offset, len, advise);
+                    }
+
+                    @Override
+                    public long openRONoCache(LPSZ name) {
+                        if (failOpen.get()) {
+                            return -1;
+                        }
+                        final long fd = super.openRONoCache(name);
+                        lastNoCacheFd.set(fd);
+                        return fd;
+                    }
+                };
+
+                try (
+                        DirectIntList columns = new DirectIntList(2, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                        RowGroupBuffers buffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER)
+                ) {
+                    columns.add(0);
+                    columns.add(ColumnType.LONG);
+
+                    // 1. Buffered ofLocalFile advises POSIX_FADV_RANDOM once on first decode and reuses fd.
+                    try (ParquetPartitionDecoder decoder = new ParquetPartitionDecoder()) {
+                        decoder.ofLocalFile(pmAddr, pmBytes.length, spyFf, pqPath.toString(), pqSize, false, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                        Assert.assertEquals(0, fadviseRecords.size());
+
+                        decoder.decodeRowGroup(buffers, columns, 0, 0, 100);
+                        Assert.assertEquals(1, fadviseRecords.size());
+                        final long[] rec = fadviseRecords.get(0);
+                        Assert.assertEquals(lastNoCacheFd.get(), rec[0]);
+                        Assert.assertEquals(0L, rec[1]);
+                        Assert.assertEquals(0L, rec[2]);
+                        Assert.assertEquals(io.questdb.std.Files.POSIX_FADV_RANDOM, rec[3]);
+                        Assert.assertEquals(1L, Unsafe.getLong(buffers.getChunkDataPtr(0)));
+                        Assert.assertEquals(100L, Unsafe.getLong(buffers.getChunkDataPtr(0) + 99L * Long.BYTES));
+
+                        // Second decode reuses open localFd without repeating fadvise.
+                        decoder.decodeRowGroup(buffers, columns, 0, 100, 250);
+                        Assert.assertEquals(1, fadviseRecords.size());
+                        Assert.assertEquals(101L, Unsafe.getLong(buffers.getChunkDataPtr(0)));
+                        Assert.assertEquals(250L, Unsafe.getLong(buffers.getChunkDataPtr(0) + 149L * Long.BYTES));
+                    }
+
+                    // 2. Direct_io ofLocalFile never calls fadvise and decodes exact rows.
+                    fadviseRecords.clear();
+                    try (ParquetPartitionDecoder decoder = new ParquetPartitionDecoder()) {
+                        decoder.ofLocalFile(pmAddr, pmBytes.length, spyFf, pqPath.toString(), pqSize, true, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                        decoder.decodeRowGroup(buffers, columns, 0, 0, 250);
+                        Assert.assertEquals("direct_io local decoder must not call fadvise", 0, fadviseRecords.size());
+                        Assert.assertEquals(1L, Unsafe.getLong(buffers.getChunkDataPtr(0)));
+                        Assert.assertEquals(250L, Unsafe.getLong(buffers.getChunkDataPtr(0) + 249L * Long.BYTES));
+                    }
+
+                    // 3. Open failure throws cleanly without calling fadvise or leaking.
+                    fadviseRecords.clear();
+                    failOpen.set(true);
+                    try (ParquetPartitionDecoder decoder = new ParquetPartitionDecoder()) {
+                        decoder.ofLocalFile(pmAddr, pmBytes.length, spyFf, pqPath.toString(), pqSize, false, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                        final CairoException err = Assert.assertThrows(
+                                CairoException.class,
+                                () -> decoder.decodeRowGroup(buffers, columns, 0, 0, 10)
+                        );
+                        TestUtils.assertContains(err.getFlyweightMessage(), "could not open local parquet file");
+                        Assert.assertEquals(0, fadviseRecords.size());
+                    } finally {
+                        failOpen.set(false);
+                    }
+
+                    // 4. Fault injection when fadvise throws: closes openedFd cleanly (and folds close failure),
+                    //    leaves localFd == -1 so subsequent retry succeeds without double-close or leak.
+                    try (ParquetPartitionDecoder decoder = new ParquetPartitionDecoder()) {
+                        decoder.ofLocalFile(pmAddr, pmBytes.length, spyFf, pqPath.toString(), pqSize, false, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                        for (boolean failClose : new boolean[]{false, true}) {
+                            fadviseRecords.clear();
+                            lastNoCacheFd.set(-1);
+                            lastClosedFd.set(-1);
+                            throwOnFadvise.set(true);
+                            failCloseOnThrow.set(failClose);
+                            try {
+                                final RuntimeException err = Assert.assertThrows(
+                                        RuntimeException.class,
+                                        () -> decoder.decodeRowGroup(buffers, columns, 0, 0, 10)
+                                );
+                                Assert.assertEquals("injected local decoder fadvise failure", err.getMessage());
+                                Assert.assertTrue(lastNoCacheFd.get() >= 0);
+                                Assert.assertEquals(lastNoCacheFd.get(), lastClosedFd.get());
+                                if (failClose) {
+                                    Assert.assertEquals(1, err.getSuppressed().length);
+                                    Assert.assertTrue(err.getSuppressed()[0] instanceof CairoException);
+                                    TestUtils.assertContains(((CairoException) err.getSuppressed()[0]).getFlyweightMessage(), "could not close local parquet file");
+                                } else {
+                                    Assert.assertEquals(0, err.getSuppressed().length);
+                                }
+                            } finally {
+                                throwOnFadvise.set(false);
+                                failCloseOnThrow.set(false);
+                            }
+                        }
+
+                        // Retry succeeds cleanly, proving localFd remained -1 after failed fadvise.
+                        fadviseRecords.clear();
+                        decoder.decodeRowGroup(buffers, columns, 0, 0, 10);
+                        Assert.assertEquals(1, fadviseRecords.size());
+                        Assert.assertEquals(lastNoCacheFd.get(), fadviseRecords.get(0)[0]);
+                        Assert.assertEquals(1L, Unsafe.getLong(buffers.getChunkDataPtr(0)));
+                        Assert.assertEquals(10L, Unsafe.getLong(buffers.getChunkDataPtr(0) + 9L * Long.BYTES));
+                    }
+                }
+            } finally {
+                Unsafe.free(pmAddr, pmBytes.length, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
             }
         });
     }

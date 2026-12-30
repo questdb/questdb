@@ -373,10 +373,10 @@ public class ParquetAdaptiveWriterAndCountTest extends AbstractBatchEngineTest {
                             "adv_engine_id <> 0",
                             "is_refresh = 0",
                             "search_phrase <> ''",
-                            // Multi-conjunct unconsumed filters (high-selectivity + selective)
+                            // Multi-conjunct unconsumed filters (high-selectivity + selective with left = 1_410 > search_phrase dict size 301)
                             "adv_engine_id <> 0 AND is_refresh = 0",
                             "adv_engine_id <> 0 AND region_id = 229",
-                            "is_refresh = 0 AND search_phrase <> '' AND region_id IN (10, 20, 229)",
+                            "is_refresh = 0 AND search_phrase <> '' AND region_id < 25",
                             // Edge cases: dictionary-decided empty intersection (inside RG min/max),
                             // all-matching result, NULL checks.
                             "is_refresh = 1 AND region_id = 1",
@@ -411,6 +411,24 @@ public class ParquetAdaptiveWriterAndCountTest extends AbstractBatchEngineTest {
                                     metrics.getMetric(PlanAnalysis.Metric.DICTIONARY_LISTED_MORSELS)
                             );
                         }
+
+                        // When static fixed-first predicate ordering shrinks surviving rows per RG below search_phrase's
+                        // dictionary cardinality (120 < 301), DictionaryFilter's cost guard (dict.num_values > left)
+                        // intentionally hands search_phrase to packed decode while preserving exact COUNT(*) parity.
+                        final PlanAnalysis costGuardedEv = assertMatchesLegacyWithMetrics(
+                                compiler,
+                                context,
+                                "SELECT COUNT(*) FROM " + src + "is_refresh = 0 AND search_phrase <> '' AND region_id IN (10, 20, 229)"
+                        );
+                        Assert.assertEquals(
+                                "cost-guarded search_phrase must not decide morsels [" + readMode + ", w=" + workers + "]",
+                                0,
+                                costGuardedEv.getMetric(PlanAnalysis.Metric.DICTIONARY_DECIDED_MORSELS)
+                        );
+                        Assert.assertTrue(
+                                "expected packed-row listing after fixed-column dict filtering [" + readMode + ", w=" + workers + "]",
+                                costGuardedEv.getMetric(PlanAnalysis.Metric.DICTIONARY_LISTED_MORSELS) > 0
+                        );
 
                         // Q36/Q41-style GROUP BY on adaptively dictionary-encoded columns with unconsumed filter.
                         final PlanAnalysis groupByFixedEv = assertMatchesLegacyWithMetrics(
@@ -617,6 +635,94 @@ public class ParquetAdaptiveWriterAndCountTest extends AbstractBatchEngineTest {
             if (fd != -1) {
                 ff.close(fd);
             }
+        }
+    }
+
+    @Test
+    public void testAutoAdaptiveCompressionAndHighEntropyShortCircuit() throws Exception {
+        for (int pqVersion : new int[]{1, 2}) {
+            runParallel(2, (engine, compiler, context) -> {
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_VERSION, pqVersion);
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 10_000);
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 0);
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_MIN_COMPRESSION_RATIO, "1.2");
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "auto");
+
+                final String autoTbl = "auto_comp_v" + pqVersion;
+                final String lz4Tbl = "lz4_comp_v" + pqVersion;
+                final String ddlTemplate = """
+                        CREATE TABLE %s (
+                            ts TIMESTAMP,
+                            url VARCHAR,
+                            small_vc VARCHAR,
+                            sym SYMBOL,
+                            smooth_dbl DOUBLE,
+                            smooth_flt FLOAT,
+                            rand_long LONG,
+                            ovr_lz4_url VARCHAR PARQUET(default, LZ4_RAW),
+                            ovr_uncomp_dbl DOUBLE PARQUET(default, UNCOMPRESSED)
+                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""";
+
+                engine.execute(String.format(ddlTemplate, autoTbl), context);
+                engine.execute(String.format(ddlTemplate, lz4Tbl), context);
+
+                final String insertTemplate = """
+                        INSERT INTO %s
+                        SELECT
+                            ('2024-09-01'::TIMESTAMP + (x - 1) * 500_000L)::TIMESTAMP,
+                            CASE WHEN x % 19 = 0 THEN NULL
+                                 ELSE 'https://news.example.com/articles/2026/' || (x % 37) || '/item_' || x || '?utm_source=bench&ref=olap_wide_payload'
+                            END,
+                            'k' || (x % 16),
+                            'SYM_' || (x % 32),
+                            1000.0 + x * 0.00125,
+                            (50.0 + x * 0.01)::FLOAT,
+                            rnd_long(-9_000_000_000_000_000L, 9_000_000_000_000_000L, 0),
+                            'https://news.example.com/articles/2026/' || (x % 37) || '/item_' || x || '?utm_source=bench&ref=olap_wide_payload',
+                            1000.0 + x * 0.00125
+                        FROM long_sequence(10_000)""";
+
+                engine.execute(insertTemplate.replace("%s", autoTbl), context);
+                engine.execute("INSERT INTO " + autoTbl + " VALUES ('2024-09-02T00:00:00.000000Z', 'tail', 'k0', 'SYM_0', 1.0, 1.0, 1, 'tail', 1.0)", context);
+                engine.execute("ALTER TABLE " + autoTbl + " CONVERT PARTITION TO PARQUET LIST '2024-09-01'", context);
+
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "lz4_raw");
+                engine.execute(insertTemplate.replace("%s", lz4Tbl), context);
+                engine.execute("INSERT INTO " + lz4Tbl + " VALUES ('2024-09-02T00:00:00.000000Z', 'tail', 'k0', 'SYM_0', 1.0, 1.0, 1, 'tail', 1.0)", context);
+                engine.execute("ALTER TABLE " + lz4Tbl + " CONVERT PARTITION TO PARQUET LIST '2024-09-01'", context);
+
+                final Path autoPath = findParquetFile(engine, autoTbl);
+                final Path lz4Path = findParquetFile(engine, lz4Tbl);
+                final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+
+                // AUTO uses ZSTD(1) on wide VARCHAR `url`, producing a meaningfully smaller file than LZ4_RAW.
+                final long autoSize = Files.size(autoPath);
+                final long lz4Size = Files.size(lz4Path);
+                Assert.assertTrue(
+                        "AUTO parquet (" + autoSize + "B) must be smaller than LZ4_RAW (" + lz4Size + "B) on wide VARCHAR (v" + pqVersion + ")",
+                        autoSize < lz4Size
+                );
+
+                // BYTE_STREAM_SPLIT must still activate on smooth floats/doubles under AUTO,
+                // while per-column UNCOMPRESSED override keeps PLAIN.
+                ParquetTestUtils.assertColumnsUseEncoding(autoPath.toString(), ff, ParquetEncoding.ENCODING_BYTE_STREAM_SPLIT, 4, 5);
+                ParquetTestUtils.assertColumnsUseEncoding(autoPath.toString(), ff, ParquetEncoding.ENCODING_PLAIN, 6, 8);
+                ParquetTestUtils.assertColumnsUseEncoding(autoPath.toString(), ff, ParquetEncoding.ENCODING_DELTA_BINARY_PACKED, 0);
+
+                // Full scan, filtered scan, and Top-K parity between BATCH and LEGACY engines.
+                assertMatchesLegacyWithMetrics(
+                        compiler, context,
+                        "SELECT count(), count(url), min(url), max(url), count(small_vc), " +
+                                "round(sum(smooth_dbl), 4), round(sum(smooth_flt::DOUBLE), 2), min(smooth_flt), max(smooth_flt), sum(rand_long), " +
+                                "count(ovr_lz4_url), round(sum(ovr_uncomp_dbl), 4) " +
+                                "FROM " + autoTbl + " WHERE ts IN '2024-09-01'"
+                );
+                assertMatchesLegacyWithMetrics(
+                        compiler, context,
+                        "SELECT ts, url, sym, smooth_dbl FROM " + autoTbl +
+                                " WHERE ts IN '2024-09-01' AND sym = 'SYM_7' AND url IS NOT NULL ORDER BY smooth_dbl DESC LIMIT 10"
+                );
+            });
         }
     }
 

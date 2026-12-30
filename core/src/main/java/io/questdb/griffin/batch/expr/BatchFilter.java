@@ -110,7 +110,8 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
      * its input may test on dictionaries before it reads the rows, or null.
      */
     BatchFilter(int columnCount, BatchTraits traits, BatchPredicate predicate, @Nullable IntHashSet lateColumns,
-                @Nullable IntHashSet lateAuxOnlyColumns, @Nullable DictionaryConjuncts dictionaries,
+                @Nullable IntHashSet lateAuxOnlyColumns, @Nullable IntHashSet lateConsumedColumns,
+                @Nullable DictionaryConjuncts dictionaries,
                 boolean isSecondaryDictionaries,
                 @Nullable ObjList<MissingSymbolCheck> missingSymbolChecks, boolean isDirectBackwardSymbolEq) {
         this.columnCount = columnCount;
@@ -118,7 +119,7 @@ class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetaining {
         this.predicate = predicate;
         this.configuredDictionaries = dictionaries;
         this.isSecondaryDictionaries = isSecondaryDictionaries;
-        this.configuredLateRows = lateColumns != null ? new LateFilterRows(lateColumns, lateAuxOnlyColumns) : null;
+        this.configuredLateRows = lateColumns != null ? new LateFilterRows(lateColumns, lateAuxOnlyColumns, lateConsumedColumns) : null;
         this.missingSymbolChecks = missingSymbolChecks;
         this.missingSymbolSink = missingSymbolChecks != null ? new StringSink() : null;
         this.isDirectBackwardSymbolEq = isDirectBackwardSymbolEq;

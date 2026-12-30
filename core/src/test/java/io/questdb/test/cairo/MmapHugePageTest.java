@@ -671,11 +671,13 @@ public class MmapHugePageTest extends AbstractCairoTest {
                             "a LONG, b DOUBLE, ts TIMESTAMP" +
                             ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL"
             );
-            // Partition 0: large enough that data.parquet >= 32 KiB
+            // Partition 0: large enough that data.parquet >= 32 KiB even under adaptive DELTA/BSS encoding
             execute(
                     "INSERT INTO pq_thp " +
-                            "SELECT x, x * 1.25, timestamp_sequence('2020-01-01T00:00:00', 1_000_000L) " +
-                            "FROM long_sequence(10000)"
+                            "SELECT ((x * 2_654_435_761L) ^ (x * 1_597_334_677L)), " +
+                            "(((x * 2_246_822_519L) & 1_048_575L) + 0.125) * 1.25, " +
+                            "timestamp_sequence('2020-01-01T00:00:00', 1_000_000L) " +
+                            "FROM long_sequence(10_000)"
             );
             // Partition 1: tiny (2 rows), data.parquet < 32 KiB
             execute(
@@ -742,9 +744,9 @@ public class MmapHugePageTest extends AbstractCairoTest {
                 );
                 execute(
                         "INSERT INTO combo_t " +
-                                "SELECT x, 'combo_non_inlined_payload_' || x, " +
+                                "SELECT x, 'combo_non_inlined_payload_' || x || '_' || ((x * 2_654_435_761L) & 2_147_483_647L) || '_' || ((x * 1_597_334_677L) & 2_147_483_647L), " +
                                 "timestamp_sequence('2020-01-01T00:00:00', 28_800_000L) " +
-                                "FROM long_sequence(30000)"
+                                "FROM long_sequence(30_000)"
                 );
                 // Convert first 5 partitions to Parquet, leave last 5 partitions Native
                 execute("ALTER TABLE combo_t CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-06'");

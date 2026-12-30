@@ -2812,16 +2812,19 @@ public class TableReader implements Closeable, SymbolTableSource {
                                         .put(", actual=").put(parquetActualLength).put(", path=").put(path).put(']');
                             }
                             final int madviseOpts = profile != ReaderScanProfile.DEFAULT ? ff.getPosixMadvSequential() : -1;
+                            final boolean isRandomAccess = profile == ReaderScanProfile.DEFAULT;
                             final long hugePageMinBytes = getHugePageMinBytes();
                             MemoryCMR parquetMem = parquetPartitions.getQuick(partitionIndex);
                             try {
                                 if (parquetMem != null && parquetMem != NullMemoryCMR.INSTANCE) {
                                     MemoryCMRDetachedImpl detached = (MemoryCMRDetachedImpl) parquetMem;
+                                    detached.setRandomAccess(isRandomAccess);
                                     detached.setHugePageMinBytes(hugePageMinBytes);
                                     detached.of(ff, path.$(), parquetFileSize, parquetFileSize, MemoryTag.MMAP_TABLE_READER, 0, madviseOpts, false);
                                 } else {
                                     // Don't keep fd around to close/open reconciled parquet partitions instead of mremap'ping them.
                                     MemoryCMRDetachedImpl detached = new MemoryCMRDetachedImpl();
+                                    detached.setRandomAccess(isRandomAccess);
                                     detached.setHugePageMinBytes(hugePageMinBytes);
                                     detached.of(ff, path.$(), 0, parquetFileSize, MemoryTag.MMAP_TABLE_READER, 0, madviseOpts, false);
                                     parquetPartitions.setQuick(partitionIndex, detached);

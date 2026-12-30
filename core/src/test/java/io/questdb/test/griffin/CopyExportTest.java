@@ -2424,7 +2424,7 @@ public class CopyExportTest extends AbstractCairoTest {
                 .fails(38, "size limit is not yet supported");
 
         assertQuery("copy test_table to 'test_table'  with compression_codec aa;")
-                .fails(56, "invalid compression codec[aa], expected one of: uncompressed, snappy, gzip, brotli, zstd, lz4_raw");
+                .fails(56, "invalid compression codec[aa], expected one of: uncompressed, snappy, gzip, brotli, zstd, lz4_raw, auto");
 
         assertQuery("copy test_table to 'test_table'  with format parquet compression_codec uncompressed compression_level aa;")
                 .fails(102, "found [tok='aa', len=2] bad integer");
@@ -2437,6 +2437,10 @@ public class CopyExportTest extends AbstractCairoTest {
 
         assertQuery("copy test_table to 'test_table'  with format parquet compression_codec BROTLI compression_level 120;")
                 .fails(96, "Brotli compression level must be between 0 and 11");
+        assertQuery("copy test_table to 'test_table'  with format parquet compression_codec AUTO compression_level 0;")
+                .fails(94, "AUTO compression level must be between 1 and 22");
+        assertQuery("copy test_table to 'test_table'  with format parquet compression_codec AUTO compression_level 23;")
+                .fails(94, "AUTO compression level must be between 1 and 22");
         assertQuery("copy test_table to 'test_table'  with format parquet parquet_version 3;")
                 .fails(69, "invalid parquet version: 3, expected 1 or 2");
 
@@ -3201,6 +3205,34 @@ public class CopyExportTest extends AbstractCairoTest {
             Assert.assertTrue("v must be compressed, file size: " + compressedSize, compressedSize < 800_000);
             final long uncompressedSize = parquetFileSize("uncompressed");
             Assert.assertTrue("v without a setting must not be compressed, file size: " + uncompressedSize, uncompressedSize >= 800_000);
+        });
+    }
+
+    @Test
+    public void testCopyParquetExportAutoCompression() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE auto_exp (id LONG, url VARCHAR, smooth DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO auto_exp
+                    SELECT
+                        x,
+                        'https://export.example.com/events/2026/' || (x % 31) || '/article_' || x || '?source=olap_export_wide_payload',
+                        100.0 + x * 0.0025,
+                        timestamp_sequence('2024-01-01', 1_000_000L)
+                    FROM long_sequence(5_000)""");
+
+            copyToParquet("COPY auto_exp TO 'auto_exp_auto' WITH FORMAT PARQUET COMPRESSION_CODEC AUTO");
+            copyToParquet("COPY auto_exp TO 'auto_exp_auto3' WITH FORMAT PARQUET COMPRESSION_CODEC AUTO COMPRESSION_LEVEL 3");
+            copyToParquet("COPY auto_exp TO 'auto_exp_lz4' WITH FORMAT PARQUET COMPRESSION_CODEC LZ4_RAW");
+
+            assertParquetMatchesQuery("SELECT * FROM auto_exp", parquetPath("auto_exp_auto"), "ts");
+            assertParquetMatchesQuery("SELECT * FROM auto_exp", parquetPath("auto_exp_auto3"), "ts");
+
+            final long autoSize = parquetFileSize("auto_exp_auto");
+            final long auto3Size = parquetFileSize("auto_exp_auto3");
+            final long lz4Size = parquetFileSize("auto_exp_lz4");
+            Assert.assertTrue("AUTO (" + autoSize + "B) must be smaller than LZ4_RAW (" + lz4Size + "B)", autoSize < lz4Size);
+            Assert.assertTrue("AUTO(3) (" + auto3Size + "B) must be smaller than LZ4_RAW (" + lz4Size + "B)", auto3Size < lz4Size);
         });
     }
 
@@ -4073,7 +4105,7 @@ public class CopyExportTest extends AbstractCairoTest {
     @Test
     public void testCopyParquetSyntaxErrorMissingOptionValue() throws Exception {
         assertQuery("copy test_table to 'output' with format parquet compression_codec unknown")
-                .fails(66, "invalid compression codec[unknown], expected one of: uncompressed, snappy, gzip, brotli, zstd, lz4_raw");
+                .fails(66, "invalid compression codec[unknown], expected one of: uncompressed, snappy, gzip, brotli, zstd, lz4_raw, auto");
     }
 
     @Test

@@ -7,11 +7,13 @@ use crate::parquet::error::fmt_err;
 use parquet2::compression::{BrotliLevel, CompressionOptions, GzipLevel, ZstdLevel};
 use parquet2::encoding::Encoding;
 use parquet2::metadata::{KeyValue, SchemaDescriptor, SortingColumn};
-use parquet2::schema::types::ParquetType;
+use parquet2::page::Page;
+use parquet2::schema::types::{ParquetType, PhysicalType};
 use parquet2::write::{
     Compressor, DynIter, DynStreamingIterator, FileWriter, RowGroupIter, Version,
     WriteOptions as FileWriteOptions,
 };
+use qdb_core::col_type::ColumnTypeTag;
 use qdb_parquet_meta::convert::QUESTDB_CREATED_BY;
 use qdb_parquet_meta::SeqTxn;
 
@@ -29,12 +31,95 @@ pub const DEFAULT_BLOOM_FILTER_FPP: f64 = 0.01;
 
 pub const DEFAULT_ROW_GROUP_SIZE: usize = 100_000;
 
-/// Returns the compression for a given column, using per-column override if available.
-fn column_compression(
-    per_column_compressions: &[Option<CompressionOptions>],
-    global_compression: CompressionOptions,
-    col_idx: usize,
+/// Minimum total uncompressed encoded bytes in a variable-width non-symbol `ByteArray`
+/// (`VARCHAR`, `STRING`, `BINARY`) column chunk for [`WriterCompression::Auto`] to select
+/// `Zstd` over `Lz4Raw`.
+pub const AUTO_ZSTD_MIN_CHUNK_BYTES: usize = 32 * 1024;
+
+/// Compression policy requested for a file or individual column before resolving
+/// per-ColumnChunk adaptive codecs.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum WriterCompression {
+    /// Explicit concrete Parquet codec — always honored verbatim (never overridden).
+    Explicit(CompressionOptions),
+    /// Per-ColumnChunk adaptive compression:
+    /// - Variable-width non-symbol `ByteArray` chunks (`VARCHAR`, `STRING`, `BINARY`)
+    ///   with at least [`AUTO_ZSTD_MIN_CHUNK_BYTES`] (32 KiB) of encoded page data
+    ///   compress with `Zstd(level)` (default level 1).
+    /// - Fixed-width, `SYMBOL`, `ARRAY`, and small chunks (< 32 KiB) compress with `Lz4Raw`.
+    Auto(ZstdLevel),
+}
+
+impl From<CompressionOptions> for WriterCompression {
+    #[inline]
+    fn from(opts: CompressionOptions) -> Self {
+        Self::Explicit(opts)
+    }
+}
+
+/// Returns `true` if the column is a variable-width non-symbol byte column eligible
+/// for `Zstd` under [`WriterCompression::Auto`].
+#[inline]
+fn is_auto_zstd_eligible_column(column_type: &ParquetType, column_tag: ColumnTypeTag) -> bool {
+    matches!(
+        column_type,
+        ParquetType::PrimitiveType(pt) if pt.physical_type == PhysicalType::ByteArray
+    ) && matches!(
+        column_tag,
+        ColumnTypeTag::Varchar
+            | ColumnTypeTag::VarcharSlice
+            | ColumnTypeTag::String
+            | ColumnTypeTag::Binary
+    )
+}
+
+/// Resolves the concrete pre-encoding [`CompressionOptions`] passed into column encoders
+/// (used for `BYTE_STREAM_SPLIT` probing on `Float`/`Double` and V2 `DataPageHeaderV2.is_compressed`).
+#[inline]
+pub(crate) fn pre_encode_compression(policy: WriterCompression) -> CompressionOptions {
+    match policy {
+        WriterCompression::Explicit(opts) => opts,
+        WriterCompression::Auto(_) => CompressionOptions::Lz4Raw,
+    }
+}
+
+/// Resolves the final per-ColumnChunk [`CompressionOptions`] from `policy`, column type,
+/// and the exact uncompressed byte size of the encoded pages.
+#[inline]
+pub(crate) fn resolve_column_chunk_compression(
+    policy: WriterCompression,
+    column_type: &ParquetType,
+    column_tag: ColumnTypeTag,
+    pages: &[Page],
 ) -> CompressionOptions {
+    match policy {
+        WriterCompression::Explicit(opts) => opts,
+        WriterCompression::Auto(zstd_level) => {
+            if !is_auto_zstd_eligible_column(column_type, column_tag) {
+                return CompressionOptions::Lz4Raw;
+            }
+            let total_bytes: usize = pages
+                .iter()
+                .map(|p| match p {
+                    Page::Data(dp) => dp.buffer.len(),
+                    Page::Dict(dp) => dp.buffer.len(),
+                })
+                .sum();
+            if total_bytes >= AUTO_ZSTD_MIN_CHUNK_BYTES {
+                CompressionOptions::Zstd(Some(zstd_level))
+            } else {
+                CompressionOptions::Lz4Raw
+            }
+        }
+    }
+}
+
+/// Returns the compression policy for a given column, using per-column override if available.
+fn column_compression(
+    per_column_compressions: &[Option<WriterCompression>],
+    global_compression: WriterCompression,
+    col_idx: usize,
+) -> WriterCompression {
     per_column_compressions
         .get(col_idx)
         .and_then(|opt| *opt)
@@ -58,7 +143,10 @@ pub struct WriteOptions {
     /// False positive probability for bloom filters
     pub bloom_filter_fpp: f64,
     /// Minimum compression ratio (uncompressed/compressed) to keep compressed output.
-    /// A value of 0.0 (or <= 1.0) means always keep compressed output.
+    /// A value `<= 0.0` disables ratio checking and streams compressed pages directly;
+    /// values `> 0.0` check the column chunk's aggregate ratio (and values `> 1.0` also
+    /// enable Page-0 short-circuiting on high-entropy non-dictionary chunks >= 32 KiB),
+    /// falling back to `Uncompressed` if the ratio is not met.
     pub min_compression_ratio: f64,
 }
 
@@ -99,10 +187,35 @@ pub fn compression_from_i64(value: i64) -> Result<CompressionOptions, ParquetErr
     }
 }
 
+/// Decodes a packed `(level << 32) | codec_id` wire value into a [`WriterCompression`] policy.
+///
+/// Wire codec ids `0..=7` match Parquet concrete codecs (same as [`compression_from_i64`]);
+/// codec id `8` (`ParquetCompression.WRITER_COMPRESSION_AUTO`) selects per-ColumnChunk
+/// adaptive compression, using `level_id` as the ZSTD level (defaulting `0` to level `1`).
+pub fn writer_compression_from_i64(value: i64) -> Result<WriterCompression, ParquetError> {
+    let codec_id = value as i32;
+    let level_id = (value >> 32) as i32;
+    match codec_id {
+        0..=7 => Ok(WriterCompression::Explicit(compression_from_i64(value)?)),
+        8 => {
+            let zstd_level = if level_id == 0 {
+                ZstdLevel::try_new(1)?
+            } else {
+                ZstdLevel::try_new(level_id)?
+            };
+            Ok(WriterCompression::Auto(zstd_level))
+        }
+        _ => Err(fmt_err!(
+            Unsupported,
+            "unsupported compression codec id: {codec_id}"
+        )),
+    }
+}
+
 pub struct ParquetWriter<W: Write> {
     writer: W,
-    /// Data page compression
-    compression: CompressionOptions,
+    /// Data page compression policy (explicit concrete codec or per-ColumnChunk AUTO)
+    compression: WriterCompression,
     /// Compute and write column statistics.
     statistics: bool,
     /// Encode arrays in native QDB format instead of nested lists.
@@ -140,7 +253,7 @@ impl<W: Write> ParquetWriter<W> {
     {
         ParquetWriter {
             writer,
-            compression: CompressionOptions::Uncompressed,
+            compression: WriterCompression::Explicit(CompressionOptions::Uncompressed),
             statistics: true,
             raw_array_encoding: false,
             row_group_size: None,
@@ -158,8 +271,8 @@ impl<W: Write> ParquetWriter<W> {
     }
 
     /// Set the compression used. Defaults to `Uncompressed`.
-    pub fn with_compression(mut self, compression: CompressionOptions) -> Self {
-        self.compression = compression;
+    pub fn with_compression(mut self, compression: impl Into<WriterCompression>) -> Self {
+        self.compression = compression.into();
         self
     }
 
@@ -248,7 +361,7 @@ impl<W: Write> ParquetWriter<W> {
     fn write_options(&self) -> WriteOptions {
         WriteOptions {
             write_statistics: self.statistics,
-            compression: self.compression,
+            compression: pre_encode_compression(self.compression),
             version: self.version,
             row_group_size: self.row_group_size,
             data_page_size: self.data_page_size,
@@ -271,9 +384,10 @@ impl<W: Write> ParquetWriter<W> {
         self,
         parquet_schema: SchemaDescriptor,
         encodings: Vec<Encoding>,
-        per_column_compressions: Vec<Option<CompressionOptions>>,
+        per_column_compressions: Vec<Option<WriterCompression>>,
     ) -> ParquetResult<ChunkedWriter<W>> {
         let options = self.write_options();
+        let global_compression = self.compression;
         let parallel = self.parallel;
         let file_write_options = FileWriteOptions {
             write_statistics: options.write_statistics,
@@ -294,6 +408,7 @@ impl<W: Write> ParquetWriter<W> {
             parquet_schema,
             encodings,
             options,
+            global_compression,
             per_column_compressions,
             bloom_filter_columns: self.bloom_filter_columns,
             parallel,
@@ -323,7 +438,8 @@ pub struct ChunkedWriter<W: Write> {
     parquet_schema: SchemaDescriptor,
     encodings: Vec<Encoding>,
     options: WriteOptions,
-    per_column_compressions: Vec<Option<CompressionOptions>>,
+    global_compression: WriterCompression,
+    per_column_compressions: Vec<Option<WriterCompression>>,
     bloom_filter_columns: HashSet<usize>,
     parallel: bool,
     adaptive_encoding: bool,
@@ -387,6 +503,7 @@ impl<W: Write> ChunkedWriter<W> {
                     schema.fields(),
                     &self.encodings,
                     self.options,
+                    self.global_compression,
                     &self.per_column_compressions,
                     &self.bloom_filter_columns,
                     self.parallel,
@@ -416,6 +533,7 @@ impl<W: Write> ChunkedWriter<W> {
                 schema.fields(),
                 &self.encodings,
                 self.options,
+                self.global_compression,
                 &self.per_column_compressions,
                 &self.bloom_filter_columns,
                 self.parallel,
@@ -465,6 +583,7 @@ impl<W: Write> ChunkedWriter<W> {
 
 pub type BloomHashes = Vec<Option<Arc<Mutex<HashSet<u64>>>>>;
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn create_row_group(
     partition: &Partition,
@@ -473,7 +592,36 @@ pub fn create_row_group(
     column_types: &[ParquetType],
     encoding: &[Encoding],
     options: WriteOptions,
-    per_column_compressions: &[Option<CompressionOptions>],
+    per_column_compressions: &[Option<WriterCompression>],
+    bloom_filter_columns: &HashSet<usize>,
+    parallel: bool,
+    check_ascii: bool,
+) -> ParquetResult<(RowGroupIter<'static, ParquetError>, BloomHashes, Vec<bool>)> {
+    create_row_group_with_compression(
+        partition,
+        offset,
+        length,
+        column_types,
+        encoding,
+        options,
+        WriterCompression::Explicit(options.compression),
+        per_column_compressions,
+        bloom_filter_columns,
+        parallel,
+        check_ascii,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_row_group_with_compression(
+    partition: &Partition,
+    offset: usize,
+    length: usize,
+    column_types: &[ParquetType],
+    encoding: &[Encoding],
+    options: WriteOptions,
+    global_compression: WriterCompression,
+    per_column_compressions: &[Option<WriterCompression>],
     bloom_filter_columns: &HashSet<usize>,
     parallel: bool,
     check_ascii: bool,
@@ -481,17 +629,19 @@ pub fn create_row_group(
     // A single-partition row group is a degenerate multi-partition write with
     // one partition; the bounds collapse to (offset, offset + length).
     let partitions = [partition];
-    create_row_group_from_partitions(
+    create_row_group_from_partitions_with_adaptive(
         &partitions,
         offset,
         offset + length,
         column_types,
         encoding,
         options,
+        global_compression,
         per_column_compressions,
         bloom_filter_columns,
         parallel,
         check_ascii,
+        true,
     )
 }
 
@@ -521,7 +671,7 @@ pub fn create_row_group_from_partitions(
     column_types: &[ParquetType],
     encoding: &[Encoding],
     options: WriteOptions,
-    per_column_compressions: &[Option<CompressionOptions>],
+    per_column_compressions: &[Option<WriterCompression>],
     bloom_filter_columns: &HashSet<usize>,
     parallel: bool,
     check_ascii: bool,
@@ -533,6 +683,7 @@ pub fn create_row_group_from_partitions(
         column_types,
         encoding,
         options,
+        WriterCompression::Explicit(options.compression),
         per_column_compressions,
         bloom_filter_columns,
         parallel,
@@ -549,7 +700,8 @@ fn create_row_group_from_partitions_with_adaptive(
     column_types: &[ParquetType],
     encoding: &[Encoding],
     options: WriteOptions,
-    per_column_compressions: &[Option<CompressionOptions>],
+    global_compression: WriterCompression,
+    per_column_compressions: &[Option<WriterCompression>],
     bloom_filter_columns: &HashSet<usize>,
     parallel: bool,
     check_ascii: bool,
@@ -589,21 +741,21 @@ fn create_row_group_from_partitions_with_adaptive(
         let column_type = &column_types[col_idx];
         let col_encoding = encoding[col_idx];
         let first_partition_column = partitions[0].columns[col_idx];
-        let col_compression =
-            column_compression(per_column_compressions, options.compression, col_idx);
+        let col_policy = column_compression(per_column_compressions, global_compression, col_idx);
+        let pre_encode = pre_encode_compression(col_policy);
 
         // Designated timestamp columns force statistics on regardless of the
-        // global write_statistics flag. Propagate effective per-column compression
-        // into `col_options` so page headers and adaptive encoding selection see the
-        // exact codec that will compress this column's pages.
+        // global write_statistics flag. Propagate concrete pre-encode compression
+        // into `col_options` so V2 page headers and adaptive BYTE_STREAM_SPLIT
+        // probing receive the exact concrete codec (e.g. Lz4Raw under AUTO).
         let col_options = if first_partition_column.designated_timestamp {
             WriteOptions {
                 write_statistics: true,
-                compression: col_compression,
+                compression: pre_encode,
                 ..options
             }
         } else {
-            WriteOptions { compression: col_compression, ..options }
+            WriteOptions { compression: pre_encode, ..options }
         };
 
         // Build the per-partition Column slice for this column index.
@@ -645,6 +797,12 @@ fn create_row_group_from_partitions_with_adaptive(
             is_adaptive,
         )?;
 
+        let col_compression = resolve_column_chunk_compression(
+            col_policy,
+            column_type,
+            first_partition_column.data_type.tag(),
+            &pages,
+        );
         let compressor = Compressor::new(
             pages.into_iter().map(Ok),
             col_compression,

@@ -448,6 +448,13 @@ public class FilesFacadeImpl implements FilesFacade {
     }
 
     @Override
+    public void madviseRandom(long address, long len) {
+        if (address != 0 && len > 0) {
+            Files.madviseRandom(address, len);
+        }
+    }
+
+    @Override
     public int mkdir(LPSZ path, int mode) {
         return Files.mkdir(path, mode);
     }

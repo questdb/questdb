@@ -358,6 +358,10 @@ impl SetupArgs {
         Self(self.0 | other.0)
     }
 
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
     pub const fn contains(self, index: usize) -> bool {
         let bit = if index < Self::LAST {
             index

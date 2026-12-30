@@ -57,6 +57,7 @@ public final class PhysicalHashGroupBy extends PhysicalOperator<BatchOperator> {
     private PhysicalHashGroupBy(PhysicalHashGroups groups, int countColumnCount, @Nullable Handle<DriverSegment> segment, boolean isKeepingTexts) {
         super(countColumnCount > 0 || groups.getSpec().isRowCount() || groups.getSpec().isSymbolDistinctCount()
                 || groups.getSpec().isTimestampEndpoints() || groups.isFusedTopN()
+                || (groups.getSpec().isParquetMetadataAgg() && !isKeepingTexts)
                 ? RowCount.TRAITS : BatchTraits.BLOCKING);
         this.groups = groups;
         this.countColumnCount = countColumnCount;
@@ -96,7 +97,7 @@ public final class PhysicalHashGroupBy extends PhysicalOperator<BatchOperator> {
             return endpoints;
         }
         if (!groups.getSpec().isRowCount()) {
-            return new HashGroupBy((HashGroups) groups.newInstance(scope, driver), rows, isKeepingTexts);
+            return new HashGroupBy((HashGroups) groups.newInstance(scope, driver), rows, isKeepingTexts, scope.getMemory());
         }
         final RowCount count = new RowCount(groups.getSpec().getMetadata().getColumnCount(), rows, scope.getMemory());
         scope.onBuild(groups, count.getCounts());

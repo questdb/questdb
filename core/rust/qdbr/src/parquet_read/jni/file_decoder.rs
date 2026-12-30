@@ -6,7 +6,7 @@ use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_read::column_chunk::FileExtents;
 use crate::parquet_read::decode_progress::WantedRows;
 use crate::parquet_read::jni::{validate_jni_column_types, DecodeMode};
-use crate::parquet_read::meta::MAX_FOOTER_BYTES;
+use crate::parquet_read::meta::{ColumnStatsRequest, ColumnStatsResult, MAX_FOOTER_BYTES};
 use crate::parquet_read::page_index::FilePageIndex;
 use crate::parquet_read::row_groups::{
     file_source_of, prefetch_mmap_rg_range, FileSource, ParquetColumnIndex,
@@ -656,6 +656,56 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
         filtered_rows_ptr,
         filtered_rows_count,
     );
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_aggregateColumnStats0(
+    mut env: JNIEnv,
+    _class: JClass,
+    decoder: *const ParquetDecoder,
+    requests_ptr: *const ColumnStatsRequest,
+    request_count: u32,
+    results_ptr: *mut ColumnStatsResult,
+) -> bool {
+    let env = &mut env;
+    let res = (|| -> ParquetResult<bool> {
+        if decoder.is_null() {
+            return Err(fmt_err!(InvalidLayout, "decoder pointer is null"));
+        }
+        if request_count == 0 {
+            return Ok(true);
+        }
+        if requests_ptr.is_null() {
+            return Err(fmt_err!(InvalidLayout, "requests pointer is null"));
+        }
+        if results_ptr.is_null() {
+            return Err(fmt_err!(InvalidLayout, "results pointer is null"));
+        }
+        let count = request_count as usize;
+        if !count
+            .checked_mul(size_of::<ColumnStatsResult>())
+            .is_some_and(|n| n <= isize::MAX as usize)
+        {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "column stats request count {} exceeds addressable range",
+                request_count
+            ));
+        }
+        let decoder = unsafe { &*decoder };
+        let requests = unsafe { slice::from_raw_parts(requests_ptr, count) };
+        let results = unsafe { slice::from_raw_parts_mut(results_ptr, count) };
+        decoder.aggregate_column_stats(requests, results)
+    })();
+
+    match res {
+        Ok(ok) => ok,
+        Err(mut err) => {
+            err.add_context("error in ParquetFileDecoder.aggregateColumnStats");
+            err.into_cairo_exception().throw(env)
+        }
+    }
 }
 
 #[no_mangle]

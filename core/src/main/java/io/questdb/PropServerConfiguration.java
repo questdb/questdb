@@ -167,6 +167,8 @@ public class PropServerConfiguration implements ServerConfiguration {
     public static final String SECRET_FILE_ENV_VAR_SUFFIX = "_FILE";
     public static final String SECRET_FILE_PROPERTY_SUFFIX = ".file";
     public static final String TMP_DIRECTORY = "tmp";
+    private static final int DEFAULT_MAX_BATCH_READ_WORKER_COUNT = 16;
+    private static final int DEFAULT_MIN_BATCH_READ_WORKER_COUNT = 4;
     private static final String ILP_PROTO_SUPPORT_VERSIONS = "[1,2,3]";
     private static final String ILP_PROTO_SUPPORT_VERSIONS_NAME = "line.proto.support.versions";
     private static final String ILP_PROTO_TRANSPORTS = "ilp.proto.transports";
@@ -2150,11 +2152,6 @@ public class PropServerConfiguration implements ServerConfiguration {
                 throw ServerConfigurationException.forInvalidKey(PropertyKey.CAIRO_SQL_BATCH_READ_LOCATOR_OPEN_PARTITIONS.getPropertyPath(),
                         String.valueOf(batchReadLocatorOpenPartitions));
             }
-            this.batchReadWorkerCount = getInt(properties, env, PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 4);
-            if (batchReadWorkerCount < 0 || batchReadWorkerCount > MAX_BATCH_READ_WORKER_COUNT) {
-                throw ServerConfigurationException.forInvalidKey(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT.getPropertyPath(),
-                        String.valueOf(batchReadWorkerCount));
-            }
             this.isMmapHugePageEnabled = getBoolean(properties, env, PropertyKey.CAIRO_MMAP_HUGEPAGE_ENABLED, true);
             this.mmapHugePageMinBytes = getLongSize(properties, env, PropertyKey.CAIRO_MMAP_HUGEPAGE_MIN_BYTES, 2L * Numbers.SIZE_1MB, 1);
             this.sqlJitIRMemoryPageSize = getIntSize(properties, env, PropertyKey.CAIRO_SQL_JIT_IR_MEMORY_PAGE_SIZE, 8 * 1024);
@@ -2821,6 +2818,15 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.cairoUnorderedPageFrameReduceQueueCapacity = Numbers.ceilPow2(getInt(properties, env, PropertyKey.CAIRO_UNORDERED_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 4096));
             this.sqlParallelFilterPreTouchThreshold = getDouble(properties, env, PropertyKey.CAIRO_SQL_PARALLEL_FILTER_PRETOUCH_THRESHOLD, "0.05");
             this.sqlParallelFilterDispatchLimit = getInt(properties, env, PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, Math.min(queryWorkers, 32));
+            final int defaultBatchReadWorkerCount = Math.min(
+                    DEFAULT_MAX_BATCH_READ_WORKER_COUNT,
+                    Math.max(DEFAULT_MIN_BATCH_READ_WORKER_COUNT, queryWorkers)
+            );
+            this.batchReadWorkerCount = getInt(properties, env, PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, defaultBatchReadWorkerCount);
+            if (batchReadWorkerCount < 0 || batchReadWorkerCount > MAX_BATCH_READ_WORKER_COUNT) {
+                throw ServerConfigurationException.forInvalidKey(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT.getPropertyPath(),
+                        String.valueOf(batchReadWorkerCount));
+            }
             this.sqlCopyModelPoolCapacity = getInt(properties, env, PropertyKey.CAIRO_SQL_COPY_MODEL_POOL_CAPACITY, 32);
 
             final boolean defaultParallelSqlEnabled = queryWorkers > 0;
@@ -2896,7 +2902,7 @@ public class PropServerConfiguration implements ServerConfiguration {
             throw ServerConfigurationException.forInvalidKey(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_BLOOM_FILTER_FPP.getPropertyPath(), "fpp must be between 0 and 1 (exclusive)");
         }
         this.partitionEncoderParquetStatisticsEnabled = getBoolean(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_STATISTICS_ENABLED, true);
-        this.partitionEncoderParquetCompressionCodec = ParquetCompression.getCompressionCodec(getString(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "LZ4_RAW"));
+        this.partitionEncoderParquetCompressionCodec = ParquetCompression.getCompressionCodec(getString(properties, env, PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "AUTO"));
         // Use raw array encoding in partition-to-parquet conversion for better performance.
         // Raw encoding writes arrays in QuestDB's native binary layout, avoiding the overhead
         // of Parquet's nested LIST encoding. Compatibility with external tools is not a concern

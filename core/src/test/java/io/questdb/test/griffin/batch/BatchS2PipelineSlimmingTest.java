@@ -729,9 +729,10 @@ public class BatchS2PipelineSlimmingTest extends AbstractCairoTest {
                     ) TIMESTAMP(ts) PARTITION BY DAY""");
             execute("ALTER TABLE lf CONVERT PARTITION TO PARQUET WHERE ts >= 0");
 
-            // Full-table non-pushdownable late filter so TableScan.canReadSingleFrame() is eligible and the same
-            // compiled factory transitions Parquet -> native single-frame -> Parquet without plan invalidation.
-            final String sql = "SELECT id, k, v1, v2, sym FROM lf WHERE (k + 0) = 1";
+            // Full-table non-pushdownable 2-column late filter so TableScan.canReadSingleFrame() is eligible,
+            // single-column Parquet DictionaryConjuncts cannot decide it, and the same compiled factory transitions
+            // Parquet -> native single-frame -> Parquet without plan invalidation.
+            final String sql = "SELECT id, k, v1, v2, sym FROM lf WHERE (k + (id % 3)::INT) = 2";
             final String expectedParquet = rows(QueryEngine.LEGACY, sql);
             final QueryEngine previous = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);

@@ -483,7 +483,7 @@ public class O3ParquetDedupRewriteGateTest extends AbstractCairoTest {
         execute(String.format(ddl, "nat", ""));
         execute(String.format(ddl, "pq", isFormatParquet ? " FORMAT PARQUET" : ""));
         execute("INSERT INTO nat SELECT ('2024-01-01'::TIMESTAMP + (x - 1) * 8_640_000L)::" + timestampType
-                + ", x, x * 1.5, CASE WHEN x % 4 = 3 THEN NULL ELSE 'v' || x END, 's' || (x % 7)"
+                + ", x, x * 1.5, CASE WHEN x % 4 = 3 THEN NULL ELSE 'v' || x || '-' || ((x * 2_654_435_761L) & 2_147_483_647L) || '-' || ((x * 1_597_334_677L) & 2_147_483_647L) END, 's' || (x % 7)"
                 + (hasBoolean ? ", x % 2 = 0" : "") + " FROM long_sequence(10_000)");
         if (!isFormatParquet) {
             execute("INSERT INTO nat (ts, id) VALUES ('2024-01-02', 0)");

@@ -32,19 +32,26 @@ import io.questdb.griffin.batch.expr.NativePredicate;
 import io.questdb.griffin.batch.expr.PhysicalDynamicFilter;
 import io.questdb.griffin.batch.join.RuntimeFilter;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.sql.MmapPrefetchCoordinator;
 import io.questdb.cairo.sql.ParquetColumnResolver;
 import io.questdb.griffin.engine.table.parquet.ParquetDecodeProgress;
+import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
 import io.questdb.griffin.engine.table.parquet.ParquetDictionaryFilter;
+import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
+
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * The conjuncts of the filter of one driver that the dictionaries of Parquet columns decide, see
@@ -54,6 +61,8 @@ import org.jetbrains.annotations.Nullable;
  * dictionaries have not proved.
  */
 public final class DictionaryConjuncts {
+    private static final AtomicLong GLOBAL_MMAP_PREFETCH_CALLS = new AtomicLong();
+    private static final AtomicLong GLOBAL_MMAP_PREFETCHED_RGS = new AtomicLong();
     // see #getDecodedColumns
     private final @Nullable IntHashSet consumedColumns;
     // scan columns read by Stage 0 when this filter is attached to Stage 1; null for Stage 0 or unknown
@@ -62,6 +71,7 @@ public final class DictionaryConjuncts {
     // expression program and used to measure dictionary bytes before testing under a memory limit
     private final IntHashSet filterColumns = new IntHashSet();
     private final @Nullable NativePredicate predicate;
+    private final @Nullable IntHashSet rfActiveColumns;
     private final @Nullable ObjList<PhysicalDynamicFilter.Binding> rfBindings;
     private final long @Nullable [] rfBindingDictSkipped;
     private final @Nullable ObjList<RuntimeFilter> rfFilters;
@@ -75,10 +85,17 @@ public final class DictionaryConjuncts {
     private boolean isApplied;
     private boolean isBackward;
     private boolean isMorselDroppedCounted;
+    private boolean isPrefetchColumnsValid;
     // whether the batch holds a range of the rows of the test, not those alone that it left
     private boolean isRange;
     private int lastMorselDroppedRows;
     private @Nullable PlanAnalysis metrics;
+    private @Nullable DirectIntList prefetchColumns;
+    private @Nullable MmapPrefetchCoordinator prefetchCoord;
+    private long prefetchFileAddr;
+    private long prefetchFileSize;
+    private long prefetchMetaAddr;
+    private long prefetchRfMask;
     private int rfActiveBindingCount;
     // the row of the test that the first row of the batch is, and the rows after it, the ones before it when backward
     private int row;
@@ -96,6 +113,7 @@ public final class DictionaryConjuncts {
 
     public DictionaryConjuncts(NativePredicate predicate, @Nullable IntHashSet consumedColumns, @Nullable IntHashSet stage0Columns) {
         this.predicate = predicate;
+        this.rfActiveColumns = null;
         this.rfBindings = null;
         this.rfBindingDictSkipped = null;
         this.rfFilters = null;
@@ -115,6 +133,7 @@ public final class DictionaryConjuncts {
             @Nullable IntHashSet consumedColumns
     ) {
         this.predicate = null;
+        this.rfActiveColumns = new IntHashSet();
         this.rfBindings = rfBindings;
         this.rfBindingDictSkipped = new long[rfBindings.size()];
         this.rfFilters = rfFilters;
@@ -127,6 +146,22 @@ public final class DictionaryConjuncts {
                 filterColumns.add(b.keyColumns.getQuick(0));
             }
         }
+    }
+
+    @TestOnly
+    public static long getGlobalMmapPrefetchCalls() {
+        return GLOBAL_MMAP_PREFETCH_CALLS.get();
+    }
+
+    @TestOnly
+    public static long getGlobalMmapPrefetchedRgs() {
+        return GLOBAL_MMAP_PREFETCHED_RGS.get();
+    }
+
+    @TestOnly
+    public static void resetGlobalPrefetchCounters() {
+        GLOBAL_MMAP_PREFETCH_CALLS.set(0);
+        GLOBAL_MMAP_PREFETCHED_RGS.set(0);
     }
 
     /**
@@ -307,6 +342,29 @@ public final class DictionaryConjuncts {
         return filterColumns.size() > 0 ? filterColumns : null;
     }
 
+    /**
+     * Populates {@code out} with the scan columns currently testable by this dictionary filter
+     * (static predicate columns, or active single-key runtime filter columns).
+     */
+    boolean collectActiveFilterColumns(IntHashSet out) {
+        out.clear();
+        if (rfBindings == null) {
+            if (filterColumns.size() == 0) {
+                return false;
+            }
+            out.addAll(filterColumns);
+            return true;
+        }
+        for (int i = 0, n = rfBindings.size(); i < n; i++) {
+            final PhysicalDynamicFilter.Binding b = rfBindings.getQuick(i);
+            final RuntimeFilter rf = rfFilters.getQuick(i);
+            if (b.keyColumns.size() == 1 && rf.isActive() && rf.getNativeHandle() != 0) {
+                out.add(b.keyColumns.getQuick(0));
+            }
+        }
+        return out.size() > 0;
+    }
+
     public int getKeptRowCount() {
         assert isApplied && filter != null;
         return filter.getKeptRowCount();
@@ -392,6 +450,7 @@ public final class DictionaryConjuncts {
         isApplied = false;
         isMorselDroppedCounted = false;
         lastMorselDroppedRows = 0;
+        invalidatePrefetchCache();
         if (rfBindingDictSkipped != null) {
             for (int i = 0; i < rfBindingDictSkipped.length; i++) {
                 rfBindingDictSkipped[i] = 0;
@@ -402,7 +461,9 @@ public final class DictionaryConjuncts {
 
     public void release() {
         isApplied = false;
+        invalidatePrefetchCache();
         filter = Misc.free(filter);
+        prefetchColumns = Misc.free(prefetchColumns);
         metrics = null;
         tracker = null;
     }
@@ -466,6 +527,7 @@ public final class DictionaryConjuncts {
         isMorselDroppedCounted = false;
         lastMorselDroppedRows = 0;
         final boolean isRfMode = rfBindings != null;
+        long rfMask = 0L;
         if (isRfMode) {
             filter.clearRfFilters();
             rfTestedBindingIndexes.clear();
@@ -483,6 +545,9 @@ public final class DictionaryConjuncts {
                     final int probeType = ColumnType.isSymbol(colType) ? ColumnType.VARCHAR : colType;
                     filter.addRfFilter(col, probeType, rf.getNativeHandle());
                     rfTestedBindingIndexes.add(i);
+                    if (i < 64) {
+                        rfMask |= 1L << i;
+                    }
                 }
             }
             rfActiveBindingCount = activeCount;
@@ -491,6 +556,9 @@ public final class DictionaryConjuncts {
                 isApplied = false;
                 return false;
             }
+        }
+        if (chunks == null) {
+            prefetchMmapDictionaryColumns(resolver, frame, isRfMode, rfMask);
         }
         do {
             if (chunks != null) {
@@ -551,6 +619,103 @@ public final class DictionaryConjuncts {
         }
         if (isDecided() && metrics != null) {
             metrics.addMetric(PlanAnalysis.Metric.DICTIONARY_DECIDED_MORSELS, 1);
+        }
+    }
+
+    private void invalidatePrefetchCache() {
+        isPrefetchColumnsValid = false;
+        prefetchCoord = null;
+        prefetchFileAddr = 0;
+        prefetchFileSize = 0;
+        prefetchMetaAddr = 0;
+        prefetchRfMask = 0;
+    }
+
+    private void prefetchMmapDictionaryColumns(
+            ParquetColumnResolver resolver,
+            MorselFrame frame,
+            boolean isRfMode,
+            long rfMask
+    ) {
+        final ParquetDecoder decoder = frame.getParquetDecoder();
+        final MmapPrefetchCoordinator coord = frame.getPrefetchCoordinator();
+        if (coord == null || decoder == null || !decoder.isMmapBacked()) {
+            return;
+        }
+        final long fileAddr = decoder.getFileAddr();
+        final long fileSize = decoder.getFileSize();
+        final long metaAddr = decoder instanceof ParquetPartitionDecoder pd ? pd.getParquetMetaAddr() : 0L;
+        final boolean isRfCacheable = !isRfMode || rfBindings.size() <= 64;
+        if (!isPrefetchColumnsValid
+                || !isRfCacheable
+                || prefetchCoord != coord
+                || prefetchFileAddr != fileAddr
+                || prefetchFileSize != fileSize
+                || prefetchMetaAddr != metaAddr
+                || (isRfMode && prefetchRfMask != rfMask)) {
+            invalidatePrefetchCache();
+            final IntHashSet targetCols;
+            if (isRfMode) {
+                rfActiveColumns.clear();
+                for (int i = 0, n = rfTestedBindingIndexes.size(); i < n; i++) {
+                    final int bindingIdx = rfTestedBindingIndexes.getQuick(i);
+                    rfActiveColumns.add(rfBindings.getQuick(bindingIdx).keyColumns.getQuick(0));
+                }
+                targetCols = rfActiveColumns;
+            } else {
+                targetCols = filterColumns;
+            }
+            if (targetCols.size() == 0) {
+                if (prefetchColumns != null) {
+                    prefetchColumns.clear();
+                }
+                isPrefetchColumnsValid = isRfCacheable;
+                prefetchCoord = coord;
+                prefetchFileAddr = fileAddr;
+                prefetchFileSize = fileSize;
+                prefetchMetaAddr = metaAddr;
+                prefetchRfMask = rfMask;
+                return;
+            }
+            resolver.openParquet(decoder, targetCols);
+            final int activeCount = resolver.getActiveFileColumnCount();
+            if (activeCount == 0) {
+                if (prefetchColumns != null) {
+                    prefetchColumns.clear();
+                }
+                isPrefetchColumnsValid = isRfCacheable;
+                prefetchCoord = coord;
+                prefetchFileAddr = fileAddr;
+                prefetchFileSize = fileSize;
+                prefetchMetaAddr = metaAddr;
+                prefetchRfMask = rfMask;
+                return;
+            }
+            if (prefetchColumns == null) {
+                prefetchColumns = new DirectIntList(Math.max(2L, (long) activeCount * 2L), MemoryTag.NATIVE_DEFAULT);
+            }
+            prefetchColumns.clear();
+            final int colCount = decoder.getColumnCount();
+            for (int i = 0; i < activeCount; i++) {
+                final int pqCol = resolver.getActiveFileColumn(i);
+                if (pqCol >= 0 && pqCol < colCount) {
+                    prefetchColumns.add(pqCol);
+                    prefetchColumns.add(decoder.getColumnType(pqCol));
+                }
+            }
+            isPrefetchColumnsValid = isRfCacheable;
+            prefetchCoord = coord;
+            prefetchFileAddr = fileAddr;
+            prefetchFileSize = fileSize;
+            prefetchMetaAddr = metaAddr;
+            prefetchRfMask = rfMask;
+        }
+        if (prefetchColumns != null && prefetchColumns.size() > 0) {
+            GLOBAL_MMAP_PREFETCH_CALLS.incrementAndGet();
+            final int prefetched = coord.prefetchForDecode(decoder, prefetchColumns, frame.getParquetRowGroup());
+            if (prefetched > 0) {
+                GLOBAL_MMAP_PREFETCHED_RGS.addAndGet(prefetched);
+            }
         }
     }
 

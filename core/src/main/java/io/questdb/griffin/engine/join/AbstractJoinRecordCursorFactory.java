@@ -28,11 +28,16 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.Plannable;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.function.UnaryOperator;
 
 public abstract class AbstractJoinRecordCursorFactory extends AbstractRecordCursorFactory {
+    // Bound recursive close depth so very deep join chains (e.g. 4096+ joins under JaCoCo
+    // instrumentation) unwind iteratively without overflowing the JVM call stack.
+    private static final int CLOSE_TRAMPOLINE_DEPTH = 16;
+    private static final ThreadLocal<CloseTrampoline> CLOSE_TRAMPOLINE = ThreadLocal.withInitial(CloseTrampoline::new);
 
     protected final Plannable joinCondition;
     protected RecordCursorFactory masterFactory;
@@ -90,9 +95,35 @@ public abstract class AbstractJoinRecordCursorFactory extends AbstractRecordCurs
         final RecordCursorFactory slaveFactory = this.slaveFactory;
         this.slaveFactory = null;
         Throwable failure = Misc.freeIfCloseableBestEffort(null, metadata);
-        failure = Misc.freeBestEffort(failure, masterFactory);
-        if (slaveFactory != masterFactory) {
-            failure = Misc.freeBestEffort(failure, slaveFactory);
+        final CloseTrampoline trampoline = CLOSE_TRAMPOLINE.get();
+        if (trampoline.depth >= CLOSE_TRAMPOLINE_DEPTH) {
+            if (slaveFactory != null && slaveFactory != masterFactory) {
+                trampoline.pending.add(slaveFactory);
+            }
+            if (masterFactory != null) {
+                trampoline.pending.add(masterFactory);
+            }
+            return failure;
+        }
+        final int savedPending = trampoline.pending.size();
+        trampoline.depth++;
+        try {
+            failure = Misc.freeBestEffort(failure, masterFactory);
+            if (slaveFactory != masterFactory) {
+                failure = Misc.freeBestEffort(failure, slaveFactory);
+            }
+            while (trampoline.pending.size() > savedPending) {
+                final int lastIdx = trampoline.pending.size() - 1;
+                final RecordCursorFactory next = trampoline.pending.getQuick(lastIdx);
+                trampoline.pending.setQuick(lastIdx, null);
+                trampoline.pending.setPos(lastIdx);
+                failure = Misc.freeBestEffort(failure, next);
+            }
+        } finally {
+            trampoline.depth--;
+            if (trampoline.depth == 0 && trampoline.pending.capacity() > 0) {
+                trampoline.pending.restoreInitialCapacity();
+            }
         }
         return failure;
     }
@@ -100,5 +131,10 @@ public abstract class AbstractJoinRecordCursorFactory extends AbstractRecordCurs
     // A hash join builds its slave into a map once and keeps it across toTop().
     protected boolean isSlaveHashed() {
         return false;
+    }
+
+    private static final class CloseTrampoline {
+        final ObjList<RecordCursorFactory> pending = new ObjList<>(0);
+        int depth;
     }
 }

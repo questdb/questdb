@@ -2630,19 +2630,48 @@ mod tests {
         assert_eq!(tas.tagged_used(), 0);
         assert_eq!(tas.tracker_used(), 0);
 
-        // 7) `trim_to` flushes calling thread's TLS and bumps `drain_epoch` when Global is empty
-        //    and `reserved_bytes` exceeds headroom under tight `rss_mem_limit`.
+        // 7) `trim_to` flushes calling thread's TLS and bumps `drain_epoch` when another thread
+        //    still holds TLS reserve exceeding headroom under tight `rss_mem_limit`.
         let tas_lim = TestAllocatorState::new();
         tas_lim.set_mem_rss_limit(1024 * 1024);
         let alloc_lim = tas_lim.allocator();
         let l_64k = Layout::from_size_align(64 * 1024, 64).unwrap();
         let p_a = alloc_lim.allocate(l_64k).unwrap().cast::<u8>();
-        // SAFETY: `p_a` came from `alloc_lim` with `l_64k`; free puts it into TLS.
+        // SAFETY: `p_a` came from `alloc_lim` with `l_64k`; under `rss_mem_limit = 1 MiB`
+        // `tls_limit` is 32 KiB (< 64 KiB), so `deallocate` returns `p_a` to the global `POOL`.
         unsafe { alloc_lim.deallocate(p_a, l_64k) };
-        let epoch_before = POOL.drain_epoch.load(Ordering::Acquire);
+
+        // Park a peer thread holding 128 KiB in its own TLS cache so `POOL.reserved_bytes`
+        // remains above `headroom` (64 KiB) even after the calling thread flushes its own TLS,
+        // deterministically bumping `drain_epoch` whether this test runs isolated or in parallel.
+        // Scoped thread + channels ensure neither side can deadlock if the other panics.
         let l_960k = Layout::from_size_align(960 * 1024, 64).unwrap();
-        let p_big = alloc_lim.allocate(l_960k).unwrap().cast::<u8>();
-        assert!(POOL.drain_epoch.load(Ordering::Acquire) > epoch_before);
+        let (p_big_res, epoch_before, epoch_after) = std::thread::scope(|scope| {
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                let tas_peer = TestAllocatorState::new();
+                let alloc_peer = tas_peer.allocator();
+                let l_128k = Layout::from_size_align(128 * 1024, 64).unwrap();
+                let p = alloc_peer.allocate(l_128k).unwrap().cast::<u8>();
+                // SAFETY: `p` came from `alloc_peer` with `l_128k`; free puts it into peer's TLS.
+                unsafe { alloc_peer.deallocate(p, l_128k) };
+                let _ = ready_tx.send(());
+                let _ = done_rx.recv();
+            });
+            ready_rx
+                .recv()
+                .expect("peer thread failed before parking TLS reserve");
+
+            let epoch_before = POOL.drain_epoch.load(Ordering::Acquire);
+            let p_big_res = alloc_lim.allocate(l_960k);
+            let epoch_after = POOL.drain_epoch.load(Ordering::Acquire);
+            drop(done_tx);
+            (p_big_res, epoch_before, epoch_after)
+        });
+
+        let p_big = p_big_res.unwrap().cast::<u8>();
+        assert!(epoch_after > epoch_before);
         // SAFETY: `p_big` came from `alloc_lim` with `l_960k`.
         unsafe { alloc_lim.deallocate(p_big, l_960k) };
         assert_eq!(tas_lim.rss_mem_used(), 0);

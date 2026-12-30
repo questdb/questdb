@@ -53,6 +53,7 @@ public final class LateFilterRows implements QuietCloseable {
     private static final int SPARE_ROWS_SHIFT = 4;
     final @Nullable IntHashSet auxOnlyColumns;
     final IntHashSet columns;
+    final @Nullable IntHashSet consumedColumns;
     boolean isCollecting;
     private final DirectLongList rows = new DirectLongList(0, MemoryTag.NATIVE_TABLE_READER, true);
     private int outputOffset;
@@ -62,16 +63,25 @@ public final class LateFilterRows implements QuietCloseable {
     private long windowRows;
 
     public LateFilterRows(IntHashSet columns) {
-        this(columns, null);
+        this(columns, null, null);
     }
 
     public LateFilterRows(IntHashSet columns, @Nullable IntHashSet auxOnlyColumns) {
+        this(columns, auxOnlyColumns, null);
+    }
+
+    public LateFilterRows(IntHashSet columns, @Nullable IntHashSet auxOnlyColumns, @Nullable IntHashSet consumedColumns) {
         this.columns = columns;
         this.auxOnlyColumns = auxOnlyColumns;
+        this.consumedColumns = consumedColumns;
     }
 
     boolean isAuxOnly(int columnIndex) {
         return auxOnlyColumns != null && auxOnlyColumns.contains(columnIndex);
+    }
+
+    boolean isConsumed(int columnIndex) {
+        return consumedColumns == null || consumedColumns.contains(columnIndex);
     }
 
     public void addColumns(IntHashSet target) {

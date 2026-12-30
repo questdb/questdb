@@ -109,6 +109,16 @@ import org.jetbrains.annotations.TestOnly;
  */
 public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
 
+    // Physical type ordinals matching qdb-parquet-meta convert::physical_type_to_u8.
+    public static final int PHYSICAL_TYPE_BOOLEAN = 0;
+    public static final int PHYSICAL_TYPE_INT32 = 1;
+    public static final int PHYSICAL_TYPE_INT64 = 2;
+    public static final int PHYSICAL_TYPE_INT96 = 3;
+    public static final int PHYSICAL_TYPE_FLOAT = 4;
+    public static final int PHYSICAL_TYPE_DOUBLE = 5;
+    public static final int PHYSICAL_TYPE_BYTE_ARRAY = 6;
+    public static final int PHYSICAL_TYPE_FIXED_LEN_BYTE_ARRAY = 7;
+
     // No claim about dedup key order within equal designated timestamps; see getRowGroupDedupSortVersion.
     public static final long DEDUP_SORT_VERSION_UNSET = -1;
     // Minimum rows per page-aligned intra-row-group parallel slice in BATCH mode.
@@ -122,11 +132,18 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
     private static final int COLUMN_CHUNK_MAX_STAT_OFF = 56;
     private static final int COLUMN_CHUNK_MIN_STAT_OFF = 48;
     private static final int COLUMN_CHUNK_NULL_COUNT_OFF = 32;
+    private static final int COLUMN_CHUNK_NUM_VALUES_OFF = 8;
     // Column chunk layout (64B per chunk, starting at row group block offset + 8)
     private static final int COLUMN_CHUNK_SIZE = 64;
     private static final int COLUMN_CHUNK_STAT_FLAGS_OFF = 2;
+    private static final int COLUMN_CHUNK_STAT_SIZES_OFF = 3;
     private static final int COLUMN_CHUNK_TOTAL_COMPRESSED_OFF = 24;
     private static final int COLUMN_DESCRIPTOR_SIZE = 32;
+    private static final int COL_DESC_FLAGS_OFF = 16;
+    private static final int COL_DESC_FLAG_UNSIGNED_INT = 1 << 5;
+    private static final int COL_DESC_MAX_REP_LEVEL_OFF = 29;
+    private static final int COL_DESC_PHYSICAL_TYPE_OFF = 28;
+    private static final long WRITTEN_BY_QUESTDB_FOOTER_FLAG = 1L << 3;
     // Reserved scratchpad entry ("DEDP") carrying per-row-group dedup sort metadata inside the
     // SCRATCHPAD footer section (bit 1), bound to (parquet_footer_offset, parquet_footer_length):
     // [u32 code="DEDP"][u32 len][u64 boundFooterOff][u32 boundFooterLen][u32 keyOffShifted; N][i64 version; N].
@@ -179,8 +196,10 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
     //   bit 6 DISTINCT_COUNT_PRESENT, bit 7 NULL_COUNT_PRESENT.
     // Reading the 8-byte inline stat at COLUMN_CHUNK_MIN_STAT_OFF / COLUMN_CHUNK_MAX_STAT_OFF is
     // only meaningful when both PRESENT and INLINED are set for that side.
+    private static final int STAT_FLAG_MAX_EXACT = 1 << 5;
     private static final int STAT_FLAG_MAX_INLINED = 1 << 4;
     private static final int STAT_FLAG_MAX_PRESENT = 1 << 3;
+    private static final int STAT_FLAG_MIN_EXACT = 1 << 2;
     private static final int STAT_FLAG_MIN_INLINED = 1 << 1;
     private static final int STAT_FLAG_MIN_PRESENT = 1;
     private static final int STAT_FLAG_NULL_COUNT_PRESENT = 1 << 7;
@@ -545,6 +564,34 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         return Unsafe.getByte(columnChunkAddr(rowGroupIndex, columnIndex) + COLUMN_CHUNK_STAT_FLAGS_OFF) & 0xFF;
     }
 
+    public int getChunkMinStatSize(int rowGroupIndex, int columnIndex) {
+        assert rowGroupIndex >= 0 && rowGroupIndex < rowGroupCount;
+        assert columnIndex >= 0 && columnIndex < columnCount;
+        return Unsafe.getByte(columnChunkAddr(rowGroupIndex, columnIndex) + COLUMN_CHUNK_STAT_SIZES_OFF) & 0x0F;
+    }
+
+    public int getChunkMaxStatSize(int rowGroupIndex, int columnIndex) {
+        assert rowGroupIndex >= 0 && rowGroupIndex < rowGroupCount;
+        assert columnIndex >= 0 && columnIndex < columnCount;
+        return (Unsafe.getByte(columnChunkAddr(rowGroupIndex, columnIndex) + COLUMN_CHUNK_STAT_SIZES_OFF) >>> 4) & 0x0F;
+    }
+
+    public long getChunkNumValues(int rowGroupIndex, int columnIndex) {
+        assert rowGroupIndex >= 0 && rowGroupIndex < rowGroupCount;
+        assert columnIndex >= 0 && columnIndex < columnCount;
+        return Unsafe.getLong(columnChunkAddr(rowGroupIndex, columnIndex) + COLUMN_CHUNK_NUM_VALUES_OFF);
+    }
+
+    public boolean hasExactInlinedMaxStat(int rowGroupIndex, int columnIndex) {
+        final int required = STAT_FLAG_MAX_PRESENT | STAT_FLAG_MAX_INLINED | STAT_FLAG_MAX_EXACT;
+        return (getChunkStatFlags(rowGroupIndex, columnIndex) & required) == required;
+    }
+
+    public boolean hasExactInlinedMinStat(int rowGroupIndex, int columnIndex) {
+        final int required = STAT_FLAG_MIN_PRESENT | STAT_FLAG_MIN_INLINED | STAT_FLAG_MIN_EXACT;
+        return (getChunkStatFlags(rowGroupIndex, columnIndex) & required) == required;
+    }
+
     public boolean hasInlinedMaxStat(int rowGroupIndex, int columnIndex) {
         final int required = STAT_FLAG_MAX_PRESENT | STAT_FLAG_MAX_INLINED;
         return (getChunkStatFlags(rowGroupIndex, columnIndex) & required) == required;
@@ -608,6 +655,23 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
      */
     public int getColumnMaxDefLevel(int columnIndex) {
         return Unsafe.getByte(columnDescriptorAddr(columnIndex) + COL_DESC_MAX_DEF_LEVEL_OFF) & 0xFF;
+    }
+
+    public int getColumnMaxRepLevel(int columnIndex) {
+        return Unsafe.getByte(columnDescriptorAddr(columnIndex) + COL_DESC_MAX_REP_LEVEL_OFF) & 0xFF;
+    }
+
+    public int getColumnPhysicalType(int columnIndex) {
+        return Unsafe.getByte(columnDescriptorAddr(columnIndex) + COL_DESC_PHYSICAL_TYPE_OFF) & 0xFF;
+    }
+
+    public boolean isColumnUnsignedInt(int columnIndex) {
+        return (Unsafe.getInt(columnDescriptorAddr(columnIndex) + COL_DESC_FLAGS_OFF) & COL_DESC_FLAG_UNSIGNED_INT) != 0;
+    }
+
+    public boolean isWrittenByQuestDB() {
+        assert footerAddr != 0;
+        return (Unsafe.getLong(footerAddr + FOOTER_FEATURE_FLAGS_OFF) & WRITTEN_BY_QUESTDB_FOOTER_FLAG) != 0;
     }
 
     /**

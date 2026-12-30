@@ -344,13 +344,20 @@ final class BatchSegmentPlanner {
                     && !PhysicalFilter.isByRow(filter.getPredicate())
                     ? filter
                     : null;
+            final boolean isNativeMmapLateAllowed = scan != null
+                    && !isTierRead(scan)
+                    && !ownedScan.getReadPath().isExplicit()
+                    && !ownedScan.isParquetRead()
+                    && generator.configuration.isBatchReadLateMaterializationEnabled()
+                    && hasAnyVarSizeColumn(output);
             final boolean isLateFilterSplitAllowed = isFilterRead
                     && (ownedScan.getReadPath().canReadLate()
-                    || (ownedScan.isParquetRead() && generator.configuration.isBatchReadLateMaterializationEnabled()));
+                    || (ownedScan.isParquetRead() && generator.configuration.isBatchReadLateMaterializationEnabled())
+                    || isNativeMmapLateAllowed);
             final PlanRules.SplitPredicate lateFilterSplit = isLateFilterSplitAllowed
                     && ((scan != null && driverResidual != null && firstPredicate == driverResidual)
                     || (firstChainFilter != null && firstPredicate == firstChainFilter.getPredicate()))
-                    ? trySplitLateFilter(leaf, firstPredicate, output, fullFilterColumns, ownedScan.isParquetRead(), generator.expressionRewriter)
+                    ? trySplitLateFilter(leaf, firstPredicate, output, fullFilterColumns, ownedScan.isParquetRead() || isNativeMmapLateAllowed, generator.expressionRewriter)
                     : null;
             final BoundExpression orderedDriverResidual = scan != null && driverResidual != null
                     ? orderPureConjuncts(leaf, driverResidual, output, generator.expressionRewriter)
@@ -374,7 +381,7 @@ final class BatchSegmentPlanner {
                     ? lateFilterColumns(lateFilterSplit.parallel(), output)
                     : fullFilterColumns;
             final IntHashSet lateAuxOnlyColumns = isFilterRead
-                    && ownedScan.getReadPath().canReadLate()
+                    && (ownedScan.getReadPath().canReadLate() || isNativeMmapLateAllowed)
                     && !ownedScan.isParquetRead()
                     && filterColumns != null
                     && earlyDriverResidual != null
@@ -473,7 +480,7 @@ final class BatchSegmentPlanner {
                     && !GroupSpec.isMorselOrdered(aggregate)));
             if (rfLeaf != null) {
                 ownedScan.setRuntimeFilters(rfLeaf.scanFilters());
-            } else if ((ownedScan.getReadPath().isExplicit() || ownedScan.isParquetRead()) && !isUpdate && !isIndexed) {
+            } else if ((ownedScan.getReadPath().isExplicit() || ownedScan.isParquetRead() || isNativeMmapLateAllowed) && !isUpdate && !isIndexed) {
                 ownedScan.setAuxOnlyColumns(computeAuxOnlyColumns(
                         scan,
                         output,
@@ -485,7 +492,7 @@ final class BatchSegmentPlanner {
                         consumerTop,
                         latestTop,
                         canConsumeGroupingInDrivers,
-                        !ownedScan.isParquetRead()
+                        ownedScan.getReadPath().isExplicit() && !ownedScan.isParquetRead()
                 ));
             }
             final ExplainNode scanNode = ownedScan.show(scan == null ? sourceNode : generator.explainer.explainScan(scan,
@@ -731,7 +738,7 @@ final class BatchSegmentPlanner {
             BoundExpression predicate,
             OutputSchema output,
             @Nullable IntHashSet fullFilterColumns,
-            boolean isParquetRead,
+            boolean keepAuxOnlyWithFixed,
             io.questdb.griffin.plan.logical.BoundExpressionRewriter rewriter
     ) throws SqlException {
         if (!isCheapNativeFilter(predicate)) {
@@ -762,11 +769,10 @@ final class BatchSegmentPlanner {
         }
         // Case 1: fixed-width conjuncts before variable-size conjuncts.
         if (fixed.size() > 0 && variable.size() > 0) {
-            // On Parquet scans, keep aux-only VARCHAR conjuncts (e.g. <> '', = '', IS [NOT] NULL)
-            // in the same filter stage when no data-reading variable conjunct exists, so
-            // DictionaryFilter and metadata null proofs can decide every conjunct without decoding
-            // any data pages (e.g. zero-decode COUNT(*)).
-            if (isParquetRead) {
+            // On Parquet and native mmap scans, keep aux-only VARCHAR conjuncts (e.g. <> '', = '', IS [NOT] NULL)
+            // in the same filter stage when no data-reading variable conjunct exists, so Parquet DictionaryFilter
+            // and native Phase-1 aux-only evaluation decide every conjunct without touching .d data.
+            if (keepAuxOnlyWithFixed) {
                 final IntIntHashMap varcharColMap = buildVarcharColumnMap(output);
                 final IntHashSet needsData = varcharColMap != null ? new IntHashSet() : null;
                 boolean hasDataVar = false;
@@ -1866,10 +1872,12 @@ final class BatchSegmentPlanner {
                                                    @Nullable IntHashSet lateColumns, @Nullable IntHashSet lateAuxOnlyColumns,
                                                    @Nullable BoundExpression lateSplitResidual,
                                                    @Nullable BoundExpression consumerResidual, int base) {
+        final @Nullable IntHashSet consumed = described.isParquetRead() || (lateColumns != null && !described.getReadPath().isExplicit())
+                ? consumedColumnsAfterFilter(scan, output, lateSplitResidual, consumerResidual, base)
+                : null;
         if (!described.isParquetRead()) {
-            return new PhysicalFilter.DriverReads(lateColumns, lateAuxOnlyColumns, false, null, described.isRowBackward());
+            return new PhysicalFilter.DriverReads(lateColumns, lateAuxOnlyColumns, false, consumed, described.isRowBackward());
         }
-        final @Nullable IntHashSet consumed = consumedColumnsAfterFilter(scan, output, lateSplitResidual, consumerResidual, base);
         return new PhysicalFilter.DriverReads(lateColumns, true, consumed, described.isRowBackward());
     }
 

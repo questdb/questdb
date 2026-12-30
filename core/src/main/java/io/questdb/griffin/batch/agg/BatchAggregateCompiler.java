@@ -210,6 +210,108 @@ public final class BatchAggregateCompiler {
     }
 
     /**
+     * Whether {@code plan} is an unfiltered single-group aggregate whose calls are all in
+     * {@code COUNT(*)}, {@code COUNT(col)}, {@code MIN(col)}, {@code MAX(col)} over direct
+     * input columns with types supported by Parquet row-group statistics aggregation.
+     */
+    public static boolean isParquetMetadataAggEligible(AggregatePlan plan) {
+        final ObjList<FunctionExpression> calls = plan.getAggregates();
+        if (!plan.isSingleGroup() || calls.size() == 0) {
+            return false;
+        }
+        final OutputSchema input = plan.getChild().getOutput();
+        for (int i = 0, n = calls.size(); i < n; i++) {
+            final FunctionExpression call = calls.getQuick(i);
+            final FunctionFactoryDescriptor overload = call.getOverload();
+            if (overload.getImplementation() instanceof FilteredAggregateFactory) {
+                return false;
+            }
+            final AggregateLowering.Family family = overload.getAggregateLowering();
+            if (family == null) {
+                return false;
+            }
+            switch (family) {
+                case COUNT_STAR -> {
+                    if (call.getArgumentCount() != 0 || call.getDataType() != ColumnType.LONG) {
+                        return false;
+                    }
+                }
+                case COUNT -> {
+                    if (call.getArgumentCount() != 1 || call.getDataType() != ColumnType.LONG) {
+                        return false;
+                    }
+                    final BoundExpression arg = call.argumentAt(0);
+                    if (!(arg instanceof ColumnExpression col) || col.isCast()) {
+                        return false;
+                    }
+                    final int inputIdx = input.getColumnIndexById(col.getColumnId());
+                    if (inputIdx < 0) {
+                        return false;
+                    }
+                    final int argType = ColumnType.setDesignatedTimestampBit(col.getDataType(), false);
+                    final int inputType = ColumnType.setDesignatedTimestampBit(input.getColumnType(inputIdx), false);
+                    if (argType != inputType || !isSupportedParquetCountTag(ColumnType.tagOf(argType))) {
+                        return false;
+                    }
+                }
+                case MIN, MAX -> {
+                    if (call.getArgumentCount() != 1) {
+                        return false;
+                    }
+                    final BoundExpression arg = call.argumentAt(0);
+                    if (!(arg instanceof ColumnExpression col) || col.isCast()) {
+                        return false;
+                    }
+                    final int inputIdx = input.getColumnIndexById(col.getColumnId());
+                    if (inputIdx < 0) {
+                        return false;
+                    }
+                    final int argType = ColumnType.setDesignatedTimestampBit(col.getDataType(), false);
+                    final int inputType = ColumnType.setDesignatedTimestampBit(input.getColumnType(inputIdx), false);
+                    final int resType = ColumnType.setDesignatedTimestampBit(call.getDataType(), false);
+                    if (argType != inputType || !isSupportedParquetExtremumTypes(argType, resType)) {
+                        return false;
+                    }
+                }
+                default -> {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean isSupportedParquetCountTag(int tag) {
+        return switch (tag) {
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR,
+                 ColumnType.INT, ColumnType.IPv4, ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP,
+                 ColumnType.FLOAT, ColumnType.DOUBLE,
+                 ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
+                 ColumnType.VARCHAR, ColumnType.STRING, ColumnType.SYMBOL,
+                 ColumnType.BINARY, ColumnType.UUID, ColumnType.LONG128, ColumnType.LONG256,
+                 ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean isSupportedParquetExtremumTypes(int argType, int resType) {
+        return switch (ColumnType.tagOf(argType)) {
+            case ColumnType.BOOLEAN -> resType == ColumnType.DOUBLE;
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT -> resType == ColumnType.INT;
+            case ColumnType.CHAR -> resType == ColumnType.CHAR;
+            case ColumnType.IPv4 -> resType == ColumnType.IPv4;
+            case ColumnType.LONG -> resType == ColumnType.LONG;
+            case ColumnType.DATE -> resType == ColumnType.DATE;
+            case ColumnType.TIMESTAMP -> resType == argType;
+            case ColumnType.FLOAT -> resType == ColumnType.FLOAT;
+            case ColumnType.DOUBLE -> resType == ColumnType.DOUBLE;
+            case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64 ->
+                    resType == argType;
+            default -> false;
+        };
+    }
+
+    /**
      * Whether {@code plan} is a single-group aggregate whose calls all read endpoints or counts of a guaranteed
      * non-null, ordered designated timestamp column from a table scan, eligible for {@link TimestampEndpoints}.
      */

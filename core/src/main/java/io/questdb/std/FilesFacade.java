@@ -269,6 +269,14 @@ public interface FilesFacade {
         return Files.MADV_HUGEPAGE > 0;
     }
 
+    /**
+     * Returns whether {@link #madviseRandom(long, long)} is supported on this facade.
+     * Defaults to {@code Files.POSIX_MADV_RANDOM > -1} (true on Linux, false on other platforms).
+     */
+    default boolean isMadviseRandomSupported() {
+        return Files.POSIX_MADV_RANDOM > -1;
+    }
+
     boolean isRestrictedFileSystem();
 
     boolean isSoftLink(LPSZ softLink);
@@ -290,6 +298,15 @@ public interface FilesFacade {
      */
     default void madviseHugePage(long address, long len) {
         Files.madviseHugePage(address, len);
+    }
+
+    /**
+     * Hints to the OS that {@code [address, address + len)} will be accessed randomly
+     * ({@code POSIX_MADV_RANDOM}), see {@link Files#madviseRandom(long, long)}. Safe on shared
+     * {@link MmapCache} mappings.
+     */
+    default void madviseRandom(long address, long len) {
+        Files.madviseRandom(address, len);
     }
 
     int mkdir(LPSZ path, int mode);

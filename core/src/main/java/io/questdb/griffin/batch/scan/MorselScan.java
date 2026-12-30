@@ -120,6 +120,18 @@ public interface MorselScan extends QuietCloseable {
     }
 
     /**
+     * Reads exact column statistics across all Parquet row groups directly from metadata without
+     * scanning data chunks, or returns false so the caller falls back to batch execution.
+     */
+    default boolean tryReadParquetColumnStats(
+            ParquetStatsRequest request,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            @Nullable MemoryTracker tracker
+    ) {
+        return false;
+    }
+
+    /**
      * Reads exact row count and designated-timestamp endpoints directly without scanning interior rows.
      * Writes {@code [rowCount, minTs, maxTs, isBackward ? 1 : 0]} into {@code out} when direct access
      * succeeds, or returns false so the caller falls back to batch execution.

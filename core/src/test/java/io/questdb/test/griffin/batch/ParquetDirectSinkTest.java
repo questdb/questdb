@@ -67,6 +67,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.batch.ParquetPartitionSink;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
+import io.questdb.griffin.engine.table.parquet.ParquetCompression;
 import io.questdb.griffin.engine.table.parquet.ParquetEncoding;
 import io.questdb.std.BitSet;
 import io.questdb.std.Files;
@@ -3287,6 +3288,89 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
                 ParquetPartitionSink.setMinInsertRowsForTesting(ParquetPartitionSink.DEFAULT_MIN_INSERT_ROWS);
             }
         });
+    }
+
+    @Test
+    public void testDirectSinkAutoCompressionDefaultAndOverrides() throws Exception {
+        assertMemoryLeak(() -> {
+            ParquetPartitionSink.setMinInsertRowsForTesting(1);
+            try {
+                // Default codec is now AUTO; also enable min_compression_ratio=1.2 to exercise Page-0 short-circuit.
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_MIN_COMPRESSION_RATIO, "1.2");
+                Assert.assertEquals(
+                        ParquetCompression.COMPRESSION_AUTO,
+                        configuration.getPartitionEncoderParquetCompressionCodec()
+                );
+
+                execute("""
+                        CREATE TABLE ds_auto_src AS (
+                            SELECT
+                                (1_000_000L + x * 11L) AS id,
+                                ('https://direct-auto.example.com/events/2026/' || (x % 29) || '/payload_' || x || '?source=olap_bench_long_url')::VARCHAR AS url,
+                                ('s' || (x % 16))::VARCHAR AS small_vc,
+                                cast(100.0 + x * 0.0025 as DOUBLE) AS smooth_dbl,
+                                cast(50.0 + x * 0.01 as FLOAT) AS smooth_flt,
+                                rnd_long(-9_000_000_000_000_000L, 9_000_000_000_000_000L, 0) AS rand_long,
+                                cast(100.0 + x * 0.0025 as DOUBLE) AS ovr_uncomp_dbl,
+                                timestamp_sequence('2024-08-01T00:00:00.000000Z', 1_000_000L) AS ts
+                            FROM long_sequence(5_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""");
+
+                final String dstDdl = """
+                        CREATE TABLE %s (
+                            id LONG,
+                            url VARCHAR,
+                            small_vc VARCHAR,
+                            smooth_dbl DOUBLE,
+                            smooth_flt FLOAT,
+                            rand_long LONG,
+                            ovr_uncomp_dbl DOUBLE PARQUET(default, UNCOMPRESSED),
+                            ts TIMESTAMP
+                        ) TIMESTAMP(ts) PARTITION BY DAY WAL FORMAT PARQUET""";
+
+                execute(String.format(dstDdl, "ds_auto_ref"));
+                execute(String.format(dstDdl, "ds_auto_direct"));
+                execute(String.format(dstDdl, "ds_lz4_direct"));
+
+                executeWithEngine(QueryEngine.LEGACY, "INSERT INTO ds_auto_ref SELECT * FROM ds_auto_src");
+                drainWalQueue();
+                executeWithEngine(QueryEngine.BATCH, "INSERT INTO ds_auto_direct SELECT * FROM ds_auto_src");
+
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "lz4_raw");
+                executeWithEngine(QueryEngine.BATCH, "INSERT INTO ds_lz4_direct SELECT * FROM ds_auto_src");
+
+                assertZeroWalTransactions("ds_auto_direct");
+                assertAllPartitionsParquet("ds_auto_direct", 1);
+                assertTableParityBothEngines("ds_auto_ref", "ds_auto_direct");
+                assertTableParityBothEngines("ds_auto_ref", "ds_lz4_direct");
+
+                final java.nio.file.Path autoPq = findFirstParquetFile("ds_auto_direct");
+                final java.nio.file.Path lz4Pq = findFirstParquetFile("ds_lz4_direct");
+                final long autoBytes = java.nio.file.Files.size(autoPq);
+                final long lz4Bytes = java.nio.file.Files.size(lz4Pq);
+                Assert.assertTrue(
+                        "Direct sink AUTO (" + autoBytes + "B) must beat explicit LZ4_RAW (" + lz4Bytes + "B) on wide VARCHAR",
+                        autoBytes < lz4Bytes
+                );
+
+                final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+                ParquetTestUtils.assertColumnsUseEncoding(autoPq.toString(), ff, ParquetEncoding.ENCODING_DELTA_BINARY_PACKED, 0, 7);
+                ParquetTestUtils.assertColumnsUseEncoding(autoPq.toString(), ff, ParquetEncoding.ENCODING_BYTE_STREAM_SPLIT, 3, 4);
+                ParquetTestUtils.assertColumnsUseEncoding(autoPq.toString(), ff, ParquetEncoding.ENCODING_PLAIN, 5, 6);
+            } finally {
+                ParquetPartitionSink.setMinInsertRowsForTesting(ParquetPartitionSink.DEFAULT_MIN_INSERT_ROWS);
+            }
+        });
+    }
+
+    private java.nio.file.Path findFirstParquetFile(String tableName) throws Exception {
+        final TableToken token = engine.verifyTableName(tableName);
+        final java.nio.file.Path tableDir = java.nio.file.Path.of(root.toString(), token.getDirName());
+        try (java.util.stream.Stream<java.nio.file.Path> walk = java.nio.file.Files.walk(tableDir)) {
+            return walk.filter(p -> p.getFileName().toString().equals("data.parquet"))
+                    .findFirst()
+                    .orElseThrow();
+        }
     }
 
     private void executeWithEngine(QueryEngine engineMode, String sql) throws SqlException {

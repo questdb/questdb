@@ -429,6 +429,24 @@ public class ShowCreateTableTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testParquetCompressionAuto() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE foo (ts TIMESTAMP, url VARCHAR PARQUET(default, AUTO), raw VARCHAR PARQUET(default, AUTO(3))) TIMESTAMP(ts) PARTITION BY DAY");
+            assertQuery("SHOW CREATE TABLE foo")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            ddl
+                            CREATE TABLE 'foo' (\s
+                            \tts TIMESTAMP,
+                            \turl VARCHAR PARQUET(default, auto),
+                            \traw VARCHAR PARQUET(default, auto(3))
+                            ) timestamp(ts) PARTITION BY DAY BYPASS WAL;
+                            """);
+        });
+    }
+
+    @Test
     public void testParquetCompressionLevelZero() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE foo (ts TIMESTAMP, a INT PARQUET(PLAIN, GZIP(0))) TIMESTAMP(ts) PARTITION BY DAY");

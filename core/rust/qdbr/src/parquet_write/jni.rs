@@ -1,4 +1,4 @@
-use super::{compression_from_i64, version_from_i32};
+use super::{version_from_i32, writer_compression_from_i64};
 use crate::parquet::error::{fmt_err, ParquetErrorExt, ParquetResult};
 use crate::parquet_metadata::convert::RowGroupDedupSort;
 use crate::parquet_metadata::jni::reader::JniParquetMetaReader;
@@ -285,7 +285,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionUpd
             take_partition_updater_fds(reader_fd, writer_fd, parquet_meta_fd)?;
 
         let compression_options =
-            compression_from_i64(compression_codec).context("CompressionCodec")?;
+            writer_compression_from_i64(compression_codec).context("CompressionCodec")?;
         // SAFETY: Pointer was passed from Java and points to a valid allocator for the JNI call duration.
         let allocator = unsafe { &*allocator }.clone();
 
@@ -816,7 +816,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
 
         let dest_path = Path::new(&dest_path);
         let compression_options =
-            compression_from_i64(compression_codec).context("CompressionCodec")?;
+            writer_compression_from_i64(compression_codec).context("CompressionCodec")?;
 
         let statistics_enabled = statistics_enabled != 0;
         let raw_array_encoding = raw_array_encoding != 0;
@@ -1343,7 +1343,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionEnc
             }
         }
         let compression_options =
-            compression_from_i64(compression_codec).context("CompressionCodec")?;
+            writer_compression_from_i64(compression_codec).context("CompressionCodec")?;
         let row_group_size_opt = if row_group_size > 0 {
             Some(row_group_size as usize)
         } else {
@@ -1633,7 +1633,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_PartitionFra
         };
         let dest_path = Path::new(dest_path);
         let compression_options =
-            compression_from_i64(compression_codec).context("CompressionCodec")?;
+            writer_compression_from_i64(compression_codec).context("CompressionCodec")?;
         let row_group_size = if row_group_size > 0 {
             Some(row_group_size as usize)
         } else {

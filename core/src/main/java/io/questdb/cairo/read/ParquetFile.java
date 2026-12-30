@@ -868,7 +868,24 @@ public final class ParquetFile {
             throw CairoException.critical(0).put("parquet partition file too short [expected=").put(size)
                     .put(", actual=").put(actualSize).put(", path=").put(file).put(']');
         }
-        fd = IoTableReader.open(ff, file, isDirect);
+        final long openedFd = IoTableReader.open(ff, file, isDirect);
+        if (!isDirect) {
+            // Parquet interleaves column chunks per row group; disable blind kernel readahead
+            // so explicit preads do not drag unprojected adjacent columns off disk while keeping
+            // OS page cache hits intact.
+            try {
+                ff.fadvise(openedFd, 0, 0, Files.POSIX_FADV_RANDOM);
+            } catch (Throwable th) {
+                if (!ff.close(openedFd)) {
+                    Misc.foldCleanupFailure(
+                            th,
+                            CairoException.critical(ff.errno()).put("could not close parquet file [fd=").put(openedFd).put(']')
+                    );
+                }
+                throw th;
+            }
+        }
+        fd = openedFd;
         this.isDirect = isDirect;
         this.openId = NEXT_OPEN_ID.incrementAndGet();
     }
@@ -1019,7 +1036,7 @@ public final class ParquetFile {
                 throw CairoException.critical(0).put("parquet partition file too short [expected=").put(expectedSize)
                         .put(", actual=").put(actualSize).put(", path=").put(dataPath).put(']');
             }
-            openedFd = fdCache.openOrAcquire(ff, dataPath, isDirect, tableDirName, statBuf);
+            openedFd = fdCache.openOrAcquire(ff, dataPath, isDirect, tableDirName, statBuf, true);
             if (openedFd.hasIdentity() && hasMetaIdentity) {
                 final LPSZ putMetaPath = path.trimTo(partitionPathLen).concat(metadataFile).$();
                 fdCache.putParquetMeta(

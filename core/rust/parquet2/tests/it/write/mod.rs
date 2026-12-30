@@ -670,3 +670,80 @@ fn compressor_multiple_pages() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn compressor_high_entropy_short_circuit_roundtrip_v1_and_v2() -> Result<()> {
+    use parquet2::compression::ZstdLevel;
+
+    for version in [Version::V1, Version::V2] {
+        for compression in [
+            CompressionOptions::Lz4Raw,
+            CompressionOptions::Zstd(Some(ZstdLevel::try_new(1).unwrap())),
+        ] {
+            let options = WriteOptions {
+                write_statistics: false,
+                version,
+                bloom_filter_fpp: 0.0,
+            };
+            let type_ = ParquetType::from_physical("col".to_string(), PhysicalType::Int32);
+            let schema = SchemaDescriptor::new("schema".to_string(), vec![type_]);
+            let descriptor = &schema.columns()[0].descriptor;
+
+            // 4 pages of 16_384 i32s (~64 KiB each >= 32 KiB) of high-entropy data.
+            let num_pages = 4usize;
+            let chunk_size = 16_384usize;
+            let mut state = 0xD1B5_4A32_D192_ED03u64;
+            let mut all_pages: Vec<Result<Page>> = Vec::with_capacity(num_pages);
+            let mut last_expected = Vec::new();
+            for p in 0..num_pages {
+                let mut values = Vec::with_capacity(chunk_size);
+                for _ in 0..chunk_size {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    values.push(Some(state as i32));
+                }
+                let page = match version {
+                    Version::V1 => array_to_page_v1(&values, &options, descriptor)?,
+                    Version::V2 => {
+                        array_to_page(&Array::Int32(values.clone()), &options, descriptor)?
+                    }
+                };
+                if p == num_pages - 1 {
+                    last_expected = values;
+                }
+                all_pages.push(Ok(page));
+            }
+
+            let pages = DynStreamingIterator::new(Compressor::new(
+                all_pages.into_iter(),
+                compression,
+                vec![],
+                1.2,
+            ));
+            let columns = std::iter::once(Ok(pages));
+
+            let writer = Cursor::new(vec![]);
+            let mut writer = FileWriter::new(writer, schema, options, None);
+            writer.write(DynIter::new(columns), &[])?;
+            writer.end(None)?;
+
+            let file_bytes = writer.into_inner().into_inner();
+            let metadata = read_metadata(&mut Cursor::new(&file_bytes))?;
+            assert_eq!(
+                metadata.row_groups[0].columns()[0].compression(),
+                parquet2::compression::Compression::Uncompressed,
+                "high-entropy multi-page chunk must fall back to Uncompressed ({version:?}, {compression:?})"
+            );
+            assert_eq!(metadata.row_groups[0].num_rows(), chunk_size * num_pages);
+
+            let (array, _) = read_column(&mut Cursor::new(&file_bytes))?;
+            let values = match array {
+                Array::Int32(v) => v,
+                _ => panic!("expected Int32 array"),
+            };
+            assert_eq!(values, last_expected);
+        }
+    }
+    Ok(())
+}

@@ -51,15 +51,16 @@ use crate::kernel::expr::ops::pattern::segments::{
 use crate::kernel::expr::ops::text::kernels::{
     heads, is_ascii, is_null, lengths, map1_simd, settle, ViewMap1, Views,
 };
+use crate::kernel::expr::ops::text::search::prepare_strpos_positive;
 use crate::kernel::expr::ops::text::{is_constant, is_null_constant, text_arg};
 use crate::kernel::expr::ops::Family;
 use crate::kernel::expr::prepared::{
     PrepareFn, Prepared, PreparedKernel, Preparer, SetupArgs, SetupCx,
 };
-use crate::kernel::expr::program::{Context, RawInstr};
-use crate::kernel::expr::registry::{declared_type, Args, Conversion, Cx, Op, Scope};
+use crate::kernel::expr::program::{flags, Context, Program, RawInstr};
+use crate::kernel::expr::registry::{self, declared_type, Args, Conversion, Cx, Mode, Op, Scope};
 use crate::kernel::expr::types::{tag, SqlType};
-use crate::kernel::expr::vector::Vector;
+use crate::kernel::expr::vector::{Vector, MAX_WIDTH};
 use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View, LEN_MASK};
 use crate::kernel::simd::Simd as Isa;
 use regex_automata::util::prefilter::Prefilter as MultiPrefilter;
@@ -389,8 +390,17 @@ fn compile_literal<E: PatternEncoding>(
     is_insensitive: bool,
     allocator: &QdbAllocator,
 ) -> KernelResult<Segments<E>> {
-    const CUT: Unit16 = [b'%', 0];
     let pattern = pattern::<Utf16>(args)?.unwrap_or_default();
+    let (segments, _) = compile_literal_units::<E>(pattern, is_insensitive, allocator)?;
+    Ok(segments)
+}
+
+fn compile_literal_units<E: PatternEncoding>(
+    pattern: &[Unit16],
+    is_insensitive: bool,
+    allocator: &QdbAllocator,
+) -> KernelResult<(Segments<E>, bool)> {
+    const CUT: Unit16 = [b'%', 0];
     let mut builder = Builder::<E>::new(is_insensitive, allocator);
     builder.match_units();
     let (is_open, literal) = match pattern.strip_prefix(&[CUT]) {
@@ -411,12 +421,12 @@ fn compile_literal<E: PatternEncoding>(
         lower.extend_from_slice(literal)?;
     }
     let mut encoded = AcVec::new_in(allocator.clone());
-    E::encode(&lower, &mut encoded)?;
+    let is_whole = E::encode(&lower, &mut encoded)?;
     builder.literal(&encoded)?;
     if is_open {
         builder.cut()?;
     }
-    builder.finish()
+    Ok((builder.finish()?, is_whole))
 }
 
 fn prepare_glob(cx: &SetupCx, args: &Args) -> Result<Prepared, Fault> {
@@ -1563,4 +1573,683 @@ impl PreparedKernel for FoldedMatch {
             }
         }
     }
+}
+
+/// Compiled UTF-8 pattern matcher extracted from a single-column constant-pattern predicate
+/// (`LIKE`, `ILIKE`, `GLOB`, fused `LIKE ... OR LIKE ...`, `STRPOS > 0`), evaluated directly
+/// against raw Parquet UTF-8 `ByteArray` page bytes.
+pub(crate) struct PageTextMatcher {
+    kind: PageTextKind,
+    /// Whether a matching row must also be valid UTF-8 (`VARCHAR` regex-mode `LIKE`/`ILIKE`
+    /// or `STRPOS` reading `VARCHAR` as `STRING`).
+    is_checked: bool,
+    /// Whether `FoldedMatch` (`STRING ILIKE`) requires the page payload to be pure ASCII
+    /// because the lowercased ASCII literal contains `'i'` or `'k'` (into which `U+0130` and
+    /// `U+212A` fold under `Character.toLowerCase`).
+    needs_ascii_for_folded: bool,
+}
+
+enum PageTextKind {
+    /// Matches no row (neither NULL nor any non-null value).
+    Never,
+    /// Single `Segments<Utf8>` pattern with a non-empty mandatory literal needle.
+    Segments {
+        segments: Box<Segments<Utf8>, QdbAllocator>,
+        is_by_units: bool,
+        is_contains_exact: bool,
+    },
+    /// Fused `col LIKE '%a%' OR col LIKE '%b%' ...` on `VARCHAR`.
+    MultiContains {
+        prefilter: MultiPrefilter,
+        needles: AcVec<Needle<Utf8>>,
+    },
+}
+
+impl PageTextMatcher {
+    /// A matcher that rejects every row (e.g. contradictory `LIKE ... AND IS NULL`).
+    pub(crate) fn never() -> Self {
+        Self {
+            kind: PageTextKind::Never,
+            is_checked: false,
+            needs_ascii_for_folded: false,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_never(&self) -> bool {
+        matches!(self.kind, PageTextKind::Never)
+    }
+
+    #[inline(always)]
+    pub(crate) fn needs_ascii_for_folded(&self) -> bool {
+        self.needs_ascii_for_folded
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_multi_contains(&self) -> bool {
+        matches!(self.kind, PageTextKind::MultiContains { .. })
+    }
+
+    /// Returns the raw needle bytes when this matcher drives a case-sensitive single-needle
+    /// `memchr::memmem::Finder` scan.
+    #[inline(always)]
+    pub(crate) fn case_sensitive_needle(&self) -> Option<&[u8]> {
+        match &self.kind {
+            PageTextKind::Segments { segments, .. } => {
+                let needle = segments.best_required_literal()?;
+                (!needle.has_fold()).then(|| needle.units())
+            }
+            _ => None,
+        }
+    }
+
+    /// Static selectivity rank for choosing the primary page-scanning predicate when a single
+    /// column carries multiple text conjuncts (higher tuple is preferred).
+    pub(crate) fn selectivity_rank(&self) -> (u8, usize, u8, usize) {
+        match &self.kind {
+            PageTextKind::Never => (4, usize::MAX, u8::MAX, usize::MAX),
+            PageTextKind::Segments { segments, .. } => {
+                let Some(needle) = segments.best_required_literal() else {
+                    return (0, 0, 0, 0);
+                };
+                let tier = if needle.has_fold() { 2 } else { 3 };
+                (
+                    tier,
+                    needle.len().min(8),
+                    u8::MAX - needle.rarest_frequency(),
+                    needle.len(),
+                )
+            }
+            PageTextKind::MultiContains { needles, .. } => {
+                let min_len = needles.iter().map(Needle::len).min().unwrap_or(0);
+                (1, min_len.min(8), 0, min_len)
+            }
+        }
+    }
+
+    /// Finds the leftmost candidate span `(hit_start, hit_end)` in `haystack` starting at `from`.
+    #[inline(always)]
+    pub(crate) fn find_next<S: Isa>(
+        &self,
+        simd: S,
+        finder: Option<&memchr::memmem::Finder<'_>>,
+        haystack: &[u8],
+        from: usize,
+    ) -> Option<(usize, usize)> {
+        if from >= haystack.len() {
+            return None;
+        }
+        match &self.kind {
+            PageTextKind::Never => None,
+            PageTextKind::Segments { segments, .. } => {
+                let needle = segments.best_required_literal()?;
+                if !needle.has_fold() {
+                    let hit = match finder {
+                        Some(f) => f.find(&haystack[from..]).map(|off| from + off)?,
+                        None => needle.find_in_buffer::<false, _>(simd, haystack, from)?,
+                    };
+                    Some((hit, hit + needle.len()))
+                } else {
+                    let hit = needle.find_in_buffer::<true, _>(simd, haystack, from)?;
+                    Some((hit, hit + needle.len()))
+                }
+            }
+            PageTextKind::MultiContains { prefilter, .. } => prefilter
+                .find(haystack, RegexSpan { start: from, end: haystack.len() })
+                .map(|span| (span.start, span.end)),
+        }
+    }
+
+    /// Evaluates the full predicate on `row_bytes` after `self.find_next` already confirmed a
+    /// non-crossing hit of `self`'s mandatory literal inside `row_bytes`.
+    #[inline(always)]
+    pub(crate) fn matches_after_hit<S: Isa>(
+        &self,
+        simd: S,
+        row_bytes: &[u8],
+        page_is_ascii: bool,
+    ) -> bool {
+        match &self.kind {
+            PageTextKind::Never => false,
+            PageTextKind::Segments { segments, is_by_units, is_contains_exact } => {
+                if *is_contains_exact {
+                    return !self.is_checked
+                        || page_is_ascii
+                        || std::str::from_utf8(row_bytes).is_ok();
+                }
+                self.matches_segments(simd, segments, *is_by_units, row_bytes, page_is_ascii)
+            }
+            PageTextKind::MultiContains { needles, .. } => needles
+                .iter()
+                .any(|n| n.find_with(simd, row_bytes, 0).is_some()),
+        }
+    }
+
+    /// Evaluates the full predicate on `row_bytes` from scratch (used for secondary conjuncts
+    /// on the same column or `MultiContains` verification).
+    #[inline(always)]
+    pub(crate) fn matches_row<S: Isa>(
+        &self,
+        simd: S,
+        row_bytes: &[u8],
+        page_is_ascii: bool,
+    ) -> bool {
+        match &self.kind {
+            PageTextKind::Never => false,
+            PageTextKind::Segments { segments, is_by_units, .. } => {
+                self.matches_segments(simd, segments, *is_by_units, row_bytes, page_is_ascii)
+            }
+            PageTextKind::MultiContains { needles, .. } => needles
+                .iter()
+                .any(|n| n.find_with(simd, row_bytes, 0).is_some()),
+        }
+    }
+
+    #[inline(always)]
+    fn matches_segments<S: Isa>(
+        &self,
+        simd: S,
+        segments: &Segments<Utf8>,
+        is_by_units: bool,
+        row_bytes: &[u8],
+        page_is_ascii: bool,
+    ) -> bool {
+        if row_bytes.len() < segments.min_len() {
+            return false;
+        }
+        let lit = segments.literal();
+        let matched = match segments.shape() {
+            Shape::Never => return false,
+            Shape::Always => true,
+            Shape::Equal => row_bytes.len() == lit.len() && lit.equals(simd, row_bytes),
+            Shape::Prefix => lit.is_at(simd, row_bytes, 0),
+            Shape::Suffix => lit.is_at(simd, row_bytes, row_bytes.len() - lit.len()),
+            Shape::Contains => lit.find_with(simd, row_bytes, 0).is_some(),
+            Shape::General => {
+                if is_by_units || page_is_ascii || row_bytes.is_ascii() {
+                    segments.is_match_with::<Units, _>(simd, row_bytes)
+                } else {
+                    segments.is_match_with::<Chars, _>(simd, row_bytes)
+                }
+            }
+        };
+        if !matched {
+            return false;
+        }
+        // A valid UTF-8 literal makes an Equal match valid UTF-8 automatically.
+        !self.is_checked
+            || segments.shape() == Shape::Equal
+            || page_is_ascii
+            || std::str::from_utf8(row_bytes).is_ok()
+    }
+}
+
+enum ConstUtf16<'a> {
+    Null,
+    Borrowed(&'a [Unit16]),
+    Owned(AcVec<Unit16>),
+}
+
+impl ConstUtf16<'_> {
+    fn as_slice(&self) -> Option<&[Unit16]> {
+        match self {
+            ConstUtf16::Null => None,
+            ConstUtf16::Borrowed(units) => Some(units),
+            ConstUtf16::Owned(units) => Some(units.as_slice()),
+        }
+    }
+}
+
+enum ConstUtf8<'a> {
+    Null,
+    Borrowed(&'a [u8]),
+    Owned(AcVec<u8>),
+}
+
+impl ConstUtf8<'_> {
+    fn as_slice(&self) -> Option<&[u8]> {
+        match self {
+            ConstUtf8::Null => None,
+            ConstUtf8::Borrowed(bytes) => Some(bytes),
+            ConstUtf8::Owned(bytes) => Some(bytes.as_slice()),
+        }
+    }
+}
+
+fn read_constant_raw(program: &Program, at: u32) -> KernelResult<[u8; MAX_WIDTH]> {
+    let constant = *program.constant(at)?;
+    let mut raw = [0u8; MAX_WIDTH];
+    for (chunk, word) in raw.as_chunks_mut().0.iter_mut().zip(constant) {
+        *chunk = word.to_le_bytes();
+    }
+    Ok(raw)
+}
+
+fn is_encoding_conversion(op: Op, source: SqlType, target: SqlType) -> bool {
+    let Op::Kernel(actual) = op else {
+        return false;
+    };
+    let Ok(Op::Kernel(expected)) =
+        registry::conversion(source, Conversion { target, mode: Mode::Implicit })
+    else {
+        return false;
+    };
+    std::ptr::fn_addr_eq(actual.run, expected.run)
+}
+
+fn has_unpaired_surrogate(units: &[Unit16]) -> bool {
+    char::decode_utf16(units.iter().map(|&u| u16::from_le_bytes(u))).any(|r| r.is_err())
+}
+
+fn extract_const_utf16<'a>(
+    program: &'a Program,
+    arg: u16,
+    allocator: &QdbAllocator,
+) -> KernelResult<Option<ConstUtf16<'a>>> {
+    let instr = program.instr(arg as usize)?;
+    if instr.is_leaf() {
+        if let Op::Constant { at } = instr.op {
+            if instr.ty.tag() == tag::NULL {
+                return Ok(Some(ConstUtf16::Null));
+            }
+            if instr.ty == SqlType::STRING {
+                let raw = read_constant_raw(program, at)?;
+                let view = View::of_value_bytes(&raw);
+                if view.is_null() {
+                    return Ok(Some(ConstUtf16::Null));
+                }
+                // SAFETY: `constant` holds a `SqlType::STRING` `View` pointing into `program.pool()`.
+                let units = unsafe { view.units::<Utf16>() };
+                return Ok(Some(ConstUtf16::Borrowed(units)));
+            }
+        }
+        return Ok(None);
+    }
+    let args = program.args(instr);
+    if args.len() != 1 || instr.ty != SqlType::STRING {
+        return Ok(None);
+    }
+    let child = program.instr(args[0] as usize)?;
+    if !child.is_leaf() {
+        return Ok(None);
+    }
+    let Op::Constant { at } = child.op else {
+        return Ok(None);
+    };
+    if !is_encoding_conversion(instr.op, child.ty, SqlType::STRING) {
+        return Ok(None);
+    }
+    let raw = read_constant_raw(program, at)?;
+    match child.ty.tag() {
+        tag::VARCHAR => {
+            let view = View::of_value_bytes(&raw);
+            if view.is_null() {
+                return Ok(Some(ConstUtf16::Null));
+            }
+            // SAFETY: `constant` holds a `SqlType::VARCHAR` `View` pointing into `program.pool()`.
+            let bytes = unsafe { view.units::<Utf8>() };
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                // `varchar_to_string` yields NULL on invalid UTF-8.
+                return Ok(Some(ConstUtf16::Null));
+            };
+            let mut out = AcVec::with_capacity_in(bytes.len(), allocator.clone())?;
+            let mut pair = [0u16; 2];
+            for ch in text.chars() {
+                for &mut u in ch.encode_utf16(&mut pair) {
+                    out.push(u.to_le_bytes())?;
+                }
+            }
+            Ok(Some(ConstUtf16::Owned(out)))
+        }
+        tag::CHAR => {
+            let code = u16::from_le_bytes([raw[0], raw[1]]);
+            if code == 0 {
+                return Ok(Some(ConstUtf16::Null));
+            }
+            let mut out = AcVec::with_capacity_in(1, allocator.clone())?;
+            out.push(code.to_le_bytes())?;
+            Ok(Some(ConstUtf16::Owned(out)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn extract_const_utf8<'a>(
+    program: &'a Program,
+    arg: u16,
+    allocator: &QdbAllocator,
+) -> KernelResult<Option<ConstUtf8<'a>>> {
+    let instr = program.instr(arg as usize)?;
+    if instr.is_leaf() {
+        if let Op::Constant { at } = instr.op {
+            if instr.ty.tag() == tag::NULL {
+                return Ok(Some(ConstUtf8::Null));
+            }
+            if instr.ty == SqlType::VARCHAR {
+                let raw = read_constant_raw(program, at)?;
+                let view = View::of_value_bytes(&raw);
+                if view.is_null() {
+                    return Ok(Some(ConstUtf8::Null));
+                }
+                // SAFETY: `constant` holds a `SqlType::VARCHAR` `View` pointing into `program.pool()`.
+                let bytes = unsafe { view.units::<Utf8>() };
+                return Ok(Some(ConstUtf8::Borrowed(bytes)));
+            }
+        }
+        return Ok(None);
+    }
+    let args = program.args(instr);
+    if args.len() != 1 || instr.ty != SqlType::VARCHAR {
+        return Ok(None);
+    }
+    let child = program.instr(args[0] as usize)?;
+    if !child.is_leaf() {
+        return Ok(None);
+    }
+    let Op::Constant { at } = child.op else {
+        return Ok(None);
+    };
+    if !is_encoding_conversion(instr.op, child.ty, SqlType::VARCHAR) {
+        return Ok(None);
+    }
+    let raw = read_constant_raw(program, at)?;
+    match child.ty.tag() {
+        tag::STRING => {
+            let view = View::of_value_bytes(&raw);
+            if view.is_null() {
+                return Ok(Some(ConstUtf8::Null));
+            }
+            // SAFETY: `constant` holds a `SqlType::STRING` `View` pointing into `program.pool()`.
+            let units = unsafe { view.units::<Utf16>() };
+            let mut out = AcVec::with_capacity_in(units.len(), allocator.clone())?;
+            let mut buf = [0u8; 4];
+            for decoded in char::decode_utf16(units.iter().map(|&u| u16::from_le_bytes(u))) {
+                let Ok(ch) = decoded else {
+                    return Ok(None);
+                };
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes())?;
+            }
+            Ok(Some(ConstUtf8::Owned(out)))
+        }
+        tag::CHAR => {
+            let code = u16::from_le_bytes([raw[0], raw[1]]);
+            if code == 0 {
+                return Ok(Some(ConstUtf8::Null));
+            }
+            let Some(ch) = char::from_u32(code as u32) else {
+                return Ok(None);
+            };
+            let mut out = AcVec::with_capacity_in(4, allocator.clone())?;
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes())?;
+            Ok(Some(ConstUtf8::Owned(out)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn finish_segments_matcher(
+    segments: Segments<Utf8>,
+    is_by_units: bool,
+    is_checked: bool,
+    needs_ascii_for_folded: bool,
+    allocator: &QdbAllocator,
+) -> KernelResult<Option<PageTextMatcher>> {
+    if segments.shape() == Shape::Never {
+        return Ok(Some(PageTextMatcher::never()));
+    }
+    if segments.best_required_literal().is_none() {
+        return Ok(None);
+    }
+    let is_contains_exact = segments.shape() == Shape::Contains;
+    let segments = Box::try_new_in(segments, allocator.clone())?;
+    Ok(Some(PageTextMatcher {
+        kind: PageTextKind::Segments { segments, is_by_units, is_contains_exact },
+        is_checked,
+        needs_ascii_for_folded,
+    }))
+}
+
+/// Extracts a page-scannable UTF-8 text matcher from conjunct instruction `instr_at` on `column`,
+/// or `Ok(None)` when the conjunct is not a supported constant-pattern text predicate.
+pub(crate) fn extract_page_pattern(
+    program: &Program,
+    instr_at: u16,
+    column: u32,
+    allocator: &QdbAllocator,
+) -> KernelResult<Option<PageTextMatcher>> {
+    let instr = program.instr(instr_at as usize)?;
+    if instr.can_fail {
+        return Ok(None);
+    }
+    let Op::Prepared(preparer) = instr.op else {
+        return Ok(None);
+    };
+    let args = program.args(instr);
+    if args.len() < 2 {
+        return Ok(None);
+    }
+    let col_instr = program.instr(args[0] as usize)?;
+    let Op::Column { index } = col_instr.op else {
+        return Ok(None);
+    };
+    if index != column {
+        return Ok(None);
+    }
+    let prepare = preparer.prepare;
+
+    // 0. Fused `STRPOS(col, const) > 0` (`LT_INT(0, pos)`) and `>= 1` (`LT_INT[NEGATED](pos, 1)`).
+    // Note: `fuse_strpos_positive` preserves `raw.flags` (including `NEGATED` from `>= 1`) on
+    // the fused `Instr` even though `StrposPositive` evaluates the positive predicate directly.
+    let strpos_cfg =
+        if std::ptr::fn_addr_eq(prepare, prepare_strpos_positive::<Utf8, false> as PrepareFn) {
+            Some((false, false))
+        } else if std::ptr::fn_addr_eq(prepare, prepare_strpos_positive::<Utf8, true> as PrepareFn)
+        {
+            Some((false, true))
+        } else if std::ptr::fn_addr_eq(
+            prepare,
+            prepare_strpos_positive::<Utf16, false> as PrepareFn,
+        ) {
+            Some((true, false))
+        } else {
+            None
+        };
+    if let Some((is_utf16, is_checked)) = strpos_cfg {
+        let mut utf8_owned = AcVec::new_in(allocator.clone());
+        let utf8_bytes: &[u8] = if is_utf16 {
+            let Some(const_pat) = extract_const_utf16(program, args[1], allocator)? else {
+                return Ok(None);
+            };
+            let Some(units) = const_pat.as_slice() else {
+                return Ok(Some(PageTextMatcher::never()));
+            };
+            if units.is_empty() || has_unpaired_surrogate(units) {
+                return Ok(None);
+            }
+            let is_whole = Utf8::encode(units, &mut utf8_owned)?;
+            if !is_whole || utf8_owned.is_empty() {
+                return Ok(None);
+            }
+            utf8_owned.as_slice()
+        } else {
+            let Some(const_pat) = extract_const_utf8(program, args[1], allocator)? else {
+                return Ok(None);
+            };
+            let Some(bytes) = const_pat.as_slice() else {
+                return Ok(Some(PageTextMatcher::never()));
+            };
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            utf8_owned.extend_from_slice(bytes)?;
+            utf8_owned.as_slice()
+        };
+        let mut builder = Builder::<Utf8>::new(false, allocator);
+        builder.match_units();
+        builder.cut()?;
+        builder.literal(utf8_bytes)?;
+        builder.cut()?;
+        let segments = builder.finish()?;
+        return finish_segments_matcher(segments, false, is_checked, false, allocator);
+    }
+
+    if instr.flags & flags::NEGATED != 0 {
+        return Ok(None);
+    }
+
+    // 1. `LIKE` / `ILIKE` literal fast-path kernels (`prepare_literal`).
+    if std::ptr::fn_addr_eq(prepare, prepare_literal::<Utf8, false> as PrepareFn)
+        || std::ptr::fn_addr_eq(prepare, prepare_literal::<Utf8, true> as PrepareFn)
+        || std::ptr::fn_addr_eq(prepare, prepare_literal::<Utf16, false> as PrepareFn)
+    {
+        let is_insensitive =
+            std::ptr::fn_addr_eq(prepare, prepare_literal::<Utf8, true> as PrepareFn);
+        let is_utf16 = std::ptr::fn_addr_eq(prepare, prepare_literal::<Utf16, false> as PrepareFn);
+        let Some(const_pat) = extract_const_utf16(program, args[1], allocator)? else {
+            return Ok(None);
+        };
+        let Some(pat) = const_pat.as_slice() else {
+            return Ok(Some(PageTextMatcher::never()));
+        };
+        if pat.is_empty() {
+            return Ok(Some(PageTextMatcher::never()));
+        }
+        if is_utf16 && has_unpaired_surrogate(pat) {
+            return Ok(None);
+        }
+        let (segments, is_whole) = compile_literal_units::<Utf8>(pat, is_insensitive, allocator)?;
+        if is_utf16 && !is_whole {
+            return Ok(None);
+        }
+        return finish_segments_matcher(segments, false, false, false, allocator);
+    }
+
+    // 2. General `LIKE` / `ILIKE` regex-mode kernels (`prepare_like`).
+    if std::ptr::fn_addr_eq(prepare, prepare_like::<Utf8, false> as PrepareFn)
+        || std::ptr::fn_addr_eq(prepare, prepare_like::<Utf8, true> as PrepareFn)
+        || std::ptr::fn_addr_eq(prepare, prepare_like::<Utf16, false> as PrepareFn)
+        || std::ptr::fn_addr_eq(prepare, prepare_like::<Utf16, true> as PrepareFn)
+    {
+        let is_insensitive = std::ptr::fn_addr_eq(prepare, prepare_like::<Utf8, true> as PrepareFn)
+            || std::ptr::fn_addr_eq(prepare, prepare_like::<Utf16, true> as PrepareFn);
+        let is_utf16 = std::ptr::fn_addr_eq(prepare, prepare_like::<Utf16, false> as PrepareFn)
+            || std::ptr::fn_addr_eq(prepare, prepare_like::<Utf16, true> as PrepareFn);
+        let Some(const_pat) = extract_const_utf16(program, args[1], allocator)? else {
+            return Ok(None);
+        };
+        let Some(pat) = const_pat.as_slice() else {
+            return Ok(Some(PageTextMatcher::never()));
+        };
+        if pat.is_empty() {
+            return Ok(Some(PageTextMatcher::never()));
+        }
+        if is_utf16 && has_unpaired_surrogate(pat) {
+            return Ok(None);
+        }
+        let segments = match compile_like::<Utf8>(pat, is_insensitive, allocator) {
+            Ok(s) => s,
+            Err(Fault::Value(_)) => return Ok(None),
+            Err(Fault::Kernel(e)) => return Err(e),
+        };
+        return finish_segments_matcher(segments, false, !is_utf16, false, allocator);
+    }
+
+    // 3. `STRING ILIKE` folded literal (`prepare_folded`).
+    if std::ptr::fn_addr_eq(prepare, prepare_folded as PrepareFn) {
+        let Some(const_pat) = extract_const_utf16(program, args[1], allocator)? else {
+            return Ok(None);
+        };
+        let Some(pat) = const_pat.as_slice() else {
+            return Ok(Some(PageTextMatcher::never()));
+        };
+        if pat.is_empty() {
+            return Ok(Some(PageTextMatcher::never()));
+        }
+        if has_unpaired_surrogate(pat) {
+            return Ok(None);
+        }
+        let (segments, is_whole) = compile_literal_units::<Utf8>(pat, true, allocator)?;
+        if !is_whole {
+            return Ok(None);
+        }
+        let lit = segments.literal().units();
+        if lit.is_empty() || !lit.is_ascii() {
+            return Ok(None);
+        }
+        // In Unicode simple lowercase (`case::lower_unit`), only U+0130 ('i') and U+212A ('k')
+        // fold from non-ASCII BMP units into ASCII.
+        let needs_ascii_for_folded = lit.iter().any(|&b| b == b'i' || b == b'k');
+        return finish_segments_matcher(segments, false, false, needs_ascii_for_folded, allocator);
+    }
+
+    // 4. `GLOB` on `VARCHAR`.
+    if std::ptr::fn_addr_eq(prepare, prepare_glob as PrepareFn) {
+        let Some(const_pat) = extract_const_utf8(program, args[1], allocator)? else {
+            return Ok(None);
+        };
+        let Some(pat) = const_pat.as_slice() else {
+            return Ok(Some(PageTextMatcher::never()));
+        };
+        let segments = compile_glob(pat, allocator)?;
+        return finish_segments_matcher(segments, true, false, false, allocator);
+    }
+
+    // 5. Fused `col LIKE '%a%' OR col LIKE '%b%' ...` (`prepare_multi_contains`).
+    if std::ptr::fn_addr_eq(prepare, prepare_multi_contains as PrepareFn) {
+        const PCT: Unit16 = [b'%', 0];
+        let count = args.len() - 1;
+        let mut needles = AcVec::with_capacity_in(count, allocator.clone())?;
+        let mut encoded = AcVec::new_in(allocator.clone());
+        for &pat_arg in &args[1..] {
+            let Some(const_pat) = extract_const_utf16(program, pat_arg, allocator)? else {
+                return Ok(None);
+            };
+            let Some(pat) = const_pat.as_slice() else {
+                return Ok(None);
+            };
+            let mid = pat
+                .strip_prefix(&[PCT])
+                .and_then(|u| u.strip_suffix(&[PCT]))
+                .unwrap_or(pat);
+            encoded.clear();
+            Utf8::encode(mid, &mut encoded)?;
+            if encoded.is_empty() {
+                return Ok(None);
+            }
+            let needle = Needle::<Utf8>::new::<false>(&encoded, allocator)?;
+            if !needles
+                .iter()
+                .any(|existing: &Needle<Utf8>| existing.units() == needle.units())
+            {
+                needles.push(needle)?;
+            }
+        }
+        if needles.is_empty() {
+            return Ok(None);
+        }
+        if needles.len() == 1 {
+            let mut builder = Builder::<Utf8>::new(false, allocator);
+            builder.match_units();
+            builder.cut()?;
+            builder.literal(needles[0].units())?;
+            builder.cut()?;
+            let segments = builder.finish()?;
+            return finish_segments_matcher(segments, false, false, false, allocator);
+        }
+        let mut slices = AcVec::with_capacity_in(needles.len(), allocator.clone())?;
+        for needle in needles.iter() {
+            slices.push(needle.units())?;
+        }
+        let Some(prefilter) = MultiPrefilter::new(MatchKind::LeftmostFirst, &slices) else {
+            return Ok(None);
+        };
+        return Ok(Some(PageTextMatcher {
+            kind: PageTextKind::MultiContains { prefilter, needles },
+            is_checked: false,
+            needs_ascii_for_folded: false,
+        }));
+    }
+
+    Ok(None)
 }

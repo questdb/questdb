@@ -154,7 +154,8 @@ public final class PhysicalFilter extends PhysicalOperator<BatchOperator> {
                     ? new DictionaryConjuncts((NativePredicate) evaluated, driverReads.consumedColumns, driverReads.stage0Columns)
                     : null;
             return new BatchFilter(columnCount, traits(), evaluated, driverReads.lateColumns, driverReads.lateAuxOnlyColumns,
-                    dictionaries, driverReads.isSecondaryParquet, missingChecks, isDirectBackwardSymbolEq && missingChecks != null);
+                    driverReads.consumedColumns, dictionaries, driverReads.isSecondaryParquet, missingChecks,
+                    isDirectBackwardSymbolEq && missingChecks != null);
         } catch (Throwable th) {
             Misc.free(evaluated, th);
             throw th;

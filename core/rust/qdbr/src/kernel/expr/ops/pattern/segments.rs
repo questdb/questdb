@@ -391,6 +391,17 @@ impl<E: SearchEncoding> Segments<E> {
         (out, count)
     }
 
+    /// The highest-scoring non-empty literal that every matching text must contain, or `None`
+    /// when the pattern has no mandatory non-empty literal.
+    pub fn best_required_literal(&self) -> Option<&Needle<E>> {
+        let (lits, count) = self.required_literals();
+        if count > 0 {
+            lits[0]
+        } else {
+            None
+        }
+    }
+
     /// Whether `text` matches the pattern, using the active SIMD tier.
     #[inline(always)]
     pub fn is_match_with<S: Steps<E>, T: Isa>(&self, simd: T, text: &[E::Unit]) -> bool {

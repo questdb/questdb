@@ -223,12 +223,23 @@ public class ParquetUniversalDictAndRfPushdownTest extends AbstractCairoTest {
                         + " WHERE sym IS NULL AND url LIKE '%needle%'";
                 assertBatchMatchesLegacy(symNullAndUrl, symNullAndUrl, compiler, context);
 
-                // E. Zero-I/O PLAIN short-circuit (has_dictionary == false)
-                final String plainOnly = "SELECT count() c, sum(id) s FROM " + src + " WHERE plain_url LIKE '%needle%'";
-                assertBatchMatchesLegacy(plainOnly, plainOnly, compiler, context);
-                final PlanAnalysis plainEv = runWithEvidence(plainOnly, compiler, context);
-                Assert.assertEquals("PLAIN-only column must not read dictionary pages on " + src,
-                        0L, plainEv.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES));
+                // E. PLAIN-only column: LIKE '%needle%' uses page-level SIMD text prefiltering while non-pattern
+                // predicates take the zero-I/O PLAIN short-circuit (has_dictionary == false).
+                final String plainLike = "SELECT count() c, sum(id) s FROM " + src + " WHERE plain_url LIKE '%needle%'";
+                assertBatchMatchesLegacy(plainLike, plainLike, compiler, context);
+                final PlanAnalysis plainLikeEv = runWithEvidence(plainLike, compiler, context);
+                Assert.assertTrue("PLAIN-only LIKE must drop rows via page-level text prefilter on " + src,
+                        plainLikeEv.getMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS) > 0);
+
+                final String plainNeq = "SELECT count() c, sum(id) s FROM " + src + " WHERE plain_url <> 'plain_row_1_other'";
+                assertBatchMatchesLegacy(plainNeq, plainNeq, compiler, context);
+                final PlanAnalysis plainNeqEv = runWithEvidence(plainNeq, compiler, context);
+                Assert.assertEquals("PLAIN-only non-pattern predicate must not read dictionary pages on " + src,
+                        0L, plainNeqEv.getMetric(PlanAnalysis.Metric.DICTIONARY_PAGES));
+                Assert.assertEquals("PLAIN-only non-pattern predicate must not drop rows in dictionary filter on " + src,
+                        0L, plainNeqEv.getMetric(PlanAnalysis.Metric.DICTIONARY_DROPPED_ROWS));
+                Assert.assertTrue("PLAIN-only non-pattern predicate must fall through to normal page decode on " + src,
+                        plainNeqEv.getMetric(PlanAnalysis.Metric.DECOMPRESSED_PAGES) > 0);
 
                 // F. LAYOUT_DICT propagation on driver-filtered VARCHAR
                 final String groupFiltered = "SELECT url, count() c FROM " + src + " WHERE url LIKE '%host_%' GROUP BY url";

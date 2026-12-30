@@ -45,6 +45,7 @@ use std::sync::Arc;
 
 mod adaptive;
 mod array;
+mod cse;
 pub(crate) mod decimal;
 mod dictionaries;
 mod draws;

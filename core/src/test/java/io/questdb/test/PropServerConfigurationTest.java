@@ -3454,7 +3454,54 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(16, new DefaultCairoConfiguration(root).getBatchReadLocatorOpenPartitions());
         Assert.assertEquals(65_536, cairo.getParquetPageIndexMinSliceRows());
         Assert.assertEquals(65_536, new DefaultCairoConfiguration(root).getParquetPageIndexMinSliceRows());
-        Assert.assertEquals(4, cairo.getBatchReadWorkerCount());
+        Assert.assertEquals(Math.min(16, Math.max(4, Os.getProcessCpuCount())), cairo.getBatchReadWorkerCount());
+        Assert.assertEquals(4, new DefaultCairoConfiguration(root).getBatchReadWorkerCount());
+
+        // Default scales with shared/query worker count clamped to [4, 16].
+        final int[][] sharedWorkerScaling = {
+                {1, 4},
+                {2, 4},
+                {4, 4},
+                {8, 8},
+                {12, 12},
+                {16, 16},
+                {32, 16},
+        };
+        for (int[] pair : sharedWorkerScaling) {
+            final Properties scalingProps = new Properties();
+            scalingProps.setProperty(PropertyKey.SHARED_WORKER_COUNT.getPropertyPath(), String.valueOf(pair[0]));
+            Assert.assertEquals(
+                    "shared.worker.count=" + pair[0],
+                    pair[1],
+                    newPropServerConfiguration(scalingProps).getCairoConfiguration().getBatchReadWorkerCount()
+            );
+        }
+        final int[][] queryWorkerScaling = {
+                {0, 4},
+                {3, 4},
+                {10, 10},
+                {16, 16},
+                {24, 16},
+                {257, 16},
+        };
+        for (int[] pair : queryWorkerScaling) {
+            final Properties scalingProps = new Properties();
+            scalingProps.setProperty(PropertyKey.SHARED_WORKER_COUNT.getPropertyPath(), "2");
+            scalingProps.setProperty(PropertyKey.SHARED_QUERY_WORKER_COUNT.getPropertyPath(), String.valueOf(pair[0]));
+            Assert.assertEquals(
+                    "shared.query.worker.count=" + pair[0],
+                    pair[1],
+                    newPropServerConfiguration(scalingProps).getCairoConfiguration().getBatchReadWorkerCount()
+            );
+        }
+        // Explicit cairo.sql.batch.read.worker.count overrides the scaled default.
+        final Properties explicitOverrideProps = new Properties();
+        explicitOverrideProps.setProperty(PropertyKey.SHARED_QUERY_WORKER_COUNT.getPropertyPath(), "16");
+        explicitOverrideProps.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT.getPropertyPath(), "2");
+        Assert.assertEquals(
+                2,
+                newPropServerConfiguration(explicitOverrideProps).getCairoConfiguration().getBatchReadWorkerCount()
+        );
 
         properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), "IO");
         properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES.getPropertyPath(), "64k");

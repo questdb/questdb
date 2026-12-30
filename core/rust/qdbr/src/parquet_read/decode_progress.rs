@@ -41,7 +41,7 @@ use std::sync::Arc;
 
 use parquet2::compression::Compression;
 use parquet2::encoding::Encoding;
-use parquet2::page::DataPageHeader;
+use parquet2::page::{DataPageHeader, DataPageHeaderExt};
 use parquet2::read::{SlicedDataPage, SlicedPage};
 
 use crate::allocator::{AcVec, QdbAllocator};
@@ -1629,6 +1629,15 @@ impl PageEntry {
     /// Whether the chunk stores the page compressed.
     pub(crate) fn is_compressed(&self) -> bool {
         self.header.as_ref().is_some_and(|h| h.is_compressed)
+    }
+
+    /// The value encoding declared by the page header, once parsed (without touching page body
+    /// bytes).
+    pub(crate) fn encoding(&self) -> Option<Encoding> {
+        self.header.as_ref().map(|h| match &h.header {
+            DataPageHeader::V1(d) => d.encoding(),
+            DataPageHeader::V2(d) => d.encoding(),
+        })
     }
 
     /// The bytes that the page takes decompressed, 0 when a decode reads it where it lies in the

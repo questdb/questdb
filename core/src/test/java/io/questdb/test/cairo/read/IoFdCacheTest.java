@@ -59,6 +59,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -793,6 +794,191 @@ public class IoFdCacheTest extends AbstractCairoTest {
                 failOpen.set(true);
                 final CairoException err = Assert.assertThrows(CairoException.class, () -> cache.openOrAcquire(customFf, p.$(), false, "t"));
                 TestUtils.assertContains(err.getFlyweightMessage(), "could not open column file");
+            }
+        });
+    }
+
+    @Test
+    public void testRandomAccessFadviseOnlyOnBufferedMissAndNeverForNativeOrDirect() throws Exception {
+        assertMemoryLeak(() -> {
+            final java.nio.file.Path pqFile = java.nio.file.Path.of(root, "fadvise_data.parquet");
+            final java.nio.file.Path colFile = java.nio.file.Path.of(root, "fadvise_col.d");
+            Files.write(pqFile, new byte[4096]);
+            Files.write(colFile, new byte[4096]);
+
+            final CopyOnWriteArrayList<long[]> fadviseCalls = new CopyOnWriteArrayList<>();
+            final AtomicBoolean allowCache = new AtomicBoolean(true);
+            final AtomicBoolean throwOnFadvise = new AtomicBoolean(false);
+            final AtomicBoolean failCloseOnThrow = new AtomicBoolean(false);
+            final AtomicLong lastOpenedFd = new AtomicLong(-1);
+            final AtomicLong lastClosedFd = new AtomicLong(-1);
+
+            final FilesFacade spyFf = new TestFilesFacadeImpl() {
+                @Override
+                public boolean close(long fd) {
+                    lastClosedFd.set(fd);
+                    final boolean closed = super.close(fd);
+                    if (throwOnFadvise.get() && failCloseOnThrow.get()) {
+                        return false;
+                    }
+                    return closed;
+                }
+
+                @Override
+                public void fadvise(long fd, long offset, long len, int advise) {
+                    fadviseCalls.add(new long[]{fd, offset, len, advise});
+                    if (throwOnFadvise.get()) {
+                        throw new RuntimeException("injected cache fadvise failure");
+                    }
+                    super.fadvise(fd, offset, len, advise);
+                }
+
+                @Override
+                public boolean isCachingSafe() {
+                    return allowCache.get();
+                }
+
+                @Override
+                public long openRONoCache(LPSZ name) {
+                    final long fd = super.openRONoCache(name);
+                    lastOpenedFd.set(fd);
+                    return fd;
+                }
+            };
+
+            try (IoFdCache cache = new IoFdCache(8); Path p = new Path()) {
+                // 1. Native column files (isRandomAccess=false across all overloads) NEVER call fadvise.
+                p.of(colFile.toString());
+                final IoFdCache.CachedFd n1 = cache.openOrAcquire(spyFf, p.$(), false, "t_native");
+                CairoException.rethrowCleanupFailure(n1.release(null));
+                final IoFdCache.CachedFd n2 = cache.openOrAcquire(spyFf, p.$(), false, "t_native", 0);
+                CairoException.rethrowCleanupFailure(n2.release(null));
+                final IoFdCache.CachedFd n3 = cache.openOrAcquire(spyFf, p.$(), true, "t_native", 0, false);
+                CairoException.rethrowCleanupFailure(n3.release(null));
+                Assert.assertEquals("native column opens must never call fadvise", 0, fadviseCalls.size());
+
+                // 2. Buffered random-access (Parquet) calls fadvise(fd, 0, 0, POSIX_FADV_RANDOM) ONCE on miss,
+                //    and zero extra times on warm hits; direct_io never calls fadvise.
+                p.of(pqFile.toString());
+                final IoFdCache.CachedFd pq1 = cache.openOrAcquire(spyFf, p.$(), false, "t_pq", 0, true);
+                final long pqFd1 = pq1.getFd();
+                CairoException.rethrowCleanupFailure(pq1.release(null));
+                Assert.assertEquals(1, fadviseCalls.size());
+                Assert.assertEquals(pqFd1, fadviseCalls.get(0)[0]);
+                Assert.assertEquals(0L, fadviseCalls.get(0)[1]);
+                Assert.assertEquals(0L, fadviseCalls.get(0)[2]);
+                Assert.assertEquals(io.questdb.std.Files.POSIX_FADV_RANDOM, fadviseCalls.get(0)[3]);
+
+                if (!Os.isWindows()) {
+                    final IoFdCache.CachedFd pqHit = cache.openOrAcquire(spyFf, p.$(), false, "t_pq", 0, true);
+                    Assert.assertEquals(pqFd1, pqHit.getFd());
+                    CairoException.rethrowCleanupFailure(pqHit.release(null));
+                    Assert.assertEquals("warm cache hit must not repeat fadvise", 1, fadviseCalls.size());
+
+                    final IoFdCache.CachedFd pqTry = cache.tryAcquire(spyFf, p.$(), false);
+                    Assert.assertNotNull(pqTry);
+                    Assert.assertEquals(pqFd1, pqTry.getFd());
+                    CairoException.rethrowCleanupFailure(pqTry.release(null));
+                    Assert.assertEquals(1, fadviseCalls.size());
+
+                    // After eviction, a fresh miss opens a new fd and advises POSIX_FADV_RANDOM once.
+                    Assert.assertEquals(1, cache.evictTable("t_pq"));
+                    final IoFdCache.CachedFd pqAfterEvict = cache.openOrAcquire(spyFf, p.$(), false, "t_pq", 0, true);
+                    final long pqFd2 = pqAfterEvict.getFd();
+                    CairoException.rethrowCleanupFailure(pqAfterEvict.release(null));
+                    Assert.assertEquals(2, fadviseCalls.size());
+                    Assert.assertEquals(pqFd2, fadviseCalls.get(1)[0]);
+                    Assert.assertEquals(io.questdb.std.Files.POSIX_FADV_RANDOM, fadviseCalls.get(1)[3]);
+                }
+
+                final int callsBeforeDirect = fadviseCalls.size();
+                final IoFdCache.CachedFd pqDirect = cache.openOrAcquire(spyFf, p.$(), true, "t_pq", 0, true);
+                CairoException.rethrowCleanupFailure(pqDirect.release(null));
+                Assert.assertEquals("direct_io random-access open must not call fadvise", callsBeforeDirect, fadviseCalls.size());
+            }
+
+            // 3. When caching is disabled (maxEntries == 0 or !isCachingSafe()), buffered random-access
+            //    STILL calls fadvise on every open, and native still never calls it.
+            fadviseCalls.clear();
+            try (IoFdCache disabled = new IoFdCache(0); Path p = new Path()) {
+                p.of(pqFile.toString());
+                final IoFdCache.CachedFd c1 = disabled.openOrAcquire(spyFf, p.$(), false, "t", 0, true);
+                final long fd1 = c1.getFd();
+                CairoException.rethrowCleanupFailure(c1.release(null));
+                final IoFdCache.CachedFd c2 = disabled.openOrAcquire(spyFf, p.$(), false, "t", 0, true);
+                final long fd2 = c2.getFd();
+                CairoException.rethrowCleanupFailure(c2.release(null));
+                Assert.assertEquals(2, fadviseCalls.size());
+                Assert.assertEquals(fd1, fadviseCalls.get(0)[0]);
+                Assert.assertEquals(fd2, fadviseCalls.get(1)[0]);
+
+                p.of(colFile.toString());
+                final IoFdCache.CachedFd nativeDisabled = disabled.openOrAcquire(spyFf, p.$(), false, "t", 0, false);
+                CairoException.rethrowCleanupFailure(nativeDisabled.release(null));
+                Assert.assertEquals(2, fadviseCalls.size());
+            }
+
+            fadviseCalls.clear();
+            allowCache.set(false);
+            try (IoFdCache uncached = new IoFdCache(8); Path p = new Path()) {
+                Assert.assertFalse(uncached.isEnabled(spyFf));
+                p.of(pqFile.toString());
+                final IoFdCache.CachedFd u1 = uncached.openOrAcquire(spyFf, p.$(), false, "t", 0, true);
+                final long uFd1 = u1.getFd();
+                CairoException.rethrowCleanupFailure(u1.release(null));
+                final IoFdCache.CachedFd u2 = uncached.openOrAcquire(spyFf, p.$(), false, "t", 0, true);
+                final long uFd2 = u2.getFd();
+                CairoException.rethrowCleanupFailure(u2.release(null));
+                Assert.assertEquals(0, uncached.getSize());
+                Assert.assertEquals(2, fadviseCalls.size());
+                Assert.assertEquals(uFd1, fadviseCalls.get(0)[0]);
+                Assert.assertEquals(io.questdb.std.Files.POSIX_FADV_RANDOM, fadviseCalls.get(0)[3]);
+                Assert.assertEquals(uFd2, fadviseCalls.get(1)[0]);
+                Assert.assertEquals(io.questdb.std.Files.POSIX_FADV_RANDOM, fadviseCalls.get(1)[3]);
+
+                p.of(colFile.toString());
+                final IoFdCache.CachedFd nativeUncached = uncached.openOrAcquire(spyFf, p.$(), false, "t", 0, false);
+                CairoException.rethrowCleanupFailure(nativeUncached.release(null));
+                Assert.assertEquals(0, uncached.getSize());
+                Assert.assertEquals(2, fadviseCalls.size());
+            } finally {
+                allowCache.set(true);
+            }
+
+            // 4. Fault injection: if fadvise throws, opened fd is closed (folding close failure if close
+            //    also fails), misses is not incremented, cache stays empty, and next open succeeds cleanly.
+            try (IoFdCache faultCache = new IoFdCache(8); Path p = new Path()) {
+                p.of(pqFile.toString());
+                for (boolean failClose : new boolean[]{false, true}) {
+                    lastOpenedFd.set(-1);
+                    lastClosedFd.set(-1);
+                    throwOnFadvise.set(true);
+                    failCloseOnThrow.set(failClose);
+                    try {
+                        final RuntimeException err = Assert.assertThrows(
+                                RuntimeException.class,
+                                () -> faultCache.openOrAcquire(spyFf, p.$(), false, "t_fault", 0, true)
+                        );
+                        Assert.assertEquals("injected cache fadvise failure", err.getMessage());
+                        Assert.assertTrue(lastOpenedFd.get() >= 0);
+                        Assert.assertEquals(lastOpenedFd.get(), lastClosedFd.get());
+                        Assert.assertEquals(0, faultCache.getMisses());
+                        Assert.assertEquals(0, faultCache.getSize());
+                        if (failClose) {
+                            Assert.assertEquals(1, err.getSuppressed().length);
+                            Assert.assertTrue(err.getSuppressed()[0] instanceof CairoException);
+                            TestUtils.assertContains(((CairoException) err.getSuppressed()[0]).getFlyweightMessage(), "could not close column file");
+                        } else {
+                            Assert.assertEquals(0, err.getSuppressed().length);
+                        }
+                    } finally {
+                        throwOnFadvise.set(false);
+                        failCloseOnThrow.set(false);
+                    }
+                }
+                final IoFdCache.CachedFd recovered = faultCache.openOrAcquire(spyFf, p.$(), false, "t_fault", 0, true);
+                CairoException.rethrowCleanupFailure(recovered.release(null));
+                Assert.assertEquals(1, faultCache.getMisses());
             }
         });
     }

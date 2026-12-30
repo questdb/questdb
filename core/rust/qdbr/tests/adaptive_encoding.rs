@@ -1852,3 +1852,831 @@ fn duckdb_interop_delta_and_byte_stream_split() {
         }
     }
 }
+
+fn build_varchar_bufs(values: &[Option<&str>]) -> (Vec<u8>, Vec<[u8; 16]>) {
+    let mut data = Vec::new();
+    let mut aux = Vec::with_capacity(values.len());
+    for val in values {
+        match val {
+            None => {
+                let mut entry = [0u8; 16];
+                entry[0] = 4; // NULL flag
+                aux.push(entry);
+            }
+            Some(s) => {
+                let b = s.as_bytes();
+                let ascii_flag = if b.is_ascii() { 2u32 } else { 0u32 };
+                let mut entry = [0u8; 16];
+                if b.len() <= 9 {
+                    entry[0] = ((b.len() as u8) << 4) | 1 | (ascii_flag as u8);
+                    entry[1..1 + b.len()].copy_from_slice(b);
+                } else {
+                    let offset = data.len();
+                    data.extend_from_slice(b);
+                    let header = ((b.len() as u32) << 4) | ascii_flag;
+                    entry[0..4].copy_from_slice(&header.to_le_bytes());
+                    entry[4..10].copy_from_slice(&b[..6]);
+                    entry[10..12].copy_from_slice(&(offset as u16).to_le_bytes());
+                    entry[12..16].copy_from_slice(&((offset >> 16) as u32).to_le_bytes());
+                }
+                aux.push(entry);
+            }
+        }
+    }
+    (data, aux)
+}
+
+fn build_string_bufs(values: &[Option<&str>]) -> (Vec<u8>, Vec<i64>) {
+    let mut data = Vec::new();
+    let mut offsets = Vec::with_capacity(values.len());
+    for val in values {
+        offsets.push(data.len() as i64);
+        match val {
+            None => data.extend_from_slice(&(-1i32).to_le_bytes()),
+            Some(s) => {
+                let utf16: Vec<u16> = s.encode_utf16().collect();
+                data.extend_from_slice(&(utf16.len() as i32).to_le_bytes());
+                for u in utf16 {
+                    data.extend_from_slice(&u.to_le_bytes());
+                }
+            }
+        }
+    }
+    (data, offsets)
+}
+
+fn build_binary_bufs(values: &[Option<&[u8]>]) -> (Vec<u8>, Vec<i64>) {
+    let mut data = Vec::new();
+    let mut offsets = Vec::with_capacity(values.len());
+    for val in values {
+        offsets.push(data.len() as i64);
+        match val {
+            None => data.extend_from_slice(&(-1i64).to_le_bytes()),
+            Some(b) => {
+                data.extend_from_slice(&(b.len() as i64).to_le_bytes());
+                data.extend_from_slice(b);
+            }
+        }
+    }
+    (data, offsets)
+}
+
+fn column_compression(
+    parquet_bytes: &[u8],
+    rg_idx: usize,
+    col_idx: usize,
+) -> parquet2::compression::Compression {
+    let meta = read_metadata(&mut Cursor::new(parquet_bytes)).expect("read_metadata");
+    meta.row_groups[rg_idx].columns()[col_idx].compression()
+}
+
+#[test]
+fn writer_compression_from_i64_decodes_auto_and_rejects_invalid() {
+    use questdbr::parquet_write::{writer_compression_from_i64, WriterCompression};
+
+    assert_eq!(
+        writer_compression_from_i64(0).unwrap(),
+        WriterCompression::Explicit(CompressionOptions::Uncompressed)
+    );
+    assert_eq!(
+        writer_compression_from_i64(7).unwrap(),
+        WriterCompression::Explicit(CompressionOptions::Lz4Raw)
+    );
+    // Wire id 8 = AUTO; level 0 defaults ZSTD part to level 1.
+    assert_eq!(
+        writer_compression_from_i64(8).unwrap(),
+        WriterCompression::Auto(ZstdLevel::try_new(1).unwrap())
+    );
+    // Explicit ZSTD levels 1..=22 preserved under AUTO.
+    for level in [1i64, 3, 22] {
+        assert_eq!(
+            writer_compression_from_i64((level << 32) | 8).unwrap(),
+            WriterCompression::Auto(ZstdLevel::try_new(level as i32).unwrap())
+        );
+    }
+    // Invalid codec ids and out-of-range AUTO levels fail cleanly.
+    assert!(writer_compression_from_i64(-1).is_err());
+    assert!(writer_compression_from_i64(9).is_err());
+    assert!(writer_compression_from_i64((-1i64 << 32) | 8).is_err());
+    assert!(writer_compression_from_i64((23i64 << 32) | 8).is_err());
+}
+
+#[test]
+fn auto_compression_per_column_chunk_selection_and_bss_interaction() {
+    use parquet2::compression::Compression as Pq2Compression;
+    use questdbr::parquet_write::{writer_compression_from_i64, WriterCompression};
+
+    // RG0 = 1_000 rows (wide varlen chunks >= 32 KiB -> ZSTD),
+    // RG1 = 40 rows (tail row group < 32 KiB -> LZ4_RAW even on the same wide VARCHAR!).
+    let n = 1_040usize;
+    let rg_size = 1_000usize;
+
+    let ts: Vec<i64> = (0..n)
+        .map(|i| 1_700_000_000_000_000 + i as i64 * 1_000)
+        .collect();
+    let mono_int: Vec<i32> = (0..n).map(|i| 10_000 + i as i32 * 5).collect();
+    let smooth_dbl: Vec<f64> = (0..n).map(|i| 100.0 + i as f64 * 0.0025).collect();
+    let smooth_flt: Vec<f32> = (0..n).map(|i| 50.0 + i as f32 * 0.01).collect();
+    let flags: Vec<u8> = (0..n).map(|i| (i % 2) as u8).collect();
+    let uuids: Vec<[u8; 16]> = (0..n)
+        .map(|i| {
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            b[8..].copy_from_slice(&((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).to_le_bytes());
+            b
+        })
+        .collect();
+
+    // Wide high-cardinality VARCHAR (~96B/row -> ~96 KiB in RG0, ~3.8 KiB in RG1).
+    let wide_vc_owned: Vec<String> = (0..n)
+        .map(|i| {
+            format!(
+                "https://analytics.example.com/events/2026/05/session_{i:06}/page?utm_source=olap&k={i}"
+            )
+        })
+        .collect();
+    let wide_vc_refs: Vec<Option<&str>> = wide_vc_owned
+        .iter()
+        .enumerate()
+        .map(|(i, s)| if i % 17 == 0 { None } else { Some(s.as_str()) })
+        .collect();
+    let (wide_vc_data, wide_vc_aux) = build_varchar_bufs(&wide_vc_refs);
+
+    // Small inline VARCHAR (6B/row -> ~6 KiB < 32 KiB even in RG0 -> LZ4_RAW).
+    let small_vc_owned: Vec<String> = (0..n).map(|i| format!("s{i:05}")).collect();
+    let small_vc_refs: Vec<Option<&str>> =
+        small_vc_owned.iter().map(|s| Some(s.as_str())).collect();
+    let (small_vc_data, small_vc_aux) = build_varchar_bufs(&small_vc_refs);
+
+    // All-NULL VARCHAR -> tiny RLE def-level page (< 32 KiB -> LZ4_RAW).
+    let all_null_refs: Vec<Option<&str>> = vec![None; n];
+    let (null_vc_data, null_vc_aux) = build_varchar_bufs(&all_null_refs);
+
+    // Wide STRING (~96B/row -> >= 32 KiB in RG0 -> ZSTD).
+    let (wide_str_data, wide_str_offs) = build_string_bufs(&wide_vc_refs);
+
+    // Wide BINARY (~96B/row -> >= 32 KiB in RG0 -> ZSTD).
+    let wide_bin_refs: Vec<Option<&[u8]>> = wide_vc_refs
+        .iter()
+        .map(|opt| opt.map(|s| s.as_bytes()))
+        .collect();
+    let (wide_bin_data, wide_bin_offs) = build_binary_bufs(&wide_bin_refs);
+
+    // SYMBOL column with large strings (must ALWAYS stay LZ4_RAW under AUTO, never ZSTD).
+    let sym_labels: Vec<String> = (0..256)
+        .map(|i| format!("symbol_label_with_long_descriptive_name_{i:04}_padding_bytes"))
+        .collect();
+    let sym_label_refs: Vec<&str> = sym_labels.iter().map(String::as_str).collect();
+    let (sym_chars, sym_offs) = common::encode::serialize_as_symbols(&sym_label_refs);
+    let sym_keys: Vec<i32> = (0..n).map(|i| (i % 256) as i32).collect();
+
+    // Per-column overrides (packed with +1 codec offset: 1=UNCOMPRESSED, 5=ZSTD, 6=LZ4_RAW, 7=AUTO).
+    let ovr_lz4 = pack_config(0, 6, -1);
+    let ovr_uncomp = pack_config(0, 1, -1);
+    let ovr_zstd3 = pack_config(0, 5, 3);
+    let ovr_auto3 = pack_config(0, 7, 3);
+
+    let make_partition = |wide_ovr_cfg: i32| {
+        let ts_col = Column::from_raw_data(
+            0,
+            "ts",
+            ColumnType::new(ColumnTypeTag::Timestamp, 0).code(),
+            0,
+            n,
+            as_bytes(&ts).as_ptr(),
+            std::mem::size_of_val(ts.as_slice()),
+            null(),
+            0,
+            null(),
+            0,
+            true,
+            true,
+            0,
+        )
+        .unwrap();
+        let wide_vc_col = Column::from_raw_data(
+            1,
+            "wide_vc",
+            ColumnType::new(ColumnTypeTag::Varchar, 0).code(),
+            0,
+            n,
+            wide_vc_data.as_ptr(),
+            wide_vc_data.len(),
+            as_bytes(&wide_vc_aux).as_ptr(),
+            std::mem::size_of_val(wide_vc_aux.as_slice()),
+            null(),
+            0,
+            false,
+            false,
+            0,
+        )
+        .unwrap();
+        let small_vc_col = Column::from_raw_data(
+            2,
+            "small_vc",
+            ColumnType::new(ColumnTypeTag::Varchar, 0).code(),
+            0,
+            n,
+            small_vc_data.as_ptr(),
+            small_vc_data.len(),
+            as_bytes(&small_vc_aux).as_ptr(),
+            std::mem::size_of_val(small_vc_aux.as_slice()),
+            null(),
+            0,
+            false,
+            false,
+            0,
+        )
+        .unwrap();
+        let null_vc_col = Column::from_raw_data(
+            3,
+            "null_vc",
+            ColumnType::new(ColumnTypeTag::Varchar, 0).code(),
+            0,
+            n,
+            null_vc_data.as_ptr(),
+            null_vc_data.len(),
+            as_bytes(&null_vc_aux).as_ptr(),
+            std::mem::size_of_val(null_vc_aux.as_slice()),
+            null(),
+            0,
+            false,
+            false,
+            0,
+        )
+        .unwrap();
+        let wide_str_col = Column::from_raw_data(
+            4,
+            "wide_str",
+            ColumnType::new(ColumnTypeTag::String, 0).code(),
+            0,
+            n,
+            wide_str_data.as_ptr(),
+            wide_str_data.len(),
+            as_bytes(&wide_str_offs).as_ptr(),
+            std::mem::size_of_val(wide_str_offs.as_slice()),
+            null(),
+            0,
+            false,
+            false,
+            0,
+        )
+        .unwrap();
+        let wide_bin_col = Column::from_raw_data(
+            5,
+            "wide_bin",
+            ColumnType::new(ColumnTypeTag::Binary, 0).code(),
+            0,
+            n,
+            wide_bin_data.as_ptr(),
+            wide_bin_data.len(),
+            as_bytes(&wide_bin_offs).as_ptr(),
+            std::mem::size_of_val(wide_bin_offs.as_slice()),
+            null(),
+            0,
+            false,
+            false,
+            0,
+        )
+        .unwrap();
+        let sym_col = Column::from_raw_data(
+            6,
+            "sym",
+            ColumnType::new(ColumnTypeTag::Symbol, 0).code(),
+            0,
+            n,
+            as_bytes(&sym_keys).as_ptr(),
+            std::mem::size_of_val(sym_keys.as_slice()),
+            sym_chars.as_ptr(),
+            sym_chars.len(),
+            sym_offs.as_ptr(),
+            sym_offs.len(),
+            false,
+            false,
+            0,
+        )
+        .unwrap();
+        let smooth_dbl_col = make_col(7, "smooth_dbl", ColumnTypeTag::Double, &smooth_dbl, 0);
+        let smooth_flt_col = make_col(8, "smooth_flt", ColumnTypeTag::Float, &smooth_flt, 0);
+        let mono_int_col = make_col(9, "mono_int", ColumnTypeTag::Int, &mono_int, 0);
+        let flag_col = make_col(10, "flag", ColumnTypeTag::Boolean, &flags, 0);
+        let uuid_col = make_col(11, "uid", ColumnTypeTag::Uuid, &uuids, 0);
+        let ovr_lz4_vc_col = Column::from_raw_data(
+            12,
+            "ovr_vc",
+            ColumnType::new(ColumnTypeTag::Varchar, 0).code(),
+            0,
+            n,
+            wide_vc_data.as_ptr(),
+            wide_vc_data.len(),
+            as_bytes(&wide_vc_aux).as_ptr(),
+            std::mem::size_of_val(wide_vc_aux.as_slice()),
+            null(),
+            0,
+            false,
+            false,
+            wide_ovr_cfg,
+        )
+        .unwrap();
+        let ovr_uncomp_dbl_col = make_col(
+            13,
+            "ovr_uncomp_dbl",
+            ColumnTypeTag::Double,
+            &smooth_dbl,
+            ovr_uncomp,
+        );
+        let ovr_zstd_int_col =
+            make_col(14, "ovr_zstd_int", ColumnTypeTag::Int, &mono_int, ovr_zstd3);
+
+        Partition {
+            table: "auto_matrix".to_string(),
+            columns: vec![
+                ts_col,
+                wide_vc_col,
+                small_vc_col,
+                null_vc_col,
+                wide_str_col,
+                wide_bin_col,
+                sym_col,
+                smooth_dbl_col,
+                smooth_flt_col,
+                mono_int_col,
+                flag_col,
+                uuid_col,
+                ovr_lz4_vc_col,
+                ovr_uncomp_dbl_col,
+                ovr_zstd_int_col,
+            ],
+        }
+    };
+
+    for version in [Version::V1, Version::V2] {
+        for auto_wire in [8i64, (3i64 << 32) | 8] {
+            let policy = writer_compression_from_i64(auto_wire).unwrap();
+            let mut buf = Cursor::new(Vec::new());
+            ParquetWriter::new(&mut buf)
+                .with_version(version)
+                .with_compression(policy)
+                .with_row_group_size(Some(rg_size))
+                .finish(make_partition(ovr_lz4))
+                .unwrap();
+            let bytes = buf.into_inner();
+
+            // RG 0 (1_000 rows): wide VARCHAR(1), wide STRING(4), wide BINARY(5) -> ZSTD.
+            assert_eq!(column_compression(&bytes, 0, 1), Pq2Compression::Zstd);
+            assert_eq!(column_compression(&bytes, 0, 4), Pq2Compression::Zstd);
+            assert_eq!(column_compression(&bytes, 0, 5), Pq2Compression::Zstd);
+
+            // RG 0: fixed-width, SYMBOL(6), small VARCHAR(2), all-NULL VARCHAR(3) -> LZ4_RAW.
+            for col in [0usize, 2, 3, 6, 7, 8, 9, 10, 11] {
+                assert_eq!(
+                    column_compression(&bytes, 0, col),
+                    Pq2Compression::Lz4Raw,
+                    "RG0 col {col} must use LZ4_RAW under AUTO ({version:?}, wire={auto_wire})"
+                );
+            }
+
+            // RG 0: BYTE_STREAM_SPLIT MUST activate on smooth_dbl(7) and smooth_flt(8) under AUTO!
+            assert!(
+                has_encoding(&bytes, 0, 7, Pq2Encoding::ByteStreamSplit),
+                "smooth_dbl must use BYTE_STREAM_SPLIT under AUTO ({version:?})"
+            );
+            assert!(
+                has_encoding(&bytes, 0, 8, Pq2Encoding::ByteStreamSplit),
+                "smooth_flt must use BYTE_STREAM_SPLIT under AUTO ({version:?})"
+            );
+
+            // RG 0: explicit per-column overrides strictly honored.
+            assert_eq!(column_compression(&bytes, 0, 12), Pq2Compression::Lz4Raw);
+            assert_eq!(
+                column_compression(&bytes, 0, 13),
+                Pq2Compression::Uncompressed
+            );
+            assert!(
+                !has_encoding(&bytes, 0, 13, Pq2Encoding::ByteStreamSplit),
+                "per-column UNCOMPRESSED override must disable BYTE_STREAM_SPLIT"
+            );
+            assert_eq!(column_compression(&bytes, 0, 14), Pq2Compression::Zstd);
+
+            // RG 1 (40 rows, < 32 KiB): wide varlen chunks dynamically fall back to LZ4_RAW!
+            for col in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
+                assert_eq!(
+                    column_compression(&bytes, 1, col),
+                    Pq2Compression::Lz4Raw,
+                    "small tail RG1 col {col} must use LZ4_RAW under AUTO"
+                );
+            }
+            assert_eq!(column_compression(&bytes, 1, 14), Pq2Compression::Zstd);
+
+            // Verify 100% readable by Arrow/parquet crate AND bit-for-bit values!
+            let batches = read_parquet_batches(&bytes);
+            let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(total_rows, n);
+            let mut row = 0usize;
+            for batch in &batches {
+                let vc = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<arrow::array::StringArray>()
+                    .unwrap();
+                let dbl = batch
+                    .column(7)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                for i in 0..batch.num_rows() {
+                    let expected_vc = wide_vc_refs[row];
+                    assert_eq!(vc.is_valid(i), expected_vc.is_some());
+                    if let Some(s) = expected_vc {
+                        assert_eq!(vc.value(i), s);
+                    }
+                    assert_eq!(dbl.value(i).to_bits(), smooth_dbl[row].to_bits());
+                    row += 1;
+                }
+            }
+            assert_eq!(row, n);
+
+            // Also verify readable by QuestDB's own ParquetDecoder across both row groups!
+            let ta = TestAlloc::new();
+            let alloc = ta.allocator();
+            let mut reader = Cursor::new(&bytes);
+            let decoder =
+                ParquetDecoder::read(alloc.clone(), &mut reader, bytes.len() as u64).unwrap();
+            assert_eq!(decoder.row_group_count, 2);
+            let mut rgb = RowGroupBuffers::new(alloc);
+            let mut ctx = DecodeContext::new(bytes.as_ptr(), bytes.len() as u64);
+            decoder
+                .decode_row_group(
+                    &mut ctx,
+                    &mut rgb,
+                    &[
+                        (1, ColumnType::new(ColumnTypeTag::Varchar, 0)),
+                        (7, ColumnType::new(ColumnTypeTag::Double, 0)),
+                    ],
+                    0,
+                    0,
+                    rg_size as u32,
+                )
+                .unwrap();
+            let decoded_dbl: &[f64] = unsafe {
+                std::slice::from_raw_parts(
+                    rgb.column_buffers()[1].data_vec.as_ptr().cast::<f64>(),
+                    rg_size,
+                )
+            };
+            assert_eq!(decoded_dbl, &smooth_dbl[..rg_size]);
+        }
+    }
+
+    // Explicit global codecs MUST NEVER be overridden (even on wide VARCHAR).
+    for (explicit, expected_pq2) in [
+        (CompressionOptions::Lz4Raw, Pq2Compression::Lz4Raw),
+        (CompressionOptions::Snappy, Pq2Compression::Snappy),
+        (
+            CompressionOptions::Zstd(Some(ZstdLevel::try_new(1).unwrap())),
+            Pq2Compression::Zstd,
+        ),
+        (
+            CompressionOptions::Uncompressed,
+            Pq2Compression::Uncompressed,
+        ),
+    ] {
+        let mut buf = Cursor::new(Vec::new());
+        ParquetWriter::new(&mut buf)
+            .with_compression(explicit)
+            .with_row_group_size(Some(rg_size))
+            .finish(make_partition(ovr_auto3))
+            .unwrap();
+        let bytes = buf.into_inner();
+        // Columns without per-column override (0..=11) MUST keep the exact explicit codec.
+        for col in 0..=11 {
+            assert_eq!(
+                column_compression(&bytes, 0, col),
+                expected_pq2,
+                "explicit global codec {explicit:?} must never be overridden on col {col}"
+            );
+        }
+        // Per-column AUTO(3) override on col 12 (wide VARCHAR) picks ZSTD in RG0 and LZ4_RAW in RG1!
+        assert_eq!(column_compression(&bytes, 0, 12), Pq2Compression::Zstd);
+        assert_eq!(column_compression(&bytes, 1, 12), Pq2Compression::Lz4Raw);
+    }
+
+    // Verify WriterCompression::Auto directly via Rust API.
+    let mut buf = Cursor::new(Vec::new());
+    ParquetWriter::new(&mut buf)
+        .with_compression(WriterCompression::Auto(ZstdLevel::try_new(1).unwrap()))
+        .with_row_group_size(Some(rg_size))
+        .finish(make_partition(ovr_lz4))
+        .unwrap();
+    let bytes = buf.into_inner();
+    assert_eq!(column_compression(&bytes, 0, 1), Pq2Compression::Zstd);
+    assert_eq!(column_compression(&bytes, 0, 7), Pq2Compression::Lz4Raw);
+
+    // Pin that ARRAY with raw_array_encoding = true (PhysicalType::ByteArray, > 32 KiB)
+    // stays Lz4Raw under AUTO rather than being promoted to ZSTD.
+    let arr_rows = 1_000usize;
+    let arr_ts: Vec<i64> = (0..arr_rows)
+        .map(|i| 1_700_000_000_000_000 + i as i64 * 1_000)
+        .collect();
+    let mut arr_data = Vec::new();
+    let mut arr_aux: Vec<[u8; 16]> = Vec::with_capacity(arr_rows);
+    for r in 0..arr_rows {
+        let offset = arr_data.len();
+        // 1D DOUBLE[] with 8 elements per row: 4B shape + 4B pad + 64B data = 72 KiB total (> 32 KiB).
+        arr_data.extend_from_slice(&8i32.to_le_bytes());
+        arr_data.extend_from_slice(&0i32.to_le_bytes());
+        for e in 0..8usize {
+            let v = (r as f64) * 0.25 + e as f64;
+            arr_data.extend_from_slice(&v.to_le_bytes());
+        }
+        let size = arr_data.len() - offset;
+        let mut entry = [0u8; 16];
+        entry[0..8].copy_from_slice(&(offset as u64).to_le_bytes());
+        entry[8..16].copy_from_slice(&(size as u64).to_le_bytes());
+        arr_aux.push(entry);
+    }
+    let arr_url_owned: Vec<String> = (0..arr_rows)
+        .map(|i| {
+            format!("https://array-auto.example.org/events/2026/item_{i:06}?wide=true&payload=abc")
+        })
+        .collect();
+    let arr_url_refs: Vec<Option<&str>> = arr_url_owned.iter().map(|s| Some(s.as_str())).collect();
+    let (arr_url_data, arr_url_aux) = build_varchar_bufs(&arr_url_refs);
+
+    let arr_col_type = qdb_core::col_type::encode_array_type(ColumnTypeTag::Double, 1).unwrap();
+    let raw_arr_partition = Partition {
+        table: "auto_raw_array".to_string(),
+        columns: vec![
+            Column::from_raw_data(
+                0,
+                "ts",
+                ColumnType::new(ColumnTypeTag::Timestamp, 0).code(),
+                0,
+                arr_rows,
+                as_bytes(&arr_ts).as_ptr(),
+                std::mem::size_of_val(arr_ts.as_slice()),
+                null(),
+                0,
+                null(),
+                0,
+                true,
+                true,
+                0,
+            )
+            .unwrap(),
+            Column::from_raw_data(
+                1,
+                "wide_url",
+                ColumnType::new(ColumnTypeTag::Varchar, 0).code(),
+                0,
+                arr_rows,
+                arr_url_data.as_ptr(),
+                arr_url_data.len(),
+                as_bytes(&arr_url_aux).as_ptr(),
+                std::mem::size_of_val(arr_url_aux.as_slice()),
+                null(),
+                0,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+            Column::from_raw_data(
+                2,
+                "raw_arr",
+                arr_col_type.code(),
+                0,
+                arr_rows,
+                arr_data.as_ptr(),
+                arr_data.len(),
+                as_bytes(&arr_aux).as_ptr(),
+                std::mem::size_of_val(arr_aux.as_slice()),
+                null(),
+                0,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+        ],
+    };
+
+    let mut raw_arr_buf = Cursor::new(Vec::new());
+    ParquetWriter::new(&mut raw_arr_buf)
+        .with_raw_array_encoding(true)
+        .with_compression(WriterCompression::Auto(ZstdLevel::try_new(1).unwrap()))
+        .finish(raw_arr_partition)
+        .unwrap();
+    let raw_arr_bytes = raw_arr_buf.into_inner();
+    let raw_arr_meta = parquet2::read::read_metadata(&mut Cursor::new(&raw_arr_bytes)).unwrap();
+    assert_eq!(
+        raw_arr_meta.row_groups[0].columns()[2].physical_type(),
+        parquet2::schema::types::PhysicalType::ByteArray,
+        "raw_array_encoding=true must write ARRAY as PhysicalType::ByteArray"
+    );
+    assert_eq!(
+        column_compression(&raw_arr_bytes, 0, 1),
+        Pq2Compression::Zstd,
+        "wide VARCHAR in raw-array table must use ZSTD under AUTO"
+    );
+    assert_eq!(
+        column_compression(&raw_arr_bytes, 0, 2),
+        Pq2Compression::Lz4Raw,
+        "raw ARRAY (> 32 KiB ByteArray) must stay LZ4_RAW under AUTO"
+    );
+
+    let ta = TestAlloc::new();
+    let alloc = ta.allocator();
+    let mut reader = Cursor::new(&raw_arr_bytes);
+    let decoder =
+        ParquetDecoder::read(alloc.clone(), &mut reader, raw_arr_bytes.len() as u64).unwrap();
+    let mut rgb = RowGroupBuffers::new(alloc);
+    let mut ctx = DecodeContext::new(raw_arr_bytes.as_ptr(), raw_arr_bytes.len() as u64);
+    decoder
+        .decode_row_group(
+            &mut ctx,
+            &mut rgb,
+            &[(2, arr_col_type)],
+            0,
+            0,
+            arr_rows as u32,
+        )
+        .unwrap();
+    assert_eq!(rgb.column_buffers()[0].aux_vec.len(), arr_rows * 16);
+}
+
+#[test]
+fn high_entropy_short_circuit_with_auto_and_explicit_codecs_v1_and_v2() {
+    use parquet2::compression::Compression as Pq2Compression;
+    use questdbr::parquet_write::WriterCompression;
+
+    // 4_096 rows x 64 bytes/row = 256 KiB of high-entropy binary payloads -> 4+ pages at 64 KiB page size.
+    let n = 4_096usize;
+    let mut rng = 0xCAFE_BABE_1234_5678u64;
+
+    let ts: Vec<i64> = (0..n)
+        .map(|i| 1_700_000_000_000_000 + i as i64 * 1_000)
+        .collect();
+    let rand_long: Vec<i64> = (0..n).map(|_| next_u64(&mut rng) as i64).collect();
+    let rand_bin_owned: Vec<Vec<u8>> = (0..n)
+        .map(|_| {
+            let mut v = Vec::with_capacity(64);
+            for _ in 0..8 {
+                v.extend_from_slice(&next_u64(&mut rng).to_le_bytes());
+            }
+            v
+        })
+        .collect();
+    let rand_bin_refs: Vec<Option<&[u8]>> =
+        rand_bin_owned.iter().map(|v| Some(v.as_slice())).collect();
+    let (rand_bin_data, rand_bin_offs) = build_binary_bufs(&rand_bin_refs);
+
+    let url_owned: Vec<String> = (0..n)
+        .map(|i| {
+            format!(
+                "https://cdn.example.org/assets/v2/bundle/module_{i:06}.js?cache=public&rev=2026"
+            )
+        })
+        .collect();
+    let url_refs: Vec<Option<&str>> = url_owned.iter().map(|s| Some(s.as_str())).collect();
+    let (url_data, url_aux) = build_varchar_bufs(&url_refs);
+
+    for version in [Version::V1, Version::V2] {
+        let ts_col = Column::from_raw_data(
+            0,
+            "ts",
+            ColumnType::new(ColumnTypeTag::Timestamp, 0).code(),
+            0,
+            n,
+            as_bytes(&ts).as_ptr(),
+            std::mem::size_of_val(ts.as_slice()),
+            null(),
+            0,
+            null(),
+            0,
+            true,
+            true,
+            0,
+        )
+        .unwrap();
+        let rand_long_col = make_col(1, "rand_long", ColumnTypeTag::Long, &rand_long, 0);
+        let rand_bin_col = Column::from_raw_data(
+            2,
+            "rand_bin",
+            ColumnType::new(ColumnTypeTag::Binary, 0).code(),
+            0,
+            n,
+            rand_bin_data.as_ptr(),
+            rand_bin_data.len(),
+            as_bytes(&rand_bin_offs).as_ptr(),
+            std::mem::size_of_val(rand_bin_offs.as_slice()),
+            null(),
+            0,
+            false,
+            false,
+            0,
+        )
+        .unwrap();
+        let url_col = Column::from_raw_data(
+            3,
+            "url",
+            ColumnType::new(ColumnTypeTag::Varchar, 0).code(),
+            0,
+            n,
+            url_data.as_ptr(),
+            url_data.len(),
+            as_bytes(&url_aux).as_ptr(),
+            std::mem::size_of_val(url_aux.as_slice()),
+            null(),
+            0,
+            false,
+            false,
+            0,
+        )
+        .unwrap();
+
+        let mut buf = Cursor::new(Vec::new());
+        ParquetWriter::new(&mut buf)
+            .with_version(version)
+            .with_compression(WriterCompression::Auto(ZstdLevel::try_new(1).unwrap()))
+            .with_data_page_size(Some(64 * 1024))
+            .with_min_compression_ratio(1.2)
+            .finish(Partition {
+                table: "high_entropy_auto".to_string(),
+                columns: vec![ts_col, rand_long_col, rand_bin_col, url_col],
+            })
+            .unwrap();
+        let bytes = buf.into_inner();
+
+        // High-entropy random binary (2) and random i64 (1) fall back cleanly to Uncompressed.
+        assert_eq!(
+            column_compression(&bytes, 0, 1),
+            Pq2Compression::Uncompressed,
+            "high-entropy i64 must fall back to Uncompressed ({version:?})"
+        );
+        assert_eq!(
+            column_compression(&bytes, 0, 2),
+            Pq2Compression::Uncompressed,
+            "high-entropy binary must short-circuit to Uncompressed ({version:?})"
+        );
+        // Compressible wide VARCHAR URL (3) stays ZSTD!
+        assert_eq!(
+            column_compression(&bytes, 0, 3),
+            Pq2Compression::Zstd,
+            "compressible wide VARCHAR must stay ZSTD ({version:?})"
+        );
+
+        // Verify full round-trip via BOTH Arrow/parquet crate AND qdbr ParquetDecoder!
+        let batches = read_parquet_batches(&bytes);
+        let mut row = 0usize;
+        for batch in &batches {
+            let rl = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let rb = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<arrow::array::BinaryArray>()
+                .unwrap();
+            let u = batch
+                .column(3)
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                assert_eq!(rl.value(i), rand_long[row]);
+                assert_eq!(rb.value(i), rand_bin_owned[row].as_slice());
+                assert_eq!(u.value(i), url_owned[row].as_str());
+                row += 1;
+            }
+        }
+        assert_eq!(row, n);
+
+        let ta = TestAlloc::new();
+        let alloc = ta.allocator();
+        let mut reader = Cursor::new(&bytes);
+        let decoder = ParquetDecoder::read(alloc.clone(), &mut reader, bytes.len() as u64).unwrap();
+        let mut rgb = RowGroupBuffers::new(alloc);
+        let mut ctx = DecodeContext::new(bytes.as_ptr(), bytes.len() as u64);
+        decoder
+            .decode_row_group(
+                &mut ctx,
+                &mut rgb,
+                &[
+                    (1, ColumnType::new(ColumnTypeTag::Long, 0)),
+                    (2, ColumnType::new(ColumnTypeTag::Binary, 0)),
+                    (3, ColumnType::new(ColumnTypeTag::Varchar, 0)),
+                ],
+                0,
+                0,
+                n as u32,
+            )
+            .unwrap();
+        let decoded_long: &[i64] = unsafe {
+            std::slice::from_raw_parts(rgb.column_buffers()[0].data_vec.as_ptr().cast::<i64>(), n)
+        };
+        assert_eq!(decoded_long, rand_long.as_slice());
+    }
+}

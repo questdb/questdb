@@ -9,9 +9,14 @@ use nonmax::NonMaxU32;
 use parquet2::error::Error as Parquet2Error;
 use parquet2::metadata::{ColumnDescriptor, FileMetaData};
 use parquet2::read::{deserialize_metadata_projected, SharedFooterBytes};
+use parquet2::schema::types::{
+    PhysicalType, PrimitiveConvertedType, PrimitiveLogicalType, TimeUnit,
+};
 use parquet2::schema::Repetition;
-use qdb_core::col_type::{ColumnType, ColumnTypeTag};
-use qdb_parquet_meta::convert::resolve_column_id;
+use qdb_core::col_type::{ColumnType, ColumnTypeTag, QDB_TIMESTAMP_NS_COLUMN_TYPE_FLAG};
+use qdb_parquet_meta::convert::{
+    is_unsigned_parquet_int, is_written_by_questdb, resolve_column_id,
+};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, OnceLock};
 
@@ -23,6 +28,291 @@ pub const MAX_FOOTER_BYTES: usize = 128 * 1024 * 1024;
 const PARQUET_HEADER_SIZE: u64 = 4;
 const PARQUET_FOOTER_SIZE: u64 = 8;
 const PARQUET_MAGIC: [u8; 4] = *b"PAR1";
+
+pub const STAT_NEED_COUNT: u32 = 1 << 0;
+pub const STAT_NEED_MIN: u32 = 1 << 1;
+pub const STAT_NEED_MAX: u32 = 1 << 2;
+const MILLIS_PER_DAY: i64 = 86_400_000;
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct ColumnStatsRequest {
+    pub col_idx: i32,
+    pub qdb_col_type: i32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ColumnStatsResult {
+    pub non_null_count: i64,
+    pub min_bits: i64,
+    pub max_bits: i64,
+    pub has_value: i64,
+}
+
+#[derive(Copy, Clone)]
+enum StatKind {
+    Bool,
+    Int8,
+    Int16,
+    Char,
+    Int32,
+    IPv4,
+    Int64,
+    DateInt32,
+    Float,
+    Double,
+    DecimalI64 {
+        limit: i64,
+        phys_len: usize,
+        is_be: bool,
+    },
+    CountOnlyNullable,
+}
+
+fn decode_be_signed_i64(bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty() || bytes.len() > 8 {
+        return None;
+    }
+    let fill = if (bytes[0] & 0x80) != 0 { 0xFF } else { 0x00 };
+    let mut buf = [fill; 8];
+    buf[8 - bytes.len()..].copy_from_slice(bytes);
+    Some(i64::from_be_bytes(buf))
+}
+
+fn resolve_stat_kind(
+    expected_type: ColumnType,
+    file_col_type: ColumnType,
+    col_descr: &ColumnDescriptor,
+    written_by_qdb: bool,
+    need_extrema: bool,
+    need_count: bool,
+) -> Option<StatKind> {
+    if col_descr.descriptor.max_rep_level != 0 {
+        return None;
+    }
+    let prim = &col_descr.descriptor.primitive_type;
+    let phys = prim.physical_type;
+    let is_unsigned = is_unsigned_parquet_int(prim);
+
+    let type_matches = file_col_type == expected_type
+        || (!need_extrema
+            && expected_type.tag() == ColumnTypeTag::Varchar
+            && matches!(
+                file_col_type.tag(),
+                ColumnTypeTag::Binary | ColumnTypeTag::Symbol
+            )
+            && phys == PhysicalType::ByteArray);
+    if !type_matches {
+        return None;
+    }
+
+    match expected_type.tag() {
+        ColumnTypeTag::Boolean => {
+            if phys == PhysicalType::Boolean && !is_unsigned {
+                Some(StatKind::Bool)
+            } else {
+                None
+            }
+        }
+        ColumnTypeTag::Byte => {
+            if phys == PhysicalType::Int32 && !is_unsigned {
+                Some(StatKind::Int8)
+            } else {
+                None
+            }
+        }
+        ColumnTypeTag::Short => {
+            if phys == PhysicalType::Int32 && !is_unsigned {
+                Some(StatKind::Int16)
+            } else {
+                None
+            }
+        }
+        ColumnTypeTag::Char => {
+            if phys == PhysicalType::Int32 {
+                Some(StatKind::Char)
+            } else {
+                None
+            }
+        }
+        ColumnTypeTag::Int => {
+            if phys == PhysicalType::Int32 && !is_unsigned {
+                Some(StatKind::Int32)
+            } else {
+                None
+            }
+        }
+        ColumnTypeTag::IPv4 => {
+            if phys != PhysicalType::Int32 {
+                return None;
+            }
+            if need_extrema && !written_by_qdb {
+                return None;
+            }
+            Some(StatKind::IPv4)
+        }
+        ColumnTypeTag::Long => {
+            if phys == PhysicalType::Int64 && !is_unsigned {
+                Some(StatKind::Int64)
+            } else {
+                None
+            }
+        }
+        ColumnTypeTag::Timestamp => {
+            if phys != PhysicalType::Int64 || is_unsigned {
+                return None;
+            }
+            let is_ns = (expected_type.code() & QDB_TIMESTAMP_NS_COLUMN_TYPE_FLAG) != 0;
+            let unit_ok = if written_by_qdb {
+                true
+            } else if is_ns {
+                matches!(
+                    prim.logical_type,
+                    Some(PrimitiveLogicalType::Timestamp { unit: TimeUnit::Nanoseconds, .. })
+                )
+            } else {
+                matches!(
+                    prim.logical_type,
+                    Some(PrimitiveLogicalType::Timestamp { unit: TimeUnit::Microseconds, .. })
+                ) || (prim.logical_type.is_none()
+                    && matches!(
+                        prim.converted_type,
+                        Some(PrimitiveConvertedType::TimestampMicros)
+                    ))
+            };
+            if unit_ok {
+                Some(StatKind::Int64)
+            } else {
+                None
+            }
+        }
+        ColumnTypeTag::Date => {
+            if is_unsigned {
+                return None;
+            }
+            match phys {
+                PhysicalType::Int64 => {
+                    let unit_ok = written_by_qdb
+                        || matches!(
+                            prim.logical_type,
+                            Some(PrimitiveLogicalType::Timestamp {
+                                unit: TimeUnit::Milliseconds,
+                                ..
+                            })
+                        )
+                        || (prim.logical_type.is_none()
+                            && matches!(
+                                prim.converted_type,
+                                Some(PrimitiveConvertedType::TimestampMillis)
+                            ));
+                    if unit_ok {
+                        Some(StatKind::Int64)
+                    } else {
+                        None
+                    }
+                }
+                PhysicalType::Int32 => {
+                    let is_date = matches!(prim.logical_type, Some(PrimitiveLogicalType::Date))
+                        || matches!(prim.converted_type, Some(PrimitiveConvertedType::Date));
+                    if is_date {
+                        Some(StatKind::DateInt32)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        ColumnTypeTag::Float => {
+            if phys != PhysicalType::Float {
+                return None;
+            }
+            if need_count && !written_by_qdb {
+                return None;
+            }
+            Some(StatKind::Float)
+        }
+        ColumnTypeTag::Double => {
+            if phys != PhysicalType::Double {
+                return None;
+            }
+            if need_count && !written_by_qdb {
+                return None;
+            }
+            Some(StatKind::Double)
+        }
+        ColumnTypeTag::Decimal8
+        | ColumnTypeTag::Decimal16
+        | ColumnTypeTag::Decimal32
+        | ColumnTypeTag::Decimal64 => {
+            if is_unsigned {
+                return None;
+            }
+            let precision = expected_type.decimal_precision();
+            let scale = expected_type.decimal_scale();
+            if precision == 0 || precision > 18 {
+                return None;
+            }
+            if !ColumnType::new_decimal(precision, 0)
+                .is_some_and(|t| t.tag() == expected_type.tag())
+            {
+                return None;
+            }
+            let meta_ok = written_by_qdb
+                || matches!(
+                    prim.logical_type,
+                    Some(PrimitiveLogicalType::Decimal(p, s))
+                        if p == precision as usize && s == scale as usize
+                )
+                || (prim.logical_type.is_none()
+                    && matches!(
+                        prim.converted_type,
+                        Some(PrimitiveConvertedType::Decimal(p, s))
+                            if p == precision as usize && s == scale as usize
+                    ));
+            if !meta_ok {
+                return None;
+            }
+            let limit = 10_i64.pow(precision as u32);
+            match phys {
+                PhysicalType::Int32 => {
+                    Some(StatKind::DecimalI64 { limit, phys_len: 4, is_be: false })
+                }
+                PhysicalType::Int64 => {
+                    Some(StatKind::DecimalI64 { limit, phys_len: 8, is_be: false })
+                }
+                PhysicalType::FixedLenByteArray(len) if (1..=8).contains(&len) => {
+                    Some(StatKind::DecimalI64 { limit, phys_len: len, is_be: true })
+                }
+                _ => None,
+            }
+        }
+        ColumnTypeTag::Varchar | ColumnTypeTag::String | ColumnTypeTag::Symbol => {
+            if !need_extrema && phys == PhysicalType::ByteArray {
+                Some(StatKind::CountOnlyNullable)
+            } else {
+                None
+            }
+        }
+        ColumnTypeTag::Binary
+        | ColumnTypeTag::Uuid
+        | ColumnTypeTag::Long128
+        | ColumnTypeTag::Long256
+        | ColumnTypeTag::GeoByte
+        | ColumnTypeTag::GeoShort
+        | ColumnTypeTag::GeoInt
+        | ColumnTypeTag::GeoLong => {
+            if !need_extrema && written_by_qdb {
+                Some(StatKind::CountOnlyNullable)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
 
 /// Raw Parquet Thrift footer bytes backed by [`AcVec`] so retained lazy-footer memory is tracked
 /// by [`QdbAllocator`] and released deterministically when the decoder drops.
@@ -145,6 +435,524 @@ impl ParquetDecoder {
     pub fn ensure_columns_parsed(&self, col_indices: &[usize]) -> ParquetResult<()> {
         self.metadata.ensure_columns_parsed(col_indices)?;
         Ok(())
+    }
+
+    /// Aggregates exact row-group metadata statistics (`COUNT(col)`, `MIN(col)`, `MAX(col)`) across
+    /// all row groups for every column in `requests`, writing per-request results into `results`.
+    ///
+    /// Returns `Ok(true)` if and only if every requested column satisfies all exactness, type,
+    /// sentinel, and nullability invariants; returns `Ok(false)` so the caller falls back to a full
+    /// scan whenever any invariant is not guaranteed.
+    pub fn aggregate_column_stats(
+        &self,
+        requests: &[ColumnStatsRequest],
+        results: &mut [ColumnStatsResult],
+    ) -> ParquetResult<bool> {
+        if requests.len() != results.len() {
+            return Ok(false);
+        }
+        if requests.is_empty() {
+            return Ok(true);
+        }
+        let col_count = self.col_count as usize;
+        let schema_cols = self.metadata.schema_descr.columns();
+        if schema_cols.len() != col_count || self.columns.len() != col_count {
+            return Ok(false);
+        }
+
+        let written_by_qdb = is_written_by_questdb(self.metadata.created_by.as_deref());
+        let mut needed_cols: Vec<usize> = Vec::with_capacity(requests.len());
+        let mut resolved_kinds: Vec<StatKind> = Vec::with_capacity(requests.len());
+
+        for req in requests {
+            let Ok(col_idx) = usize::try_from(req.col_idx) else {
+                return Ok(false);
+            };
+            if col_idx >= col_count {
+                return Ok(false);
+            }
+            let valid_mask = STAT_NEED_COUNT | STAT_NEED_MIN | STAT_NEED_MAX;
+            if req.flags == 0 || (req.flags & !valid_mask) != 0 {
+                return Ok(false);
+            }
+            if self
+                .qdb_meta
+                .as_ref()
+                .and_then(|m| m.schema.get(col_idx))
+                .is_some_and(|c| c.column_top > 0)
+            {
+                return Ok(false);
+            }
+            let Ok(raw_expected) = ColumnType::try_from(req.qdb_col_type) else {
+                return Ok(false);
+            };
+            let expected_type = if raw_expected.is_designated() {
+                let Ok(t) = raw_expected.into_non_designated() else {
+                    return Ok(false);
+                };
+                t
+            } else {
+                raw_expected
+            };
+            let Some(file_col_type) = self.columns[col_idx].column_type else {
+                return Ok(false);
+            };
+            let need_extrema = (req.flags & (STAT_NEED_MIN | STAT_NEED_MAX)) != 0;
+            let need_count = (req.flags & STAT_NEED_COUNT) != 0;
+            let Some(kind) = resolve_stat_kind(
+                expected_type,
+                file_col_type,
+                &schema_cols[col_idx],
+                written_by_qdb,
+                need_extrema,
+                need_count,
+            ) else {
+                return Ok(false);
+            };
+            resolved_kinds.push(kind);
+            if !needed_cols.contains(&col_idx) {
+                needed_cols.push(col_idx);
+            }
+        }
+
+        if self.row_count == 0 {
+            for out in results.iter_mut() {
+                *out = ColumnStatsResult::default();
+            }
+            return Ok(true);
+        }
+
+        self.ensure_columns_parsed(&needed_cols)?;
+
+        for ((req, &kind), out) in requests
+            .iter()
+            .zip(resolved_kinds.iter())
+            .zip(results.iter_mut())
+        {
+            if !self.aggregate_single_column_stats(req, kind, written_by_qdb, out) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn aggregate_single_column_stats(
+        &self,
+        req: &ColumnStatsRequest,
+        kind: StatKind,
+        written_by_qdb: bool,
+        out: &mut ColumnStatsResult,
+    ) -> bool {
+        let col_idx = req.col_idx as usize;
+        let max_def_level = self.metadata.schema_descr.columns()[col_idx]
+            .descriptor
+            .max_def_level;
+        let need_min = (req.flags & STAT_NEED_MIN) != 0;
+        let need_max = (req.flags & STAT_NEED_MAX) != 0;
+        let need_extrema = need_min || need_max;
+        let is_null_free = matches!(kind, StatKind::Bool | StatKind::Int8 | StatKind::Int16);
+        let need_bounds = need_extrema
+            || matches!(kind, StatKind::Char | StatKind::Float | StatKind::Double)
+            || (!written_by_qdb
+                && matches!(
+                    kind,
+                    StatKind::Int32
+                        | StatKind::IPv4
+                        | StatKind::Int64
+                        | StatKind::DecimalI64 { .. }
+                ));
+
+        let mut non_null_count: i64 = 0;
+        let mut has_value = false;
+        let mut min_i64: i64 = 0;
+        let mut max_i64: i64 = 0;
+        let mut min_u32: u32 = 0;
+        let mut max_u32: u32 = 0;
+        let mut min_f32: f32 = 0.0;
+        let mut max_f32: f32 = 0.0;
+        let mut min_f64: f64 = 0.0;
+        let mut max_f64: f64 = 0.0;
+
+        for rg in &self.metadata.row_groups {
+            let rg_rows = rg.num_rows();
+            if rg_rows == 0 {
+                continue;
+            }
+            let Ok(rg_rows_i64) = i64::try_from(rg_rows) else {
+                return false;
+            };
+            let Some(col_chunk) = rg.columns().get(col_idx) else {
+                return false;
+            };
+            let col_meta = col_chunk.metadata();
+            if col_meta.num_values != rg_rows_i64 {
+                return false;
+            }
+            let stats_opt = col_meta.statistics.as_ref();
+
+            let nc: i64 = if max_def_level == 0 {
+                if stats_opt.and_then(|s| s.null_count).is_some_and(|n| n != 0) {
+                    return false;
+                }
+                0
+            } else if is_null_free && !need_extrema {
+                // BYTE, SHORT, and BOOLEAN have no SQL NULL: def-level 0 decodes to 0/false.
+                match non_null_count.checked_add(rg_rows_i64) {
+                    Some(v) => non_null_count = v,
+                    None => return false,
+                }
+                continue;
+            } else {
+                let Some(n) = stats_opt.and_then(|s| s.null_count) else {
+                    return false;
+                };
+                if n < 0 || n > rg_rows_i64 {
+                    return false;
+                }
+                n
+            };
+
+            if is_null_free {
+                if nc != 0 {
+                    // Def-level 0 decodes to 0/false, which Parquet min/max omits.
+                    return false;
+                }
+            } else if nc == rg_rows_i64 {
+                // All-NULL row group contributes 0 to COUNT and is skipped by MIN/MAX.
+                continue;
+            }
+
+            if need_bounds {
+                let Some(stats) = stats_opt else {
+                    return false;
+                };
+                if stats.is_min_value_exact == Some(false)
+                    || stats.is_max_value_exact == Some(false)
+                {
+                    return false;
+                }
+                let (Some(min_b), Some(max_b)) =
+                    (stats.min_value.as_deref(), stats.max_value.as_deref())
+                else {
+                    return false;
+                };
+
+                match kind {
+                    StatKind::Bool => {
+                        if min_b.len() != 1 || max_b.len() != 1 {
+                            return false;
+                        }
+                        let (lo, hi) = (min_b[0], max_b[0]);
+                        if lo > 1 || hi > 1 || lo > hi {
+                            return false;
+                        }
+                        let (lo, hi) = (lo as i64, hi as i64);
+                        if !has_value {
+                            min_i64 = lo;
+                            max_i64 = hi;
+                            has_value = true;
+                        } else {
+                            if lo < min_i64 {
+                                min_i64 = lo;
+                            }
+                            if hi > max_i64 {
+                                max_i64 = hi;
+                            }
+                        }
+                    }
+                    StatKind::Int8 => {
+                        let (Ok(min_arr), Ok(max_arr)) =
+                            (<[u8; 4]>::try_from(min_b), <[u8; 4]>::try_from(max_b))
+                        else {
+                            return false;
+                        };
+                        let (lo, hi) = (i32::from_le_bytes(min_arr), i32::from_le_bytes(max_arr));
+                        if lo < i8::MIN as i32 || hi > i8::MAX as i32 || lo > hi {
+                            return false;
+                        }
+                        let (lo, hi) = (lo as i64, hi as i64);
+                        if !has_value {
+                            min_i64 = lo;
+                            max_i64 = hi;
+                            has_value = true;
+                        } else {
+                            if lo < min_i64 {
+                                min_i64 = lo;
+                            }
+                            if hi > max_i64 {
+                                max_i64 = hi;
+                            }
+                        }
+                    }
+                    StatKind::Int16 => {
+                        let (Ok(min_arr), Ok(max_arr)) =
+                            (<[u8; 4]>::try_from(min_b), <[u8; 4]>::try_from(max_b))
+                        else {
+                            return false;
+                        };
+                        let (lo, hi) = (i32::from_le_bytes(min_arr), i32::from_le_bytes(max_arr));
+                        if lo < i16::MIN as i32 || hi > i16::MAX as i32 || lo > hi {
+                            return false;
+                        }
+                        let (lo, hi) = (lo as i64, hi as i64);
+                        if !has_value {
+                            min_i64 = lo;
+                            max_i64 = hi;
+                            has_value = true;
+                        } else {
+                            if lo < min_i64 {
+                                min_i64 = lo;
+                            }
+                            if hi > max_i64 {
+                                max_i64 = hi;
+                            }
+                        }
+                    }
+                    StatKind::Char => {
+                        let (Ok(min_arr), Ok(max_arr)) =
+                            (<[u8; 4]>::try_from(min_b), <[u8; 4]>::try_from(max_b))
+                        else {
+                            return false;
+                        };
+                        let (lo, hi) = (i32::from_le_bytes(min_arr), i32::from_le_bytes(max_arr));
+                        if lo <= 0 || hi > u16::MAX as i32 || lo > hi {
+                            return false;
+                        }
+                        let (lo, hi) = (lo as i64, hi as i64);
+                        if !has_value {
+                            min_i64 = lo;
+                            max_i64 = hi;
+                            has_value = true;
+                        } else {
+                            if lo < min_i64 {
+                                min_i64 = lo;
+                            }
+                            if hi > max_i64 {
+                                max_i64 = hi;
+                            }
+                        }
+                    }
+                    StatKind::Int32 => {
+                        let (Ok(min_arr), Ok(max_arr)) =
+                            (<[u8; 4]>::try_from(min_b), <[u8; 4]>::try_from(max_b))
+                        else {
+                            return false;
+                        };
+                        let (lo, hi) = (i32::from_le_bytes(min_arr), i32::from_le_bytes(max_arr));
+                        if lo == i32::MIN || lo > hi {
+                            return false;
+                        }
+                        let (lo, hi) = (lo as i64, hi as i64);
+                        if !has_value {
+                            min_i64 = lo;
+                            max_i64 = hi;
+                            has_value = true;
+                        } else {
+                            if lo < min_i64 {
+                                min_i64 = lo;
+                            }
+                            if hi > max_i64 {
+                                max_i64 = hi;
+                            }
+                        }
+                    }
+                    StatKind::IPv4 => {
+                        let (Ok(min_arr), Ok(max_arr)) =
+                            (<[u8; 4]>::try_from(min_b), <[u8; 4]>::try_from(max_b))
+                        else {
+                            return false;
+                        };
+                        let (lo, hi) = (u32::from_le_bytes(min_arr), u32::from_le_bytes(max_arr));
+                        if lo == 0 || lo > hi {
+                            return false;
+                        }
+                        if !has_value {
+                            min_u32 = lo;
+                            max_u32 = hi;
+                            has_value = true;
+                        } else {
+                            if lo < min_u32 {
+                                min_u32 = lo;
+                            }
+                            if hi > max_u32 {
+                                max_u32 = hi;
+                            }
+                        }
+                    }
+                    StatKind::Int64 => {
+                        let (Ok(min_arr), Ok(max_arr)) =
+                            (<[u8; 8]>::try_from(min_b), <[u8; 8]>::try_from(max_b))
+                        else {
+                            return false;
+                        };
+                        let (lo, hi) = (i64::from_le_bytes(min_arr), i64::from_le_bytes(max_arr));
+                        if lo == i64::MIN || lo > hi {
+                            return false;
+                        }
+                        if !has_value {
+                            min_i64 = lo;
+                            max_i64 = hi;
+                            has_value = true;
+                        } else {
+                            if lo < min_i64 {
+                                min_i64 = lo;
+                            }
+                            if hi > max_i64 {
+                                max_i64 = hi;
+                            }
+                        }
+                    }
+                    StatKind::DateInt32 => {
+                        let (Ok(min_arr), Ok(max_arr)) =
+                            (<[u8; 4]>::try_from(min_b), <[u8; 4]>::try_from(max_b))
+                        else {
+                            return false;
+                        };
+                        let (lo_d, hi_d) =
+                            (i32::from_le_bytes(min_arr), i32::from_le_bytes(max_arr));
+                        if lo_d > hi_d {
+                            return false;
+                        }
+                        let lo = (lo_d as i64) * MILLIS_PER_DAY;
+                        let hi = (hi_d as i64) * MILLIS_PER_DAY;
+                        if !has_value {
+                            min_i64 = lo;
+                            max_i64 = hi;
+                            has_value = true;
+                        } else {
+                            if lo < min_i64 {
+                                min_i64 = lo;
+                            }
+                            if hi > max_i64 {
+                                max_i64 = hi;
+                            }
+                        }
+                    }
+                    StatKind::Float => {
+                        let (Ok(min_arr), Ok(max_arr)) =
+                            (<[u8; 4]>::try_from(min_b), <[u8; 4]>::try_from(max_b))
+                        else {
+                            return false;
+                        };
+                        let (lo, hi) = (f32::from_le_bytes(min_arr), f32::from_le_bytes(max_arr));
+                        if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                            return false;
+                        }
+                        if need_extrema && (lo == 0.0 || hi == 0.0) {
+                            return false;
+                        }
+                        if !has_value {
+                            min_f32 = lo;
+                            max_f32 = hi;
+                            has_value = true;
+                        } else {
+                            if lo < min_f32 {
+                                min_f32 = lo;
+                            }
+                            if hi > max_f32 {
+                                max_f32 = hi;
+                            }
+                        }
+                    }
+                    StatKind::Double => {
+                        let (Ok(min_arr), Ok(max_arr)) =
+                            (<[u8; 8]>::try_from(min_b), <[u8; 8]>::try_from(max_b))
+                        else {
+                            return false;
+                        };
+                        let (lo, hi) = (f64::from_le_bytes(min_arr), f64::from_le_bytes(max_arr));
+                        if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                            return false;
+                        }
+                        if need_extrema && (lo == 0.0 || hi == 0.0) {
+                            return false;
+                        }
+                        if !has_value {
+                            min_f64 = lo;
+                            max_f64 = hi;
+                            has_value = true;
+                        } else {
+                            if lo < min_f64 {
+                                min_f64 = lo;
+                            }
+                            if hi > max_f64 {
+                                max_f64 = hi;
+                            }
+                        }
+                    }
+                    StatKind::DecimalI64 { limit, phys_len, is_be } => {
+                        if min_b.len() != phys_len || max_b.len() != phys_len {
+                            return false;
+                        }
+                        let (lo, hi) = if is_be {
+                            let (Some(l), Some(h)) =
+                                (decode_be_signed_i64(min_b), decode_be_signed_i64(max_b))
+                            else {
+                                return false;
+                            };
+                            (l, h)
+                        } else if phys_len == 4 {
+                            let (Ok(la), Ok(ha)) =
+                                (<[u8; 4]>::try_from(min_b), <[u8; 4]>::try_from(max_b))
+                            else {
+                                return false;
+                            };
+                            (i32::from_le_bytes(la) as i64, i32::from_le_bytes(ha) as i64)
+                        } else {
+                            let (Ok(la), Ok(ha)) =
+                                (<[u8; 8]>::try_from(min_b), <[u8; 8]>::try_from(max_b))
+                            else {
+                                return false;
+                            };
+                            (i64::from_le_bytes(la), i64::from_le_bytes(ha))
+                        };
+                        if lo <= -limit || hi >= limit || lo > hi {
+                            return false;
+                        }
+                        if !has_value {
+                            min_i64 = lo;
+                            max_i64 = hi;
+                            has_value = true;
+                        } else {
+                            if lo < min_i64 {
+                                min_i64 = lo;
+                            }
+                            if hi > max_i64 {
+                                max_i64 = hi;
+                            }
+                        }
+                    }
+                    StatKind::CountOnlyNullable => {
+                        return false;
+                    }
+                }
+            }
+
+            let rg_non_null = rg_rows_i64 - nc;
+            match non_null_count.checked_add(rg_non_null) {
+                Some(v) => non_null_count = v,
+                None => return false,
+            }
+        }
+
+        let (min_bits, max_bits) = if !has_value {
+            (0, 0)
+        } else {
+            match kind {
+                StatKind::IPv4 => (min_u32 as i64, max_u32 as i64),
+                StatKind::Float => (min_f32.to_bits() as i64, max_f32.to_bits() as i64),
+                StatKind::Double => (min_f64.to_bits() as i64, max_f64.to_bits() as i64),
+                _ => (min_i64, max_i64),
+            }
+        };
+
+        *out = ColumnStatsResult {
+            non_null_count,
+            min_bits,
+            max_bits,
+            has_value: i64::from(has_value),
+        };
+        true
     }
 
     fn from_tracked_footer(
@@ -3069,5 +3877,607 @@ mod tests {
             eager_ms / lazy_all_ms
         );
         eprintln!("  Warm cache hit 2/105 cols:               {warm_us:.2} us");
+    }
+
+    #[test]
+    fn aggregate_column_stats_qdb_multi_rg_and_null_rgs() {
+        use crate::parquet_read::meta::{
+            ColumnStatsRequest, ColumnStatsResult, STAT_NEED_COUNT, STAT_NEED_MAX, STAT_NEED_MIN,
+        };
+        use qdb_core::col_type::QDB_TIMESTAMP_NS_COLUMN_TYPE_FLAG;
+
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        // 3 row groups of 4 rows each (12 rows total):
+        // RG0: all NULL for i_col, l_col, d_col
+        // RG1: mixed values + NULLs
+        // RG2: non-NULL values extending min/max
+        let i_vals: Vec<i32> = vec![
+            i32::MIN,
+            i32::MIN,
+            i32::MIN,
+            i32::MIN,
+            10,
+            i32::MIN,
+            -5,
+            20,
+            -100,
+            50,
+            0,
+            7,
+        ];
+        let l_vals: Vec<i64> = vec![
+            i64::MIN,
+            i64::MIN,
+            i64::MIN,
+            i64::MIN,
+            1_000,
+            i64::MIN,
+            -500,
+            2_000,
+            -9_999,
+            123_456,
+            0,
+            42,
+        ];
+        let d_vals: Vec<f64> = vec![
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            1.5,
+            f64::NAN,
+            -3.25,
+            4.75,
+            -10.5,
+            99.25,
+            0.0,
+            2.0,
+        ];
+        let ts_ns_vals: Vec<i64> = (0..12).map(|k| 1_000_000_000_i64 + k * 500).collect();
+        let b_vals: Vec<u8> = vec![0, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1, 0];
+
+        let cols = vec![
+            Column::from_raw_data(
+                0,
+                "i",
+                ColumnType::new(ColumnTypeTag::Int, 0).code(),
+                0,
+                i_vals.len(),
+                i_vals.as_ptr() as *const u8,
+                i_vals.len() * size_of::<i32>(),
+                null(),
+                0,
+                null(),
+                0,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+            Column::from_raw_data(
+                1,
+                "l",
+                ColumnType::new(ColumnTypeTag::Long, 0).code(),
+                0,
+                l_vals.len(),
+                l_vals.as_ptr() as *const u8,
+                l_vals.len() * size_of::<i64>(),
+                null(),
+                0,
+                null(),
+                0,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+            Column::from_raw_data(
+                2,
+                "d",
+                ColumnType::new(ColumnTypeTag::Double, 0).code(),
+                0,
+                d_vals.len(),
+                d_vals.as_ptr() as *const u8,
+                d_vals.len() * size_of::<f64>(),
+                null(),
+                0,
+                null(),
+                0,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+            Column::from_raw_data(
+                3,
+                "tns",
+                ColumnType::new(ColumnTypeTag::Timestamp, QDB_TIMESTAMP_NS_COLUMN_TYPE_FLAG).code(),
+                0,
+                ts_ns_vals.len(),
+                ts_ns_vals.as_ptr() as *const u8,
+                ts_ns_vals.len() * size_of::<i64>(),
+                null(),
+                0,
+                null(),
+                0,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+            Column::from_raw_data(
+                4,
+                "b",
+                ColumnType::new(ColumnTypeTag::Boolean, 0).code(),
+                0,
+                b_vals.len(),
+                b_vals.as_ptr(),
+                b_vals.len(),
+                null(),
+                0,
+                null(),
+                0,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+        ];
+        let partition = Partition { table: "t".to_string(), columns: cols };
+        let mut buf: Cursor<Vec<u8>> = Cursor::new(Vec::new());
+        ParquetWriter::new(&mut buf)
+            .with_statistics(true)
+            .with_row_group_size(Some(4))
+            .with_data_page_size(Some(1024))
+            .finish(partition)
+            .expect("parquet writer");
+
+        let data = buf.into_inner();
+        let len = data.len() as u64;
+        let mut cursor = Cursor::new(data);
+        let decoder = ParquetDecoder::read(allocator, &mut cursor, len).unwrap();
+        assert_eq!(decoder.row_group_count, 3);
+
+        let all_flags = STAT_NEED_COUNT | STAT_NEED_MIN | STAT_NEED_MAX;
+        let reqs = [
+            ColumnStatsRequest {
+                col_idx: 0,
+                qdb_col_type: ColumnType::new(ColumnTypeTag::Int, 0).code(),
+                flags: all_flags,
+            },
+            ColumnStatsRequest {
+                col_idx: 1,
+                qdb_col_type: ColumnType::new(ColumnTypeTag::Long, 0).code(),
+                flags: all_flags,
+            },
+            ColumnStatsRequest {
+                col_idx: 2,
+                qdb_col_type: ColumnType::new(ColumnTypeTag::Double, 0).code(),
+                flags: all_flags,
+            },
+            ColumnStatsRequest {
+                col_idx: 3,
+                qdb_col_type: ColumnType::new(
+                    ColumnTypeTag::Timestamp,
+                    QDB_TIMESTAMP_NS_COLUMN_TYPE_FLAG,
+                )
+                .code(),
+                flags: all_flags,
+            },
+            ColumnStatsRequest {
+                col_idx: 4,
+                qdb_col_type: ColumnType::new(ColumnTypeTag::Boolean, 0).code(),
+                flags: all_flags,
+            },
+        ];
+        let mut res = [ColumnStatsResult::default(); 5];
+        assert!(decoder.aggregate_column_stats(&reqs, &mut res).unwrap());
+
+        assert_eq!(res[0].non_null_count, 7);
+        assert_eq!(res[0].min_bits, -100);
+        assert_eq!(res[0].max_bits, 50);
+        assert_eq!(res[0].has_value, 1);
+
+        assert_eq!(res[1].non_null_count, 7);
+        assert_eq!(res[1].min_bits, -9_999);
+        assert_eq!(res[1].max_bits, 123_456);
+        assert_eq!(res[1].has_value, 1);
+
+        assert_eq!(res[2].non_null_count, 7);
+        assert_eq!(f64::from_bits(res[2].min_bits as u64), -10.5);
+        assert_eq!(f64::from_bits(res[2].max_bits as u64), 99.25);
+        assert_eq!(res[2].has_value, 1);
+
+        assert_eq!(res[3].non_null_count, 12);
+        assert_eq!(res[3].min_bits, 1_000_000_000);
+        assert_eq!(res[3].max_bits, 1_000_005_500);
+        assert_eq!(res[3].has_value, 1);
+
+        assert_eq!(res[4].non_null_count, 12);
+        assert_eq!(res[4].min_bits, 0);
+        assert_eq!(res[4].max_bits, 1);
+        assert_eq!(res[4].has_value, 1);
+
+        // Wrong expected type or out-of-range col_idx must bail cleanly.
+        let bad_type = [ColumnStatsRequest {
+            col_idx: 0,
+            qdb_col_type: ColumnType::new(ColumnTypeTag::Long, 0).code(),
+            flags: all_flags,
+        }];
+        let mut bad_res = [ColumnStatsResult::default(); 1];
+        assert!(!decoder
+            .aggregate_column_stats(&bad_type, &mut bad_res)
+            .unwrap());
+
+        let bad_col = [ColumnStatsRequest {
+            col_idx: 99,
+            qdb_col_type: ColumnType::new(ColumnTypeTag::Int, 0).code(),
+            flags: all_flags,
+        }];
+        assert!(!decoder
+            .aggregate_column_stats(&bad_col, &mut bad_res)
+            .unwrap());
+    }
+
+    #[test]
+    fn aggregate_column_stats_external_arrow_sentinels_date32_nan_and_unsigned() {
+        use crate::parquet_read::meta::{
+            ColumnStatsRequest, ColumnStatsResult, MILLIS_PER_DAY, STAT_NEED_COUNT, STAT_NEED_MAX,
+            STAT_NEED_MIN,
+        };
+        use arrow::array::{
+            Date32Array, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
+            UInt32Array,
+        };
+        use arrow::datatypes::{DataType, Field, Schema};
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::{EnabledStatistics, WriterProperties};
+        use std::sync::Arc;
+
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("i_ok", DataType::Int32, true),
+            Field::new("i_sentinel", DataType::Int32, true),
+            Field::new("l_sentinel", DataType::Int64, true),
+            Field::new("d32", DataType::Date32, true),
+            Field::new("f_nan", DataType::Float64, true),
+            Field::new("f_inf", DataType::Float64, true),
+            Field::new("u32_col", DataType::UInt32, true),
+            Field::new("str_col", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(-10), None, Some(25), Some(3)])),
+                Arc::new(Int32Array::from(vec![
+                    Some(i32::MIN),
+                    Some(1),
+                    Some(2),
+                    Some(3),
+                ])),
+                Arc::new(Int64Array::from(vec![
+                    Some(i64::MIN),
+                    Some(10),
+                    Some(20),
+                    Some(30),
+                ])),
+                Arc::new(Date32Array::from(vec![Some(-2), None, Some(100), Some(5)])),
+                Arc::new(Float64Array::from(vec![
+                    Some(1.5),
+                    Some(f64::NAN),
+                    Some(8.25),
+                    None,
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(1.0),
+                    Some(f64::INFINITY),
+                    Some(2.0),
+                    Some(3.0),
+                ])),
+                Arc::new(UInt32Array::from(vec![Some(1), Some(2), Some(3), Some(4)])),
+                Arc::new(StringArray::from(vec![
+                    Some("a"),
+                    None,
+                    Some("z"),
+                    Some("m"),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .build();
+        let mut bytes = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut bytes, schema, Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let len = bytes.len() as u64;
+        let mut cursor = Cursor::new(bytes);
+        let decoder = ParquetDecoder::read(allocator, &mut cursor, len).unwrap();
+
+        let all_flags = STAT_NEED_COUNT | STAT_NEED_MIN | STAT_NEED_MAX;
+        let mut out = [ColumnStatsResult::default(); 1];
+
+        // 1. External INT32 without sentinel -> exact!
+        assert!(decoder
+            .aggregate_column_stats(
+                &[ColumnStatsRequest {
+                    col_idx: 0,
+                    qdb_col_type: ColumnType::new(ColumnTypeTag::Int, 0).code(),
+                    flags: all_flags,
+                }],
+                &mut out,
+            )
+            .unwrap());
+        assert_eq!(out[0].non_null_count, 3);
+        assert_eq!(out[0].min_bits, -10);
+        assert_eq!(out[0].max_bits, 25);
+
+        // 2. External INT32 with i32::MIN sentinel -> MUST bail for BOTH COUNT and MIN/MAX!
+        assert!(!decoder
+            .aggregate_column_stats(
+                &[ColumnStatsRequest {
+                    col_idx: 1,
+                    qdb_col_type: ColumnType::new(ColumnTypeTag::Int, 0).code(),
+                    flags: STAT_NEED_COUNT,
+                }],
+                &mut out,
+            )
+            .unwrap());
+        assert!(!decoder
+            .aggregate_column_stats(
+                &[ColumnStatsRequest {
+                    col_idx: 1,
+                    qdb_col_type: ColumnType::new(ColumnTypeTag::Int, 0).code(),
+                    flags: STAT_NEED_MIN | STAT_NEED_MAX,
+                }],
+                &mut out,
+            )
+            .unwrap());
+
+        // 3. External INT64 with i64::MIN sentinel -> MUST bail!
+        assert!(!decoder
+            .aggregate_column_stats(
+                &[ColumnStatsRequest {
+                    col_idx: 2,
+                    qdb_col_type: ColumnType::new(ColumnTypeTag::Long, 0).code(),
+                    flags: all_flags,
+                }],
+                &mut out,
+            )
+            .unwrap());
+
+        // 4. External DATE32 (days) -> scaled to millis!
+        assert!(decoder
+            .aggregate_column_stats(
+                &[ColumnStatsRequest {
+                    col_idx: 3,
+                    qdb_col_type: ColumnType::new(ColumnTypeTag::Date, 0).code(),
+                    flags: all_flags,
+                }],
+                &mut out,
+            )
+            .unwrap());
+        assert_eq!(out[0].non_null_count, 3);
+        assert_eq!(out[0].min_bits, -2 * MILLIS_PER_DAY);
+        assert_eq!(out[0].max_bits, 100 * MILLIS_PER_DAY);
+
+        // 5. External FLOAT64 with NaN: MIN/MAX exact, COUNT must bail!
+        assert!(decoder
+            .aggregate_column_stats(
+                &[ColumnStatsRequest {
+                    col_idx: 4,
+                    qdb_col_type: ColumnType::new(ColumnTypeTag::Double, 0).code(),
+                    flags: STAT_NEED_MIN | STAT_NEED_MAX,
+                }],
+                &mut out,
+            )
+            .unwrap());
+        assert_eq!(f64::from_bits(out[0].min_bits as u64), 1.5);
+        assert_eq!(f64::from_bits(out[0].max_bits as u64), 8.25);
+        assert!(!decoder
+            .aggregate_column_stats(
+                &[ColumnStatsRequest {
+                    col_idx: 4,
+                    qdb_col_type: ColumnType::new(ColumnTypeTag::Double, 0).code(),
+                    flags: STAT_NEED_COUNT,
+                }],
+                &mut out,
+            )
+            .unwrap());
+
+        // 6. External FLOAT64 with +Infinity -> MUST bail!
+        assert!(!decoder
+            .aggregate_column_stats(
+                &[ColumnStatsRequest {
+                    col_idx: 5,
+                    qdb_col_type: ColumnType::new(ColumnTypeTag::Double, 0).code(),
+                    flags: STAT_NEED_MIN | STAT_NEED_MAX,
+                }],
+                &mut out,
+            )
+            .unwrap());
+
+        // 7. External UINT32 -> MUST bail!
+        assert!(!decoder
+            .aggregate_column_stats(
+                &[ColumnStatsRequest {
+                    col_idx: 6,
+                    qdb_col_type: ColumnType::new(ColumnTypeTag::Int, 0).code(),
+                    flags: all_flags,
+                }],
+                &mut out,
+            )
+            .unwrap());
+
+        // 8. External VARCHAR: COUNT exact, MIN/MAX must bail!
+        assert!(decoder
+            .aggregate_column_stats(
+                &[ColumnStatsRequest {
+                    col_idx: 7,
+                    qdb_col_type: ColumnType::new(ColumnTypeTag::Varchar, 0).code(),
+                    flags: STAT_NEED_COUNT,
+                }],
+                &mut out,
+            )
+            .unwrap());
+        assert_eq!(out[0].non_null_count, 3);
+        assert!(!decoder
+            .aggregate_column_stats(
+                &[ColumnStatsRequest {
+                    col_idx: 7,
+                    qdb_col_type: ColumnType::new(ColumnTypeTag::Varchar, 0).code(),
+                    flags: STAT_NEED_MIN,
+                }],
+                &mut out,
+            )
+            .unwrap());
+    }
+
+    #[test]
+    fn aggregate_column_stats_qdb_signed_zero_extrema_bails() {
+        use crate::parquet_read::meta::{
+            ColumnStatsRequest, ColumnStatsResult, STAT_NEED_COUNT, STAT_NEED_MAX, STAT_NEED_MIN,
+        };
+        use crate::parquet_write::file::ParquetWriter;
+        use crate::parquet_write::schema::{Column, Partition};
+        use std::io::Cursor;
+        use std::mem::size_of;
+        use std::ptr::null;
+
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        // QuestDB's writer canonicalizes max(-0.0) -> +0.0 and min(+0.0) -> -0.0 per parquet.thrift,
+        // so MIN/MAX metadata stats MUST bail whenever min == 0.0 or max == 0.0 on FLOAT/DOUBLE,
+        // while COUNT-only remains exact.
+        let f_neg_zero: Vec<f32> = vec![-5.0f32, -0.0f32];
+        let f_pos_zero: Vec<f32> = vec![0.0f32, 5.0f32];
+        let d_neg_zero: Vec<f64> = vec![-5.0f64, -0.0f64];
+        let d_pos_zero: Vec<f64> = vec![0.0f64, 5.0f64];
+
+        let cols = vec![
+            Column::from_raw_data(
+                0,
+                "f_neg",
+                ColumnType::new(ColumnTypeTag::Float, 0).code(),
+                0,
+                f_neg_zero.len(),
+                f_neg_zero.as_ptr() as *const u8,
+                f_neg_zero.len() * size_of::<f32>(),
+                null(),
+                0,
+                null(),
+                0,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+            Column::from_raw_data(
+                1,
+                "f_pos",
+                ColumnType::new(ColumnTypeTag::Float, 0).code(),
+                0,
+                f_pos_zero.len(),
+                f_pos_zero.as_ptr() as *const u8,
+                f_pos_zero.len() * size_of::<f32>(),
+                null(),
+                0,
+                null(),
+                0,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+            Column::from_raw_data(
+                2,
+                "d_neg",
+                ColumnType::new(ColumnTypeTag::Double, 0).code(),
+                0,
+                d_neg_zero.len(),
+                d_neg_zero.as_ptr() as *const u8,
+                d_neg_zero.len() * size_of::<f64>(),
+                null(),
+                0,
+                null(),
+                0,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+            Column::from_raw_data(
+                3,
+                "d_pos",
+                ColumnType::new(ColumnTypeTag::Double, 0).code(),
+                0,
+                d_pos_zero.len(),
+                d_pos_zero.as_ptr() as *const u8,
+                d_pos_zero.len() * size_of::<f64>(),
+                null(),
+                0,
+                null(),
+                0,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+        ];
+        let partition = Partition { table: "signed_zero".to_string(), columns: cols };
+        let mut buf: Cursor<Vec<u8>> = Cursor::new(Vec::new());
+        ParquetWriter::new(&mut buf)
+            .with_statistics(true)
+            .with_row_group_size(Some(2))
+            .with_data_page_size(Some(1024))
+            .finish(partition)
+            .expect("parquet writer");
+
+        let data = buf.into_inner();
+        let len = data.len() as u64;
+        let mut cursor = Cursor::new(data);
+        let decoder = ParquetDecoder::read(allocator, &mut cursor, len).unwrap();
+
+        let float_code = ColumnType::new(ColumnTypeTag::Float, 0).code();
+        let double_code = ColumnType::new(ColumnTypeTag::Double, 0).code();
+        let cases = [
+            (0, float_code),
+            (1, float_code),
+            (2, double_code),
+            (3, double_code),
+        ];
+        let mut out = [ColumnStatsResult::default(); 1];
+        for (col_idx, qdb_col_type) in cases {
+            for flag in [STAT_NEED_MIN, STAT_NEED_MAX, STAT_NEED_MIN | STAT_NEED_MAX] {
+                assert!(
+                    !decoder
+                        .aggregate_column_stats(
+                            &[ColumnStatsRequest { col_idx, qdb_col_type, flags: flag }],
+                            &mut out,
+                        )
+                        .unwrap(),
+                    "expected bail for col {col_idx} flags {flag}"
+                );
+            }
+            assert!(
+                decoder
+                    .aggregate_column_stats(
+                        &[ColumnStatsRequest { col_idx, qdb_col_type, flags: STAT_NEED_COUNT }],
+                        &mut out,
+                    )
+                    .unwrap(),
+                "expected COUNT-only exact for col {col_idx}"
+            );
+            assert_eq!(out[0].non_null_count, 2);
+        }
     }
 }

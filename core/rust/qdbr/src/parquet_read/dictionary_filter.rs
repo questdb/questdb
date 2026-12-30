@@ -51,7 +51,9 @@
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelErrorKind};
-use crate::kernel::expr::filter::{testable, word_at, Conjunct, Outcome, Testable};
+use crate::kernel::expr::filter::{
+    extract_page_pattern, testable, word_at, Conjunct, Outcome, PageTextMatcher, Testable,
+};
 use crate::kernel::expr::input::{layout, ColumnDesc};
 use crate::kernel::expr::output::Execution;
 use crate::kernel::expr::state::State;
@@ -67,13 +69,16 @@ use crate::parquet::qdb_metadata::QdbMetaCol;
 use crate::parquet_read::column_chunk::{ByteRange, ColumnChunk};
 use crate::parquet_read::decode::decode_page;
 use crate::parquet_read::decode_progress::{
-    keep_page, ChunkIdentity, DecodeProgress, ProgressParts, WantedRows,
+    keep_page, ChunkIdentity, ChunkState, DecodeProgress, ProgressParts, SharedPagePool, WantedRows,
 };
+use crate::parquet_read::decoders::ascii::is_ascii_bytes_with_tier;
 use crate::parquet_read::decoders::index_set::{test_rows, IndexSet, RowBits, Scratch};
-use crate::parquet_read::page::{DataPage, DictPage};
+use crate::parquet_read::decoders::DeltaLengthValues;
+use crate::parquet_read::page::{split_buffer, DataPage, DictPage};
 use crate::parquet_read::page_index::{FilePageIndex, ValidatedOffsetIndex};
 use crate::parquet_read::row_groups::{post_convert, ParquetColumnIndex};
 use crate::parquet_read::ColumnChunkBuffers;
+use parquet2::encoding::hybrid_rle::{Decoder as HybridRleDecoder, HybridEncoded};
 use parquet2::encoding::Encoding;
 use parquet2::metadata::Descriptor;
 use parquet2::page::{DataPageHeader, DataPageHeaderV1};
@@ -92,6 +97,12 @@ const DICT_VAR_BATCH_BYTES: usize = 64 * 1024;
 const WORTHWHILE: usize = 4;
 /// The most claims that a conjunct rests.
 const LONGEST_REST: u32 = 63;
+/// Minimum non-null values in a page slice before high-selectivity text page scan bailout triggers.
+const TEXT_PAGE_BAILOUT_MIN_VALUES: usize = 128;
+/// Consecutive high-selectivity text page bailouts within a single claim before skipping the
+/// remaining pages of that claim (keeps clustered tables pruning 0-hit pages while avoiding
+/// wasted scans on uniform high-selectivity predicates such as `LIKE '%http%'`).
+const MAX_CONSECUTIVE_TEXT_BAILOUTS: u32 = 2;
 
 /// The chunk of a column in a row group, as the decode of the column reads it.
 #[allow(clippy::large_enum_variant)]
@@ -329,6 +340,113 @@ pub struct Chunks<'a> {
     pub missing: &'a mut Vec<ByteRange>,
 }
 
+/// Page-level UTF-8 text predicate attached to a non-failing [`Test`], evaluated directly on
+/// non-dictionary `DELTA_LENGTH_BYTE_ARRAY` and `PLAIN` `ByteArray` pages via contiguous-blob
+/// SIMD `memmem` / ASCII-folded search / Teddy multi-needle prefiltering.
+struct PageTextPred {
+    primary: PageTextMatcher,
+    extra: AcVec<PageTextMatcher>,
+    /// True when `primary` + `extra` (plus any `IS_NOT_NULL_CHECK` conjuncts) cover every
+    /// conjunct in `Test::members`. When false, surviving rows stay `open` for `BatchFilter`.
+    is_exact_for_test: bool,
+    /// True when `primary` or any `extra` matcher is a `STRING ILIKE` `FoldedMatch` whose
+    /// lowercased ASCII literal contains `'i'` or `'k'` (requiring pure-ASCII pages).
+    needs_ascii_for_folded: bool,
+}
+
+impl PageTextPred {
+    fn build(
+        program: &crate::kernel::expr::program::Program,
+        members: u64,
+        column: u32,
+        allocator: &QdbAllocator,
+    ) -> ParquetResult<Option<Self>> {
+        let mut primary: Option<PageTextMatcher> = None;
+        let mut extra = AcVec::new_in(allocator.clone());
+        let mut has_unextracted = false;
+        let mut has_null_check = false;
+        let mut has_never = false;
+        let mut remaining = members;
+        while remaining != 0 {
+            let at = remaining.trailing_zeros() as usize;
+            remaining &= remaining - 1;
+            let Some(conjunct) = program.conjuncts().get(at) else {
+                has_unextracted = true;
+                continue;
+            };
+            let instr_flags = program
+                .instrs()
+                .get(conjunct.instr as usize)
+                .map_or(0, |instr| instr.flags);
+            if instr_flags & crate::kernel::expr::program::flags::IS_NOT_NULL_CHECK != 0 {
+                // Any non-null text match already proves IS NOT NULL.
+                continue;
+            }
+            if instr_flags & crate::kernel::expr::program::flags::IS_NULL_CHECK != 0 {
+                has_null_check = true;
+                continue;
+            }
+            match extract_page_pattern(program, conjunct.instr, column, allocator)
+                .map_err(of_kernel)?
+            {
+                Some(matcher) if matcher.is_never() => has_never = true,
+                Some(matcher) => match primary.as_ref() {
+                    None => primary = Some(matcher),
+                    Some(cur) if matcher.selectivity_rank() > cur.selectivity_rank() => {
+                        let prev = primary.replace(matcher).expect("checked Some");
+                        extra.push(prev)?;
+                    }
+                    Some(_) => extra.push(matcher)?,
+                },
+                None => has_unextracted = true,
+            }
+        }
+        if has_never || (has_null_check && primary.is_some()) {
+            return Ok(Some(Self {
+                primary: PageTextMatcher::never(),
+                extra: AcVec::new_in(allocator.clone()),
+                is_exact_for_test: true,
+                needs_ascii_for_folded: false,
+            }));
+        }
+        let Some(primary) = primary else {
+            return Ok(None);
+        };
+        let needs_ascii_for_folded = primary.needs_ascii_for_folded()
+            || extra.iter().any(PageTextMatcher::needs_ascii_for_folded);
+        Ok(Some(Self {
+            primary,
+            extra,
+            is_exact_for_test: !has_unextracted,
+            needs_ascii_for_folded,
+        }))
+    }
+
+    #[inline(always)]
+    fn matches_after_primary_hit<S: Simd>(
+        &self,
+        simd: S,
+        row_bytes: &[u8],
+        page_is_ascii: bool,
+    ) -> bool {
+        self.primary
+            .matches_after_hit(simd, row_bytes, page_is_ascii)
+            && self
+                .extra
+                .iter()
+                .all(|m| m.matches_row(simd, row_bytes, page_is_ascii))
+    }
+
+    #[inline(always)]
+    fn matches_full_row<S: Simd>(&self, simd: S, row_bytes: &[u8], page_is_ascii: bool) -> bool {
+        self.primary.matches_row(simd, row_bytes, page_is_ascii)
+            && self
+                .extra
+                .iter()
+                .all(|m| m.matches_row(simd, row_bytes, page_is_ascii))
+    }
+}
+
 /// Conjuncts on one column that a dictionary tells about at once: one that can fail,
 /// or others with none that can fail between them.
 struct Test {
@@ -347,6 +465,8 @@ struct Test {
     /// Outcome guaranteed for every non-null SQL value when all conjuncts of this test are pure
     /// nullability checks (`IS NOT NULL` -> `Holds`, any `IS NULL` -> `Drops`), or `None`.
     non_null: Option<Outcome>,
+    /// Optional contiguous-blob SIMD text predicate for non-dictionary DLBA / PLAIN pages.
+    text_pred: Option<PageTextPred>,
     /// What they are for a NULL, once known.
     null: Option<Outcome>,
     /// The chunk that the rest is about.
@@ -367,6 +487,8 @@ struct Test {
     was_tested: bool,
     /// Whether this test met the low-drop idle criterion in the current claim.
     was_idle_candidate: bool,
+    /// Whether this test scanned non-dictionary text data pages in the current claim.
+    used_page_scan: bool,
 }
 
 /// What a test told of the rows of a claim.
@@ -439,6 +561,8 @@ struct Entries {
     /// The columns of the program, all absent but one.
     columns: AcVec<ColumnDesc>,
     scratch: Scratch,
+    /// Reusable definition-level presence bitmap for non-dictionary text page scanning.
+    text_present: AcVec<u64>,
     probe_scratch: Option<ProbeScratch>,
     /// Reusable page decompression / header scratch passed to `DecodeProgress`.
     page_buf: Vec<u8>,
@@ -476,6 +600,7 @@ impl DictionaryFilter {
                 values: ColumnChunkBuffers::new(allocator.clone()),
                 columns: AcVec::new_in(allocator.clone()),
                 scratch: Scratch::new(allocator),
+                text_present: AcVec::new_in(allocator.clone()),
                 probe_scratch: None,
                 page_buf: Vec::new(),
                 zstd_dctx: None,
@@ -627,6 +752,7 @@ impl DictionaryFilter {
                 for test in tests.iter_mut() {
                     test.was_tested = false;
                     test.was_idle_candidate = false;
+                    test.used_page_scan = false;
                 }
                 if let Some((init_words, init_count)) = initial_kept {
                     bits.begin_from_kept(init_words)?;
@@ -709,8 +835,9 @@ impl DictionaryFilter {
                 proven |= test.bits;
             }
             test.was_tested = true;
-            test.was_idle_candidate =
-                is_costly && test.is_light && (before - left) * WORTHWHILE < before;
+            test.was_idle_candidate = is_costly
+                && (test.is_light || test.used_page_scan)
+                && (before - left) * WORTHWHILE < before;
         }
         let program_conjuncts = claim.state.program().conjuncts();
         let is_proven = |conjunct: &Conjunct| conjunct.bit().is_some_and(|bit| proven & bit != 0);
@@ -833,6 +960,7 @@ impl DictionaryFilter {
                     is_light: false,
                     rf: Some(desc.rf),
                     non_null: None,
+                    text_pred: None,
                     null: None,
                     chunk: None,
                     discard_column: None,
@@ -844,6 +972,7 @@ impl DictionaryFilter {
                     rest: 0,
                     was_tested: false,
                     was_idle_candidate: false,
+                    used_page_scan: false,
                 })?;
             }
         }
@@ -1034,6 +1163,7 @@ fn tests_of(
             is_light,
             rf: None,
             non_null,
+            text_pred: None,
             null: None,
             chunk: None,
             discard_column: None,
@@ -1045,7 +1175,14 @@ fn tests_of(
             rest: 0,
             was_tested: false,
             was_idle_candidate: false,
+            used_page_scan: false,
         })?;
+    }
+    for test in tests.iter_mut() {
+        if !test.can_fail && matches!(test.ty.tag(), tag::VARCHAR | tag::STRING) {
+            test.text_pred =
+                PageTextPred::build(state.program(), test.members, test.column, allocator)?;
+        }
     }
     Ok(())
 }
@@ -1057,6 +1194,29 @@ impl Test {
         self.discard_column = None;
         self.is_judged = false;
         self.seen = 0;
+        self.used_page_scan = false;
+    }
+
+    /// Whether `pages` stores raw UTF-8 `ByteArray` text directly matching `self.ty` (so
+    /// non-dictionary `DELTA_LENGTH_BYTE_ARRAY` and `PLAIN` pages can be scanned in place).
+    fn is_text_page_scannable(&self, pages: &ChunkPages) -> bool {
+        let types_match = matches!(
+            (pages.to_type.tag(), self.ty.tag()),
+            (
+                ColumnTypeTag::Varchar | ColumnTypeTag::VarcharSlice,
+                tag::VARCHAR
+            ) | (ColumnTypeTag::String, tag::STRING)
+        );
+        types_match
+            && pages.chunk.descriptor.primitive_type.physical_type == PhysicalType::ByteArray
+            && matches!(
+                pages.source_type.tag(),
+                ColumnTypeTag::Varchar | ColumnTypeTag::VarcharSlice | ColumnTypeTag::String
+            )
+            && matches!(
+                pages.col_info.column_type.tag(),
+                ColumnTypeTag::Varchar | ColumnTypeTag::VarcharSlice | ColumnTypeTag::String
+            )
     }
 
     /// Lets the conjuncts rest after a claim in which they were of little use, longer
@@ -1126,13 +1286,22 @@ impl Test {
                 return Ok(Told::Nothing);
             }
         };
+        self.used_page_scan = false;
         self.discard_column = (!pages.is_consumed).then_some(pages.column);
         if pages.has_no_nulls {
             if let Some(outcome) = self.non_null {
                 return Ok(Told::All(outcome));
             }
         }
-        if !pages.has_dictionary {
+        if self
+            .text_pred
+            .as_ref()
+            .is_some_and(|pred| pred.primary.is_never())
+        {
+            return Ok(Told::All(Outcome::Drops));
+        }
+        let can_text_page_scan = self.text_pred.is_some() && self.is_text_page_scannable(pages);
+        if !pages.has_dictionary && !can_text_page_scan {
             self.discard_column = None;
             return Ok(Told::Nothing);
         }
@@ -1161,6 +1330,22 @@ impl Test {
                 &mut entries.zstd_dctx,
                 pages.offset_index.as_deref(),
             )?;
+        if !pages.has_dictionary {
+            return self.tell_text_pages(
+                row_group,
+                rows,
+                pages,
+                state,
+                decompressed_pages,
+                pool,
+                &allocator,
+                gap_bytes,
+                missing,
+                bits,
+                entries,
+                is_only_test,
+            );
+        }
         if !self.is_judged {
             if state.has_offset_index {
                 entries.page_buf.clear();
@@ -1180,7 +1365,25 @@ impl Test {
                 return Ok(Told::Missing);
             }
             match state.dicts.first.as_mut() {
-                None => return Ok(Told::Nothing),
+                None => {
+                    if can_text_page_scan {
+                        return self.tell_text_pages(
+                            row_group,
+                            rows,
+                            pages,
+                            state,
+                            decompressed_pages,
+                            pool,
+                            &allocator,
+                            gap_bytes,
+                            missing,
+                            bits,
+                            entries,
+                            is_only_test,
+                        );
+                    }
+                    return Ok(Told::Nothing);
+                }
                 Some(dict) if dict.num_values > self.seen.saturating_add(left) => {
                     self.seen += left;
                     return Ok(Told::Nothing);
@@ -1278,26 +1481,74 @@ impl Test {
         let from = state
             .pages
             .partition_point(|page| page.rows().end <= rows.start);
-        // True iff dictionary pages referencing the first dictionary cover `[rows.start, rows.end)`
-        // contiguously without gaps or plain fallback pages.
-        let is_all_dict_covered = {
+        // `is_all_dict_covered`: dictionary pages referencing the first dictionary cover
+        // `[rows.start, rows.end)` contiguously without gaps or fallback pages.
+        // `is_all_mixed_covered`: every page covering `[rows.start, rows.end)` is either a first-
+        // dictionary page or a scannable non-dictionary DLBA/PLAIN page.
+        let (is_all_dict_covered, is_all_mixed_covered) = {
             let mut covered = rows.start;
             let mut all_dict = true;
+            let mut all_mixed = can_text_page_scan;
             for entry in &state.pages[from..] {
                 if entry.row >= rows.end {
                     break;
                 }
-                if entry.row > covered || !entry.indexes_first_dictionary() {
+                if entry.row > covered {
                     all_dict = false;
+                    all_mixed = false;
                     break;
                 }
-                covered = entry.rows().end.min(rows.end);
+                let page_end = entry.rows().end.min(rows.end);
+                if !wanted.has_any(entry.rows()) {
+                    all_mixed = false;
+                    if !entry.indexes_first_dictionary() {
+                        all_dict = false;
+                    }
+                    covered = page_end;
+                    continue;
+                }
+                if !entry.indexes_first_dictionary() {
+                    all_dict = false;
+                    if all_mixed {
+                        let scannable = !entry.is_dictionary
+                            && matches!(
+                                entry.encoding(),
+                                Some(Encoding::DeltaLengthByteArray | Encoding::Plain)
+                            );
+                        all_mixed &= scannable;
+                    }
+                }
+                covered = page_end;
             }
-            all_dict && covered >= rows.end
+            let full = covered >= rows.end;
+            (all_dict && full, all_mixed && full)
         };
         if is_all_dict_covered {
             if let Some(outcome) = every {
                 return Ok(Told::All(outcome));
+            }
+        }
+        // Mixed dict + fallback DLBA/PLAIN chunk where `every.is_some()` fetched only headers:
+        // request body bytes of wanted scannable non-dictionary fallback pages before scanning.
+        if !is_all_dict_covered && can_text_page_scan && every.is_some() {
+            for entry in &state.pages[from..] {
+                if entry.row >= rows.end {
+                    break;
+                }
+                if !entry.is_dictionary
+                    && wanted.has_any(entry.rows())
+                    && matches!(
+                        entry.encoding(),
+                        Some(Encoding::DeltaLengthByteArray | Encoding::Plain)
+                    )
+                    && (entry.shared.is_none() || entry.is_partial)
+                    && !chunk.bytes.is_ready(entry.range.clone())
+                {
+                    chunk.bytes.list_unread(entry.range.clone(), missing);
+                }
+            }
+            if !missing.is_empty() {
+                return Ok(Told::Missing);
             }
         }
         let is_page_discardable = !pages.is_consumed
@@ -1358,6 +1609,21 @@ impl Test {
         let kept = WantedRows::Bits { first: rows.start, words: &bits.kept };
         let mut is_costly = false;
         let mut end = rows.start;
+        let page_meta_ascii = pages.col_info.ascii.unwrap_or(false);
+        let fallback_allow_bailout = self
+            .text_pred
+            .as_ref()
+            .is_none_or(|pred| pages.is_consumed || !pred.is_exact_for_test);
+        let fallback_discardable = !pages.is_consumed
+            && is_only_test
+            && self.fails.is_empty()
+            && !fails_null
+            && is_all_mixed_covered
+            && !fallback_allow_bailout
+            && self.text_pred.as_ref().is_some_and(|pred| {
+                pred.is_exact_for_test && (!pred.needs_ascii_for_folded || page_meta_ascii)
+            });
+        let mut fallback_bailouts = 0u32;
         for (entry, at) in state.pages[from..].iter_mut().zip(from..) {
             // the rows of the claim that the page holds
             let first = entry.row.max(rows.start);
@@ -1372,6 +1638,65 @@ impl Test {
             }
             // the conjuncts were judged by the entries of the first dictionary
             if !entry.indexes_first_dictionary() {
+                if !entry.is_dictionary
+                    && can_text_page_scan
+                    && fallback_bailouts < MAX_CONSECUTIVE_TEXT_BAILOUTS
+                    && matches!(
+                        entry.encoding(),
+                        Some(Encoding::DeltaLengthByteArray | Encoding::Plain)
+                    )
+                {
+                    let pred = self.text_pred.as_ref().expect("checked above");
+                    is_costly = true;
+                    self.used_page_scan = true;
+                    if (entry.shared.is_none() || entry.is_partial) && entry.is_compressed() {
+                        *decompressed_pages += 1;
+                        entry.share(chunk, &allocator, &mut entries.zstd_dctx, Some(&mut *pool))?;
+                        keep_page(&mut state.kept, at);
+                    }
+                    let Entries { text_present, tier, page_buf, zstd_dctx, .. } = entries;
+                    page_buf.clear();
+                    let data = entry.data(chunk, page_buf, zstd_dctx)?;
+                    let out = if pred.is_exact_for_test {
+                        &mut bits.passing
+                    } else {
+                        &mut bits.open
+                    };
+                    let outcome = scan_text_page(
+                        *tier,
+                        &data,
+                        first - entry.row,
+                        count,
+                        pred,
+                        page_meta_ascii,
+                        fallback_allow_bailout,
+                        text_present,
+                        out,
+                        place,
+                    )?;
+                    let can_discard = match outcome {
+                        PageScanOutcome::Complete => {
+                            fallback_bailouts = 0;
+                            fallback_discardable || !bits.leaves(place, count)
+                        }
+                        PageScanOutcome::BailedOut { decided_rows } => {
+                            RowBits::new(&mut bits.open, place + decided_rows)
+                                .push_all(true, count - decided_rows);
+                            fallback_bailouts += 1;
+                            !bits.leaves(place, count)
+                        }
+                        PageScanOutcome::Undecided => {
+                            RowBits::new(&mut bits.open, place).push_all(true, count);
+                            !bits.leaves(place, count)
+                        }
+                    };
+                    if can_discard {
+                        if let Some(shared) = entry.shared.take() {
+                            pool.park_page_same_allocator(shared);
+                        }
+                    }
+                    continue;
+                }
                 RowBits::new(&mut bits.open, place).push_all(true, count);
                 continue;
             }
@@ -1383,7 +1708,7 @@ impl Test {
                 Some(_) => continue,
                 None => is_costly = true,
             }
-            if entry.shared.is_none() && entry.is_compressed() {
+            if (entry.shared.is_none() || entry.is_partial) && entry.is_compressed() {
                 *decompressed_pages += 1;
                 entry.share(chunk, &allocator, &mut entries.zstd_dctx, Some(&mut *pool))?;
                 keep_page(&mut state.kept, at);
@@ -1408,12 +1733,255 @@ impl Test {
                 test(&self.fails, fails_null, &mut bits.open)?;
             }
             if is_page_discardable || !bits.leaves(place, count) {
-                entry.shared = None;
+                if let Some(shared) = entry.shared.take() {
+                    pool.park_page_same_allocator(shared);
+                }
             }
         }
         // a decode of rows that no page holds tells what is wrong with them
         let unknown = rows.end.saturating_sub(end);
         RowBits::new(&mut bits.open, end - rows.start).push_all(true, unknown);
+        Ok(Told::Rows { is_costly })
+    }
+
+    /// Evaluates [`Self::text_pred`] directly on non-dictionary `DELTA_LENGTH_BYTE_ARRAY` and
+    /// `PLAIN` UTF-8 `ByteArray` data pages using contiguous-blob SIMD `memmem` / ASCII-folded
+    /// search / Teddy prefiltering with exact sparse row-index mapping.
+    #[allow(clippy::too_many_arguments)]
+    fn tell_text_pages(
+        &mut self,
+        row_group: usize,
+        rows: &Range<usize>,
+        pages: &ChunkPages,
+        state: &mut ChunkState,
+        decompressed_pages: &mut u64,
+        pool: &mut SharedPagePool,
+        allocator: &QdbAllocator,
+        gap_bytes: usize,
+        missing: &mut Vec<ByteRange>,
+        bits: &mut Rows,
+        entries: &mut Entries,
+        is_only_test: bool,
+    ) -> ParquetResult<Told> {
+        let chunk = &pages.chunk;
+        let column_type = pages.col_info.column_type;
+        let wanted = if bits.is_begun {
+            WantedRows::Bits { first: rows.start, words: &bits.kept }
+        } else {
+            WantedRows::Range(rows.clone())
+        };
+        if state.has_offset_index {
+            entries.page_buf.clear();
+            let intact = state.validate_ready_wanted_headers(
+                chunk,
+                column_type,
+                &wanted,
+                &mut entries.page_buf,
+                &mut entries.zstd_dctx,
+                decompressed_pages,
+            )?;
+            if !intact {
+                pages.mark_offset_index_absent(row_group);
+            }
+        }
+        state.list_missing(chunk, &wanted, gap_bytes, missing);
+        if !missing.is_empty() {
+            return Ok(Told::Missing);
+        }
+        if state.has_offset_index {
+            entries.page_buf.clear();
+            if !state.ensure_wanted_page_headers(
+                chunk,
+                column_type,
+                &wanted,
+                &mut entries.page_buf,
+                &mut entries.zstd_dctx,
+                decompressed_pages,
+            )? {
+                pages.mark_offset_index_absent(row_group);
+                state.list_missing(chunk, &wanted, gap_bytes, missing);
+                if !missing.is_empty() {
+                    return Ok(Told::Missing);
+                }
+            }
+        }
+        let from = state
+            .pages
+            .partition_point(|page| page.rows().end <= rows.start);
+        // Inspect parsed headers of wanted pages before touching `bits` or decompressing: if no
+        // wanted page uses a scannable non-dictionary encoding (e.g. `DeltaByteArray` or a
+        // dictionary chunk whose metadata omitted encodings), report `Told::Nothing`.
+        let mut has_any_scannable = false;
+        let mut is_all_scannable_covered = true;
+        let mut covered = rows.start;
+        for entry in &state.pages[from..] {
+            if entry.row >= rows.end {
+                break;
+            }
+            if entry.row > covered {
+                is_all_scannable_covered = false;
+            }
+            let page_end = entry.rows().end.min(rows.end);
+            covered = covered.max(page_end);
+            if !wanted.has_any(entry.rows()) {
+                is_all_scannable_covered = false;
+                continue;
+            }
+            let scannable = !entry.is_dictionary
+                && matches!(
+                    entry.encoding(),
+                    Some(Encoding::DeltaLengthByteArray | Encoding::Plain)
+                );
+            has_any_scannable |= scannable;
+            is_all_scannable_covered &= scannable;
+        }
+        is_all_scannable_covered &= covered >= rows.end;
+        if !has_any_scannable {
+            self.discard_column = None;
+            return Ok(Told::Nothing);
+        }
+
+        let pred = self.text_pred.as_ref().expect("checked by caller");
+        let page_meta_ascii = pages.col_info.ascii.unwrap_or(false);
+        let allow_bailout = pages.is_consumed || !pred.is_exact_for_test;
+        let is_page_discardable = !pages.is_consumed
+            && is_only_test
+            && pred.is_exact_for_test
+            && is_all_scannable_covered
+            && !allow_bailout
+            && (!pred.needs_ascii_for_folded || page_meta_ascii);
+
+        // Single-test direct fast path: writes matching rows straight into `bits.kept` when every
+        // page is guaranteed complete (unconsumed exact predicate with no ASCII fallback risk).
+        if is_only_test
+            && !bits.is_begun
+            && is_all_scannable_covered
+            && pred.is_exact_for_test
+            && !allow_bailout
+            && (!pred.needs_ascii_for_folded || page_meta_ascii)
+        {
+            bits.begin_direct_kept()?;
+            let mut is_costly = false;
+            for (entry, at) in state.pages[from..].iter_mut().zip(from..) {
+                let first = entry.row.max(rows.start);
+                if first >= rows.end {
+                    break;
+                }
+                let end = entry.rows().end.min(rows.end);
+                let place = first - rows.start;
+                let count = end - first;
+                is_costly = true;
+                if (entry.shared.is_none() || entry.is_partial) && entry.is_compressed() {
+                    *decompressed_pages += 1;
+                    entry.share(chunk, allocator, &mut entries.zstd_dctx, Some(&mut *pool))?;
+                    keep_page(&mut state.kept, at);
+                }
+                let Entries { text_present, tier, page_buf, zstd_dctx, .. } = entries;
+                page_buf.clear();
+                let data = entry.data(chunk, page_buf, zstd_dctx)?;
+                let outcome = scan_text_page(
+                    *tier,
+                    &data,
+                    first - entry.row,
+                    count,
+                    pred,
+                    page_meta_ascii,
+                    false,
+                    text_present,
+                    &mut bits.kept,
+                    place,
+                )?;
+                debug_assert!(matches!(outcome, PageScanOutcome::Complete));
+                if is_page_discardable || !bits.has_any_kept(place, count) {
+                    if let Some(shared) = entry.shared.take() {
+                        pool.park_page_same_allocator(shared);
+                    }
+                }
+            }
+            self.used_page_scan = is_costly;
+            return Ok(Told::KeptDirect { is_costly });
+        }
+
+        bits.begin_test()?;
+        let kept = WantedRows::Bits { first: rows.start, words: &bits.kept };
+        let mut is_costly = false;
+        let mut end = rows.start;
+        let mut consecutive_bailouts = 0u32;
+        for (entry, at) in state.pages[from..].iter_mut().zip(from..) {
+            let first = entry.row.max(rows.start);
+            if first >= rows.end {
+                break;
+            }
+            if first > end {
+                RowBits::new(&mut bits.open, end - rows.start).push_all(true, first - end);
+            }
+            end = entry.rows().end.min(rows.end);
+            let place = first - rows.start;
+            let count = end - first;
+            if !kept.has_any(first..end) {
+                continue;
+            }
+            if entry.is_dictionary
+                || consecutive_bailouts >= MAX_CONSECUTIVE_TEXT_BAILOUTS
+                || !matches!(
+                    entry.encoding(),
+                    Some(Encoding::DeltaLengthByteArray | Encoding::Plain)
+                )
+            {
+                RowBits::new(&mut bits.open, place).push_all(true, count);
+                continue;
+            }
+            is_costly = true;
+            if (entry.shared.is_none() || entry.is_partial) && entry.is_compressed() {
+                *decompressed_pages += 1;
+                entry.share(chunk, allocator, &mut entries.zstd_dctx, Some(&mut *pool))?;
+                keep_page(&mut state.kept, at);
+            }
+            let Entries { text_present, tier, page_buf, zstd_dctx, .. } = entries;
+            page_buf.clear();
+            let data = entry.data(chunk, page_buf, zstd_dctx)?;
+            let out = if pred.is_exact_for_test {
+                &mut bits.passing
+            } else {
+                &mut bits.open
+            };
+            let outcome = scan_text_page(
+                *tier,
+                &data,
+                first - entry.row,
+                count,
+                pred,
+                page_meta_ascii,
+                allow_bailout,
+                text_present,
+                out,
+                place,
+            )?;
+            let can_discard = match outcome {
+                PageScanOutcome::Complete => {
+                    consecutive_bailouts = 0;
+                    is_page_discardable || !bits.leaves(place, count)
+                }
+                PageScanOutcome::BailedOut { decided_rows } => {
+                    RowBits::new(&mut bits.open, place + decided_rows)
+                        .push_all(true, count - decided_rows);
+                    consecutive_bailouts += 1;
+                    !bits.leaves(place, count)
+                }
+                PageScanOutcome::Undecided => {
+                    RowBits::new(&mut bits.open, place).push_all(true, count);
+                    !bits.leaves(place, count)
+                }
+            };
+            if can_discard {
+                if let Some(shared) = entry.shared.take() {
+                    pool.park_page_same_allocator(shared);
+                }
+            }
+        }
+        let unknown = rows.end.saturating_sub(end);
+        RowBits::new(&mut bits.open, end - rows.start).push_all(true, unknown);
+        self.used_page_scan = is_costly;
         Ok(Told::Rows { is_costly })
     }
 
@@ -2001,10 +2569,673 @@ fn of_kernel(error: KernelError) -> ParquetError {
     }
 }
 
+/// Outcome of scanning one non-dictionary UTF-8 text page (`DELTA_LENGTH_BYTE_ARRAY` or `PLAIN`).
+enum PageScanOutcome {
+    /// Every row in `[first_in_page, first_in_page + count)` was classified cleanly.
+    Complete,
+    /// High-selectivity bailout after classifying rows `0..decided_rows`; rows
+    /// `decided_rows..count` must be marked `open`.
+    BailedOut { decided_rows: usize },
+    /// Page could not be decided (e.g. `STRING ILIKE` with `'i'`/`'k'` on a non-ASCII page);
+    /// all `count` rows must be marked `open`.
+    Undecided,
+}
+
+#[inline(always)]
+fn set_row_bit(words: &mut [u64], at: usize) {
+    let word = at / 64;
+    if let Some(slot) = words.get_mut(word) {
+        *slot |= 1u64 << (at % 64);
+    }
+}
+
+/// Bit-level reader for 1-bit Parquet definition levels, populating `present` for rows
+/// `[first, first + rows)` and returning `(skipped_non_nulls, slice_non_nulls)`.
+fn read_def_levels(
+    levels: &[u8],
+    first: usize,
+    rows: usize,
+    present: &mut AcVec<u64>,
+) -> ParquetResult<(usize, usize)> {
+    const LEVELS_STEP: usize = 57;
+
+    #[inline(always)]
+    fn bits_at(bytes: &[u8], at: usize) -> u64 {
+        let rest = bytes.get(at / 8..).unwrap_or_default();
+        let word = match rest.first_chunk::<8>() {
+            Some(word) => u64::from_le_bytes(*word),
+            None => {
+                let mut word = [0u8; 8];
+                word[..rest.len()].copy_from_slice(rest);
+                u64::from_le_bytes(word)
+            }
+        };
+        word >> (at % 8)
+    }
+
+    present.clear();
+    present.resize(rows.div_ceil(64), 0)?;
+    let mut out = RowBits::new(present, 0);
+    let mut skipped = 0usize;
+    let mut to_skip = first;
+    let mut left = rows;
+    let mut runs = HybridRleDecoder::new(levels, 1);
+    while left > 0 {
+        let run = runs.next().ok_or_else(|| {
+            fmt_err!(
+                Layout,
+                "the definition levels of a page end before its rows"
+            )
+        })??;
+        match run {
+            HybridEncoded::Bitpacked(bytes) => {
+                let before = to_skip.min(bytes.len() * 8);
+                let mut at = 0usize;
+                while at < before {
+                    let some = (before - at).min(LEVELS_STEP);
+                    let bits = bits_at(bytes, at) & (u64::MAX >> (64 - some));
+                    skipped += bits.count_ones() as usize;
+                    at += some;
+                }
+                let end = at + left.min(bytes.len() * 8 - before);
+                left -= end - at;
+                while at < end {
+                    let some = (end - at).min(LEVELS_STEP);
+                    out.push(bits_at(bytes, at), some);
+                    at += some;
+                }
+                to_skip -= before;
+            }
+            HybridEncoded::Rle(value, length) => {
+                let is_present = value.first().is_some_and(|v| v & 1 != 0);
+                let before = to_skip.min(length);
+                if is_present {
+                    skipped += before;
+                }
+                let some = left.min(length - before);
+                out.push_all(is_present, some);
+                to_skip -= before;
+                left -= some;
+            }
+        }
+    }
+    let slice_non_nulls: usize = present.iter().map(|w| w.count_ones() as usize).sum();
+    Ok((skipped, slice_non_nulls))
+}
+
+/// Monotonic O(words + hits) mapper from non-null value index `rel_v` to slice-local row index
+/// `rel_r` using the definition-level `present` bitmask.
+struct PresentMapper<'a> {
+    present: &'a [u64],
+    has_nulls: bool,
+    word_idx: usize,
+    vals_before: usize,
+    cur_word: u64,
+    cur_val: usize,
+}
+
+impl<'a> PresentMapper<'a> {
+    #[inline]
+    fn new(present: &'a [u64], has_nulls: bool) -> Self {
+        let cur_word = if has_nulls {
+            present.first().copied().unwrap_or(0)
+        } else {
+            0
+        };
+        Self {
+            present,
+            has_nulls,
+            word_idx: 0,
+            vals_before: 0,
+            cur_word,
+            cur_val: 0,
+        }
+    }
+
+    /// Maps a strictly increasing non-null value index `rel_v` (`< slice_non_nulls`) to its
+    /// slice-local row index `rel_r` (`< count`).
+    #[inline(always)]
+    fn row_of_value(&mut self, rel_v: usize) -> usize {
+        if !self.has_nulls {
+            return rel_v;
+        }
+        debug_assert!(rel_v >= self.cur_val);
+        let cur_ones = self.cur_word.count_ones() as usize;
+        if rel_v < self.cur_val + cur_ones {
+            let mut skip = rel_v - self.cur_val;
+            let mut w = self.cur_word;
+            while skip > 0 {
+                w &= w - 1;
+                skip -= 1;
+            }
+            let bit = w.trailing_zeros() as usize;
+            self.cur_word = w & (w - 1);
+            self.cur_val = rel_v + 1;
+            return self.word_idx * 64 + bit;
+        }
+        self.vals_before = self.cur_val + cur_ones;
+        self.word_idx += 1;
+        while self.word_idx < self.present.len() {
+            let w = self.present[self.word_idx];
+            let ones = w.count_ones() as usize;
+            if rel_v < self.vals_before + ones {
+                let mut skip = rel_v - self.vals_before;
+                let mut rem = w;
+                while skip > 0 {
+                    rem &= rem - 1;
+                    skip -= 1;
+                }
+                let bit = rem.trailing_zeros() as usize;
+                self.cur_word = rem & (rem - 1);
+                self.cur_val = rel_v + 1;
+                return self.word_idx * 64 + bit;
+            }
+            self.vals_before += ones;
+            self.word_idx += 1;
+        }
+        debug_assert!(false, "rel_v {rel_v} out of range of present bitmap");
+        self.present.len() * 64
+    }
+}
+
+/// Scans one non-dictionary `DELTA_LENGTH_BYTE_ARRAY` or `PLAIN` UTF-8 `ByteArray` data page over
+/// page-local rows `[first_in_page, first_in_page + count)` using contiguous-blob SIMD search.
+#[allow(clippy::too_many_arguments)]
+fn scan_text_page(
+    tier: Tier,
+    page: &DataPage,
+    first_in_page: usize,
+    count: usize,
+    pred: &PageTextPred,
+    page_meta_ascii: bool,
+    allow_bailout: bool,
+    present: &mut AcVec<u64>,
+    out: &mut [u64],
+    place: usize,
+) -> ParquetResult<PageScanOutcome> {
+    if count == 0 {
+        return Ok(PageScanOutcome::Complete);
+    }
+    if page
+        .header
+        .null_count()
+        .is_some_and(|n| n >= 0 && n as usize == page.num_values())
+    {
+        return Ok(PageScanOutcome::Complete);
+    }
+    let (_, levels, values_buffer) = split_buffer(page)?;
+    let is_no_nulls = page.header.null_count() == Some(0) || levels.is_empty();
+    let finder = pred
+        .primary
+        .case_sensitive_needle()
+        .map(memchr::memmem::Finder::new);
+
+    match page.encoding() {
+        Encoding::DeltaLengthByteArray => scan_dlba_page(
+            tier,
+            levels,
+            values_buffer,
+            is_no_nulls,
+            first_in_page,
+            count,
+            pred,
+            finder.as_ref(),
+            page_meta_ascii,
+            allow_bailout,
+            present,
+            out,
+            place,
+        ),
+        Encoding::Plain => scan_plain_page(
+            tier,
+            levels,
+            values_buffer,
+            is_no_nulls,
+            first_in_page,
+            count,
+            pred,
+            finder.as_ref(),
+            page_meta_ascii,
+            allow_bailout,
+            present,
+            out,
+            place,
+        ),
+        _ => Ok(PageScanOutcome::Undecided),
+    }
+}
+
+struct FindFirstHit<'a> {
+    pred: &'a PageTextPred,
+    finder: Option<&'a memchr::memmem::Finder<'a>>,
+    haystack: &'a [u8],
+}
+
+impl SimdTask for FindFirstHit<'_> {
+    type Output = Option<(usize, usize)>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> Option<(usize, usize)> {
+        self.pred
+            .primary
+            .find_next(simd, self.finder, self.haystack, 0)
+    }
+}
+
+struct DlbaMatchLoop<'a, 'b> {
+    values: &'a mut DeltaLengthValues<'b, { i32::MAX as u32 }>,
+    payload: &'b [u8],
+    payload_start: usize,
+    pred: &'a PageTextPred,
+    finder: Option<&'a memchr::memmem::Finder<'a>>,
+    page_is_ascii: bool,
+    val_lo: usize,
+    val_hi: usize,
+    cur_val: usize,
+    search_pos: usize,
+    pending_hit: Option<(usize, usize)>,
+    bailout_limit: usize,
+    mapper: PresentMapper<'a>,
+    out: &'a mut [u64],
+    place: usize,
+}
+
+impl SimdTask for DlbaMatchLoop<'_, '_> {
+    type Output = ParquetResult<PageScanOutcome>;
+
+    #[inline(always)]
+    fn run<S: Simd>(mut self, simd: S) -> ParquetResult<PageScanOutcome> {
+        let is_multi = self.pred.primary.is_multi_contains();
+        let mut candidate_hits = 0usize;
+        loop {
+            let (hit_start, hit_end) = match self.pending_hit.take() {
+                Some(h) => h,
+                None => {
+                    let Some(h) = self.pred.primary.find_next(
+                        simd,
+                        self.finder,
+                        self.payload,
+                        self.search_pos,
+                    ) else {
+                        break;
+                    };
+                    h
+                }
+            };
+            let abs_hit = self.payload_start + hit_start;
+            let Some((v, abs_row_start, abs_row_end)) =
+                self.values
+                    .locate_byte_offset(abs_hit, &mut self.cur_val, self.val_hi)?
+            else {
+                break;
+            };
+            let row_start = abs_row_start - self.payload_start;
+            let row_end = abs_row_end - self.payload_start;
+            if !is_multi && hit_end > row_end {
+                // Cross-row boundary match: no valid match can start in [hit_start, row_end)
+                // and fit within row_end, so resume right at row_end (start of value v + 1).
+                self.search_pos = row_end;
+                continue;
+            }
+            if candidate_hits >= self.bailout_limit {
+                let decided_rows = self.mapper.row_of_value(v - self.val_lo);
+                return Ok(PageScanOutcome::BailedOut { decided_rows });
+            }
+            candidate_hits += 1;
+            let row_bytes = &self.payload[row_start..row_end];
+            let passes = if is_multi {
+                self.pred
+                    .matches_full_row(simd, row_bytes, self.page_is_ascii)
+            } else {
+                self.pred
+                    .matches_after_primary_hit(simd, row_bytes, self.page_is_ascii)
+            };
+            if passes {
+                let rel_r = self.mapper.row_of_value(v - self.val_lo);
+                set_row_bit(self.out, self.place + rel_r);
+            }
+            self.search_pos = row_end;
+        }
+        Ok(PageScanOutcome::Complete)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_dlba_page(
+    tier: Tier,
+    levels: &[u8],
+    values_buffer: &[u8],
+    is_no_nulls: bool,
+    first_in_page: usize,
+    count: usize,
+    pred: &PageTextPred,
+    finder: Option<&memchr::memmem::Finder<'_>>,
+    page_meta_ascii: bool,
+    allow_bailout: bool,
+    present: &mut AcVec<u64>,
+    out: &mut [u64],
+    place: usize,
+) -> ParquetResult<PageScanOutcome> {
+    let mut values = DeltaLengthValues::<{ i32::MAX as u32 }>::try_new(values_buffer, tier)?;
+    let total_values = values.total_values();
+    if total_values == 0 {
+        if is_no_nulls {
+            return Err(fmt_err!(
+                Layout,
+                "DELTA_LENGTH_BYTE_ARRAY page has 0 values, need {}",
+                first_in_page.saturating_add(count)
+            ));
+        }
+        let (_, val_count) = read_def_levels(levels, first_in_page, count, present)?;
+        if val_count == 0 {
+            return Ok(PageScanOutcome::Complete);
+        }
+        return Err(fmt_err!(
+            Layout,
+            "DELTA_LENGTH_BYTE_ARRAY page has 0 values, need {}",
+            val_count
+        ));
+    }
+    let payload_start = values.locate_validated()?;
+    let payload = &values_buffer[payload_start..];
+    if payload.is_empty() {
+        return Ok(PageScanOutcome::Complete);
+    }
+    let page_is_ascii =
+        page_meta_ascii || (pred.needs_ascii_for_folded && is_ascii_bytes_with_tier(payload, tier));
+    if pred.needs_ascii_for_folded && !page_is_ascii {
+        return Ok(PageScanOutcome::Undecided);
+    }
+
+    // Fast whole-page 0-hit check: skips def-level decoding and all delta length unpacking.
+    let Some(first_hit) = dispatch(tier, FindFirstHit { pred, finder, haystack: payload }) else {
+        return Ok(PageScanOutcome::Complete);
+    };
+
+    let (val_lo, val_count) = if is_no_nulls {
+        (first_in_page, count)
+    } else {
+        read_def_levels(levels, first_in_page, count, present)?
+    };
+    if val_count == 0 {
+        return Ok(PageScanOutcome::Complete);
+    }
+    let val_hi = val_lo
+        .checked_add(val_count)
+        .filter(|&hi| hi <= total_values)
+        .ok_or_else(|| {
+            fmt_err!(
+                Layout,
+                "DELTA_LENGTH_BYTE_ARRAY page has {} values, need {}",
+                total_values,
+                val_lo.saturating_add(val_count)
+            )
+        })?;
+    let slice_has_nulls = !is_no_nulls && val_count < count;
+
+    let (search_pos, pending_hit) = if val_lo > 0 {
+        values.skip(val_lo)?;
+        let start_off = values.current_byte_offset().saturating_sub(payload_start);
+        if first_hit.0 >= start_off {
+            (start_off, Some(first_hit))
+        } else {
+            (start_off, None)
+        }
+    } else {
+        (0usize, Some(first_hit))
+    };
+
+    let bailout_limit = if allow_bailout && val_count >= TEXT_PAGE_BAILOUT_MIN_VALUES {
+        val_count / WORTHWHILE
+    } else {
+        usize::MAX
+    };
+    let mapper = PresentMapper::new(present, slice_has_nulls);
+    dispatch(
+        tier,
+        DlbaMatchLoop {
+            values: &mut values,
+            payload,
+            payload_start,
+            pred,
+            finder,
+            page_is_ascii,
+            val_lo,
+            val_hi,
+            cur_val: val_lo,
+            search_pos,
+            pending_hit,
+            bailout_limit,
+            mapper,
+            out,
+            place,
+        },
+    )
+}
+
+struct PlainMatchLoop<'a, 'b> {
+    buf: &'b [u8],
+    pred: &'a PageTextPred,
+    finder: Option<&'a memchr::memmem::Finder<'a>>,
+    page_is_ascii: bool,
+    val_lo: usize,
+    val_hi: usize,
+    cur_val: usize,
+    cur_hdr: usize,
+    search_pos: usize,
+    pending_hit: Option<(usize, usize)>,
+    bailout_limit: usize,
+    mapper: PresentMapper<'a>,
+    out: &'a mut [u64],
+    place: usize,
+}
+
+impl SimdTask for PlainMatchLoop<'_, '_> {
+    type Output = ParquetResult<PageScanOutcome>;
+
+    #[inline(always)]
+    fn run<S: Simd>(mut self, simd: S) -> ParquetResult<PageScanOutcome> {
+        let is_multi = self.pred.primary.is_multi_contains();
+        let mut candidate_hits = 0usize;
+        loop {
+            if self.cur_val >= self.val_hi || self.search_pos >= self.buf.len() {
+                break;
+            }
+            let (hit_start, hit_end) = match self.pending_hit.take() {
+                Some(h) => h,
+                None => {
+                    let Some(h) =
+                        self.pred
+                            .primary
+                            .find_next(simd, self.finder, self.buf, self.search_pos)
+                    else {
+                        break;
+                    };
+                    h
+                }
+            };
+            while self.cur_val < self.val_hi {
+                let len_end = self
+                    .cur_hdr
+                    .checked_add(4)
+                    .filter(|&e| e <= self.buf.len())
+                    .ok_or_else(|| {
+                        fmt_err!(Layout, "PLAIN ByteArray length prefix out of bounds")
+                    })?;
+                let len_bytes: [u8; 4] = self.buf[self.cur_hdr..len_end].try_into().unwrap();
+                let len = u32::from_le_bytes(len_bytes) as usize;
+                let row_start = len_end;
+                let row_end = row_start
+                    .checked_add(len)
+                    .filter(|&e| e <= self.buf.len())
+                    .ok_or_else(|| fmt_err!(Layout, "PLAIN ByteArray value exceeds page size"))?;
+                if row_end <= hit_start {
+                    self.cur_val += 1;
+                    self.cur_hdr = row_end;
+                    continue;
+                }
+                if hit_start < row_start {
+                    // Match began inside this row's 4-byte length prefix; keep cur_val at this
+                    // row and resume searching right at the start of its string bytes.
+                    self.search_pos = row_start;
+                    break;
+                }
+                if !is_multi && hit_end > row_end {
+                    // Cross-boundary match leaving this row; advance past this row and skip the
+                    // next row's 4-byte length prefix.
+                    self.cur_val += 1;
+                    self.cur_hdr = row_end;
+                    self.search_pos = row_end.saturating_add(4);
+                    break;
+                }
+                if candidate_hits >= self.bailout_limit {
+                    let decided_rows = self.mapper.row_of_value(self.cur_val - self.val_lo);
+                    return Ok(PageScanOutcome::BailedOut { decided_rows });
+                }
+                candidate_hits += 1;
+                let row_bytes = &self.buf[row_start..row_end];
+                let passes = if is_multi {
+                    self.pred
+                        .matches_full_row(simd, row_bytes, self.page_is_ascii)
+                } else {
+                    self.pred
+                        .matches_after_primary_hit(simd, row_bytes, self.page_is_ascii)
+                };
+                if passes {
+                    let rel_r = self.mapper.row_of_value(self.cur_val - self.val_lo);
+                    set_row_bit(self.out, self.place + rel_r);
+                }
+                self.cur_val += 1;
+                self.cur_hdr = row_end;
+                self.search_pos = row_end.saturating_add(4);
+                break;
+            }
+        }
+        Ok(PageScanOutcome::Complete)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_plain_page(
+    tier: Tier,
+    levels: &[u8],
+    values_buffer: &[u8],
+    is_no_nulls: bool,
+    first_in_page: usize,
+    count: usize,
+    pred: &PageTextPred,
+    finder: Option<&memchr::memmem::Finder<'_>>,
+    page_meta_ascii: bool,
+    allow_bailout: bool,
+    present: &mut AcVec<u64>,
+    out: &mut [u64],
+    place: usize,
+) -> ParquetResult<PageScanOutcome> {
+    if values_buffer.is_empty() {
+        if is_no_nulls {
+            return Err(fmt_err!(
+                Layout,
+                "PLAIN ByteArray page has 0 bytes, need {} values",
+                first_in_page.saturating_add(count)
+            ));
+        }
+        let (_, val_count) = read_def_levels(levels, first_in_page, count, present)?;
+        if val_count == 0 {
+            return Ok(PageScanOutcome::Complete);
+        }
+        return Err(fmt_err!(
+            Layout,
+            "PLAIN ByteArray page has 0 bytes, need {} values",
+            val_count
+        ));
+    }
+    // Note: in PLAIN encoding, 4-byte length prefixes of strings >= 128 bytes contain bytes
+    // >= 0x80, so `is_ascii_bytes_with_tier` is conservatively false for those when metadata does
+    // not certify ASCII; that safely returns `Undecided` for `FoldedMatch` with 'i'/'k'.
+    let page_is_ascii = page_meta_ascii
+        || (pred.needs_ascii_for_folded && is_ascii_bytes_with_tier(values_buffer, tier));
+    if pred.needs_ascii_for_folded && !page_is_ascii {
+        return Ok(PageScanOutcome::Undecided);
+    }
+
+    // Fast whole-page 0-hit check across raw PLAIN buffer (a match overlapping a length prefix
+    // can only be a false positive, never a false negative).
+    let Some(first_hit) = dispatch(tier, FindFirstHit { pred, finder, haystack: values_buffer })
+    else {
+        return Ok(PageScanOutcome::Complete);
+    };
+
+    let (val_lo, val_count) = if is_no_nulls {
+        (first_in_page, count)
+    } else {
+        read_def_levels(levels, first_in_page, count, present)?
+    };
+    if val_count == 0 {
+        return Ok(PageScanOutcome::Complete);
+    }
+    let val_hi = val_lo
+        .checked_add(val_count)
+        .ok_or_else(|| fmt_err!(Layout, "PLAIN ByteArray value range overflow"))?;
+    let slice_has_nulls = !is_no_nulls && val_count < count;
+
+    let mut cur_hdr = 0usize;
+    for _ in 0..val_lo {
+        let len_end = cur_hdr
+            .checked_add(4)
+            .filter(|&e| e <= values_buffer.len())
+            .ok_or_else(|| fmt_err!(Layout, "PLAIN ByteArray length prefix out of bounds"))?;
+        let len_bytes: [u8; 4] = values_buffer[cur_hdr..len_end].try_into().unwrap();
+        let len = u32::from_le_bytes(len_bytes) as usize;
+        cur_hdr = len_end
+            .checked_add(len)
+            .filter(|&e| e <= values_buffer.len())
+            .ok_or_else(|| fmt_err!(Layout, "PLAIN ByteArray value exceeds page size"))?;
+    }
+    if cur_hdr
+        .checked_add(4)
+        .is_none_or(|e| e > values_buffer.len())
+    {
+        return Err(fmt_err!(
+            Layout,
+            "PLAIN ByteArray length prefix out of bounds"
+        ));
+    }
+    let (search_pos, pending_hit) = if first_hit.0 >= cur_hdr {
+        (cur_hdr, Some(first_hit))
+    } else {
+        (cur_hdr.saturating_add(4), None)
+    };
+    let bailout_limit = if allow_bailout && val_count >= TEXT_PAGE_BAILOUT_MIN_VALUES {
+        val_count / WORTHWHILE
+    } else {
+        usize::MAX
+    };
+    let mapper = PresentMapper::new(present, slice_has_nulls);
+    dispatch(
+        tier,
+        PlainMatchLoop {
+            buf: values_buffer,
+            pred,
+            finder,
+            page_is_ascii,
+            val_lo,
+            val_hi,
+            cur_val: val_lo,
+            cur_hdr,
+            search_pos,
+            pending_hit,
+            bailout_limit,
+            mapper,
+            out,
+            place,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::allocator::TestAllocatorState;
+    use crate::allocator::{take_last_alloc_error, TestAllocatorState};
     use crate::kernel::expr::errors::ErrorKind;
     use crate::kernel::expr::filter::{testable_columns, Candidates};
     use crate::kernel::expr::program::flags;
@@ -4606,6 +5837,2216 @@ mod tests {
         assert_eq!(progress.decompressed_pages(), 0);
 
         drop((filter, progress, decoder, s));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Non-dictionary DELTA_LENGTH_BYTE_ARRAY & PLAIN page SIMD memmem pushdown
+    // -------------------------------------------------------------------------
+
+    #[derive(Copy, Clone, Debug)]
+    enum TextEncodingMode {
+        Dlba,
+        Plain,
+        DeltaByteArray,
+        MixedDictPlain {
+            dict_bytes: usize,
+        },
+        MixedDictFallback {
+            dict_bytes: usize,
+            fallback: parquet::basic::Encoding,
+        },
+    }
+
+    /// Standalone Parquet fixture with column 0 (`LONG`, dictionary-enabled) and column 1
+    /// (`VARCHAR` or `STRING`, configurable non-dictionary or mixed encoding).
+    struct TextPageFixture {
+        longs: Vec<i64>,
+        raw_texts: Vec<Option<Vec<u8>>>,
+        text_tag: ColumnTypeTag,
+        text_col: Column,
+        parquet: Vec<u8>,
+        meta: Vec<u8>,
+        meta_size: u64,
+    }
+
+    impl TextPageFixture {
+        #[allow(clippy::too_many_arguments)]
+        fn new(
+            raw_texts: Vec<Option<Vec<u8>>>,
+            longs: Option<Vec<i64>>,
+            text_tag: ColumnTypeTag,
+            encoding: TextEncodingMode,
+            version: WriterVersion,
+            compression: Compression,
+            page_rows: usize,
+            nullable: bool,
+            meta_ascii: Option<bool>,
+        ) -> Self {
+            let n = raw_texts.len();
+            let longs = longs.unwrap_or_else(|| (0..n).map(|i| (i % 100) as i64).collect());
+            assert_eq!(longs.len(), n);
+            if !nullable {
+                assert!(raw_texts.iter().all(Option::is_some));
+            }
+            let text_col = match text_tag {
+                ColumnTypeTag::String => {
+                    let utf16_rows: Vec<Option<Vec<u8>>> = raw_texts
+                        .iter()
+                        .map(|opt| {
+                            opt.as_ref().map(|b| {
+                                utf16(std::str::from_utf8(b).expect("STRING test rows are UTF-8"))
+                            })
+                        })
+                        .collect();
+                    Column::strings(&utf16_rows)
+                }
+                ColumnTypeTag::VarcharSlice => Column::slices(&raw_texts),
+                ColumnTypeTag::Varchar => Column::varchar(&raw_texts),
+                other => panic!("unexpected text tag {other:?}"),
+            };
+
+            let mut qdb_meta = QdbMeta::new(2);
+            qdb_meta.schema.push(QdbMetaCol {
+                column_type: ColumnTypeTag::Long.into_type(),
+                column_top: 0,
+                format: None,
+                ascii: None,
+                id: None,
+            });
+            qdb_meta.schema.push(QdbMetaCol {
+                column_type: text_tag.into_type(),
+                column_top: 0,
+                format: None,
+                ascii: meta_ascii,
+                id: None,
+            });
+
+            let c0 = Type::primitive_type_builder("c0", PhysicalType::INT64)
+                .with_id(Some(0))
+                .with_repetition(Repetition::OPTIONAL)
+                .build()
+                .unwrap();
+            let c1 = Type::primitive_type_builder("c1", PhysicalType::BYTE_ARRAY)
+                .with_id(Some(1))
+                .with_repetition(if nullable {
+                    Repetition::OPTIONAL
+                } else {
+                    Repetition::REQUIRED
+                })
+                .build()
+                .unwrap();
+            let schema = Type::group_type_builder("schema")
+                .with_fields(vec![Arc::new(c0), Arc::new(c1)])
+                .build()
+                .unwrap();
+
+            let mut props = WriterProperties::builder()
+                .set_writer_version(version)
+                .set_compression(compression)
+                .set_data_page_row_count_limit(page_rows)
+                .set_write_batch_size(page_rows)
+                .set_statistics_enabled(parquet::file::properties::EnabledStatistics::Page)
+                .set_key_value_metadata(Some(vec![KeyValue::new(
+                    QDB_META_KEY.to_string(),
+                    qdb_meta.serialize().unwrap(),
+                )]));
+            match encoding {
+                TextEncodingMode::Dlba => {
+                    props = props
+                        .set_column_dictionary_enabled(ColumnPath::from("c1"), false)
+                        .set_column_encoding(
+                            ColumnPath::from("c1"),
+                            parquet::basic::Encoding::DELTA_LENGTH_BYTE_ARRAY,
+                        );
+                }
+                TextEncodingMode::Plain => {
+                    props = props
+                        .set_column_dictionary_enabled(ColumnPath::from("c1"), false)
+                        .set_column_encoding(
+                            ColumnPath::from("c1"),
+                            parquet::basic::Encoding::PLAIN,
+                        );
+                }
+                TextEncodingMode::DeltaByteArray => {
+                    props = props
+                        .set_column_dictionary_enabled(ColumnPath::from("c1"), false)
+                        .set_column_encoding(
+                            ColumnPath::from("c1"),
+                            parquet::basic::Encoding::DELTA_BYTE_ARRAY,
+                        );
+                }
+                TextEncodingMode::MixedDictPlain { dict_bytes } => {
+                    props = props
+                        .set_column_dictionary_enabled(ColumnPath::from("c1"), true)
+                        .set_dictionary_page_size_limit(dict_bytes);
+                }
+                TextEncodingMode::MixedDictFallback { dict_bytes, fallback } => {
+                    props = props
+                        .set_column_dictionary_enabled(ColumnPath::from("c1"), true)
+                        .set_dictionary_page_size_limit(dict_bytes)
+                        .set_column_encoding(ColumnPath::from("c1"), fallback);
+                }
+            }
+            let props = props.build();
+
+            let mut cursor = Cursor::new(Vec::new());
+            let mut writer =
+                SerializedFileWriter::new(&mut cursor, Arc::new(schema), Arc::new(props)).unwrap();
+            let mut group = writer.next_row_group().unwrap();
+            {
+                let mut col0 = group.next_column().unwrap().unwrap();
+                let levels: Vec<i16> = longs.iter().map(|&v| (v != i64::MIN) as i16).collect();
+                let vals: Vec<i64> = longs.iter().copied().filter(|&v| v != i64::MIN).collect();
+                col0.typed::<Int64Type>()
+                    .write_batch(&vals, Some(&levels), None)
+                    .unwrap();
+                col0.close().unwrap();
+            }
+            {
+                let mut col1 = group.next_column().unwrap().unwrap();
+                let vals: Vec<ByteArray> = raw_texts
+                    .iter()
+                    .flatten()
+                    .map(|b| ByteArray::from(b.clone()))
+                    .collect();
+                if nullable {
+                    let levels: Vec<i16> = raw_texts.iter().map(|o| o.is_some() as i16).collect();
+                    col1.typed::<ByteArrayType>()
+                        .write_batch(&vals, Some(&levels), None)
+                        .unwrap();
+                } else {
+                    col1.typed::<ByteArrayType>()
+                        .write_batch(&vals, None, None)
+                        .unwrap();
+                }
+                col1.close().unwrap();
+            }
+            group.close().unwrap();
+            writer.close().unwrap();
+            let parquet = cursor.into_inner();
+            let size = parquet.len() as u64;
+            let metadata = read_metadata_with_size(&mut Cursor::new(&parquet), size).unwrap();
+            let (meta, meta_size) =
+                convert_from_parquet(&metadata, Some(&qdb_meta), 0, 0, &NoBloomFilterSource, None)
+                    .unwrap();
+
+            Self {
+                longs,
+                raw_texts,
+                text_tag,
+                text_col,
+                parquet,
+                meta,
+                meta_size,
+            }
+        }
+
+        fn len(&self) -> usize {
+            self.raw_texts.len()
+        }
+
+        fn columns(&self, first: usize) -> [ColumnDesc; 2] {
+            [
+                ColumnDesc {
+                    identity_start: first as i32,
+                    ..fixed(SqlType::LONG, &self.longs)
+                },
+                ColumnDesc {
+                    identity_start: first as i32,
+                    ..self.text_col.desc()
+                },
+            ]
+        }
+
+        fn oracle_rows(
+            &self,
+            writer: &Writer,
+            rows: Range<usize>,
+            tas: &TestAllocatorState,
+        ) -> Vec<usize> {
+            let mut s = state(writer, tas);
+            let mut target = vec![0u32; rows.len()];
+            // SAFETY: columns outlive `s.filter`.
+            let count = unsafe {
+                s.filter(
+                    &self.columns(rows.start),
+                    rows.len(),
+                    0,
+                    0,
+                    None,
+                    &mut target,
+                )
+            }
+            .unwrap();
+            assert!(s.errors().is_empty(), "oracle raised {:?}", s.errors());
+            target[..count]
+                .iter()
+                .map(|&r| rows.start + r as usize)
+                .collect()
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn run_filter(
+            &self,
+            filter: &mut DictionaryFilter,
+            progress: &mut DecodeProgress,
+            state: &mut State,
+            rows: Range<usize>,
+            source: &mut Source,
+            is_consumed: bool,
+            use_offset_index: bool,
+            initial_kept: Option<(&[u64], usize)>,
+        ) -> ParquetResult<()> {
+            let tas = TestAllocatorState::new();
+            let size = self.parquet.len() as u64;
+            let decoder =
+                ParquetDecoder::read(tas.allocator(), &mut Cursor::new(&self.parquet), size)?;
+            let reader = ParquetMetaReader::from_file_size(&self.meta, self.meta_size)?;
+            let page_index = use_offset_index.then(|| {
+                let pi = Arc::new(
+                    FilePageIndex::from_file_metadata(&decoder.metadata, tas.allocator())
+                        .expect("fixture has OffsetIndex"),
+                );
+                let rg = reader.row_group(0).unwrap();
+                let rg_rows = rg.num_rows() as usize;
+                let mut ois = Vec::with_capacity(2);
+                for col in 0..2 {
+                    let c = rg.column_chunk(col).unwrap();
+                    let oi = pi.get_or_load_offset_index_from_file(
+                        0,
+                        col,
+                        &self.parquet,
+                        c.byte_range_start,
+                        c.total_compressed,
+                        rg_rows,
+                    );
+                    assert!(oi.is_some(), "expected OffsetIndex for col {col}");
+                    ois.push(oi);
+                }
+                (pi, ois)
+            });
+            let text_tag = self.text_tag;
+            loop {
+                let bytes = &*source;
+                let mut missing = Vec::new();
+                let gap_bytes = match bytes {
+                    Source::Read(read) => read.extents().gap_bytes(),
+                    _ => 0,
+                };
+                let mut claim = Claim {
+                    state: &mut *state,
+                    row_group: 0,
+                    rows: rows.clone(),
+                    share: 0,
+                };
+                let mut chunks = Chunks { progress, gap_bytes, missing: &mut missing };
+                filter.apply_with_initial_kept(
+                    &mut claim,
+                    &mut chunks,
+                    2,
+                    initial_kept,
+                    |column| {
+                        let ty = if column == 1 {
+                            text_tag.into_type()
+                        } else {
+                            ColumnTypeTag::Long.into_type()
+                        };
+                        let mut fc = match bytes {
+                            Source::Footer => decoder.filter_chunk(
+                                &self.parquet,
+                                column as i32,
+                                ty,
+                                0,
+                                rows.end as u32,
+                            )?,
+                            Source::Mapped => filter_chunk(
+                                ColumnChunkSource::File(&self.parquet),
+                                &reader,
+                                column as i32,
+                                ty,
+                                0,
+                            )?,
+                            Source::Read(read) => filter_chunk(
+                                ColumnChunkSource::Extents(read.extents()),
+                                &reader,
+                                column as i32,
+                                ty,
+                                0,
+                            )?,
+                        };
+                        fc = fc.with_consumed(is_consumed);
+                        if let Some((ref pi, ref ois)) = page_index {
+                            let oi = ois[column as usize].clone();
+                            fc = fc
+                                .with_offset_index(oi)
+                                .with_owned_page_index(Some(Arc::clone(pi)));
+                        }
+                        Ok(fc)
+                    },
+                )?;
+                match source {
+                    Source::Read(read) => {
+                        read.extents().set_missing(&mut missing);
+                        if !read.read_missing() {
+                            return Ok(());
+                        }
+                    }
+                    _ => {
+                        assert!(missing.is_empty());
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        /// Runs `DictionaryFilter` followed by `State::filter` (forward AND backward `Candidates`)
+        /// and asserts exact agreement with the unfiltered oracle.
+        #[allow(clippy::too_many_arguments)]
+        fn verify_query(
+            &self,
+            writer: &Writer,
+            rows: Range<usize>,
+            mut source: Source,
+            is_consumed: bool,
+            use_offset_index: bool,
+            tas: &TestAllocatorState,
+            ctx: &str,
+        ) -> (Applied, Vec<usize>, u64) {
+            let expected = self.oracle_rows(writer, rows.clone(), tas);
+            let mut s = state(writer, tas);
+            let mut filter = DictionaryFilter::new(&tas.allocator());
+            let mut progress = DecodeProgress::default();
+            self.run_filter(
+                &mut filter,
+                &mut progress,
+                &mut s,
+                rows.clone(),
+                &mut source,
+                is_consumed,
+                use_offset_index,
+                None,
+            )
+            .unwrap();
+            let applied = *filter.applied();
+            let surviving = kept(&filter, rows.len());
+            for is_backward in [false, true] {
+                if is_backward && (rows.is_empty() || applied.is_decided == 0) {
+                    continue;
+                }
+                let mut target = vec![0u32; rows.len()];
+                let cand_first = if is_backward { rows.len() - 1 } else { 0 };
+                let candidates = words(&applied, rows.len())
+                    .map(|w| Candidates::new(w, cand_first, is_backward));
+                // SAFETY: columns outlive `s.filter`.
+                let count = unsafe {
+                    s.filter(
+                        &self.columns(rows.start),
+                        rows.len(),
+                        0,
+                        applied.proven,
+                        candidates,
+                        &mut target,
+                    )
+                }
+                .unwrap();
+                assert!(
+                    s.errors().is_empty(),
+                    "{ctx}: unexpected errors {:?}",
+                    s.errors()
+                );
+                let mut actual: Vec<usize> = target[..count]
+                    .iter()
+                    .map(|&r| {
+                        if is_backward {
+                            rows.end - 1 - r as usize
+                        } else {
+                            rows.start + r as usize
+                        }
+                    })
+                    .collect();
+                if is_backward {
+                    actual.reverse();
+                }
+                assert_eq!(
+                    actual, expected,
+                    "{ctx} (backward={is_backward}, proven={}, is_decided={})",
+                    applied.proven, applied.is_decided
+                );
+            }
+            let decompressed = progress.decompressed_pages();
+            drop((filter, progress, s));
+            (applied, surviving, decompressed)
+        }
+    }
+
+    fn writer_like(col_ty: SqlType, op: &str, pattern: &str) -> Writer {
+        let mut w = Writer::default();
+        let c = w.column(1, col_ty);
+        let p = w.constant(SqlType::STRING, &utf16(pattern));
+        let root = w.call(op, SqlType::BOOLEAN, &[c, p]);
+        w.root(root);
+        w
+    }
+
+    #[test]
+    fn page_text_scan_dlba_and_plain_clustered_0_hit_and_sparse_k_hit() {
+        let tas = TestAllocatorState::new();
+        // 6 pages of 100 rows:
+        // Page 0 (0..100):   0 hits (clustered cold page)
+        // Page 1 (100..200): 2 sparse hits (103, 197)
+        // Page 2 (200..300): all NULLs
+        // Page 3 (300..400): 8 sparse hits + leading/interior/trailing NULLs + empty strings
+        // Page 4 (400..500): 0 hits
+        // Page 5 (500..600): hits at page start (500) and page end (599)
+        let mut rows: Vec<Option<Vec<u8>>> = Vec::with_capacity(600);
+        for i in 0..600usize {
+            let v = match i {
+                0..100 => Some(format!("https://example.org/cold/{i}").into_bytes()),
+                103 => Some(b"https://mail.google.com/inbox".to_vec()),
+                197 => Some(b"search on google today".to_vec()),
+                100..200 => Some(format!("https://news.ycombinator.com/item?id={i}").into_bytes()),
+                200..300 => None,
+                300 | 311 | 350 | 399 => None,
+                301 | 349 => Some(Vec::new()),
+                305 | 317 | 333 | 344 | 360 | 375 | 388 | 398 => {
+                    Some(format!("row-{i}-google-hit").into_bytes())
+                }
+                300..400 => Some(format!("ordinary-row-{i}").into_bytes()),
+                400..500 => Some(format!("no-match-page-four-{i}").into_bytes()),
+                500 => Some(b"google-at-page-start".to_vec()),
+                599 => Some(b"at-page-end-google".to_vec()),
+                _ => Some(format!("tail-page-{i}").into_bytes()),
+            };
+            rows.push(v);
+        }
+
+        let w = writer_like(SqlType::VARCHAR, "LIKE", "%google%");
+        let expected_hits = vec![103, 197, 305, 317, 333, 344, 360, 375, 388, 398, 500, 599];
+
+        for encoding in [TextEncodingMode::Dlba, TextEncodingMode::Plain] {
+            for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+                for compression in [
+                    Compression::UNCOMPRESSED,
+                    Compression::SNAPPY,
+                    Compression::ZSTD(parquet::basic::ZstdLevel::default()),
+                ] {
+                    let fx = TextPageFixture::new(
+                        rows.clone(),
+                        None,
+                        ColumnTypeTag::VarcharSlice,
+                        encoding,
+                        version,
+                        compression,
+                        100,
+                        true,
+                        None,
+                    );
+                    for (src_name, use_oi) in [
+                        ("Mapped", false),
+                        ("Footer", false),
+                        ("Mapped+OI", true),
+                        ("Read0", false),
+                        ("Read700+OI", true),
+                    ] {
+                        for is_consumed in [false, true] {
+                            let ctx = format!(
+                                "{encoding:?} {version:?} {compression:?} {src_name} consumed={is_consumed}"
+                            );
+                            let (applied, surviving, _) = fx.verify_query(
+                                &w,
+                                0..fx.len(),
+                                match src_name {
+                                    "Read0" => {
+                                        Source::Read(Box::new(ReadFile::new(&fx.parquet, 0)))
+                                    }
+                                    "Read700+OI" => {
+                                        Source::Read(Box::new(ReadFile::new(&fx.parquet, 700)))
+                                    }
+                                    "Footer" => Source::Footer,
+                                    _ => Source::Mapped,
+                                },
+                                is_consumed,
+                                use_oi,
+                                &tas,
+                                &ctx,
+                            );
+                            assert_eq!(applied.is_decided, 1, "{ctx}");
+                            assert_eq!(applied.proven, 1, "{ctx}");
+                            assert_eq!(surviving, expected_hits, "{ctx}");
+                            if !is_consumed {
+                                assert_eq!(applied.discarded_columns, 1u64 << 1, "{ctx}");
+                            } else {
+                                assert_eq!(applied.discarded_columns, 0, "{ctx}");
+                            }
+                        }
+                    }
+                    // Also check non-nullable REQUIRED pages for both consumed/unconsumed.
+                    let non_null_rows: Vec<Option<Vec<u8>>> = rows
+                        .iter()
+                        .map(|o| Some(o.clone().unwrap_or_else(|| b"filled".to_vec())))
+                        .collect();
+                    let fx_req = TextPageFixture::new(
+                        non_null_rows,
+                        None,
+                        ColumnTypeTag::VarcharSlice,
+                        encoding,
+                        version,
+                        compression,
+                        100,
+                        false,
+                        Some(true),
+                    );
+                    for is_consumed in [false, true] {
+                        let ctx = format!(
+                            "REQUIRED {encoding:?} {version:?} {compression:?} consumed={is_consumed}"
+                        );
+                        let (applied, surviving, _) = fx_req.verify_query(
+                            &w,
+                            0..fx_req.len(),
+                            Source::Mapped,
+                            is_consumed,
+                            true,
+                            &tas,
+                            &ctx,
+                        );
+                        assert_eq!(applied.is_decided, 1, "{ctx}");
+                        assert_eq!(surviving, expected_hits, "{ctx}");
+                    }
+                }
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn page_text_scan_cross_boundary_overlaps_and_plain_length_prefix_collisions() {
+        let tas = TestAllocatorState::new();
+        // 1. Cross-row boundary, cross-boundary overlap followed by real hit at row_end,
+        //    self-overlaps, empty strings, and multi-byte/4-byte UTF-8.
+        let tricky_rows: Vec<Option<Vec<u8>>> = vec![
+            Some(b"xxxgoo".to_vec()),        // 0: cross-boundary with row 1 -> "google"
+            Some(b"gleyyy".to_vec()),        // 1
+            Some(b"a".to_vec()),             // 2: cross-boundary with row 3 -> "aba"
+            Some(b"baba".to_vec()),          // 3: MUST match "aba" starting at byte 1!
+            Some(b"ab".to_vec()),            // 4: cross-boundary with row 5 -> "aba"
+            Some(b"ababa".to_vec()),         // 5: MUST match "aba"
+            Some(b"aaa".to_vec()),           // 6: self-overlap for "aa"
+            Some(b"aa".to_vec()),            // 7
+            Some(b"a".to_vec()),             // 8
+            Some(b"aaaa".to_vec()),          // 9
+            Some(b"".to_vec()),              // 10
+            Some(b"go".to_vec()),            // 11
+            Some(b"".to_vec()),              // 12
+            Some(b"ogle".to_vec()),          // 13
+            Some(b"".to_vec()),              // 14
+            Some(b"google".to_vec()),        // 15: MUST match "google"
+            Some(b"".to_vec()),              // 16
+            Some("caf".as_bytes().to_vec()), // 17: split before "é"
+            Some("é".as_bytes().to_vec()),   // 18
+            Some("café-🚀-中😀!".as_bytes().to_vec()), // 19: 2, 3, 4-byte UTF-8
+            Some("😀".as_bytes().to_vec()),  // 20: cross-boundary with row 21 -> "😀x"
+            Some(b"x".to_vec()),             // 21
+            Some("prefix😀x!".as_bytes().to_vec()), // 22: real "😀x"
+            // PLAIN length-prefix collisions:
+            // len = 97 (0x61 = 'a') with NO 'a' in body
+            Some(vec![b'b'; 97]), // 23
+            // len = 97 with 'a' at byte 0
+            Some({
+                let mut v = vec![b'b'; 97];
+                v[0] = b'a';
+                v
+            }), // 24
+            // len = 97 with 'a' at last byte
+            Some({
+                let mut v = vec![b'b'; 97];
+                v[96] = b'a';
+                v
+            }), // 25
+            // len = 24929 (0x61, 0x61, 0x00, 0x00 = "aa\0\0") with NO 'a' in body!
+            Some(vec![b'z'; 24_929]), // 26
+            // Immediately after len=24929 row: real "aa" at byte 0
+            Some(b"aazzz".to_vec()), // 27
+        ];
+
+        for encoding in [TextEncodingMode::Dlba, TextEncodingMode::Plain] {
+            let fx = TextPageFixture::new(
+                tricky_rows.clone(),
+                None,
+                ColumnTypeTag::VarcharSlice,
+                encoding,
+                WriterVersion::PARQUET_2_0,
+                Compression::UNCOMPRESSED,
+                100,
+                true,
+                None,
+            );
+            for (pat, expected_rows) in [
+                ("%google%", vec![15]),
+                ("%aba%", vec![3, 5]),
+                ("%aa%", vec![6, 7, 9, 27]),
+                ("%a%", vec![2, 3, 4, 5, 6, 7, 8, 9, 17, 19, 24, 25, 27]),
+                ("%café%", vec![19]),
+                ("%中😀%", vec![19]),
+                ("%😀x%", vec![22]),
+            ] {
+                let w = writer_like(SqlType::VARCHAR, "LIKE", pat);
+                let ctx = format!("{encoding:?} pat={pat}");
+                let (applied, surviving, _) =
+                    fx.verify_query(&w, 0..fx.len(), Source::Mapped, false, false, &tas, &ctx);
+                assert_eq!(applied.is_decided, 1, "{ctx}");
+                assert_eq!(surviving, expected_rows, "{ctx}");
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn page_text_scan_predicate_shapes_operators_and_invalid_utf8() {
+        let tas = TestAllocatorState::new();
+        // Valid UTF-8 rows tested on BOTH VARCHAR (VarcharSlice & Varchar) and STRING.
+        let valid_rows: Vec<Option<Vec<u8>>> = vec![
+            None,
+            Some(b"".to_vec()),
+            Some(b"exact".to_vec()),
+            Some(b"exact_more".to_vec()),
+            Some(b"http://docs.google.com/page".to_vec()),
+            Some(b"https://example.org/end".to_vec()),
+            Some(b"ababab".to_vec()),
+            Some(b"alpha---beta".to_vec()),
+            Some(b"beta---alpha".to_vec()),
+            Some("pre-a😀b-post".as_bytes().to_vec()),
+            Some(b"pre-aXb-post".to_vec()),
+            Some(b"pre-aXYb-post".to_vec()),
+            Some(b"discount 100% off".to_vec()),
+            Some(b"discount 1000 off".to_vec()),
+            Some(b"under_score a_b".to_vec()),
+            Some(b"underXscore aXb".to_vec()),
+            Some(b"slash c\\d here".to_vec()),
+            Some(b"user@host.io".to_vec()),
+            Some(b"superlong".to_vec()), // cross-boundary with next row for multi-contains
+            Some(b"needle".to_vec()),    //
+            Some(b"contains superlongneedle ok".to_vec()),
+            Some(b"short go match".to_vec()),
+            Some(b"http1://site.org".to_vec()),
+        ];
+
+        for encoding in [TextEncodingMode::Dlba, TextEncodingMode::Plain] {
+            for (tag, sql_ty) in [
+                (ColumnTypeTag::VarcharSlice, SqlType::VARCHAR),
+                (ColumnTypeTag::Varchar, SqlType::VARCHAR),
+                (ColumnTypeTag::String, SqlType::STRING),
+            ] {
+                let fx = TextPageFixture::new(
+                    valid_rows.clone(),
+                    None,
+                    tag,
+                    encoding,
+                    WriterVersion::PARQUET_2_0,
+                    Compression::SNAPPY,
+                    16,
+                    true,
+                    None,
+                );
+                // LIKE shapes: Equal, Prefix, Suffix, Contains, multi-segment, `_` with 4-byte emoji,
+                // escaped `\%`, `\_`, `\\`, single-char `@`.
+                for pat in [
+                    "exact",
+                    "http%",
+                    "%end",
+                    "%ab",
+                    "%google%",
+                    "%alpha%beta%",
+                    "http%google%",
+                    "%a_b%",
+                    "%100\\%%",
+                    "%a\\_b%",
+                    "%c\\\\d%",
+                    "%@%",
+                ] {
+                    let w = writer_like(sql_ty, "LIKE", pat);
+                    let ctx = format!("{encoding:?} {tag:?} LIKE '{pat}'");
+                    let (applied, _, _) =
+                        fx.verify_query(&w, 0..fx.len(), Source::Mapped, false, true, &tas, &ctx);
+                    assert_eq!(applied.is_decided, 1, "{ctx}");
+                }
+
+                // `LIKE '%%'` (no mandatory literal): clean fallback (`Told::Nothing`), exact result.
+                let w_wild = writer_like(sql_ty, "LIKE", "%%");
+                let (applied, _, _) = fx.verify_query(
+                    &w_wild,
+                    0..fx.len(),
+                    Source::Mapped,
+                    false,
+                    false,
+                    &tas,
+                    "wild %%",
+                );
+                assert_eq!(applied.proven, 0);
+
+                // `LIKE ''` and `LIKE NULL`: ConstantPattern::Nothing -> 0 rows, 0 decompressed pages.
+                for null_or_empty in [true, false] {
+                    let mut w = Writer::default();
+                    let c = w.column(1, sql_ty);
+                    let p = if null_or_empty {
+                        w.null(SqlType::STRING)
+                    } else {
+                        w.constant(SqlType::STRING, &[])
+                    };
+                    let root = w.call("LIKE", SqlType::BOOLEAN, &[c, p]);
+                    w.root(root);
+                    // `LIKE ''` and `LIKE NULL` constant-fold to `false` during compilation, so
+                    // `DictionaryFilter` skips the column completely (0 decompressed pages) and
+                    // `State::filter` yields 0 rows.
+                    let (applied, _, decomp) = fx.verify_query(
+                        &w,
+                        0..fx.len(),
+                        Source::Mapped,
+                        false,
+                        false,
+                        &tas,
+                        "empty/null LIKE",
+                    );
+                    assert!(applied.kept.is_null());
+                    assert_eq!(decomp, 0);
+                    assert!(fx.oracle_rows(&w, 0..fx.len(), &tas).is_empty());
+                }
+
+                // Fused `STRPOS(col, 'google') > 0` and `>= 1` on BOTH VARCHAR and STRING.
+                for ge_one in [false, true] {
+                    let mut w = Writer::default();
+                    let c = w.column(1, sql_ty);
+                    let needle = if sql_ty == SqlType::STRING {
+                        w.constant(SqlType::STRING, &utf16("google"))
+                    } else {
+                        w.constant(SqlType::VARCHAR, b"google")
+                    };
+                    let pos = w.instr(
+                        "STRPOS",
+                        0,
+                        SqlType::INT,
+                        &[c, needle],
+                        &[sql_ty.code() as i64, sql_ty.code() as i64],
+                    );
+                    let root = if !ge_one {
+                        let zero = w.constant(SqlType::INT, &0i32.to_le_bytes());
+                        w.instr("LT_INT", 0, SqlType::BOOLEAN, &[zero, pos], &[])
+                    } else {
+                        let one = w.constant(SqlType::INT, &1i32.to_le_bytes());
+                        w.instr("LT_INT", flags::NEGATED, SqlType::BOOLEAN, &[pos, one], &[])
+                    };
+                    w.root(root);
+                    let ctx = format!("{encoding:?} {tag:?} STRPOS ge_one={ge_one}");
+                    let (applied, _, _) =
+                        fx.verify_query(&w, 0..fx.len(), Source::Mapped, false, false, &tas, &ctx);
+                    assert_eq!(applied.is_decided, 1, "{ctx}");
+                }
+
+                // `STRPOS(col, '') > 0`: empty needle must NOT be treated as Never; falls back cleanly.
+                {
+                    let mut w = Writer::default();
+                    let c = w.column(1, sql_ty);
+                    let needle = w.constant(sql_ty, &[]);
+                    let pos = w.instr(
+                        "STRPOS",
+                        0,
+                        SqlType::INT,
+                        &[c, needle],
+                        &[sql_ty.code() as i64, sql_ty.code() as i64],
+                    );
+                    let zero = w.constant(SqlType::INT, &0i32.to_le_bytes());
+                    let root = w.instr("LT_INT", 0, SqlType::BOOLEAN, &[zero, pos], &[]);
+                    w.root(root);
+                    let (applied, _, _) = fx.verify_query(
+                        &w,
+                        0..fx.len(),
+                        Source::Mapped,
+                        false,
+                        false,
+                        &tas,
+                        "STRPOS empty needle",
+                    );
+                    assert_eq!(applied.proven, 0);
+                }
+            }
+
+            // VARCHAR-specific: GLOB and fused MultiContains (`LIKE '%go%' OR LIKE '%superlongneedle%'`).
+            let fx_vc = TextPageFixture::new(
+                valid_rows.clone(),
+                None,
+                ColumnTypeTag::VarcharSlice,
+                encoding,
+                WriterVersion::PARQUET_2_0,
+                Compression::UNCOMPRESSED,
+                16,
+                true,
+                None,
+            );
+            for glob_pat in ["*google*", "http?://*.org"] {
+                let mut w = Writer::default();
+                let c = w.column(1, SqlType::VARCHAR);
+                let p = w.constant(SqlType::VARCHAR, glob_pat.as_bytes());
+                let root = w.call("GLOB", SqlType::BOOLEAN, &[c, p]);
+                w.root(root);
+                let ctx = format!("{encoding:?} GLOB '{glob_pat}'");
+                let (applied, _, _) = fx_vc.verify_query(
+                    &w,
+                    0..fx_vc.len(),
+                    Source::Mapped,
+                    false,
+                    false,
+                    &tas,
+                    &ctx,
+                );
+                assert_eq!(applied.is_decided, 1, "{ctx}");
+            }
+            {
+                let mut w = Writer::default();
+                let c1 = w.column(1, SqlType::VARCHAR);
+                let p1 = w.constant(SqlType::STRING, &utf16("%go%"));
+                let l1 = w.call("LIKE", SqlType::BOOLEAN, &[c1, p1]);
+                let c2 = w.column(1, SqlType::VARCHAR);
+                let p2 = w.constant(SqlType::STRING, &utf16("%superlongneedle%"));
+                let l2 = w.call("LIKE", SqlType::BOOLEAN, &[c2, p2]);
+                let c3 = w.column(1, SqlType::VARCHAR);
+                let p3 = w.constant(SqlType::STRING, &utf16("%exact%"));
+                let l3 = w.call("LIKE", SqlType::BOOLEAN, &[c3, p3]);
+                let o12 = w.call("OR", SqlType::BOOLEAN, &[l1, l2]);
+                let root = w.call("OR", SqlType::BOOLEAN, &[o12, l3]);
+                w.root(root);
+                let ctx = format!("{encoding:?} MultiContains OR");
+                let (applied, _, _) = fx_vc.verify_query(
+                    &w,
+                    0..fx_vc.len(),
+                    Source::Mapped,
+                    false,
+                    false,
+                    &tas,
+                    &ctx,
+                );
+                assert_eq!(applied.is_decided, 1, "{ctx}");
+            }
+
+            // Invalid UTF-8 parity in VARCHAR:
+            // `LIKE '%google%'` (`prepare_literal`, `is_checked = false`) MUST match invalid UTF-8 row,
+            // while `LIKE '%foo%bar%'` and `LIKE '%foo\_bar%'` (`prepare_like`, `is_checked = true`)
+            // MUST reject invalid UTF-8 row!
+            let bad_utf8_rows: Vec<Option<Vec<u8>>> = vec![
+                Some(b"ok_google_ok".to_vec()),
+                Some(b"bad_\xFF_google".to_vec()),
+                Some(b"ok_foo_bar".to_vec()),
+                Some(b"bad_\xFF_foo_bar".to_vec()),
+                Some(b"bad_\x80\x81_foo_middle_bar".to_vec()),
+                Some(b"valid_foo_middle_bar".to_vec()),
+                None,
+            ];
+            let fx_bad = TextPageFixture::new(
+                bad_utf8_rows,
+                None,
+                ColumnTypeTag::VarcharSlice,
+                encoding,
+                WriterVersion::PARQUET_2_0,
+                Compression::UNCOMPRESSED,
+                16,
+                true,
+                None,
+            );
+            for (pat, expected_rows) in [
+                ("%google%", vec![0, 1]),
+                ("%foo%bar%", vec![2, 5]),
+                ("%foo\\_bar%", vec![2]),
+            ] {
+                let w = writer_like(SqlType::VARCHAR, "LIKE", pat);
+                let ctx = format!("{encoding:?} invalid_utf8 LIKE '{pat}'");
+                let (applied, surviving, _) = fx_bad.verify_query(
+                    &w,
+                    0..fx_bad.len(),
+                    Source::Mapped,
+                    false,
+                    false,
+                    &tas,
+                    &ctx,
+                );
+                assert_eq!(applied.is_decided, 1, "{ctx}");
+                assert_eq!(surviving, expected_rows, "{ctx}");
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn page_text_scan_ilike_ascii_and_unicode_folding() {
+        let tas = TestAllocatorState::new();
+        // Page 0 (0..10): pure ASCII
+        // Page 1 (10..20): Unicode including Turkish dotted I (U+0130 'İ'), Kelvin sign
+        //   (U+212A 'K'), long-s (U+017F 'ſ'), German eszett ('ß'), accented 'café', emoji '😀'.
+        let mut rows: Vec<Option<Vec<u8>>> = Vec::new();
+        for i in 0..10 {
+            rows.push(Some(
+                match i {
+                    2 => "Visit GOOGLE now",
+                    5 => "double CLICK here",
+                    _ => "plain ascii text",
+                }
+                .as_bytes()
+                .to_vec(),
+            ));
+        }
+        let page1: [&str; 10] = [
+            "café au lait",
+            "straße ß",
+            "ClİcK",  // U+0130 + U+212A folds to "click" in Java Character.toLowerCase!
+            "clİck",  // U+0130 folds to 'i'
+            "clicK",  // U+212A folds to 'k'
+            "ſearch", // U+017F long-s does NOT fold to ASCII 's' in Character.toLowerCase
+            "gOoGlE 😀",
+            "nothing here 🚀",
+            "CAFÉ",
+            "plain",
+        ];
+        for s in page1 {
+            rows.push(Some(s.as_bytes().to_vec()));
+        }
+
+        for encoding in [TextEncodingMode::Dlba, TextEncodingMode::Plain] {
+            // 1. VARCHAR ILIKE (ASCII-only folding in QuestDB)
+            let fx_vc = TextPageFixture::new(
+                rows.clone(),
+                None,
+                ColumnTypeTag::VarcharSlice,
+                encoding,
+                WriterVersion::PARQUET_2_0,
+                Compression::SNAPPY,
+                10,
+                true,
+                None,
+            );
+            for pat in ["%Google%", "%Click%", "%visit%google%"] {
+                let w = writer_like(SqlType::VARCHAR, "ILIKE", pat);
+                let ctx = format!("{encoding:?} VARCHAR ILIKE '{pat}'");
+                let (applied, _, _) = fx_vc.verify_query(
+                    &w,
+                    0..fx_vc.len(),
+                    Source::Mapped,
+                    false,
+                    false,
+                    &tas,
+                    &ctx,
+                );
+                assert_eq!(applied.is_decided, 1, "{ctx}");
+            }
+
+            // 2. STRING ILIKE
+            let fx_str = TextPageFixture::new(
+                rows.clone(),
+                None,
+                ColumnTypeTag::String,
+                encoding,
+                WriterVersion::PARQUET_2_0,
+                Compression::SNAPPY,
+                10,
+                true,
+                None,
+            );
+            // 2a. '%Google%' has NO 'i'/'k' -> decided even on Unicode page 1!
+            {
+                let w = writer_like(SqlType::STRING, "ILIKE", "%Google%");
+                let ctx = format!("{encoding:?} STRING ILIKE '%Google%'");
+                let (applied, surviving, _) = fx_str.verify_query(
+                    &w,
+                    0..fx_str.len(),
+                    Source::Mapped,
+                    false,
+                    false,
+                    &tas,
+                    &ctx,
+                );
+                assert_eq!(applied.is_decided, 1, "{ctx}");
+                assert_eq!(surviving, vec![2, 16], "{ctx}");
+            }
+            // 2b. '%Click%' HAS 'i' and 'k' -> page 0 (pure ASCII) is decided (only row 5 kept),
+            //     page 1 (contains U+0130 / U+212A) stays Undecided (`open`), ZERO false negatives!
+            {
+                let w = writer_like(SqlType::STRING, "ILIKE", "%Click%");
+                let ctx = format!("{encoding:?} STRING ILIKE '%Click%'");
+                let (applied, surviving, _) = fx_str.verify_query(
+                    &w,
+                    0..fx_str.len(),
+                    Source::Mapped,
+                    false,
+                    false,
+                    &tas,
+                    &ctx,
+                );
+                assert_eq!(applied.is_decided, 0, "{ctx}: page 1 is non-ASCII");
+                // Page 0 pruned down to row 5 alone, page 1 all 10 rows kept as open candidates.
+                assert_eq!(surviving[0], 5, "{ctx}");
+                assert_eq!(&surviving[1..], &(10..20).collect::<Vec<_>>()[..], "{ctx}");
+            }
+            // 2c. '%Click%' on pure-ASCII file (both ascii=None and ascii=Some(true)) -> fully decided!
+            for meta_ascii in [None, Some(true)] {
+                let fx_ascii = TextPageFixture::new(
+                    rows[..10].to_vec(),
+                    None,
+                    ColumnTypeTag::String,
+                    encoding,
+                    WriterVersion::PARQUET_2_0,
+                    Compression::SNAPPY,
+                    10,
+                    true,
+                    meta_ascii,
+                );
+                let w = writer_like(SqlType::STRING, "ILIKE", "%Click%");
+                let ctx =
+                    format!("{encoding:?} pure-ASCII STRING ILIKE '%Click%' meta={meta_ascii:?}");
+                let (applied, surviving, _) = fx_ascii.verify_query(
+                    &w,
+                    0..fx_ascii.len(),
+                    Source::Mapped,
+                    false,
+                    false,
+                    &tas,
+                    &ctx,
+                );
+                assert_eq!(applied.is_decided, 1, "{ctx}");
+                assert_eq!(surviving, vec![5], "{ctx}");
+            }
+            // 2d. Non-ASCII STRING ILIKE ('%café%', '%ß%') -> safe fallback, zero false negatives.
+            for pat in ["%café%", "%ß%"] {
+                let w = writer_like(SqlType::STRING, "ILIKE", pat);
+                let ctx = format!("{encoding:?} STRING ILIKE '{pat}'");
+                let (applied, _, _) = fx_str.verify_query(
+                    &w,
+                    0..fx_str.len(),
+                    Source::Mapped,
+                    false,
+                    false,
+                    &tas,
+                    &ctx,
+                );
+                assert_eq!(applied.proven, 0, "{ctx}");
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn page_text_scan_compound_slicing_initial_kept_and_mixed_dict() {
+        let tas = TestAllocatorState::new();
+        let n = 360usize;
+        let longs: Vec<i64> = (0..n).map(|i| (i / 60) as i64).collect();
+        let rows: Vec<Option<Vec<u8>>> = (0..n)
+            .map(|i| {
+                if i % 13 == 0 {
+                    None
+                } else if i % 17 == 0 {
+                    Some(format!("https://google.com/search?q={i}").into_bytes())
+                } else if i % 19 == 0 {
+                    Some(format!("https://google.com/maps?q={i}").into_bytes())
+                } else {
+                    Some(format!("https://site-{i}.example.net/page/{i}").into_bytes())
+                }
+            })
+            .collect();
+
+        for encoding in [TextEncodingMode::Dlba, TextEncodingMode::Plain] {
+            let fx = TextPageFixture::new(
+                rows.clone(),
+                Some(longs.clone()),
+                ColumnTypeTag::VarcharSlice,
+                encoding,
+                WriterVersion::PARQUET_2_0,
+                Compression::SNAPPY,
+                60,
+                true,
+                None,
+            );
+
+            // 1. Compound: LIKE '%google%' AND LIKE '%search%' -> both proven!
+            {
+                let mut w = Writer::default();
+                let c1 = w.column(1, SqlType::VARCHAR);
+                let p1 = w.constant(SqlType::STRING, &utf16("%google%"));
+                let l1 = w.call("LIKE", SqlType::BOOLEAN, &[c1, p1]);
+                let c2 = w.column(1, SqlType::VARCHAR);
+                let p2 = w.constant(SqlType::STRING, &utf16("%search%"));
+                let l2 = w.call("LIKE", SqlType::BOOLEAN, &[c2, p2]);
+                let root = w.call("AND", SqlType::BOOLEAN, &[l1, l2]);
+                w.root(root);
+                let (applied, _, _) = fx.verify_query(
+                    &w,
+                    0..n,
+                    Source::Mapped,
+                    false,
+                    true,
+                    &tas,
+                    "compound AND LIKE",
+                );
+                assert_eq!(applied.is_decided, 1);
+                assert_eq!(applied.proven, 0b11);
+            }
+
+            // 2. Compound: LIKE '%google%' AND NOT LIKE '%maps%' -> drops non-google rows, leaves
+            //    google candidates open (`proven == 0`), State::filter removes maps rows cleanly.
+            {
+                let mut w = Writer::default();
+                let c1 = w.column(1, SqlType::VARCHAR);
+                let p1 = w.constant(SqlType::STRING, &utf16("%google%"));
+                let l1 = w.call("LIKE", SqlType::BOOLEAN, &[c1, p1]);
+                let c2 = w.column(1, SqlType::VARCHAR);
+                let p2 = w.constant(SqlType::STRING, &utf16("%maps%"));
+                let l2_raw = w.call("LIKE", SqlType::BOOLEAN, &[c2, p2]);
+                let l2 = w.call("NOT", SqlType::BOOLEAN, &[l2_raw]);
+                let root = w.call("AND", SqlType::BOOLEAN, &[l1, l2]);
+                w.root(root);
+                let (applied, surviving, _) = fx.verify_query(
+                    &w,
+                    0..n,
+                    Source::Mapped,
+                    false,
+                    false,
+                    &tas,
+                    "LIKE AND NOT LIKE",
+                );
+                assert_eq!(applied.proven, 0);
+                assert_eq!(applied.is_decided, 0);
+                assert!(
+                    surviving.len() < n / 4,
+                    "expected non-google rows to be dropped, surviving={}",
+                    surviving.len()
+                );
+            }
+
+            // 3. Compound: LIKE '%google%' AND c1 IS NOT NULL -> both proven!
+            {
+                let mut w = Writer::default();
+                let c1 = w.column(1, SqlType::VARCHAR);
+                let p = w.constant(SqlType::STRING, &utf16("%google%"));
+                let l = w.call("LIKE", SqlType::BOOLEAN, &[c1, p]);
+                let c2 = w.column(1, SqlType::VARCHAR);
+                let null_v = w.null(SqlType::VARCHAR);
+                let nn = w.call_flags(
+                    "EQ_VARCHAR",
+                    flags::NEGATED,
+                    SqlType::BOOLEAN,
+                    &[c2, null_v],
+                );
+                let root = w.call("AND", SqlType::BOOLEAN, &[l, nn]);
+                w.root(root);
+                let (applied, _, _) = fx.verify_query(
+                    &w,
+                    0..n,
+                    Source::Mapped,
+                    false,
+                    false,
+                    &tas,
+                    "LIKE AND IS NOT NULL",
+                );
+                assert_eq!(applied.is_decided, 1);
+                assert_eq!(applied.proven, 0b11);
+            }
+
+            // 4. Contradictory: LIKE '%google%' AND c1 IS NULL -> instant Drops, 0 decompressed pages!
+            {
+                let mut w = Writer::default();
+                let c1 = w.column(1, SqlType::VARCHAR);
+                let p = w.constant(SqlType::STRING, &utf16("%google%"));
+                let l = w.call("LIKE", SqlType::BOOLEAN, &[c1, p]);
+                let c2 = w.column(1, SqlType::VARCHAR);
+                let null_v = w.null(SqlType::VARCHAR);
+                let is_null = w.call("EQ_VARCHAR", SqlType::BOOLEAN, &[c2, null_v]);
+                let root = w.call("AND", SqlType::BOOLEAN, &[l, is_null]);
+                w.root(root);
+                let (applied, surviving, decomp) = fx.verify_query(
+                    &w,
+                    0..n,
+                    Source::Mapped,
+                    false,
+                    false,
+                    &tas,
+                    "LIKE AND IS NULL",
+                );
+                assert_eq!(applied.is_decided, 1);
+                assert!(surviving.is_empty());
+                assert_eq!(decomp, 0);
+            }
+
+            // 5. Partial `rows` slicing hitting pack/page boundaries (val_lo = 1, 31, 32, 33, 64, 65).
+            let w_google = writer_like(SqlType::VARCHAR, "LIKE", "%google%");
+            for slice in [0..1, 1..33, 31..67, 64..130, 129..250, 250..n] {
+                let ctx = format!("{encoding:?} slice={slice:?}");
+                let (applied, _, _) =
+                    fx.verify_query(&w_google, slice, Source::Mapped, false, true, &tas, &ctx);
+                assert_eq!(applied.is_decided, 1, "{ctx}");
+            }
+            // Stepped claims (97 rows) sharing one DictionaryFilter + DecodeProgress + ReadFile.
+            {
+                let mut s = state(&w_google, &tas);
+                let mut filter = DictionaryFilter::new(&tas.allocator());
+                let mut progress = DecodeProgress::default();
+                let mut source = Source::Read(Box::new(ReadFile::new(&fx.parquet, 256)));
+                for first in (0..n).step_by(97) {
+                    let slice = first..(first + 97).min(n);
+                    let expected = fx.oracle_rows(&w_google, slice.clone(), &tas);
+                    fx.run_filter(
+                        &mut filter,
+                        &mut progress,
+                        &mut s,
+                        slice.clone(),
+                        &mut source,
+                        false,
+                        true,
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(filter.applied().is_decided, 1);
+                    let actual: Vec<usize> = kept(&filter, slice.len())
+                        .into_iter()
+                        .map(|r| slice.start + r)
+                        .collect();
+                    assert_eq!(actual, expected, "{encoding:?} step {slice:?}");
+                }
+            }
+
+            // 6. `apply_with_initial_kept` chaining: Stage 0 keeps ONLY page 2 (rows 120..180);
+            //    Stage 1 must skip all other 5 pages without decompressing them!
+            {
+                let mut init_words = vec![0u64; n.div_ceil(64)];
+                for r in 120..180 {
+                    init_words[r / 64] |= 1u64 << (r % 64);
+                }
+                let mut s = state(&w_google, &tas);
+                let mut filter = DictionaryFilter::new(&tas.allocator());
+                let mut progress = DecodeProgress::default();
+                let mut source = Source::Mapped;
+                fx.run_filter(
+                    &mut filter,
+                    &mut progress,
+                    &mut s,
+                    0..n,
+                    &mut source,
+                    false,
+                    true,
+                    Some((&init_words, 60)),
+                )
+                .unwrap();
+                assert_eq!(filter.applied().is_decided, 1);
+                assert_eq!(
+                    progress.decompressed_pages(),
+                    1,
+                    "{encoding:?}: only the 1 kept page should be decompressed"
+                );
+                let expected = fx.oracle_rows(&w_google, 120..180, &tas);
+                assert_eq!(kept(&filter, n), expected);
+            }
+        }
+
+        // 7. Mixed RleDictionary + fallback PLAIN pages in ONE row group (both `every.is_none()`
+        //    and `every.is_some()` where dictionary entries all drop or all pass), including
+        //    `Source::Read` to test missing fallback body-byte fetches!
+        {
+            let mixed_rows: Vec<Option<Vec<u8>>> = (0..400usize)
+                .map(|i| {
+                    if i < 160 {
+                        // First pages stay in tiny dictionary (no "fallback" hits, some "alpha")
+                        Some(format!("dict-entry-alpha-{}", i % 8).into_bytes())
+                    } else {
+                        // Overflow dictionary -> fallback PLAIN pages!
+                        if i % 23 == 0 {
+                            Some(
+                                format!("plain-fallback-needle-{i}-unique-{}", "x".repeat(20))
+                                    .into_bytes(),
+                            )
+                        } else {
+                            Some(format!("plain-other-alpha-{i}-{}", "y".repeat(20)).into_bytes())
+                        }
+                    }
+                })
+                .collect();
+            let fx_mixed = TextPageFixture::new(
+                mixed_rows,
+                None,
+                ColumnTypeTag::VarcharSlice,
+                TextEncodingMode::MixedDictPlain { dict_bytes: 256 },
+                WriterVersion::PARQUET_1_0,
+                Compression::SNAPPY,
+                50,
+                true,
+                None,
+            );
+            // "%fallback%": every dictionary entry drops (`every == Some(Outcome::Drops)`),
+            //               while fallback PLAIN pages DO contain matches!
+            // "%alpha%":    every dictionary entry holds (`every == Some(Outcome::Holds)`),
+            //               while fallback PLAIN pages contain both hits and non-hits!
+            // "%alpha-3%":  partial dictionary match (`every == None`) + fallback scan!
+            for pat in ["%fallback%", "%alpha%", "%alpha-3%"] {
+                let w = writer_like(SqlType::VARCHAR, "LIKE", pat);
+                for (src_name, source) in [
+                    ("Mapped", Source::Mapped),
+                    ("Footer", Source::Footer),
+                    (
+                        "Read0",
+                        Source::Read(Box::new(ReadFile::new(&fx_mixed.parquet, 0))),
+                    ),
+                    (
+                        "Read700",
+                        Source::Read(Box::new(ReadFile::new(&fx_mixed.parquet, 700))),
+                    ),
+                ] {
+                    let ctx = format!("mixed dict+plain pat={pat} {src_name}");
+                    let (applied, _, _) = fx_mixed.verify_query(
+                        &w,
+                        0..fx_mixed.len(),
+                        source,
+                        false,
+                        false,
+                        &tas,
+                        &ctx,
+                    );
+                    assert_eq!(applied.is_decided, 1, "{ctx}");
+                }
+            }
+        }
+
+        // 8. Non-scannable `DELTA_BYTE_ARRAY` non-dictionary chunk -> cleanly returns `Told::Nothing`.
+        {
+            let fx_dba = TextPageFixture::new(
+                rows[..120].to_vec(),
+                None,
+                ColumnTypeTag::VarcharSlice,
+                TextEncodingMode::DeltaByteArray,
+                WriterVersion::PARQUET_2_0,
+                Compression::UNCOMPRESSED,
+                60,
+                true,
+                None,
+            );
+            let w = writer_like(SqlType::VARCHAR, "LIKE", "%google%");
+            let (applied, _, _) = fx_dba.verify_query(
+                &w,
+                0..fx_dba.len(),
+                Source::Mapped,
+                false,
+                false,
+                &tas,
+                "DELTA_BYTE_ARRAY fallback",
+            );
+            assert!(applied.kept.is_null());
+            assert_eq!(applied.proven, 0);
+            assert_eq!(applied.is_decided, 0);
+        }
+
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn page_text_scan_bailout_pacing_reuse_oom_and_corrupt() {
+        let tas = TestAllocatorState::new();
+
+        // 1. High-selectivity LIKE '%http%' (~92% match) across 6 pages of 200 rows:
+        //    - consumed=true: triggers bailout (leaves pages open, NOT proven) and paces/rests.
+        //    - consumed=false: allow_bailout=false -> decides all pages and discards column!
+        let dense_rows: Vec<Option<Vec<u8>>> = (0..1_200usize)
+            .map(|i| {
+                if i % 13 == 0 {
+                    Some(format!("ftp://archive.org/{i}").into_bytes())
+                } else {
+                    Some(format!("https://dense-match.org/item/{i}").into_bytes())
+                }
+            })
+            .collect();
+        let w_http = writer_like(SqlType::VARCHAR, "LIKE", "%http%");
+        for encoding in [TextEncodingMode::Dlba, TextEncodingMode::Plain] {
+            let fx = TextPageFixture::new(
+                dense_rows.clone(),
+                None,
+                ColumnTypeTag::VarcharSlice,
+                encoding,
+                WriterVersion::PARQUET_2_0,
+                Compression::SNAPPY,
+                200,
+                true,
+                None,
+            );
+            // Unconsumed: decides completely, discards pages immediately.
+            let (applied_unconsumed, _, _) = fx.verify_query(
+                &w_http,
+                0..fx.len(),
+                Source::Mapped,
+                false,
+                false,
+                &tas,
+                "dense unconsumed",
+            );
+            assert_eq!(applied_unconsumed.is_decided, 1);
+            assert_eq!(applied_unconsumed.discarded_columns, 1u64 << 1);
+
+            // Consumed: bails out after hitting candidate_hits >= val_count / 4 on consecutive
+            // pages, leaves remaining pages open, and rests on subsequent claims.
+            {
+                let mut s = state(&w_http, &tas);
+                let mut filter = DictionaryFilter::new(&tas.allocator());
+                let mut progress = DecodeProgress::default();
+                let mut source = Source::Mapped;
+                fx.run_filter(
+                    &mut filter,
+                    &mut progress,
+                    &mut s,
+                    0..600,
+                    &mut source,
+                    true,
+                    false,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(
+                    filter.applied().is_decided,
+                    0,
+                    "{encoding:?}: high-selectivity consumed scan should bail out"
+                );
+                // Because of MAX_CONSECUTIVE_TEXT_BAILOUTS = 2, page 2 (rows 400..600) was NOT
+                // even decompressed!
+                assert_eq!(
+                    progress.decompressed_pages(),
+                    2,
+                    "{encoding:?}: should stop decompressing after 2 consecutive bailouts"
+                );
+                // Next claim rests (0 additional pages decompressed).
+                fx.run_filter(
+                    &mut filter,
+                    &mut progress,
+                    &mut s,
+                    600..1_200,
+                    &mut source,
+                    true,
+                    false,
+                    None,
+                )
+                .unwrap();
+                assert!(
+                    filter.applied().kept.is_null(),
+                    "{encoding:?}: should rest on next claim"
+                );
+                assert_eq!(progress.decompressed_pages(), 2);
+            }
+        }
+
+        // 2. Consumed vs Unconsumed DecodeProgress page cache reuse (no double decompression!).
+        let sparse_rows: Vec<Option<Vec<u8>>> = (0..400usize)
+            .map(|i| {
+                if i == 150 || i == 350 {
+                    Some(format!("https://google.com/hit/{i}").into_bytes())
+                } else {
+                    Some(format!("https://cold-site.org/row/{i}").into_bytes())
+                }
+            })
+            .collect();
+        let w_google = writer_like(SqlType::VARCHAR, "LIKE", "%google%");
+        for encoding in [TextEncodingMode::Dlba, TextEncodingMode::Plain] {
+            let fx = TextPageFixture::new(
+                sparse_rows.clone(),
+                None,
+                ColumnTypeTag::VarcharSlice,
+                encoding,
+                WriterVersion::PARQUET_2_0,
+                Compression::SNAPPY,
+                100,
+                true,
+                None,
+            );
+            // Unconsumed: all 4 pages discarded after scanning -> a second filter pass must
+            // re-decompress all 4 pages, and tracked memory drops below the consumed case.
+            let unconsumed_used = {
+                let own = TestAllocatorState::new().with_memory_tracker();
+                let mut s = state(&w_google, &tas);
+                let mut filter = DictionaryFilter::new(&own.allocator());
+                let mut progress = DecodeProgress::default();
+                let mut source = Source::Mapped;
+                fx.run_filter(
+                    &mut filter,
+                    &mut progress,
+                    &mut s,
+                    0..400,
+                    &mut source,
+                    false,
+                    false,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(filter.applied().is_decided, 1);
+                assert_eq!(filter.applied().discarded_columns, 1u64 << 1);
+                assert_eq!(progress.decompressed_pages(), 4);
+                let used = own.tracker_used();
+                let mut filter2 = DictionaryFilter::new(&own.allocator());
+                fx.run_filter(
+                    &mut filter2,
+                    &mut progress,
+                    &mut s,
+                    0..400,
+                    &mut source,
+                    false,
+                    false,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(
+                    progress.decompressed_pages(),
+                    8,
+                    "{encoding:?}: unconsumed discarded all 4 pages so second pass decompresses 4"
+                );
+                drop((filter, filter2, progress, s));
+                assert_eq!(own.rss_mem_used(), 0);
+                used
+            };
+            // Consumed: 0-hit pages (0 and 2) are parked immediately; surviving pages (1 and 3)
+            // remain cached in DecodeProgress so a subsequent pass does NOT double-decompress them!
+            {
+                let own = TestAllocatorState::new().with_memory_tracker();
+                let mut s = state(&w_google, &tas);
+                let mut filter = DictionaryFilter::new(&own.allocator());
+                let mut progress = DecodeProgress::default();
+                let mut source = Source::Mapped;
+                fx.run_filter(
+                    &mut filter,
+                    &mut progress,
+                    &mut s,
+                    0..400,
+                    &mut source,
+                    true,
+                    false,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(filter.applied().is_decided, 1);
+                assert_eq!(filter.applied().discarded_columns, 0);
+                assert_eq!(progress.decompressed_pages(), 4);
+                assert!(
+                    own.tracker_used() > unconsumed_used,
+                    "{encoding:?}: consumed keeps surviving pages cached ({} vs {unconsumed_used})",
+                    own.tracker_used()
+                );
+                // Re-running a second filter pass over the same rows reuses those 2 cached pages
+                // (decompressed_pages increases by 2 for the discarded 0-hit pages, NOT 4!).
+                let mut filter2 = DictionaryFilter::new(&own.allocator());
+                fx.run_filter(
+                    &mut filter2,
+                    &mut progress,
+                    &mut s,
+                    0..400,
+                    &mut source,
+                    true,
+                    false,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(
+                    progress.decompressed_pages(),
+                    6,
+                    "{encoding:?}: only the 2 discarded 0-hit pages should decompress on re-scan"
+                );
+                drop((filter, filter2, progress, s));
+                assert_eq!(own.rss_mem_used(), 0);
+            }
+        }
+
+        // 3. OOM / QdbAllocator budget enforcement: clean fallback, TLS cleared, 0 leaks.
+        for encoding in [TextEncodingMode::Dlba, TextEncodingMode::Plain] {
+            let fx = TextPageFixture::new(
+                sparse_rows.clone(),
+                None,
+                ColumnTypeTag::VarcharSlice,
+                encoding,
+                WriterVersion::PARQUET_2_0,
+                Compression::SNAPPY,
+                100,
+                true,
+                None,
+            );
+            let setup_tas = TestAllocatorState::new();
+            let mut s = state(&w_google, &setup_tas);
+            let size = fx.parquet.len() as u64;
+            let decoder =
+                ParquetDecoder::read(setup_tas.allocator(), &mut Cursor::new(&fx.parquet), size)
+                    .unwrap();
+            let mut hit_oom = false;
+            for limit in [64usize, 256, 1_024, 4_096, 8_192] {
+                let oom_tas = TestAllocatorState::new().with_memory_tracker();
+                oom_tas.set_mem_rss_limit(limit);
+                let mut filter = DictionaryFilter::new(&oom_tas.allocator());
+                let mut progress = DecodeProgress::default();
+                let mut missing = Vec::new();
+                let mut claim = Claim {
+                    state: &mut s,
+                    row_group: 0,
+                    rows: 0..400,
+                    share: 0,
+                };
+                let mut chunks = Chunks {
+                    progress: &mut progress,
+                    gap_bytes: 0,
+                    missing: &mut missing,
+                };
+                filter
+                    .apply(&mut claim, &mut chunks, 2, |column| {
+                        let ty = if column == 1 {
+                            ColumnTypeTag::VarcharSlice.into_type()
+                        } else {
+                            ColumnTypeTag::Long.into_type()
+                        };
+                        decoder.filter_chunk(&fx.parquet, column as i32, ty, 0, 400)
+                    })
+                    .unwrap();
+                assert!(
+                    take_last_alloc_error().is_none(),
+                    "{encoding:?} limit={limit}: TLS alloc error must be cleared"
+                );
+                if filter.applied().kept.is_null() {
+                    hit_oom = true;
+                    assert_eq!(filter.applied().proven, 0);
+                }
+                drop((filter, progress));
+                assert_eq!(oom_tas.rss_mem_used(), 0, "{encoding:?} limit={limit}");
+            }
+            assert!(
+                hit_oom,
+                "{encoding:?}: OOM sweep must exercise allocation refusal"
+            );
+            drop((decoder, s));
+            assert_eq!(setup_tas.rss_mem_used(), 0);
+        }
+
+        // 4. Corrupt / damaged DLBA and PLAIN pages: never panics, leaks 0 memory.
+        for encoding in [TextEncodingMode::Dlba, TextEncodingMode::Plain] {
+            let fx = TextPageFixture::new(
+                sparse_rows[..120].to_vec(),
+                None,
+                ColumnTypeTag::VarcharSlice,
+                encoding,
+                WriterVersion::PARQUET_2_0,
+                Compression::UNCOMPRESSED,
+                60,
+                true,
+                None,
+            );
+            let reader = ParquetMetaReader::from_file_size(&fx.meta, fx.meta_size).unwrap();
+            let col_chunk = reader.row_group(0).unwrap().column_chunk(1).unwrap();
+            let col_start = col_chunk.byte_range_start as usize;
+            let col_span = col_chunk.total_compressed as usize;
+            let mut s = state(&w_google, &tas);
+            // Mutate deterministic byte offsets across the column chunk payload.
+            let mut seed = 0x5EED_CAFE_1234_5678u64;
+            for trial in 0..32 {
+                let mut damaged = fx.parquet.clone();
+                let off = col_start + ((seed as usize) % col_span);
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                damaged[off] ^= 0xFF;
+                if trial % 3 == 0 && off + 1 < col_start + col_span {
+                    damaged[off + 1] = 0xFF;
+                }
+                let mut filter = DictionaryFilter::new(&tas.allocator());
+                let mut progress = DecodeProgress::default();
+                let mut missing = Vec::new();
+                let mut claim = Claim {
+                    state: &mut s,
+                    row_group: 0,
+                    rows: 0..120,
+                    share: 0,
+                };
+                let mut chunks = Chunks {
+                    progress: &mut progress,
+                    gap_bytes: 0,
+                    missing: &mut missing,
+                };
+                let _ = filter.apply(&mut claim, &mut chunks, 2, |column| {
+                    let ty = if column == 1 {
+                        ColumnTypeTag::VarcharSlice.into_type()
+                    } else {
+                        ColumnTypeTag::Long.into_type()
+                    };
+                    filter_chunk(
+                        ColumnChunkSource::File(&damaged),
+                        &reader,
+                        column as i32,
+                        ty,
+                        0,
+                    )
+                });
+                let _ = take_last_alloc_error();
+            }
+            drop(s);
+        }
+
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn page_text_scan_explicit_io_large_fallback_pages_and_cached_shared_pages() {
+        let tas = TestAllocatorState::new();
+
+        // Build rows where:
+        // - rows 0..80 (Page 0): 6 repeated "common-dict-*" strings (stays in dictionary)
+        // - rows 80..160 (Page 1): 80 unique "common-overflow-*" strings (~11 KiB -> overflows
+        //   512-byte dictionary limit at end of batch 1; dict holds 86 "common-*" entries, zero
+        //   "fallback-needle" entries)
+        // - rows 160..320 (Pages 2..3): fallback pages, each > 16 KiB (> HEADER_BYTES = 4 KiB),
+        //   containing both "fallback-needle" hits and non-"common" rows.
+        let make_large_mixed_rows = || -> Vec<Option<Vec<u8>>> {
+            (0..320usize)
+                .map(|i| {
+                    if i < 80 {
+                        Some(format!("common-dict-{}", i % 6).into_bytes())
+                    } else if i < 160 {
+                        let pad = "abcdefghij0123456789".repeat(6);
+                        Some(format!("common-overflow-row-{i:04}-{pad}").into_bytes())
+                    } else {
+                        let tag = if i % 29 == 0 {
+                            "fallback-needle"
+                        } else if i % 2 == 0 {
+                            "common-other"
+                        } else {
+                            "plain-other"
+                        };
+                        let pad: String = (0..200)
+                            .map(|j| (b'a' + (((i * 23 + j * 13) % 26) as u8)) as char)
+                            .collect();
+                        Some(format!("{tag}-row-{i:04}-{pad}").into_bytes())
+                    }
+                })
+                .collect()
+        };
+
+        // 1. Mixed dict + large (> 8 KiB) fallback PLAIN (V1) and DLBA (V2) pages on Source::Read(0)
+        //    with `every == Some(Outcome::Drops)`, `every == Some(Outcome::Holds)`, and `None`,
+        //    both with and without OffsetIndex!
+        let mixed_rows = make_large_mixed_rows();
+        for (version, fallback, label) in [
+            (
+                WriterVersion::PARQUET_1_0,
+                parquet::basic::Encoding::PLAIN,
+                "V1_PLAIN",
+            ),
+            (
+                WriterVersion::PARQUET_2_0,
+                parquet::basic::Encoding::DELTA_LENGTH_BYTE_ARRAY,
+                "V2_DLBA",
+            ),
+        ] {
+            let fx = TextPageFixture::new(
+                mixed_rows.clone(),
+                None,
+                ColumnTypeTag::VarcharSlice,
+                TextEncodingMode::MixedDictFallback { dict_bytes: 512, fallback },
+                version,
+                Compression::UNCOMPRESSED,
+                80,
+                true,
+                None,
+            );
+            let reader = ParquetMetaReader::from_file_size(&fx.meta, fx.meta_size).unwrap();
+            let col1 = reader.row_group(0).unwrap().column_chunk(1).unwrap();
+            assert!(
+                col1.total_compressed > 40_000,
+                "{label}: fallback pages must greatly exceed HEADER_BYTES (got {})",
+                col1.total_compressed
+            );
+
+            // (a) `every == Some(Drops)` ("%fallback-needle%"), `Some(Holds)` ("%common%"),
+            //     and `None` ("%dict-3%") across Source::Read(0) with & without OffsetIndex.
+            for pat in ["%fallback-needle%", "%common%", "%dict-3%"] {
+                let w = writer_like(SqlType::VARCHAR, "LIKE", pat);
+                for use_oi in [false, true] {
+                    let ctx = format!("{label} large-fallback pat={pat} oi={use_oi}");
+                    let (applied, _, _) = fx.verify_query(
+                        &w,
+                        0..fx.len(),
+                        Source::Read(Box::new(ReadFile::new(&fx.parquet, 0))),
+                        false,
+                        use_oi,
+                        &tas,
+                        &ctx,
+                    );
+                    assert_eq!(applied.is_decided, 1, "{ctx}");
+                }
+            }
+
+            // (b) Mixed chunk with `initial_kept` covering ONLY rows 0..100 (>= dict.num_values=86
+            //     so dict is judged, while skipping both > 16 KiB fallback pages at rows 160..320)
+            //     under Source::Read(0)!
+            {
+                let w = writer_like(SqlType::VARCHAR, "LIKE", "%dict-3%");
+                let mut init_words = vec![0u64; fx.len().div_ceil(64)];
+                for r in 0..100 {
+                    init_words[r / 64] |= 1u64 << (r % 64);
+                }
+                for use_oi in [false, true] {
+                    let mut s = state(&w, &tas);
+                    let mut filter = DictionaryFilter::new(&tas.allocator());
+                    let mut progress = DecodeProgress::default();
+                    let mut source = Source::Read(Box::new(ReadFile::new(&fx.parquet, 0)));
+                    fx.run_filter(
+                        &mut filter,
+                        &mut progress,
+                        &mut s,
+                        0..fx.len(),
+                        &mut source,
+                        false,
+                        use_oi,
+                        Some((&init_words, 100)),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        filter.applied().is_decided,
+                        1,
+                        "{label} init_kept oi={use_oi}"
+                    );
+                    assert_eq!(
+                        kept(&filter, fx.len()),
+                        fx.oracle_rows(&w, 0..100, &tas),
+                        "{label} init_kept oi={use_oi}"
+                    );
+                    if let Source::Read(ref rf) = source {
+                        let bytes_read: u64 = rf.reads().iter().map(|(lo, hi)| hi - lo).sum();
+                        assert!(
+                            bytes_read + 20_000 < col1.total_compressed,
+                            "{label} init_kept oi={use_oi}: skipped fallback pages must not be fetched (read {bytes_read} of {})",
+                            col1.total_compressed
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Non-scannable large (> 16 KiB) `DELTA_BYTE_ARRAY` fallback pages in a mixed chunk
+        //    with `every == Some(Outcome::Drops)` on `Source::Read(0)` + `OffsetIndex`:
+        //    dictionary drops rows 0..160, and must NOT fetch the full `DELTA_BYTE_ARRAY`
+        //    fallback page bodies (rows 160..320)!
+        {
+            let fx_dba = TextPageFixture::new(
+                mixed_rows.clone(),
+                None,
+                ColumnTypeTag::VarcharSlice,
+                TextEncodingMode::MixedDictFallback {
+                    dict_bytes: 512,
+                    fallback: parquet::basic::Encoding::DELTA_BYTE_ARRAY,
+                },
+                WriterVersion::PARQUET_2_0,
+                Compression::UNCOMPRESSED,
+                80,
+                true,
+                None,
+            );
+            let reader = ParquetMetaReader::from_file_size(&fx_dba.meta, fx_dba.meta_size).unwrap();
+            let col1 = reader.row_group(0).unwrap().column_chunk(1).unwrap();
+            assert!(
+                col1.total_compressed > 40_000,
+                "DELTA_BYTE_ARRAY fallback pages should exceed 40 KiB (got {})",
+                col1.total_compressed
+            );
+            let w = writer_like(SqlType::VARCHAR, "LIKE", "%fallback-needle%");
+            let mut s = state(&w, &tas);
+            let mut filter = DictionaryFilter::new(&tas.allocator());
+            let mut progress = DecodeProgress::default();
+            let mut source = Source::Read(Box::new(ReadFile::new(&fx_dba.parquet, 0)));
+            fx_dba
+                .run_filter(
+                    &mut filter,
+                    &mut progress,
+                    &mut s,
+                    0..fx_dba.len(),
+                    &mut source,
+                    false,
+                    true,
+                    None,
+                )
+                .unwrap();
+            // Dict pages dropped rows 0..160 (`every == Some(Drops)`), non-scannable
+            // DELTA_BYTE_ARRAY fallback pages (rows 160..320) stayed open.
+            assert_eq!(filter.applied().is_decided, 0);
+            assert_eq!(filter.applied().proven, 0);
+            assert_eq!(kept(&filter, fx_dba.len()), (160..320).collect::<Vec<_>>());
+            if let Source::Read(ref rf) = source {
+                let bytes_read: u64 = rf.reads().iter().map(|(lo, hi)| hi - lo).sum();
+                assert!(
+                    bytes_read + 16_000 < col1.total_compressed,
+                    "DELTA_BYTE_ARRAY fallback page bodies must not be fetched when every.is_some() (read {bytes_read} of {})",
+                    col1.total_compressed
+                );
+            }
+            // Verify surviving candidates feed `State::filter` with exact oracle agreement.
+            let mut target = vec![0u32; fx_dba.len()];
+            let candidates = words(filter.applied(), fx_dba.len())
+                .map(|w_bits| Candidates::new(w_bits, 0, false));
+            // SAFETY: columns outlive `s.filter`.
+            let count = unsafe {
+                s.filter(
+                    &fx_dba.columns(0),
+                    fx_dba.len(),
+                    0,
+                    filter.applied().proven,
+                    candidates,
+                    &mut target,
+                )
+            }
+            .unwrap();
+            let actual: Vec<usize> = target[..count].iter().map(|&r| r as usize).collect();
+            assert_eq!(actual, fx_dba.oracle_rows(&w, 0..fx_dba.len(), &tas));
+        }
+
+        // 3. Re-scanning a claim touching already-cached `entry.shared` pages whose compressed
+        //    bytes have been evicted from `FileExtents` (`read.evict_reads()`):
+        //    must succeed with 0 new reads and 0 extra decompressions (both non-dict DLBA/PLAIN
+        //    and mixed dict + fallback)!
+        let large_rows: Vec<Option<Vec<u8>>> = (0..160usize)
+            .map(|i| {
+                let body: String = (0..120)
+                    .map(|j| (b'a' + (((i * 31 + j * 17) % 26) as u8)) as char)
+                    .collect();
+                if i == 10 || i == 120 {
+                    Some(format!("hit-google-{body}").into_bytes())
+                } else {
+                    Some(format!("cold-entry-{body}").into_bytes())
+                }
+            })
+            .collect();
+        let w_google = writer_like(SqlType::VARCHAR, "LIKE", "%google%");
+        for (encoding, version, label) in [
+            (TextEncodingMode::Dlba, WriterVersion::PARQUET_2_0, "DLBA"),
+            (TextEncodingMode::Plain, WriterVersion::PARQUET_1_0, "PLAIN"),
+            (
+                TextEncodingMode::MixedDictFallback {
+                    dict_bytes: 512,
+                    fallback: parquet::basic::Encoding::DELTA_LENGTH_BYTE_ARRAY,
+                },
+                WriterVersion::PARQUET_2_0,
+                "MIXED_DLBA",
+            ),
+        ] {
+            let fx = TextPageFixture::new(
+                large_rows.clone(),
+                None,
+                ColumnTypeTag::VarcharSlice,
+                encoding,
+                version,
+                Compression::SNAPPY,
+                80,
+                true,
+                None,
+            );
+            let mut s = state(&w_google, &tas);
+            let mut filter1 = DictionaryFilter::new(&tas.allocator());
+            let mut progress = DecodeProgress::default();
+            let mut source = Source::Read(Box::new(ReadFile::new(&fx.parquet, 0)));
+            // Pass 1 (`is_consumed = true`): loads and caches surviving compressed pages in `progress`.
+            fx.run_filter(
+                &mut filter1,
+                &mut progress,
+                &mut s,
+                0..fx.len(),
+                &mut source,
+                true,
+                false,
+                None,
+            )
+            .unwrap();
+            let expected = fx.oracle_rows(&w_google, 0..fx.len(), &tas);
+            assert_eq!(kept(&filter1, fx.len()), expected, "{label} pass 1");
+            let decomp_after_p1 = progress.decompressed_pages();
+            assert!(
+                decomp_after_p1 >= 2,
+                "{label}: expected compressed pages cached"
+            );
+
+            // Evict ALL raw bytes from `FileExtents` so `entry.stored(chunk)` would fail!
+            if let Source::Read(ref mut rf) = source {
+                rf.evict_reads();
+            }
+            // Pass 2: fresh `DictionaryFilter` over the SAME `DecodeProgress` and evicted `FileExtents`.
+            let mut filter2 = DictionaryFilter::new(&tas.allocator());
+            fx.run_filter(
+                &mut filter2,
+                &mut progress,
+                &mut s,
+                0..fx.len(),
+                &mut source,
+                true,
+                false,
+                None,
+            )
+            .unwrap();
+            assert_eq!(kept(&filter2, fx.len()), expected, "{label} pass 2 cached");
+            assert_eq!(
+                progress.decompressed_pages(),
+                decomp_after_p1,
+                "{label}: already-shared pages must not re-decompress"
+            );
+            if let Source::Read(ref rf) = source {
+                assert!(
+                    rf.reads().is_empty(),
+                    "{label}: already-shared pages must require zero FileExtents reads (got {:?})",
+                    rf.reads()
+                );
+            }
+        }
+
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn scan_plain_and_dlba_page_reject_empty_and_truncated_buffers() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let tier = Tier::detect();
+        let w = writer_like(SqlType::VARCHAR, "LIKE", "%google%");
+        let s = state(&w, &tas);
+        let pred = PageTextPred::build(s.program(), 1, 1, &allocator)
+            .unwrap()
+            .expect("LIKE '%google%' builds PageTextPred");
+        let finder = pred
+            .primary
+            .case_sensitive_needle()
+            .map(memchr::memmem::Finder::new);
+        let mut present = AcVec::new_in(allocator.clone());
+        let mut out = [0u64; 1];
+
+        // RLE bitwidth=1 definition levels: header = (count << 1), value = 0 or 1.
+        let rle_all_null = [6u8, 0u8]; // 3 zeros (all NULL)
+        let rle_two_present = [4u8, 1u8]; // 2 ones (2 non-null values)
+
+        // 1. Empty PLAIN values_buffer:
+        //    - non-nullable (is_no_nulls = true, count = 3) -> Err(Layout)
+        assert!(scan_plain_page(
+            tier,
+            &[],
+            &[],
+            true,
+            0,
+            3,
+            &pred,
+            finder.as_ref(),
+            false,
+            false,
+            &mut present,
+            &mut out,
+            0,
+        )
+        .is_err());
+        //    - nullable with def levels claiming 2 non-nulls -> Err(Layout)
+        assert!(scan_plain_page(
+            tier,
+            &rle_two_present,
+            &[],
+            false,
+            0,
+            2,
+            &pred,
+            finder.as_ref(),
+            false,
+            false,
+            &mut present,
+            &mut out,
+            0,
+        )
+        .is_err());
+        //    - nullable all-NULL (val_count == 0) -> Ok(Complete)
+        assert!(matches!(
+            scan_plain_page(
+                tier,
+                &rle_all_null,
+                &[],
+                false,
+                0,
+                3,
+                &pred,
+                finder.as_ref(),
+                false,
+                false,
+                &mut present,
+                &mut out,
+                0,
+            )
+            .unwrap(),
+            PageScanOutcome::Complete
+        ));
+
+        // 2. Truncated PLAIN values_buffer after `val_lo` with `first_hit < cur_hdr`:
+        //    row 0 = "google" (10 bytes: 4-byte len=6 + 6 bytes), followed by only 2 trailing
+        //    bytes (truncated 4-byte length prefix for row 1). Scanning slice `1..2` must fail
+        //    with `Err(Layout)` rather than silently returning `Ok(Complete)`.
+        let mut trunc_plain = Vec::new();
+        trunc_plain.extend_from_slice(&6u32.to_le_bytes());
+        trunc_plain.extend_from_slice(b"google");
+        trunc_plain.extend_from_slice(&[5u8, 0u8]);
+        assert!(scan_plain_page(
+            tier,
+            &[],
+            &trunc_plain,
+            true,
+            1,
+            1,
+            &pred,
+            finder.as_ref(),
+            false,
+            false,
+            &mut present,
+            &mut out,
+            0,
+        )
+        .is_err());
+
+        // 3. Matching consistency check on empty DLBA values_buffer:
+        assert!(scan_dlba_page(
+            tier,
+            &[],
+            &[],
+            true,
+            0,
+            3,
+            &pred,
+            finder.as_ref(),
+            false,
+            false,
+            &mut present,
+            &mut out,
+            0,
+        )
+        .is_err());
+        assert!(scan_dlba_page(
+            tier,
+            &rle_two_present,
+            &[],
+            false,
+            0,
+            2,
+            &pred,
+            finder.as_ref(),
+            false,
+            false,
+            &mut present,
+            &mut out,
+            0,
+        )
+        .is_err());
+        assert!(matches!(
+            scan_dlba_page(
+                tier,
+                &rle_all_null,
+                &[],
+                false,
+                0,
+                3,
+                &pred,
+                finder.as_ref(),
+                false,
+                false,
+                &mut present,
+                &mut out,
+                0,
+            )
+            .unwrap(),
+            PageScanOutcome::Complete
+        ));
+
+        drop((present, pred, s, allocator));
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }

@@ -99,6 +99,7 @@ public final class GroupSpec {
     private final RecordMetadata input;
     private final boolean isCountOnly;
     private final boolean isMorselOrdered;
+    private final boolean isParquetMetadataAgg;
     private final boolean isRowCount;
     private final boolean isStream;
     private final boolean isSymbolDistinctCount;
@@ -130,7 +131,7 @@ public final class GroupSpec {
 
     private GroupSpec(GroupingPlan plan, RecordMetadata input, @Nullable BuildRowNumbers numbers, boolean isStream, boolean isMorselOrdered,
                       boolean isRowCount, boolean isCountOnly, boolean isSymbolDistinctCount, boolean isTimestampEndpoints,
-                      boolean isTimestampInputBackward, int timestampEndpointColumn) {
+                      boolean isTimestampInputBackward, int timestampEndpointColumn, boolean isParquetMetadataAgg) {
         this.plan = plan;
         this.numberColumn = numbers != null ? numbers.columnBelow(plan) : -1;
         this.numbers = numberColumn > -1 ? numbers : null;
@@ -148,6 +149,7 @@ public final class GroupSpec {
         this.isTimestampEndpoints = isTimestampEndpoints;
         this.isTimestampInputBackward = isTimestampInputBackward;
         this.timestampEndpointColumn = timestampEndpointColumn;
+        this.isParquetMetadataAgg = isParquetMetadataAgg;
     }
 
     /**
@@ -199,11 +201,13 @@ public final class GroupSpec {
         final boolean isRowCount = BatchAggregateCompiler.isRowCountOnly(plan);
         final boolean isSymbolDistinctCount = !isRowCount && BatchAggregateCompiler.isSymbolDistinctCountOnly(plan);
         final boolean isTimestampEndpoints = !isRowCount && !isSymbolDistinctCount && BatchAggregateCompiler.isTimestampEndpointOnly(plan);
+        final boolean isParquetMetadataAgg = !isRowCount && !isSymbolDistinctCount && !isTimestampEndpoints
+                && numbers == null && BatchAggregateCompiler.isParquetMetadataAggEligible(plan);
         final int tsIdx = isTimestampEndpoints ? plan.getChild().getOutput().getTimestampIndex() : -1;
         final boolean isTsBwd = isTimestampEndpoints
                 && PhysicalProperties.orderOf(plan.getChild(), tsIdx) == PhysicalProperties.ScanDirection.BACKWARD;
         final GroupSpec spec = new GroupSpec(plan, input, numbers, false, isMorselOrdered(plan), isRowCount, false,
-                isSymbolDistinctCount, isTimestampEndpoints, isTsBwd, tsIdx);
+                isSymbolDistinctCount, isTimestampEndpoints, isTsBwd, tsIdx, isParquetMetadataAgg);
         spec.group(plan, -1);
         if (spec.numbers != null) {
             spec.numbers.take();
@@ -216,7 +220,7 @@ public final class GroupSpec {
      */
     public static GroupSpec ofCountOnly(AggregatePlan plan, RecordMetadata input) throws SqlException {
         assert !plan.isSingleGroup() && !plan.hasGroupingSets() && plan.getAggregates().size() == 0;
-        final GroupSpec spec = new GroupSpec(plan, input, null, false, false, false, true, false, false, false, -1);
+        final GroupSpec spec = new GroupSpec(plan, input, null, false, false, false, true, false, false, false, -1, false);
         spec.group(plan, -1);
         return spec;
     }
@@ -228,7 +232,7 @@ public final class GroupSpec {
      */
     static GroupSpec ofStream(AggregatePlan plan, RecordMetadata input, ExpressionPlanData planData, ExecutionScope scope) throws SqlException {
         assert plan.getStreamKeyIndex() >= 0 : "a stream GROUP BY without its key";
-        final GroupSpec spec = new GroupSpec(plan, input, null, true, false, false, false, false, false, false, -1);
+        final GroupSpec spec = new GroupSpec(plan, input, null, true, false, false, false, false, false, false, -1, false);
         final BoundExpression key = plan.getGroupingExpressions().getQuick(plan.getStreamKeyIndex());
         final int column = spec.streamKeyInput(key, planData, scope);
         if (column >= 0) {
@@ -254,7 +258,7 @@ public final class GroupSpec {
      * the buckets, by which they arrive in order, of the timestamps in column {@code timestampColumn}.
      */
     public static GroupSpec ofSampleBy(SampleByPlan plan, RecordMetadata input, int timestampColumn, int bucketColumn) throws SqlException {
-        final GroupSpec spec = new GroupSpec(plan, input, null, true, false, false, false, false, false, false, -1);
+        final GroupSpec spec = new GroupSpec(plan, input, null, true, false, false, false, false, false, false, -1, false);
         final OutputSchema schema = plan.getChild().getOutput();
         final ObjList<BoundExpression> keys = plan.getGroupingExpressions();
         final KeySet set = new KeySet();
@@ -585,6 +589,20 @@ public final class GroupSpec {
     }
 
     /**
+     * The rows of the upstream input (before any {@link InputProjection} added for kernel casts).
+     */
+    RecordMetadata getInput() {
+        return input;
+    }
+
+    /**
+     * The schema of the upstream input (before any {@link InputProjection} added for kernel casts).
+     */
+    OutputSchema getSchema() {
+        return schema;
+    }
+
+    /**
      * The rows to group: those of the input with what the projection adds.
      */
     public RecordMetadata getRows() {
@@ -706,6 +724,14 @@ public final class GroupSpec {
      */
     boolean isColumnRead(int column) {
         return readColumns == null || readColumns.contains(column);
+    }
+
+    /**
+     * Whether this single-group aggregate may be answered directly from Parquet row-group column statistics,
+     * see {@link ParquetMetadataAgg}.
+     */
+    boolean isParquetMetadataAgg() {
+        return isParquetMetadataAgg;
     }
 
     /**

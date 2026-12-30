@@ -57,6 +57,7 @@ use crate::kernel::expr::types::{null_of, tag, SqlType};
 use crate::kernel::expr::vector::{OwnedVector, PerRow, Sel, Vector};
 use crate::kernel::lists::{Excess, Renew};
 use crate::kernel::simd::Tier;
+use alloc_checked::claim::Claim;
 
 /// What an evaluation reads.
 #[derive(Copy, Clone)]
@@ -126,6 +127,23 @@ impl<'a> Batch<'a> {
     }
 }
 
+/// Runtime CSE entry for one deduplicated slot within the current piece/batch.
+#[derive(Copy, Clone, Default)]
+struct CseEntry {
+    /// Generation of the selection on which `owner` was evaluated:
+    /// `0` = not yet populated, `1` = `SelId::All` (covers every selection),
+    /// `>= 2` = specific pooled selection generation.
+    stamp: u64,
+    /// Instruction index holding the computed vector for this slot.
+    owner: u16,
+}
+
+impl CseEntry {
+    const EMPTY: Self = Self { stamp: 0, owner: 0 };
+}
+
+impl Claim for CseEntry {}
+
 /// What an evaluation writes, and its driver keeps from batch to batch.
 pub struct Memory {
     pub registers: Registers,
@@ -133,6 +151,9 @@ pub struct Memory {
     /// The driver's part of each kernel the program prepares.
     pub kernels: AcVec<DriverKernel>,
     pub failures: Failures,
+    /// Per-CSE-slot runtime stamp and owning instruction, cleared on each evaluation.
+    /// Empty when `program.cse().is_empty()`.
+    cse: AcVec<CseEntry>,
 }
 
 impl Memory {
@@ -141,11 +162,15 @@ impl Memory {
         let count = program.preparations().len();
         let mut kernels = AcVec::with_capacity_in(count, allocator.clone())?;
         kernels.resize_with(count, DriverKernel::default)?;
+        let cse_slots = program.cse().slot_count();
+        let mut cse = AcVec::with_capacity_in(cse_slots, allocator.clone())?;
+        cse.resize(cse_slots, CseEntry::EMPTY)?;
         Ok(Self {
             registers: Registers::new(program, allocator)?,
             texts: Texts::new(program.text_outputs(), allocator)?,
             kernels,
             failures: Failures::new(allocator.clone()),
+            cse,
         })
     }
 
@@ -157,6 +182,15 @@ impl Memory {
             kernel.renew(preparation, excess);
         }
         self.failures.renew(excess);
+        self.clear_cse();
+    }
+
+    /// Clears all per-evaluation CSE slot stamps.
+    #[inline(always)]
+    pub(super) fn clear_cse(&mut self) {
+        if !self.cse.is_empty() {
+            self.cse.fill(CseEntry::EMPTY);
+        }
     }
 
     /// The values of instruction `instr`.
@@ -207,6 +241,7 @@ impl Memory {
         }
         self.texts.clear();
         self.failures.clear();
+        self.clear_cse();
     }
 }
 
@@ -258,11 +293,56 @@ struct Frame {
     tested: u16,
 }
 
+/// Generation stamp reserved for `SelId::All` (covers every row of the batch).
+const ALL_SEL_GEN: u64 = 1;
+
+/// Maximum number of ancestor selection generations tracked inline per pooled selection.
+const MAX_SEL_PARENTS: usize = 6;
+
+/// Provenance metadata for one pooled selection buffer in [`Selections`].
+#[derive(Copy, Clone, Default)]
+struct SelMeta {
+    gen: u64,
+    parents: [u64; MAX_SEL_PARENTS],
+    parent_len: u8,
+}
+
+impl SelMeta {
+    #[inline(always)]
+    fn fresh(gen: u64) -> Self {
+        Self { gen, parents: [0; MAX_SEL_PARENTS], parent_len: 0 }
+    }
+
+    #[inline(always)]
+    fn child_of(gen: u64, parent: Self) -> Self {
+        let mut parents = parent.parents;
+        let mut parent_len = parent.parent_len as usize;
+        if parent_len < MAX_SEL_PARENTS {
+            parents[parent_len] = parent.gen;
+            parent_len += 1;
+        }
+        Self { gen, parents, parent_len: parent_len as u8 }
+    }
+
+    #[inline(always)]
+    fn covers(&self, stamp: u64) -> bool {
+        if self.gen == stamp {
+            return true;
+        }
+        let len = self.parent_len as usize;
+        self.parents[..len].contains(&stamp)
+    }
+}
+
+impl Claim for SelMeta {}
+
 /// A stack of row selections that operations derive and the evaluation of
 /// their operands reads. The buffers stay allocated from batch to batch.
 pub struct Selections {
     buffers: AcVec<AcVec<u32>>,
+    metas: AcVec<SelMeta>,
     depth: usize,
+    next_gen: u64,
     allocator: QdbAllocator,
 }
 
@@ -270,21 +350,83 @@ impl Selections {
     pub fn new(allocator: QdbAllocator) -> Self {
         Self {
             buffers: AcVec::new_in(allocator.clone()),
+            metas: AcVec::new_in(allocator.clone()),
             depth: 0,
+            next_gen: ALL_SEL_GEN + 1,
             allocator,
         }
     }
 
-    fn push(&mut self) -> KernelResult<u32> {
+    #[inline(always)]
+    fn alloc_gen(&mut self) -> u64 {
+        let gen = self.next_gen;
+        self.next_gen = gen.wrapping_add(1).max(ALL_SEL_GEN + 1);
+        gen
+    }
+
+    fn push_meta(&mut self, meta: SelMeta) -> KernelResult<u32> {
         if self.depth == self.buffers.len() {
+            self.buffers.reserve(1)?;
+            self.metas.reserve(1)?;
             self.buffers.push(AcVec::new_in(self.allocator.clone()))?;
+            self.metas.push(meta)?;
+        } else {
+            self.metas[self.depth] = meta;
         }
+        debug_assert_eq!(self.buffers.len(), self.metas.len());
         let id = self.depth;
         if let Some(buffer) = self.buffers.get_mut(id) {
             buffer.clear();
         }
         self.depth += 1;
         Ok(id as u32)
+    }
+
+    fn push(&mut self) -> KernelResult<u32> {
+        let gen = self.alloc_gen();
+        self.push_meta(SelMeta::fresh(gen))
+    }
+
+    fn push_derived(&mut self, from: SelId) -> KernelResult<u32> {
+        let gen = self.alloc_gen();
+        let meta = match from {
+            SelId::All => SelMeta::fresh(gen),
+            SelId::Pool(id) => {
+                let parent = *self
+                    .metas
+                    .get(id as usize)
+                    .filter(|_| (id as usize) < self.depth)
+                    .ok_or_else(|| KernelError::invalid(format!("no selection {id}")))?;
+                SelMeta::child_of(gen, parent)
+            }
+        };
+        self.push_meta(meta)
+    }
+
+    #[inline(always)]
+    fn gen_of(&self, sel: SelId) -> u64 {
+        match sel {
+            SelId::All => ALL_SEL_GEN,
+            SelId::Pool(id) => self.metas.get(id as usize).map_or(0, |meta| meta.gen),
+        }
+    }
+
+    /// Whether a value computed on selection `stamp` covers every row of `sel`.
+    #[inline(always)]
+    fn covers(&self, stamp: u64, sel: SelId) -> bool {
+        if stamp == ALL_SEL_GEN {
+            return true;
+        }
+        if stamp == 0 {
+            return false;
+        }
+        match sel {
+            SelId::All => false,
+            SelId::Pool(id) => self
+                .metas
+                .get(id as usize)
+                .is_some_and(|meta| meta.covers(stamp)),
+        }
     }
 
     fn get(&self, id: u32) -> KernelResult<&[u32]> {
@@ -297,10 +439,15 @@ impl Selections {
 
     fn get_mut(&mut self, id: u32) -> KernelResult<&mut AcVec<u32>> {
         let depth = self.depth;
-        self.buffers
-            .get_mut(id as usize)
-            .filter(|_| (id as usize) < depth)
-            .ok_or_else(|| KernelError::invalid(format!("no selection {id}")))
+        if (id as usize) >= depth || (id as usize) >= self.buffers.len() {
+            return Err(KernelError::invalid(format!("no selection {id}")));
+        }
+        // In-place compaction narrows the buffer to a subset of its previous rows,
+        // so bump its generation while retaining the pre-compaction generation as a parent.
+        let gen = self.alloc_gen();
+        let prev = self.metas[id as usize];
+        self.metas[id as usize] = SelMeta::child_of(gen, prev);
+        Ok(&mut self.buffers[id as usize])
     }
 
     fn truncate(&mut self, depth: u32) {
@@ -316,6 +463,7 @@ impl Selections {
         }
         if idx != 0 {
             self.buffers.swap(0, idx);
+            self.metas.swap(0, idx);
         }
         self.depth = 1;
         Ok(0)
@@ -323,6 +471,7 @@ impl Selections {
 
     fn renew(&mut self, excess: &mut Excess) {
         self.depth = 0;
+        self.next_gen = ALL_SEL_GEN + 1;
         self.buffers
             .iter_mut()
             .for_each(|buffer| buffer.renew(excess));
@@ -342,8 +491,8 @@ impl Selections {
         rows: usize,
         condition: &Vector,
     ) -> KernelResult<(u32, u32)> {
-        let hit = self.push()?;
-        let miss = self.push()?;
+        let hit = self.push_derived(from)?;
+        let miss = self.push_derived(from)?;
         let (hit_buffer, miss_buffer, sel) = self.split_borrow(hit, miss, from, rows)?;
         rows::split::<u8, _>(
             tier,
@@ -367,8 +516,8 @@ impl Selections {
         value: &Vector,
         ty: SqlType,
     ) -> KernelResult<(u32, u32)> {
-        let hit = self.push()?;
-        let miss = self.push()?;
+        let hit = self.push_derived(from)?;
+        let miss = self.push_derived(from)?;
         let (hit_buffer, miss_buffer, sel) = self.split_borrow(hit, miss, from, rows)?;
         rows::split_present(tier, value, ty, sel, hit_buffer, Some(miss_buffer))?;
         Ok((hit, miss))
@@ -385,7 +534,7 @@ impl Selections {
     ) -> KernelResult<()> {
         let mark = self.depth();
         for _ in 0..=count {
-            self.push()?;
+            self.push_derived(from)?;
         }
         let (lower, upper) = self.buffers.split_at_mut(mark as usize);
         let sel = match from {
@@ -512,6 +661,18 @@ impl Evaluator {
         batch: &Batch,
         memory: &mut Memory,
     ) -> KernelResult<()> {
+        memory.clear_cse();
+        let result = self.evaluate_setup_inner(root, batch, memory);
+        memory.clear_cse();
+        result
+    }
+
+    fn evaluate_setup_inner(
+        &mut self,
+        root: u16,
+        batch: &Batch,
+        memory: &mut Memory,
+    ) -> KernelResult<()> {
         let program = batch.program;
         if program.layout().held().is_empty() {
             // SAFETY: a setup operand reads no columns.
@@ -591,6 +752,7 @@ impl Evaluator {
     /// Computes the values that hold for the execution of `batch`, a batch of one row,
     /// whose slots and kernels are there.
     pub fn hold(&mut self, batch: &Batch, memory: &mut Memory) -> KernelResult<()> {
+        memory.clear_cse();
         self.selections.truncate(0);
         for &at in batch.program.layout().held() {
             let instr = batch.program.instr(at as usize)?;
@@ -603,6 +765,7 @@ impl Evaluator {
                 }
             }
         }
+        memory.clear_cse();
         Ok(())
     }
 
@@ -661,10 +824,14 @@ impl Evaluator {
         memory: &mut Memory,
     ) -> KernelResult<()> {
         let _index_cache = input::enter_index_cache();
+        let cse = batch.program.cse();
+        if !cse.is_empty() && try_cse_hit(instr, sel, &self.selections, batch, memory)? {
+            return Ok(());
+        }
         let root = batch.program.instr(instr as usize)?;
         if let Some((site_info, table)) = batch.ready_dict_table(instr) {
             let desc = batch.column(site_info.column)?;
-            let Memory { registers, texts, failures, .. } = memory;
+            let Memory { registers, texts, failures, cse: cse_entries, .. } = memory;
             let mut cx = context(
                 self.tier,
                 self.sel(sel, batch.rows)?,
@@ -673,13 +840,23 @@ impl Evaluator {
                 texts,
             );
             let vectors = &mut registers.vectors;
-            return run_in(&mut cx, instr, root, batch, vectors, |cx, _, out| {
+            run_in(&mut cx, instr, root, batch, vectors, |cx, _, out| {
                 // SAFETY: forwarded to the caller.
                 unsafe { table.read_dict(cx, desc, site_info.column, site_info.col_ty, out) }
-            });
+            })?;
+            if !cse.is_empty() {
+                record_cse_entry(
+                    instr,
+                    self.selections.gen_of(sel),
+                    batch,
+                    cx.failures,
+                    cse_entries,
+                );
+            }
+            return Ok(());
         }
         if batch.is_straight(root) {
-            let Memory { registers, texts, failures, .. } = memory;
+            let Memory { registers, texts, failures, cse: cse_entries, .. } = memory;
             let mut cx = context(
                 self.tier,
                 self.sel(sel, batch.rows)?,
@@ -687,8 +864,23 @@ impl Evaluator {
                 failures,
                 texts,
             );
+            if cse.is_empty() {
+                // SAFETY: forwarded to the caller.
+                return unsafe { straight(&mut cx, instr, root, batch, registers) };
+            }
             // SAFETY: forwarded to the caller.
-            return unsafe { straight(&mut cx, instr, root, batch, registers) };
+            return unsafe {
+                straight_cse(
+                    &mut cx,
+                    instr,
+                    root,
+                    sel,
+                    &self.selections,
+                    batch,
+                    registers,
+                    cse_entries,
+                )
+            };
         }
         // SAFETY: forwarded to the caller.
         unsafe { self.walk(instr, sel, batch, memory, false) }
@@ -701,7 +893,7 @@ impl Evaluator {
         rows: usize,
         condition: &Vector,
     ) -> KernelResult<SelId> {
-        let id = self.selections.push()?;
+        let id = self.selections.push_derived(sel)?;
         let tier = self.tier;
         let (sel, buffer) = self.sel_and_top(sel, rows, id)?;
         rows::split::<u8, _>(tier, condition, sel, rows::holds, buffer, None)?;
@@ -745,7 +937,7 @@ impl Evaluator {
         from: u32,
         fill: impl FnOnce(&[u32], &mut AcVec<u32>) -> KernelResult<()>,
     ) -> KernelResult<SelId> {
-        let id = self.selections.push()?;
+        let id = self.selections.push_derived(SelId::Pool(from))?;
         let (src, dst) = self.selections.split_single(from, id)?;
         dst.clear();
         fill(src, dst)?;
@@ -759,7 +951,7 @@ impl Evaluator {
 
     /// Selects the first `count` rows of `sel`.
     pub(super) fn head(&mut self, sel: SelId, rows: usize, count: usize) -> KernelResult<SelId> {
-        let id = self.selections.push()?;
+        let id = self.selections.push_derived(sel)?;
         let (sel, buffer) = self.sel_and_top(sel, rows, id)?;
         for at in 0..count.min(sel.len()) {
             buffer.push(sel.row(at) as u32)?;
@@ -821,9 +1013,12 @@ impl Evaluator {
         memory: &mut Memory,
         target: &mut [u8],
     ) -> KernelResult<()> {
+        memory.clear_cse();
         self.clear_selections();
         // SAFETY: forwarded to the caller.
-        unsafe { self.evaluate_on(instr, SelId::All, batch, memory) }?;
+        let eval_res = unsafe { self.evaluate_on(instr, SelId::All, batch, memory) };
+        memory.clear_cse();
+        eval_res?;
         let target = target
             .get_mut(..batch.rows)
             .ok_or_else(|| KernelError::invalid("no room for a condition"))?;
@@ -848,6 +1043,7 @@ impl Evaluator {
         is_held: bool,
     ) -> KernelResult<()> {
         let &Batch { program, rows, keyed, is_drawn, .. } = batch;
+        let has_cse = !is_held && !program.cse().is_empty();
         let is_fallible = |instr: u16| batch.is_fallible(instr);
         let work_of = |instr: u16| {
             program
@@ -859,6 +1055,12 @@ impl Evaluator {
         self.operand(root, sel)?;
         while let Some(&frame) = self.stack.as_slice().last() {
             self.stack.truncate(self.stack.len() - 1);
+            if has_cse
+                && frame.stage == 0
+                && try_cse_hit(frame.instr, frame.sel, &self.selections, batch, memory)?
+            {
+                continue;
+            }
             let instr = program.instr(frame.instr as usize)?;
             let is_root = is_held && frame.instr == root;
             if !is_root {
@@ -870,15 +1072,34 @@ impl Evaluator {
                             table.read_dict(cx, desc, site_info.column, site_info.col_ty, out)
                         }
                     })?;
+                    if has_cse {
+                        self.record_cse(frame.instr, frame.sel, batch, memory);
+                    }
                     continue;
                 }
             }
             if batch.is_straight(instr) && !is_root {
-                let Memory { registers, texts, failures, .. } = memory;
+                let Memory { registers, texts, failures, cse: cse_entries, .. } = memory;
                 let sel = self.sel(frame.sel, rows)?;
                 let mut cx = context(self.tier, sel, batch, failures, texts);
-                // SAFETY: forwarded to the caller.
-                unsafe { straight(&mut cx, frame.instr, instr, batch, registers) }?;
+                if !has_cse {
+                    // SAFETY: forwarded to the caller.
+                    unsafe { straight(&mut cx, frame.instr, instr, batch, registers) }?;
+                } else {
+                    // SAFETY: forwarded to the caller.
+                    unsafe {
+                        straight_cse(
+                            &mut cx,
+                            frame.instr,
+                            instr,
+                            frame.sel,
+                            &self.selections,
+                            batch,
+                            registers,
+                            cse_entries,
+                        )
+                    }?;
+                }
                 continue;
             }
             let args = program.args(instr);
@@ -892,6 +1113,9 @@ impl Evaluator {
                         self.run(frame, instr, batch, memory, |cx, vectors, out| {
                             table.read(cx, vector(vectors, keys)?, out)
                         })?;
+                        if has_cse {
+                            self.record_cse(frame.instr, frame.sel, batch, memory);
+                        }
                     }
                     continue;
                 }
@@ -906,6 +1130,9 @@ impl Evaluator {
                         }
                     } else {
                         self.run_kernel(frame, instr, batch, memory, kernel.run)?;
+                        if has_cse {
+                            self.record_cse(frame.instr, frame.sel, batch, memory);
+                        }
                     }
                 }
                 Op::Reversed(kernel) => {
@@ -916,6 +1143,9 @@ impl Evaluator {
                         }
                     } else {
                         self.run_kernel(frame, instr, batch, memory, kernel.run)?;
+                        if has_cse {
+                            self.record_cse(frame.instr, frame.sel, batch, memory);
+                        }
                     }
                 }
                 Op::Ordered(_) if is_drawn => {}
@@ -924,6 +1154,9 @@ impl Evaluator {
                     let sel = self.sel(frame.sel, rows)?;
                     // SAFETY: forwarded to the caller.
                     unsafe { self.run_on_column(frame.instr, column, sel, batch, memory) }?;
+                    if has_cse {
+                        self.record_cse(frame.instr, frame.sel, batch, memory);
+                    }
                 }
                 Op::Prepared(preparer) | Op::Ordered(preparer) => {
                     if frame.stage == 0 && reads_operands(program, &memory.kernels, frame.instr)? {
@@ -936,6 +1169,9 @@ impl Evaluator {
                     } else {
                         let sel = self.sel(frame.sel, rows)?;
                         self.run_prepared(frame.instr, instr, sel, batch, memory)?;
+                        if has_cse {
+                            self.record_cse(frame.instr, frame.sel, batch, memory);
+                        }
                     }
                 }
                 Op::Guarded { kernel, first, guard } => {
@@ -955,7 +1191,7 @@ impl Evaluator {
                         1 => {
                             let sel = if others.clone().any(is_fallible) {
                                 let mark = self.selections.depth();
-                                let id = self.selections.push()?;
+                                let id = self.selections.push_derived(frame.sel)?;
                                 let tier = self.tier;
                                 let (sel_rows, buffer) = self.sel_and_top(frame.sel, rows, id)?;
                                 guard(tier, memory.vector(first_arg)?, sel_rows, buffer)?;
@@ -974,6 +1210,9 @@ impl Evaluator {
                             if frame.stage == NARROWED {
                                 self.selections.truncate(frame.mark);
                             }
+                            if has_cse {
+                                self.record_cse(frame.instr, frame.sel, batch, memory);
+                            }
                         }
                     }
                 }
@@ -991,6 +1230,9 @@ impl Evaluator {
                     if count == 0 {
                         self.run_kernel(frame, instr, batch, memory, kernel.run)?;
                         self.selections.truncate(mark);
+                        if has_cse {
+                            self.record_cse(frame.instr, frame.sel, batch, memory);
+                        }
                         continue;
                     }
                     // the rows the stages before left open
@@ -1000,7 +1242,7 @@ impl Evaluator {
                     };
                     let mut tested = frame.tested;
                     if stage > 0 && (0..count).filter_map(operand).any(is_fallible) {
-                        let id = self.selections.push()?;
+                        let id = self.selections.push_derived(sel)?;
                         let tier = self.tier;
                         let (open, buffer) = self.sel_and_top(sel, rows, id)?;
                         let args = Args::of(program, instr, &memory.registers.vectors);
@@ -1028,7 +1270,7 @@ impl Evaluator {
                         1 => {
                             if is_fallible(right) || work_of(right) > BLENDED_WORK {
                                 let mark = self.selections.depth();
-                                let id = self.selections.push()?;
+                                let id = self.selections.push_derived(frame.sel)?;
                                 let tier = self.tier;
                                 let (sel_rows, buffer) = self.sel_and_top(frame.sel, rows, id)?;
                                 // AND reads its right operand where its left is
@@ -1049,6 +1291,9 @@ impl Evaluator {
                                     self.run(frame, instr, batch, memory, |_, _, out| {
                                         out.set_scalar((!is_and) as u8)
                                     })?;
+                                    if has_cse {
+                                        self.record_cse(frame.instr, frame.sel, batch, memory);
+                                    }
                                 } else {
                                     self.stack.push(Frame { stage: NARROWED, mark, ..frame })?;
                                     self.operand(right, SelId::Pool(id))?;
@@ -1067,6 +1312,9 @@ impl Evaluator {
                             if frame.stage == NARROWED {
                                 self.selections.truncate(frame.mark);
                             }
+                            if has_cse {
+                                self.record_cse(frame.instr, frame.sel, batch, memory);
+                            }
                         }
                     }
                 }
@@ -1079,6 +1327,9 @@ impl Evaluator {
                             _ => Err(KernelError::invalid("no values to choose from")),
                         }
                     })?;
+                    if has_cse {
+                        self.record_cse(frame.instr, frame.sel, batch, memory);
+                    }
                 }
                 Op::Case { .. } | Op::Choose { .. } | Op::Coalesce
                     if frame.stage == 0
@@ -1098,13 +1349,19 @@ impl Evaluator {
                     }
                 }
                 Op::Case { has_else } => {
-                    self.case(frame, args, has_else, instr.ty, rows, memory)?;
+                    if self.case(frame, args, has_else, instr.ty, rows, memory)? && has_cse {
+                        self.record_cse(frame.instr, frame.sel, batch, memory);
+                    }
                 }
                 Op::Coalesce => {
-                    self.coalesce(frame, args, instr.ty, rows, memory)?;
+                    if self.coalesce(frame, args, instr.ty, rows, memory)? && has_cse {
+                        self.record_cse(frame.instr, frame.sel, batch, memory);
+                    }
                 }
                 Op::Choose { has_else } => {
-                    self.choose(frame, args, has_else, instr.ty, rows, memory)?;
+                    if self.choose(frame, args, has_else, instr.ty, rows, memory)? && has_cse {
+                        self.record_cse(frame.instr, frame.sel, batch, memory);
+                    }
                 }
                 Op::Let => match frame.stage {
                     0 => {
@@ -1148,7 +1405,7 @@ impl Evaluator {
         ty: SqlType,
         rows: usize,
         memory: &mut Memory,
-    ) -> KernelResult<()> {
+    ) -> KernelResult<bool> {
         let arms = (args.len() - has_else as usize) / 2;
         let stage = frame.stage as usize;
         // the rows no earlier condition kept, which condition `k` reads
@@ -1163,9 +1420,10 @@ impl Evaluator {
             let mark = self.selections.depth();
             self.stack.push(Frame { stage: 1, mark, ..frame })?;
             if arms == 0 {
-                return Ok(());
+                return Ok(false);
             }
-            return self.operand(arg_at(args, 0)?, frame.sel);
+            self.operand(arg_at(args, 0)?, frame.sel)?;
+            return Ok(false);
         }
         let k = (stage - 1) / 2;
         if stage % 2 == 1 && k < arms {
@@ -1178,18 +1436,21 @@ impl Evaluator {
                 self.selections
                     .split(self.tier, remaining(k), rows, memory.vector(condition)?)?;
             self.then(frame, (2 * k + 2) as u16)?;
-            return self.operand(arg_at(args, 2 * k + 1)?, SelId::Pool(hit));
+            self.operand(arg_at(args, 2 * k + 1)?, SelId::Pool(hit))?;
+            return Ok(false);
         }
         if stage.is_multiple_of(2) && k < arms {
             // value k evaluated
             let next = k + 1;
             if next < arms {
                 self.then(frame, (2 * next + 1) as u16)?;
-                return self.operand(arg_at(args, 2 * next)?, remaining(next));
+                self.operand(arg_at(args, 2 * next)?, remaining(next))?;
+                return Ok(false);
             }
             if has_else {
                 self.then(frame, (2 * arms + 1) as u16)?;
-                return self.operand(arg_at(args, 2 * arms)?, remaining(arms));
+                self.operand(arg_at(args, 2 * arms)?, remaining(arms))?;
+                return Ok(false);
             }
         }
         let rest = if has_else {
@@ -1203,7 +1464,7 @@ impl Evaluator {
         });
         self.merge(frame, (rest, remaining(arms)), hits, ty, rows, memory)?;
         self.selections.truncate(frame.mark);
-        Ok(())
+        Ok(true)
     }
 
     /// The stages of a CHOOSE: after the index, split its rows by arm and
@@ -1216,7 +1477,7 @@ impl Evaluator {
         ty: SqlType,
         rows: usize,
         memory: &mut Memory,
-    ) -> KernelResult<()> {
+    ) -> KernelResult<bool> {
         let arms = args.len().saturating_sub(1 + has_else as usize);
         // the rows of arm `k`, and past the arms those that choose none
         let chosen = |k: usize| SelId::Pool(frame.mark + k as u32);
@@ -1224,7 +1485,8 @@ impl Evaluator {
             0 => {
                 let mark = self.selections.depth();
                 self.stack.push(Frame { stage: 1, mark, ..frame })?;
-                self.operand(arg_at(args, 0)?, frame.sel)
+                self.operand(arg_at(args, 0)?, frame.sel)?;
+                Ok(false)
             }
             1 => {
                 let index = memory.vector(arg_at(args, 0)?)?;
@@ -1237,7 +1499,7 @@ impl Evaluator {
                         self.operand(arg_at(args, k + 1)?, chosen(k))?;
                     }
                 }
-                Ok(())
+                Ok(false)
             }
             _ => {
                 let rest = if has_else {
@@ -1248,7 +1510,7 @@ impl Evaluator {
                 let hits = (0..arms).map(|k| (arg_at(args, k + 1), chosen(k)));
                 self.merge(frame, (rest, chosen(arms)), hits, ty, rows, memory)?;
                 self.selections.truncate(frame.mark);
-                Ok(())
+                Ok(true)
             }
         }
     }
@@ -1354,7 +1616,7 @@ impl Evaluator {
         ty: SqlType,
         rows: usize,
         memory: &mut Memory,
-    ) -> KernelResult<()> {
+    ) -> KernelResult<bool> {
         let n = args.len();
         let stage = frame.stage as usize;
         // the rows where no earlier value is present, which value `k` reads
@@ -1371,7 +1633,8 @@ impl Evaluator {
         if stage == 0 {
             let mark = self.selections.depth();
             self.stack.push(Frame { stage: 1, mark, ..frame })?;
-            return self.operand(arg_at(args, 0)?, frame.sel);
+            self.operand(arg_at(args, 0)?, frame.sel)?;
+            return Ok(false);
         }
         let k = stage - 1;
         if k + 1 < n {
@@ -1384,7 +1647,8 @@ impl Evaluator {
                 self.selections
                     .split_present(self.tier, remaining(k), rows, value, ty)?;
             self.then(frame, (stage + 1) as u16)?;
-            return self.operand(arg_at(args, k + 1)?, SelId::Pool(absent));
+            self.operand(arg_at(args, k + 1)?, SelId::Pool(absent))?;
+            return Ok(false);
         }
         // merge: the last value where no other is present, then each other
         let (before, out) = split_at(&mut memory.registers.vectors, frame.instr)?;
@@ -1423,7 +1687,7 @@ impl Evaluator {
                 }
             }
             self.selections.truncate(frame.mark);
-            return Ok(());
+            return Ok(true);
         }
         let width = out.width();
         out.dense_bytes(rows)?;
@@ -1441,7 +1705,18 @@ impl Evaluator {
             rows::scatter(self.tier, out, width, value, present)?;
         }
         self.selections.truncate(frame.mark);
-        Ok(())
+        Ok(true)
+    }
+
+    #[inline(always)]
+    fn record_cse(&self, instr: u16, sel: SelId, batch: &Batch, memory: &mut Memory) {
+        record_cse_entry(
+            instr,
+            self.selections.gen_of(sel),
+            batch,
+            &memory.failures,
+            &mut memory.cse,
+        );
     }
 
     fn then(&mut self, frame: Frame, stage: u16) -> KernelResult<()> {
@@ -1532,7 +1807,7 @@ impl Evaluator {
         batch: &Batch,
         memory: &mut Memory,
     ) -> KernelResult<()> {
-        let Memory { registers, texts, kernels, failures } = memory;
+        let Memory { registers, texts, kernels, failures, .. } = memory;
         let (index, preparation) = batch.program.preparation(at)?;
         let kernel = kernels.get_mut(index).ok_or_else(|| no_kernel(index))?;
         let mut cx = context(self.tier, sel, batch, failures, texts);
@@ -1556,7 +1831,7 @@ impl Evaluator {
         batch: &Batch,
         memory: &mut Memory,
     ) -> KernelResult<()> {
-        let Memory { registers, texts, kernels, failures } = memory;
+        let Memory { registers, texts, kernels, failures, .. } = memory;
         let program = batch.program;
         let (index, preparation) = program.preparation(at)?;
         let kernel = kernels.get_mut(index).ok_or_else(|| no_kernel(index))?;
@@ -1749,6 +2024,209 @@ fn no_kernel(index: usize) -> KernelError {
     KernelError::invalid(format!("no memory for prepared kernel {index}"))
 }
 
+/// Checks whether `instr` can reuse an already-evaluated CSE vector for `sel`,
+/// aliasing `vectors[instr]` to the producer if so.
+#[inline(always)]
+fn try_cse_hit(
+    instr: u16,
+    sel: SelId,
+    selections: &Selections,
+    batch: &Batch,
+    memory: &mut Memory,
+) -> KernelResult<bool> {
+    try_cse_hit_vectors(
+        instr,
+        sel,
+        selections,
+        batch,
+        &mut memory.registers.vectors,
+        &memory.cse,
+    )
+}
+
+#[inline(always)]
+fn try_cse_hit_vectors(
+    instr: u16,
+    sel: SelId,
+    selections: &Selections,
+    batch: &Batch,
+    vectors: &mut [Vector],
+    cse_entries: &[CseEntry],
+) -> KernelResult<bool> {
+    if batch.has_input_errors() {
+        return Ok(false);
+    }
+    let Some(slot) = batch.program.cse().slot_of(instr) else {
+        return Ok(false);
+    };
+    let entry = cse_entries[slot as usize];
+    if !selections.covers(entry.stamp, sel) {
+        return Ok(false);
+    }
+    let src = vector(vectors, entry.owner)?;
+    let dst = vector(vectors, instr)?;
+    if src.is_compact() {
+        if !dst.is_compactable() {
+            return Ok(false);
+        }
+    } else if src.room_width() != dst.room_width() {
+        return Ok(false);
+    }
+    alias_any(vectors, instr, entry.owner)?;
+    Ok(true)
+}
+
+/// Stamps `cse_entries[slot]` after `instr` finishes cleanly without input or root errors.
+#[inline(always)]
+fn record_cse_entry(
+    instr: u16,
+    sel_gen: u64,
+    batch: &Batch,
+    failures: &Failures,
+    cse_entries: &mut [CseEntry],
+) {
+    if batch.has_input_errors() || failures.has_root_failures() {
+        return;
+    }
+    let cse = batch.program.cse();
+    if let Some(slot) = cse.slot_of(instr) {
+        if cse.can_populate(instr, slot) {
+            cse_entries[slot as usize] = CseEntry { stamp: sel_gen, owner: instr };
+        }
+    }
+}
+
+/// CSE-aware variant of [`straight`], entered only when `!program.cse().is_empty()`.
+///
+/// # Safety
+/// As for [`Evaluator::evaluate`].
+#[allow(clippy::too_many_arguments)]
+unsafe fn straight_cse<'a>(
+    cx: &mut Cx<'a>,
+    at: u16,
+    instr: &Instr,
+    sel: SelId,
+    selections: &Selections,
+    batch: &Batch<'a>,
+    registers: &mut Registers,
+    cse_entries: &mut [CseEntry],
+) -> KernelResult<()> {
+    if instr.is_held {
+        return Ok(());
+    }
+    if try_cse_hit_vectors(
+        at,
+        sel,
+        selections,
+        batch,
+        &mut registers.vectors,
+        cse_entries,
+    )? {
+        return Ok(());
+    }
+    if let Some((site_info, table)) = batch.ready_dict_table(at) {
+        let desc = batch.column(site_info.column)?;
+        let vectors = &mut registers.vectors;
+        run_in(cx, at, instr, batch, vectors, |cx, _, out| {
+            // SAFETY: forwarded to the caller.
+            unsafe { table.read_dict(cx, desc, site_info.column, site_info.col_ty, out) }
+        })?;
+        record_cse_entry(at, selections.gen_of(sel), batch, cx.failures, cse_entries);
+        return Ok(());
+    }
+    if let Op::Column { index } = instr.op {
+        let desc = batch.column(index)?;
+        cx.failures.locate(instr.position);
+        cx.ty = instr.ty;
+        // SAFETY: forwarded to the caller, in both calls.
+        return unsafe {
+            if input::lend(desc, index, cx, vector_mut(&mut registers.vectors, at)?)? {
+                return Ok(());
+            }
+            read_column(cx, desc, index, at, batch, registers)
+        };
+    }
+    // SAFETY: forwarded to the caller.
+    unsafe {
+        compute_cse(
+            cx,
+            at,
+            instr,
+            sel,
+            selections,
+            batch,
+            registers,
+            cse_entries,
+        )
+    }?;
+    record_cse_entry(at, selections.gen_of(sel), batch, cx.failures, cse_entries);
+    Ok(())
+}
+
+/// Computes an instruction in [`straight_cse`] that reads others.
+///
+/// # Safety
+/// As for [`Evaluator::evaluate`].
+#[allow(clippy::too_many_arguments)]
+unsafe fn compute_cse<'a>(
+    cx: &mut Cx<'a>,
+    at: u16,
+    instr: &Instr,
+    sel: SelId,
+    selections: &Selections,
+    batch: &Batch<'a>,
+    registers: &mut Registers,
+    cse_entries: &mut [CseEntry],
+) -> KernelResult<()> {
+    let program = batch.program;
+    let args = program.args(instr);
+    let mut operand = |arg: u16| {
+        let instr = program.instr(arg as usize)?;
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            straight_cse(
+                cx,
+                arg,
+                instr,
+                sel,
+                selections,
+                batch,
+                registers,
+                cse_entries,
+            )
+        }
+    };
+    let kernel = match instr.op {
+        Op::Kernel(kernel) => {
+            args.iter().try_for_each(|&arg| operand(arg))?;
+            kernel
+        }
+        Op::Reversed(kernel) => {
+            args.iter().rev().try_for_each(|&arg| operand(arg))?;
+            kernel
+        }
+        Op::Guarded { kernel, first, .. } => {
+            operand(arg_at(args, first as usize)?)?;
+            for (index, &arg) in args.iter().enumerate() {
+                if index != first as usize {
+                    operand(arg)?;
+                }
+            }
+            kernel
+        }
+        Op::Ref => return alias(&mut registers.vectors, at, arg_at(args, 0)?),
+        _ => {
+            return Err(KernelError::invalid(format!(
+                "instruction {at} is not straight"
+            )))
+        }
+    };
+    let vectors = &mut registers.vectors;
+    run_in(cx, at, instr, batch, vectors, |cx, vectors, out| {
+        (kernel.run)(cx, &Args::of(program, instr, vectors), out)
+    })
+}
+
 /// Makes the vector of instruction `instr` read the values of that of `value`,
 /// an earlier one, until the evaluation ends.
 fn alias(vectors: &mut [Vector], instr: u16, value: u16) -> KernelResult<()> {
@@ -1757,6 +2235,36 @@ fn alias(vectors: &mut [Vector], instr: u16, value: u16) -> KernelResult<()> {
     // the same memory, before what names it, and that memory belongs to it for as long as
     // the vector has readers.
     unsafe { out.alias(vector(before, value)?) };
+    Ok(())
+}
+
+/// Makes the vector of instruction `dst` read the values of `src`, which may precede
+/// or follow `dst` in the program (e.g. under `Op::Reversed` or adaptive filter order).
+fn alias_any(vectors: &mut [Vector], dst: u16, src: u16) -> KernelResult<()> {
+    let (dst_idx, src_idx) = (dst as usize, src as usize);
+    if dst_idx == src_idx {
+        return Ok(());
+    }
+    if dst_idx >= vectors.len() {
+        return Err(KernelError::invalid(format!(
+            "no vector for instruction {dst}"
+        )));
+    }
+    if src_idx >= vectors.len() {
+        return Err(KernelError::invalid(format!(
+            "no vector for instruction {src}"
+        )));
+    }
+    if src_idx < dst_idx {
+        let (before, after) = vectors.split_at_mut(dst_idx);
+        // SAFETY: `src` already evaluated and CSE lifetime tracking in `registers.rs`
+        // keeps `src`'s backing memory valid and unoverwritten until `dst` finishes.
+        unsafe { after[0].alias(&before[src_idx]) };
+    } else {
+        let (before, after) = vectors.split_at_mut(src_idx);
+        // SAFETY: as above.
+        unsafe { before[dst_idx].alias(&after[0]) };
+    }
     Ok(())
 }
 

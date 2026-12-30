@@ -80,6 +80,20 @@ public interface ScanAccess {
     }
 
     /**
+     * Reads exact column statistics across all Parquet row groups directly from metadata when every
+     * stage before this access keeps every row without computing expressions, or returns false so the
+     * caller falls back to batch execution.
+     */
+    default boolean tryReadParquetColumnStats(
+            ParquetStatsRequest request,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            @Nullable MemoryTracker tracker
+    ) {
+        final TableScan scan = frameScan();
+        return scan != null && scan.tryReadParquetColumnStats(request, circuitBreaker, tracker);
+    }
+
+    /**
      * Reads exact row count and designated-timestamp endpoints directly from the underlying scan when every
      * stage before this access keeps every row, without scanning interior rows.
      */

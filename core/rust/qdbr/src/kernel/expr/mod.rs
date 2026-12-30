@@ -92,6 +92,7 @@
 mod adaptive;
 pub mod arena;
 pub mod array;
+pub mod cse;
 mod draws;
 pub mod errors;
 pub mod eval;
