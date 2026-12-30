@@ -204,6 +204,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     // test can assert a line the async log would drop when its ring is full.
     private static Log LOG = LogFactory.getLog(SqlCompilerImpl.class);
     private static volatile Runnable insertSelectFactoryGenerationBarrier;
+    private static volatile Runnable matViewAlterBaseCheckBarrier;
+    private static volatile Runnable matViewAlterCompileBarrier;
     private static volatile Runnable viewFactoryGenerationBarrier;
     protected final AlterOperationBuilder alterOperationBuilder;
     protected final CompiledQueryImpl compiledQuery;
@@ -445,6 +447,16 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
+    public static void setMatViewAlterBaseCheckBarrier(@Nullable Runnable barrier) {
+        matViewAlterBaseCheckBarrier = barrier;
+    }
+
+    @TestOnly
+    public static void setMatViewAlterCompileBarrier(@Nullable Runnable barrier) {
+        matViewAlterCompileBarrier = barrier;
+    }
+
+    @TestOnly
     public static void setViewFactoryGenerationBarrier(@Nullable Runnable barrier) {
         viewFactoryGenerationBarrier = barrier;
     }
@@ -596,9 +608,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     /**
      * {@inheritDoc}
      * <p>
-     * The compile runs in view-SQL compile mode, which reports whether the SQL relies on generated column names, binds
-     * the SQL under the rules of CREATE MATERIALIZED VIEW, see {@link #compileMatViewQuery}, and compiles it again while
-     * a table it reads goes out of date.
+     * The compile runs in view-SQL compile mode, which reports whether the SQL relies on generated column names, and
+     * binds the SQL under the rules of CREATE MATERIALIZED VIEW, see {@link #compileMatViewQuery}. A table out of date
+     * reaches the caller, which refreshes the base table token and compiles again.
      */
     @Override
     public void compileMatViewSql(
@@ -612,36 +624,25 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         final boolean hadViewSqlGeneratedColumnNames = executionContext.hasViewSqlGeneratedColumnNames();
         final MatViewPlanCheck planCheck = (root, positions) -> validator.validatePlan(root, executionContext);
         executionContext.setViewSqlCompile(true);
+        // The parser reports only on a query; anything else counts as relying on generated names.
+        executionContext.setViewSqlGeneratedColumnNames(true);
+        RecordCursorFactory factory = null;
         try {
-            for (int attempt = 0; ; attempt++) {
-                // The parser reports only on a query; anything else counts as relying on generated names.
-                executionContext.setViewSqlGeneratedColumnNames(true);
-                RecordCursorFactory factory = null;
-                try {
-                    // The view has a designated timestamp, which the query must produce as its own.
-                    compileMatViewQuery(executionContext, matViewName, sql, sqlPosition, true, planCheck);
-                    factory = compiledQuery.getRecordCursorFactory();
-                    final boolean hasGeneratedColumnNames = executionContext.hasViewSqlGeneratedColumnNames();
-                    // As in CREATE MATERIALIZED VIEW, the cursor's open checks SELECT on every table the SQL reads, and
-                    // the cursor closes with no row read.
-                    final boolean wasMetadataProbe = executionContext.isMetadataProbe();
-                    executionContext.setMetadataProbe(true);
-                    try (RecordCursor ignore = factory.getCursor(executionContext)) {
-                        validator.validateMetadata(factory.getMetadata(), hasGeneratedColumnNames);
-                    } finally {
-                        executionContext.setMetadataProbe(wasMetadataProbe);
-                    }
-                    return;
-                } catch (TableReferenceOutOfDateException e) {
-                    if (attempt >= maxRecompileAttempts) {
-                        throw tooManyRetries(sqlPosition, e);
-                    }
-                    LOG.info().$("retrying materialized view SQL [view=").$(matViewName).I$();
-                } finally {
-                    Misc.free(factory);
-                }
+            // The view has a designated timestamp, which the query must produce as its own.
+            compileMatViewQuery(executionContext, matViewName, sql, sqlPosition, true, planCheck);
+            factory = compiledQuery.getRecordCursorFactory();
+            final boolean hasGeneratedColumnNames = executionContext.hasViewSqlGeneratedColumnNames();
+            // As in CREATE MATERIALIZED VIEW, the cursor's open checks SELECT on every table the SQL reads, and
+            // the cursor closes with no row read.
+            final boolean wasMetadataProbe = executionContext.isMetadataProbe();
+            executionContext.setMetadataProbe(true);
+            try (RecordCursor ignore = factory.getCursor(executionContext)) {
+                validator.validateMetadata(factory.getMetadata(), hasGeneratedColumnNames);
+            } finally {
+                executionContext.setMetadataProbe(wasMetadataProbe);
             }
         } finally {
+            Misc.free(factory);
             executionContext.setViewSqlGeneratedColumnNames(hadViewSqlGeneratedColumnNames);
             executionContext.setViewSqlCompile(wasViewSqlCompile);
             clear();
@@ -2028,6 +2029,20 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     // runs the barrier the tests set, if any, as a view statement is about to generate the plan of its SELECT
+    private static void runMatViewAlterBaseCheckBarrier() {
+        final Runnable barrier = matViewAlterBaseCheckBarrier;
+        if (barrier != null) {
+            barrier.run();
+        }
+    }
+
+    private static void runMatViewAlterCompileBarrier() {
+        final Runnable barrier = matViewAlterCompileBarrier;
+        if (barrier != null) {
+            barrier.run();
+        }
+    }
+
     private static void runViewFactoryGenerationBarrier() {
         final Runnable barrier = viewFactoryGenerationBarrier;
         if (barrier != null) {
@@ -2358,11 +2373,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             baseTableNamePosition = lexer.lastTokenPosition();
             assertNameIsQuotedOrNotAKeyword(tok, baseTableNamePosition);
             final CharSequence name = unquote(tok);
-            baseTableToken = executionContext.getVisibleTableTokenIfExists(name);
-            if (baseTableToken == null) {
-                throw SqlException.tableDoesNotExist(baseTableNamePosition, name);
-            }
-            checkAlterMatViewBaseTable(matViewToken, viewMetadata, baseTableToken, baseTableNamePosition);
+            baseTableToken = resolveAlterMatViewBaseTable(executionContext, matViewToken, viewMetadata, name, baseTableNamePosition, true);
             // WITH BASE naming the current base table is no base table change
             if (!Chars.equalsIgnoreCase(baseTableToken.getTableName(), baseTableName)) {
                 baseTableName = baseTableToken.getTableName();
@@ -2385,14 +2396,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             }
             lexer.unparseLast();
         }
-        if (baseTableToken == null) {
+        final boolean hasWithBase = baseTableToken != null;
+        final int baseTableCheckPosition = hasWithBase ? baseTableNamePosition : query.baseTableReferencePosition;
+        if (!hasWithBase) {
             // Without WITH BASE, the view keeps its base table, which the view's refresh can use only while it exists.
-            baseTableToken = executionContext.getVisibleTableTokenIfExists(baseTableName);
-            if (baseTableToken == null) {
-                throw SqlException.$(query.baseTableReferencePosition, "base table does not exist, name the new base table with WITH BASE [baseTable=")
-                        .put(baseTableName).put(']');
-            }
-            checkAlterMatViewBaseTable(matViewToken, viewMetadata, baseTableToken, query.baseTableReferencePosition);
+            baseTableToken = resolveAlterMatViewBaseTable(executionContext, matViewToken, viewMetadata, baseTableName, baseTableCheckPosition, false);
         }
         if (executionContext.isValidationOnly()) {
             compiledQuery.ofAlterView();
@@ -2404,26 +2412,54 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
         final String matViewSql = query.sql;
         final int matViewSqlPosition = query.sqlPosition;
-        // The base columns as the compile below sees them at the earliest. A base column change that applies after it
-        // and before the view's WAL applies the definition event can switch a bare name of the SQL, which the compile
-        // read as a column, so the event carries the version, see MatViewBareNameGuard.afterDefinitionApplied().
-        final long baseStructureVersion;
-        try (TableReader baseReader = engine.getReader(baseTableToken)) {
-            baseStructureVersion = baseReader.getTxFile().getColumnStructureVersion();
-        }
-        final MatViewColumnMapping.Summary columnMappingSummary;
+        long baseStructureVersion;
+        MatViewColumnMapping.Summary columnMappingSummary;
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            final AlterMatViewQueryValidator validator = alterMatViewQueryValidator.of(
-                    matViewToken,
-                    viewDefinition,
-                    viewMetadata,
-                    query,
-                    baseTableToken,
-                    asm,
-                    engine
-            );
-            compiler.compileMatViewSql(executionContext, matViewToken.getTableName(), matViewSql, matViewSqlPosition, validator);
-            columnMappingSummary = validator.getColumnMappingSummary();
+            for (int attempt = 0; ; attempt++) {
+                try {
+                    if (attempt > 0) {
+                        baseTableToken = resolveAlterMatViewBaseTable(
+                                executionContext,
+                                matViewToken,
+                                viewMetadata,
+                                baseTableName,
+                                baseTableCheckPosition,
+                                hasWithBase
+                        );
+                        if (isBaseTableChange) {
+                            baseTableName = baseTableToken.getTableName();
+                            if (dependentViewGraph.isOnDependencyLoop(baseTableName, matViewToken)) {
+                                throw SqlException.$(baseTableNamePosition, "circular dependency detected for materialized view [view=")
+                                        .put(matViewToken.getTableName()).put(", baseTable=").put(baseTableName).put(']');
+                            }
+                        }
+                    }
+                    // The base columns as the compile below sees them at the earliest. A base column change that applies after it
+                    // and before the view's WAL applies the definition event can switch a bare name of the SQL, which the compile
+                    // read as a column, so the event carries the version, see MatViewBareNameGuard.afterDefinitionApplied().
+                    try (TableReader baseReader = engine.getReader(baseTableToken)) {
+                        baseStructureVersion = baseReader.getTxFile().getColumnStructureVersion();
+                    }
+                    runMatViewAlterCompileBarrier();
+                    final AlterMatViewQueryValidator validator = alterMatViewQueryValidator.of(
+                            matViewToken,
+                            viewDefinition,
+                            viewMetadata,
+                            query,
+                            baseTableToken,
+                            asm,
+                            engine
+                    );
+                    compiler.compileMatViewSql(executionContext, matViewToken.getTableName(), matViewSql, matViewSqlPosition, validator);
+                    columnMappingSummary = validator.getColumnMappingSummary();
+                    break;
+                } catch (TableReferenceOutOfDateException e) {
+                    if (attempt >= maxRecompileAttempts) {
+                        throw tooManyRetries(matViewSqlPosition, e);
+                    }
+                    LOG.info().$("retrying materialized view SQL [view=").$(matViewToken.getTableName()).I$();
+                }
+            }
         }
         MatViewAlter.alter(
                 engine,
@@ -2439,6 +2475,35 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 viewMetadata.getMetadataVersion()
         );
         compiledQuery.ofAlterView();
+    }
+
+    private TableToken resolveAlterMatViewBaseTable(
+            SqlExecutionContext executionContext,
+            TableToken matViewToken,
+            TableRecordMetadata viewMetadata,
+            CharSequence baseTableName,
+            int position,
+            boolean hasWithBase
+    ) throws SqlException {
+        for (int attempt = 0; ; attempt++) {
+            final TableToken baseTableToken = executionContext.getVisibleTableTokenIfExists(baseTableName);
+            if (baseTableToken == null) {
+                if (hasWithBase) {
+                    throw SqlException.tableDoesNotExist(position, baseTableName);
+                }
+                throw SqlException.$(position, "base table does not exist, name the new base table with WITH BASE [baseTable=")
+                        .put(baseTableName).put(']');
+            }
+            runMatViewAlterBaseCheckBarrier();
+            try {
+                checkAlterMatViewBaseTable(matViewToken, viewMetadata, baseTableToken, position);
+                return baseTableToken;
+            } catch (TableReferenceOutOfDateException e) {
+                if (attempt >= maxRecompileAttempts) {
+                    throw tooManyRetries(position, e);
+                }
+            }
+        }
     }
 
     // The base table of ALTER MATERIALIZED VIEW ... AS must be a WAL table or a materialized view, not a regular or live

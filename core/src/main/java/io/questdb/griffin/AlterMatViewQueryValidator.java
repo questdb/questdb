@@ -196,6 +196,10 @@ final class AlterMatViewQueryValidator implements MatViewQueryValidator {
 
     @Override
     public void validatePlan(LogicalPlan root, SqlExecutionContext executionContext) throws SqlException {
+        // Verify the base table token before inspecting the bound plan: if another statement dropped and re-created
+        // the base table after ALTER resolved baseTableToken, a passthrough check would otherwise compare the plan's
+        // new token against the stale one and reject a valid query instead of retrying.
+        engine.verifyTableToken(baseTableToken);
         // the grid buckets the view's timestamp, which ALTER keeps, see checkTimestampFromBase(); a passthrough view takes
         // no grid at all
         final boolean hasGrid = grid.find(root, viewDefinition.isPassthrough() ? null : viewMetadata.getColumnName(viewMetadata.getTimestampIndex()));
