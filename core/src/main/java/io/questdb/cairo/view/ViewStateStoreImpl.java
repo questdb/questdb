@@ -98,21 +98,13 @@ public class ViewStateStoreImpl implements ViewStateStore {
     }
 
     @Override
+    public void createViewState(ViewDefinition viewDefinition, boolean isAwaitingInitialCompile) {
+        createViewState0(viewDefinition, null, isAwaitingInitialCompile);
+    }
+
+    @Override
     public void createViewState(ViewDefinition viewDefinition, @Nullable RecordMetadata metadata) {
-        final TableToken viewToken = viewDefinition.getViewToken();
-        final ViewMetadata viewMetadata = metadata != null
-                ? ViewMetadata.newInstance(viewToken, metadata)
-                : ViewMetadata.newInstance(viewToken);
-        final ViewState state = new ViewState(viewDefinition, viewMetadata, microsecondClock.getTicks());
-
-        final ViewState prevState = stateByTableDirName.putIfAbsent(viewToken.getDirName(), state);
-        if (prevState != null) {
-            throw CairoException.critical(0).put("view state already exists [dir=").put(viewToken.getDirName());
-        }
-
-        try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
-            metadataRW.hydrateTable(state.getViewMetadata());
-        }
+        createViewState0(viewDefinition, metadata, false);
     }
 
     @Override
@@ -261,6 +253,32 @@ public class ViewStateStoreImpl implements ViewStateStore {
     @Override
     public boolean tryDequeueCompilerTask(ViewCompilerTask task) {
         return taskQueue.tryDequeue(task);
+    }
+
+    private void createViewState0(
+            ViewDefinition viewDefinition,
+            @Nullable RecordMetadata metadata,
+            boolean isAwaitingInitialCompile
+    ) {
+        final TableToken viewToken = viewDefinition.getViewToken();
+        final ViewMetadata viewMetadata = metadata != null
+                ? ViewMetadata.newInstance(viewToken, metadata)
+                : ViewMetadata.newInstance(viewToken);
+        final ViewState state = new ViewState(
+                viewDefinition,
+                viewMetadata,
+                microsecondClock.getTicks(),
+                isAwaitingInitialCompile
+        );
+
+        final ViewState prevState = stateByTableDirName.putIfAbsent(viewToken.getDirName(), state);
+        if (prevState != null) {
+            throw CairoException.critical(0).put("view state already exists [dir=").put(viewToken.getDirName());
+        }
+
+        try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
+            metadataRW.hydrateTable(state.getViewMetadata());
+        }
     }
 
     // the index of the thread's entry in the record of the threads that run a view compile run,
