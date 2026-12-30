@@ -2935,29 +2935,12 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
         return frameCount;
     }
 
-    private static final int CUSTOM_HEADER_LONGS = 13;
-
     private static long allocCustomFrameState(long rows, long flags) {
-        final long addr = Unsafe.malloc(customFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
-        final long summaries = addr + CUSTOM_HEADER_LONGS * Long.BYTES;
-        Unsafe.getUnsafe().putLong(addr, summaries);
-        Unsafe.getUnsafe().putLong(addr + Long.BYTES, 1);
-        Unsafe.getUnsafe().putLong(addr + 2 * Long.BYTES, rows);
-        Unsafe.getUnsafe().putLong(addr + 3 * Long.BYTES, 1);
-        Unsafe.getUnsafe().putLong(addr + 4 * Long.BYTES, rows);
-        Unsafe.getUnsafe().putLong(addr + 5 * Long.BYTES, rows);
-        for (int cell = 6; cell < CUSTOM_HEADER_LONGS; cell++) {
-            Unsafe.getUnsafe().putLong(addr + cell * Long.BYTES, 0);
-        }
-        Unsafe.getUnsafe().putLong(summaries, rows);
-        Unsafe.getUnsafe().putLong(summaries + Long.BYTES, 0);
-        Unsafe.getUnsafe().putLong(summaries + 2 * Long.BYTES, rows);
-        Unsafe.getUnsafe().putLong(summaries + 3 * Long.BYTES, flags);
-        return addr;
+        return TestCustomPartitionFrames.allocState(rows, flags);
     }
 
     private static long customFrameStateBytes() {
-        return (CUSTOM_HEADER_LONGS + PartitionFrameState.SUMMARY_LONGS) * Long.BYTES;
+        return TestCustomPartitionFrames.stateBytes();
     }
 
     private static class SyntheticCustomDecoder implements PartitionFrameDecoder {

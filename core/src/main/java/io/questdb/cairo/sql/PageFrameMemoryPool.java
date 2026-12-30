@@ -1502,12 +1502,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     private static boolean usesCustomDecode(PageFrameAddressCache cache, int frameIndex) {
         // The address cache sets hasDecodedFrames for every frame that needs materialization.
         // Native-only queries skip the state read, which the record path runs once per row.
-        if (!cache.hasDecodedFrames()) {
-            return false;
-        }
-        final long state = cache.getPartitionFrameState(frameIndex);
-        final int rowGroup = cache.getParquetRowGroup(frameIndex);
-        return state != 0 && rowGroup >= 0 && PartitionFrameState.requiresMaterialization(state, rowGroup);
+        return cache.isCustomDecodedFrame(frameIndex);
     }
 
     private void accountDecode(DecodedFrameBuffers parquetBuffers) {

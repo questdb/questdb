@@ -62,9 +62,12 @@ final class TableWriterDeltaSupport {
     }
 
     /**
-     * Reads the timestamp bounds of a Delta partition's Parquet base into {@code outMinMaxAddr}
-     * (16 bytes: min then max), from the metadata slot the catalog selects at its committed length.
-     * Returns {@code false} without a catalog or for a native base, which the caller reads as before.
+     * Reads the timestamp bounds of a Delta partition's non-native physical base into
+     * {@code outMinMaxAddr} (16 bytes: min then max). For Parquet bases, reads the metadata slot
+     * selected by the catalog at its committed length; for self-contained {@link PartitionFrameSource#DELTA}
+     * bases (no external files), writes the empty bounds {@code (Long.MAX_VALUE, Long.MIN_VALUE)} so
+     * callers take bounds solely from {@link #readTimestampBounds}. Returns {@code false} without a
+     * catalog or for a native base, which the caller reads as before.
      */
     static boolean readParquetBaseMinMaxTimestamps(
             TableWriter writer,
@@ -85,6 +88,11 @@ final class TableWriterDeltaSupport {
         }
         deltaWriter.readBaseSource(writer, partitionIndex, deltaBaseSource);
         final int kind = deltaBaseSource.getKind();
+        if (kind == PartitionFrameSource.DELTA) {
+            Unsafe.getUnsafe().putLong(outMinMaxAddr, Long.MAX_VALUE);
+            Unsafe.getUnsafe().putLong(outMinMaxAddr + Long.BYTES, Long.MIN_VALUE);
+            return true;
+        }
         if (kind != PartitionFrameSource.PARQUET
                 && kind != PartitionFrameSource.REMOTE_PARQUET
                 && kind != PartitionFrameSource.BASE_LOCAL_PARQUET) {

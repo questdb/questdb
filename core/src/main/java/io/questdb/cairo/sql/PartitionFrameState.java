@@ -191,6 +191,14 @@ public final class PartitionFrameState {
         return (summaryValue(state, window, SUMMARY_FLAGS) & WINDOW_ROW_COUNT_RESOLVED) != 0;
     }
 
+    /**
+     * Whether {@code (state, window)} denotes a custom-decoded frame window that requires
+     * materialization into transient buffers.
+     */
+    public static boolean requiresCustomDecode(long state, int window) {
+        return state != 0 && window >= 0 && requiresMaterialization(state, window);
+    }
+
     public static boolean requiresMaterialization(long state, int window) {
         return (summaryValue(state, window, SUMMARY_FLAGS) & WINDOW_HAS_DELTA) != 0;
     }

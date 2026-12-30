@@ -606,12 +606,8 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
     }
 
     private static boolean isDecodedFrame(PageFrame frame) {
-        if (frame.getFormat() == PartitionFormat.PARQUET) {
-            return true;
-        }
-        final long state = frame.getPartitionFrameState();
-        final int rowGroup = frame.getParquetRowGroup();
-        return state != 0 && rowGroup >= 0 && PartitionFrameState.requiresMaterialization(state, rowGroup);
+        return frame.getFormat() == PartitionFormat.PARQUET
+                || PartitionFrameState.requiresCustomDecode(frame.getPartitionFrameState(), frame.getParquetRowGroup());
     }
 
     private static void countWalk(AtomicLong counter) {

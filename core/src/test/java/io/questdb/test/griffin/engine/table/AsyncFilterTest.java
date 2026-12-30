@@ -76,6 +76,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
+import io.questdb.test.cairo.sql.TestCustomPartitionFrames;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
@@ -83,7 +84,6 @@ import org.junit.Test;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class AsyncFilterTest extends AbstractCairoTest {
-    private static final int CUSTOM_HEADER_LONGS = (int) (PartitionFrameState.HEADER_BYTES / Long.BYTES);
     private static final int NATIVE_FRAME = 2;
     private static final int PARQUET_FRAME = 1;
     private static final int ROWS_PER_DAY = 1_000;
@@ -482,26 +482,11 @@ public class AsyncFilterTest extends AbstractCairoTest {
     }
 
     private static long allocCustomFrameState(long rows, long flags) {
-        final long addr = Unsafe.malloc(customFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
-        final long summaries = addr + CUSTOM_HEADER_LONGS * Long.BYTES;
-        Unsafe.getUnsafe().putLong(addr, summaries);
-        Unsafe.getUnsafe().putLong(addr + Long.BYTES, 1);
-        Unsafe.getUnsafe().putLong(addr + 2 * Long.BYTES, rows);
-        Unsafe.getUnsafe().putLong(addr + 3 * Long.BYTES, 1);
-        Unsafe.getUnsafe().putLong(addr + 4 * Long.BYTES, rows);
-        Unsafe.getUnsafe().putLong(addr + 5 * Long.BYTES, rows);
-        for (int cell = 6; cell < CUSTOM_HEADER_LONGS; cell++) {
-            Unsafe.getUnsafe().putLong(addr + cell * Long.BYTES, 0);
-        }
-        Unsafe.getUnsafe().putLong(summaries, rows);
-        Unsafe.getUnsafe().putLong(summaries + Long.BYTES, 0);
-        Unsafe.getUnsafe().putLong(summaries + 2 * Long.BYTES, rows);
-        Unsafe.getUnsafe().putLong(summaries + 3 * Long.BYTES, flags);
-        return addr;
+        return TestCustomPartitionFrames.allocState(rows, flags);
     }
 
     private static long customFrameStateBytes() {
-        return (CUSTOM_HEADER_LONGS + PartitionFrameState.SUMMARY_LONGS) * Long.BYTES;
+        return TestCustomPartitionFrames.stateBytes();
     }
 
     private static GenericRecordMetadata customMetadata() {

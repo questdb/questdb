@@ -56,8 +56,6 @@ import org.junit.Assert;
 import org.junit.Test;
 
 public class PageFrameAddressCacheTest extends AbstractCairoTest {
-    // Fixed ABI header of a Rust partition state handle, in longs.
-    private static final int HEADER_LONGS = 13;
 
     @Test
     public void testHistoricalKeyPagesVaryByFrame() throws Exception {
@@ -196,7 +194,7 @@ public class PageFrameAddressCacheTest extends AbstractCairoTest {
             final long stateBytes = partitionFrameStateBytes();
             final long state = Unsafe.calloc(stateBytes, MemoryTag.NATIVE_DEFAULT);
             try {
-                final long summaries = state + HEADER_LONGS * Long.BYTES;
+                final long summaries = state + TestCustomPartitionFrames.HEADER_LONGS * Long.BYTES;
                 Unsafe.putLong(state, summaries);
                 Unsafe.putLong(state + Long.BYTES, 1);
                 Unsafe.putLong(state + 2L * Long.BYTES, logicalHi);
@@ -406,25 +404,8 @@ public class PageFrameAddressCacheTest extends AbstractCairoTest {
         });
     }
 
-    // Builds a minimal Rust-ABI partition frame state with one window of {@code rows}
-    // logical rows and the given summary flags; see PartitionFrameState for the layout.
     private static long allocPartitionFrameState(long rows, long flags) {
-        final long addr = Unsafe.malloc(partitionFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
-        final long summaries = addr + HEADER_LONGS * Long.BYTES;
-        Unsafe.getUnsafe().putLong(addr, summaries);                    // HEADER_SUMMARIES_ADDR
-        Unsafe.getUnsafe().putLong(addr + Long.BYTES, 1);               // HEADER_WINDOW_COUNT
-        Unsafe.getUnsafe().putLong(addr + 2 * Long.BYTES, rows);        // HEADER_LOGICAL_ROWS
-        Unsafe.getUnsafe().putLong(addr + 3 * Long.BYTES, 1);           // HEADER_HAS_CUSTOM_FRAMES
-        Unsafe.getUnsafe().putLong(addr + 4 * Long.BYTES, rows);        // HEADER_SUBFRAME_SIZE
-        Unsafe.getUnsafe().putLong(addr + 5 * Long.BYTES, rows);        // HEADER_BASE_ROWS
-        for (int cell = 6; cell < HEADER_LONGS; cell++) {
-            Unsafe.getUnsafe().putLong(addr + cell * Long.BYTES, 0);    // base id, Parquet mappings, dedup keys
-        }
-        Unsafe.getUnsafe().putLong(summaries, rows);                    // SUMMARY_BASE_ROWS
-        Unsafe.getUnsafe().putLong(summaries + Long.BYTES, 0);          // visible delta rows
-        Unsafe.getUnsafe().putLong(summaries + 2 * Long.BYTES, rows);   // SUMMARY_LOGICAL_ROWS
-        Unsafe.getUnsafe().putLong(summaries + 3 * Long.BYTES, flags);  // SUMMARY_FLAGS
-        return addr;
+        return TestCustomPartitionFrames.allocState(rows, flags);
     }
 
     private static void assertRejected(PageFrameAddressCache cache, PageFrame frame) {
@@ -451,7 +432,7 @@ public class PageFrameAddressCacheTest extends AbstractCairoTest {
     }
 
     private static long partitionFrameStateBytes() {
-        return (HEADER_LONGS + PartitionFrameState.SUMMARY_LONGS) * Long.BYTES;
+        return TestCustomPartitionFrames.stateBytes();
     }
 
     /**

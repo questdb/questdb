@@ -1844,18 +1844,20 @@ public class TableReader implements Closeable, SymbolTableSource {
                 partitionFrameSource = new PartitionFrameSource();
             }
             partitionFrameStateFactory.readSource(state, partitionFrameSource);
-            final boolean isNative = partitionFrameSource.getKind() == PartitionFrameSource.NATIVE;
-            if (!isNative && ((partitionFrameSource.getKind() != PartitionFrameSource.PARQUET
-                    && partitionFrameSource.getKind() != PartitionFrameSource.REMOTE_PARQUET
-                    && partitionFrameSource.getKind() != PartitionFrameSource.BASE_LOCAL_PARQUET)
+            final int sourceKind = partitionFrameSource.getKind();
+            final boolean isNative = sourceKind == PartitionFrameSource.NATIVE;
+            final boolean isDelta = sourceKind == PartitionFrameSource.DELTA;
+            if (!isNative && !isDelta && ((sourceKind != PartitionFrameSource.PARQUET
+                    && sourceKind != PartitionFrameSource.REMOTE_PARQUET
+                    && sourceKind != PartitionFrameSource.BASE_LOCAL_PARQUET)
                     || partitionFrameSource.getMetadataCommittedBytes() <= 0
-                    || (partitionFrameSource.getKind() == PartitionFrameSource.BASE_LOCAL_PARQUET
+                    || (sourceKind == PartitionFrameSource.BASE_LOCAL_PARQUET
                     && partitionFrameSource.getPhysicalBaseId() == 0))) {
                 throw CairoException.critical(0).put("invalid catalog physical source [partitionIndex=").put(partitionIndex)
-                        .put(", kind=").put(partitionFrameSource.getKind())
+                        .put(", kind=").put(sourceKind)
                         .put(", metadataBytes=").put(partitionFrameSource.getMetadataCommittedBytes()).put(']');
             }
-            final byte format = isNative ? PartitionFormat.NATIVE : PartitionFormat.PARQUET;
+            final byte format = isNative || isDelta ? PartitionFormat.NATIVE : PartitionFormat.PARQUET;
             if (isNative && columnVersionReader.getVersion() < partitionFrameSource.getColumnVersion()) {
                 throw CairoException.critical(0)
                         .put("native base column version is newer than reader [partitionIndex=").put(partitionIndex)
@@ -2204,11 +2206,12 @@ public class TableReader implements Closeable, SymbolTableSource {
         final long partitionNameTxn = state == 0 ? txFile.getPartitionNameTxn(partitionIndex) : partitionFrameSource.getPartitionNameTxn();
         final boolean isRemoteBase = state != 0 && partitionFrameSource.getKind() == PartitionFrameSource.REMOTE_PARQUET;
         final boolean isBaseLocal = state != 0 && partitionFrameSource.getKind() == PartitionFrameSource.BASE_LOCAL_PARQUET;
+        final boolean isDelta = state != 0 && partitionFrameSource.getKind() == PartitionFrameSource.DELTA;
         final long sourceDirectoryNameTxn = isBaseLocal ? txFile.getPartitionNameTxn(partitionIndex) : partitionNameTxn;
         final boolean isParquet = state == 0 ? txFile.isPartitionParquet(partitionIndex)
                 : isRemoteBase || isBaseLocal || partitionFrameSource.getKind() == PartitionFrameSource.PARQUET;
         final int metadataSlot = state != 0 && isParquet ? partitionFrameSource.getMetadataSlot() : 0;
-        final long columnVersion = state == 0 || isParquet
+        final long columnVersion = state == 0 || isParquet || isDelta
                 ? columnVersionReader.getMaxPartitionVersion(getPartitionTimestamp(partitionIndex)) : partitionFrameSource.getColumnVersion();
 
         try {
@@ -2324,6 +2327,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                         openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_NAME_TXN, partitionNameTxn);
                         openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_COLUMN_VERSION, columnVersion);
                         openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_FORMAT, PartitionFormat.NATIVE);
+                        setPartitionBaseId(partitionIndex, state != 0 ? PartitionFrameState.getBaseId(state) : 0);
                         // MAP as far as the highest live piece reaches, not the live row count - see mappedRowCount.
                         openPartitionColumns(partitionIndex, path, getColumnBase(partitionIndex), mappedRowCount(partitionIndex, partitionSize));
                         openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_SIZE, partitionSize);
@@ -2814,7 +2818,7 @@ public class TableReader implements Closeable, SymbolTableSource {
      * wait for every reader of the partition's current shape to go.
      */
     private long mappedRowCount(int partitionIndex, long liveRowCount) {
-        if (partitionIndex < 0 || !txFile.isPartitionComposite(partitionIndex)) {
+        if (partitionIndex < 0 || liveRowCount == 0 || !txFile.isPartitionComposite(partitionIndex)) {
             return liveRowCount;
         }
         return getGeometry().getLiveFileExtent(partitionIndex);

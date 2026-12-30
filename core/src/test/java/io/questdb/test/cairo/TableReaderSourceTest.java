@@ -27,10 +27,12 @@ package io.questdb.test.cairo;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.PartitionDeltaStats;
+import io.questdb.cairo.PartitionDeltaWriter;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
@@ -39,11 +41,13 @@ import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.PartitionFrameSource;
 import io.questdb.cairo.sql.PartitionFrameState;
 import io.questdb.cairo.sql.PartitionFrameStateFactory;
+import io.questdb.cairo.vm.api.MemoryCR;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
@@ -64,6 +68,122 @@ import java.util.concurrent.atomic.AtomicReference;
  * Tests TableReader's consumer contract; Rust catalog tests cover actual snapshot selection and pins.
  */
 public class TableReaderSourceTest extends AbstractCairoTest {
+    @Test
+    public void testDeltaSourceWithDeletedNativeFiles() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE source_delta (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO source_delta VALUES (1, '1970-01-01T01:00:00'), (2, '1970-01-01T02:00:00'), (3, '1970-01-02T01:00:00')");
+            TableToken token = engine.verifyTableName("source_delta");
+            final long nameTxn;
+            try (TableReader reader = engine.getReader(token)) {
+                nameTxn = reader.getTxFile().getPartitionNameTxn(0);
+            }
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            try (TableWriter writer = newOffPoolWriter(configuration, "source_delta")) {
+                writer.getTxWriter().setPartitionDeltaActiveByTimestamp(0);
+                writer.getTxWriter().setPartitionHasDelta(0, true);
+                writer.bumpPartitionTableVersion();
+            }
+            // Delete native .d files for partition 0 while _txn.partitionSize stays 2 (> 0),
+            // simulating a retired Native base converted to a self-contained DELTA base.
+            java.nio.file.Path p0Dir = java.nio.file.Path.of(
+                    configuration.getDbRoot(),
+                    token.getDirName(),
+                    nameTxn < 0 ? "1970-01-01" : "1970-01-01." + nameTxn
+            );
+            Files.delete(p0Dir.resolve("ts.d"));
+            Files.delete(p0Dir.resolve("x.d"));
+
+            final long minTs = 3_600_000_000L; // 1970-01-01T01:00:00Z
+            final long maxTs = 7_200_000_000L; // 1970-01-01T02:00:00Z
+            final AtomicReference<Source> selected = new AtomicReference<>(
+                    new Source(PartitionFrameSource.DELTA, nameTxn, -1, 0, -1, 0)
+            );
+            final AtomicReference<Integer> writerSourceKind = new AtomicReference<>(PartitionFrameSource.DELTA);
+            CairoConfiguration bindingConfig = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public PartitionDeltaWriter newPartitionDeltaWriter() {
+                    return new PartitionDeltaWriter() {
+                        @Override
+                        public void initialize(TableWriter writer, int partitionIndex) {
+                        }
+
+                        @Override
+                        public boolean purge(CairoEngine engine, TableToken tableToken, Path partitionDir) {
+                            return true;
+                        }
+
+                        @Override
+                        public void readBaseSource(TableWriter writer, int partitionIndex, PartitionFrameSource target) {
+                            target.of(writerSourceKind.get(), nameTxn, -1, 0, -1, 1);
+                        }
+
+                        @Override
+                        public void readTimestampBounds(TableWriter writer, int partitionIndex, long outMinMaxAddr) {
+                            Unsafe.getUnsafe().putLong(outMinMaxAddr, minTs);
+                            Unsafe.getUnsafe().putLong(outMinMaxAddr + Long.BYTES, maxTs);
+                        }
+
+                        @Override
+                        public boolean rollback(TableWriter writer, int partitionIndex, long seqTxn) {
+                            return true;
+                        }
+
+                        @Override
+                        public long writeCommit(
+                                TableWriter writer,
+                                long partitionTimestamp,
+                                long partitionNameTxn,
+                                ReadOnlyObjList<? extends MemoryCR> o3Columns,
+                                long sortedTimestampsAddr,
+                                long srcOooLo,
+                                long srcOooHi,
+                                long seqTxn,
+                                long firstSeqTxn,
+                                long rowTxnOffsetsAddr,
+                                long commitTimestamp
+                        ) {
+                            return -1;
+                        }
+                    };
+                }
+
+                @Override
+                public PartitionFrameStateFactory newPartitionFrameStateFactory(TableToken ignored) {
+                    return new SourceFactory(selected, configuration, token) {
+                        @Override
+                        public void readStats(long state, PartitionDeltaStats target) {
+                            target.of(2, minTs, maxTs);
+                        }
+                    };
+                }
+            };
+
+            try (TableReader reader = newOffPoolReader(bindingConfig, "source_delta")) {
+                Assert.assertEquals(PartitionFormat.NATIVE, reader.getPartitionFormatFromMetadata(0));
+                Assert.assertEquals(0, reader.openPartition(0));
+                Assert.assertEquals(0, reader.getPartitionRowCountFromMetadata(0));
+                // Verify reload keeps partition open cleanly without re-opening deleted .d files.
+                Assert.assertFalse(reader.reload());
+                Assert.assertEquals(0, reader.getPartitionRowCount(0));
+            }
+            try (TableWriter writer = newOffPoolWriter(bindingConfig, "source_delta")) {
+                Assert.assertFalse(writer.isPartitionBaseNative(0));
+                Assert.assertFalse(writer.isPartitionBaseRemote(0));
+                writerSourceKind.set(PartitionFrameSource.BASE_LOCAL_PARQUET);
+                Assert.assertFalse(writer.isPartitionBaseRemote(0));
+                writerSourceKind.set(PartitionFrameSource.REMOTE_PARQUET);
+                Assert.assertTrue(writer.isPartitionBaseRemote(0));
+                writerSourceKind.set(PartitionFrameSource.DELTA);
+                // Dropping partition 1 makes partition 0 the last partition; must not open deleted ts.d.
+                Assert.assertTrue(writer.removePartition(86_400_000_000L));
+                Assert.assertEquals(minTs, writer.getMinTimestamp());
+                Assert.assertEquals(maxTs, writer.getMaxTimestamp());
+            }
+        });
+    }
+
     @Test
     public void testNativeSourceBinding() throws Exception {
         assertSourceBinding(false);

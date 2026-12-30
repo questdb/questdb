@@ -37,6 +37,11 @@ public final class PartitionFrameSource implements Mutable {
     public static final int PARQUET = 2;
     public static final int REMOTE_PARQUET = 3;
     public static final int BASE_LOCAL_PARQUET = 4;
+    /**
+     * Self-contained Delta base with zero external native or Parquet base files;
+     * all rows and timestamp bounds live inside the Delta state.
+     */
+    public static final int DELTA = 5;
     private long columnVersion = -1;
     private int kind;
     private long metadataCommittedBytes;

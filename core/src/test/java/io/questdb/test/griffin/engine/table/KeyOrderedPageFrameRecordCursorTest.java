@@ -92,6 +92,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
+import io.questdb.test.cairo.sql.TestCustomPartitionFrames;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -3542,33 +3543,11 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
     }
 
     private static long allocMultiWindowState(int windowCount, long rowsPerWindow, long flags) {
-        final int headerLongs = (int) (PartitionFrameState.HEADER_BYTES / Long.BYTES);
-        final long addr = Unsafe.malloc(multiWindowStateBytes(windowCount), MemoryTag.NATIVE_DEFAULT);
-        final long summaries = addr + headerLongs * Long.BYTES;
-        final long totalRows = windowCount * rowsPerWindow;
-        Unsafe.getUnsafe().putLong(addr, summaries);
-        Unsafe.getUnsafe().putLong(addr + Long.BYTES, windowCount);
-        Unsafe.getUnsafe().putLong(addr + 2 * Long.BYTES, totalRows);
-        Unsafe.getUnsafe().putLong(addr + 3 * Long.BYTES, 1);
-        Unsafe.getUnsafe().putLong(addr + 4 * Long.BYTES, rowsPerWindow);
-        Unsafe.getUnsafe().putLong(addr + 5 * Long.BYTES, totalRows);
-        for (int cell = 6; cell < headerLongs; cell++) {
-            Unsafe.getUnsafe().putLong(addr + cell * Long.BYTES, 0);
-        }
-        for (int w = 0; w < windowCount; w++) {
-            final long off = summaries + (long) w * PartitionFrameState.SUMMARY_LONGS * Long.BYTES;
-            Unsafe.getUnsafe().putLong(off + PartitionFrameState.SUMMARY_BASE_ROWS * Long.BYTES, rowsPerWindow);
-            Unsafe.getUnsafe().putLong(off + Long.BYTES, 0);
-            Unsafe.getUnsafe().putLong(off + PartitionFrameState.SUMMARY_LOGICAL_ROWS * Long.BYTES, rowsPerWindow);
-            Unsafe.getUnsafe().putLong(off + PartitionFrameState.SUMMARY_FLAGS * Long.BYTES, flags);
-            Unsafe.getUnsafe().putLong(off + PartitionFrameState.SUMMARY_RESOLVED_ROWS * Long.BYTES, 0);
-        }
-        return addr;
+        return TestCustomPartitionFrames.allocState(windowCount, rowsPerWindow, flags);
     }
 
     private static long multiWindowStateBytes(int windowCount) {
-        final int headerLongs = (int) (PartitionFrameState.HEADER_BYTES / Long.BYTES);
-        return (headerLongs + (long) windowCount * PartitionFrameState.SUMMARY_LONGS) * Long.BYTES;
+        return TestCustomPartitionFrames.stateBytes(windowCount);
     }
 
     private static final class CustomFramesFilterOnValuesFactory extends FilterOnValuesRecordCursorFactory {

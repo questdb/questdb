@@ -324,6 +324,7 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
             CharSequence dynamicTsColName = tsColName;
             boolean hasDelta = false;
             boolean isDeltaParquet = false;
+            boolean isDeltaSelfContained = false;
             path.trimTo(rootLen).$();
 
             TxReader tableTxReader = tableReader.getTxFile();
@@ -342,8 +343,13 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
                 if (hasDelta) {
                     tableReader.readDeltaStats(partitionIndex, deltaStats);
                     isDeltaParquet = isDeltaParquetBase();
+                    isDeltaSelfContained = deltaStats.getBaseSource().getKind() == PartitionFrameSource.DELTA;
                     // A Delta base replacement leaves _txn as it was: the catalog's base says where reads go.
                     isRemotelyServed = deltaStats.getBaseSource().getKind() == PartitionFrameSource.REMOTE_PARQUET;
+                    if (isDeltaSelfContained) {
+                        isParquet = false;
+                        isComposite = false;
+                    }
                 }
                 final long partitionNameTxn = tableTxReader.getPartitionNameTxn(partitionIndex);
                 if (isDeltaParquet) {
@@ -354,6 +360,8 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
                     TableUtils.setPathForNativePartition(path, timestampType, partitionBy, timestamp, sourceNameTxn);
                     openDeltaParquetMeta(path);
                     path.trimTo(rootLen);
+                    TableUtils.setPathForNativePartition(path, timestampType, partitionBy, timestamp, partitionNameTxn);
+                } else if (isDeltaSelfContained) {
                     TableUtils.setPathForNativePartition(path, timestampType, partitionBy, timestamp, partitionNameTxn);
                 } else {
                     TableUtils.setPathForNativePartition(path, timestampType, partitionBy, timestamp, partitionNameTxn);
@@ -373,6 +381,8 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
                 final long resolvedSeqTxn;
                 if (isParquet || isDeltaParquet) {
                     resolvedSeqTxn = parquetMetaReader != null && parquetMetaReader.isOpen() ? parquetMetaReader.getResolvedSeqTxn() : -1L;
+                } else if (isDeltaSelfContained) {
+                    resolvedSeqTxn = -1L;
                 } else if (tableTxReader.isPartitionComposite(partitionIndex)) {
                     resolvedSeqTxn = tableReader.getGeometry().getSeqTxn(partitionIndex);
                 } else {
@@ -381,8 +391,8 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
                 // no seqTxn (non-WAL, or unstamped/legacy) resolves to 0 or -1; render null so a
                 // converted partition doesn't show 0 where its native form shows nothing.
                 seqTxn = resolvedSeqTxn > 0 ? resolvedSeqTxn : Numbers.LONG_NULL;
-                numRows = tableTxReader.getPartitionSize(partitionIndex);
-                long physicalRows = tableReader.getPartitionPhysicalRowCount(partitionIndex);
+                numRows = isDeltaSelfContained ? 0L : tableTxReader.getPartitionSize(partitionIndex);
+                long physicalRows = isDeltaSelfContained ? 0L : tableReader.getPartitionPhysicalRowCount(partitionIndex);
                 deadRows = physicalRows - numRows;
                 pieceCount = tableReader.getGeometry().getPieceCount(partitionIndex);
                 long lastWriteMicros = tableReader.getGeometry().getLastWriteMicros(partitionIndex);

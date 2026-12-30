@@ -577,6 +577,15 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
     }
 
     /**
+     * Whether the frame at {@code frameIndex} requires custom decoding through its
+     * {@link PartitionFrameState} rather than reading mapped native pages or plain Parquet.
+     */
+    public boolean isCustomDecodedFrame(int frameIndex) {
+        return hasDecodedFrames
+                && PartitionFrameState.requiresCustomDecode(getPartitionFrameState(frameIndex), parquetRowGroups.getQuick(frameIndex));
+    }
+
+    /**
      * Whether the frame at {@code frameIndex} requires decoding into transient memory
      * buffers rather than reading directly from mapped native column pages: either a
      * Parquet frame or a custom-decoded frame whose window requires materialization.
@@ -585,12 +594,8 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
         if (!hasDecodedFrames) {
             return false;
         }
-        if (frameFormats.getQuick(frameIndex) == PartitionFormat.PARQUET) {
-            return true;
-        }
-        final long state = getPartitionFrameState(frameIndex);
-        final int rowGroup = parquetRowGroups.getQuick(frameIndex);
-        return state != 0 && rowGroup >= 0 && PartitionFrameState.requiresMaterialization(state, rowGroup);
+        return frameFormats.getQuick(frameIndex) == PartitionFormat.PARQUET
+                || PartitionFrameState.requiresCustomDecode(getPartitionFrameState(frameIndex), parquetRowGroups.getQuick(frameIndex));
     }
 
     public boolean isExternal() {
@@ -684,9 +689,7 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
         final long frameSize = frameSizes.getQuick(frameIndex);
         final long partitionFrameState = hasCustomFrames ? frame.getPartitionFrameState() : 0;
         final int parquetRowGroup = frame.getParquetRowGroup();
-        final boolean customDecode = parquetRowGroup >= 0
-                && partitionFrameState != 0
-                && PartitionFrameState.requiresMaterialization(partitionFrameState, parquetRowGroup);
+        final boolean customDecode = PartitionFrameState.requiresCustomDecode(partitionFrameState, parquetRowGroup);
         final long rowCountLo = rowCountLo(frame, frameSize, customDecode);
         final int keyPageCount = checkDedupKeyPageCount(frame);
 
@@ -800,9 +803,7 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
         final long frameSize = frame.getPartitionHi() - frame.getPartitionLo();
         final long partitionFrameState = hasCustomFrames ? frame.getPartitionFrameState() : 0;
         final int parquetRowGroup = frame.getParquetRowGroup();
-        final boolean customDecode = parquetRowGroup >= 0
-                && partitionFrameState != 0
-                && PartitionFrameState.requiresMaterialization(partitionFrameState, parquetRowGroup);
+        final boolean customDecode = PartitionFrameState.requiresCustomDecode(partitionFrameState, parquetRowGroup);
         final long rowCountLo = rowCountLo(frame, frameSize, customDecode);
         final int keyPageCount = checkDedupKeyPageCount(frame);
 

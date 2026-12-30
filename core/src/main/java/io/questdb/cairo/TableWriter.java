@@ -4816,7 +4816,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
         deltaWriter.readBaseSource(this, partitionIndex, deltaBaseSource);
         final int kind = deltaBaseSource.getKind();
-        return kind != PartitionFrameSource.NATIVE && kind != PartitionFrameSource.PARQUET;
+        return kind != PartitionFrameSource.NATIVE
+                && kind != PartitionFrameSource.PARQUET
+                && kind != PartitionFrameSource.BASE_LOCAL_PARQUET
+                && kind != PartitionFrameSource.DELTA;
     }
 
     public boolean isPartitionDeltaActive(int partitionIndex) {
