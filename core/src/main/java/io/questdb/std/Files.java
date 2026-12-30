@@ -743,11 +743,17 @@ public final class Files {
     }
 
     public static boolean remove(LPSZ lpsz) {
-        return fdCache.remove(lpsz);
+        if (FS_CACHE_ENABLED) {
+            return fdCache.remove(lpsz);
+        }
+        return remove(lpsz.ptr());
     }
 
     public static int rename(LPSZ oldName, LPSZ newName) {
-        return fdCache.rename(oldName, newName);
+        if (FS_CACHE_ENABLED) {
+            return fdCache.rename(oldName, newName);
+        }
+        return rename(oldName.ptr(), newName.ptr());
     }
 
     /**
@@ -763,7 +769,10 @@ public final class Files {
      * Failure semantics and the destination-exists behaviour match {@link #rename(LPSZ, LPSZ)}.
      */
     public static int renameDurable(LPSZ oldName, LPSZ newName) {
-        return fdCache.renameDurable(oldName, newName);
+        if (FS_CACHE_ENABLED) {
+            return fdCache.renameDurable(oldName, newName);
+        }
+        return renameDurable0(oldName.ptr(), newName.ptr());
     }
 
     @TestOnly
@@ -857,6 +866,9 @@ public final class Files {
     public native static int unlink(long lpszSoftLink);
 
     public static int unlink(LPSZ softLink) {
+        if (FS_CACHE_ENABLED) {
+            return fdCache.unlink(softLink);
+        }
         return unlink(softLink.ptr());
     }
 
@@ -986,7 +998,12 @@ public final class Files {
 
     private native static short readNonNegativeShort(int fd, long offset);
 
-    private native static boolean rmdir(long lpsz);
+    private static boolean rmdir(Path path) {
+        if (FS_CACHE_ENABLED) {
+            return fdCache.rmdir(path);
+        }
+        return rmdir(path.ptr());
+    }
 
     private static int rmdir(Path path, boolean haltOnFail, int recursiveDepth, int maxRecursiveDepth, Log log) {
         if (recursiveDepth >= maxRecursiveDepth) {
@@ -1006,10 +1023,10 @@ public final class Files {
             try {
                 do {
                     nameUtf8Ptr = findName(pFind);
-                    path.trimTo(len).concat(nameUtf8Ptr).$();
+                    final LPSZ lpsz = path.trimTo(len).concat(nameUtf8Ptr).$();
                     type = findType(pFind);
                     if (type == Files.DT_FILE) {
-                        if (!remove(path.ptr())) {
+                        if (!remove(lpsz)) {
                             if (haltOnFail || Files.isSecurityError(Os.errno())) {
                                 return -maxDepth - 1;
                             }
@@ -1043,7 +1060,7 @@ public final class Files {
                     return Math.max(maxDepth, res);
                 }
             } else {
-                return rmdir(path.ptr()) ? maxDepth : -maxDepth - 1;
+                return rmdir(path) ? maxDepth : -maxDepth - 1;
             }
         }
         return -maxDepth - 1;
@@ -1058,7 +1075,7 @@ public final class Files {
     private native static boolean truncate(int fd, long size);
 
     private static int unlink0(Path path, int recursiveDepth) {
-        int unlinkRes = unlink(path.ptr());
+        int unlinkRes = unlink(path.$());
         if (unlinkRes != 0) {
             return -recursiveDepth - 1;
         } else {
@@ -1099,6 +1116,8 @@ public final class Files {
     static native int rename(long lpszOld, long lpszNew);
 
     static native int renameDurable0(long lpszOld, long lpszNew);
+
+    native static boolean rmdir(long lpsz);
 
     /**
      * Removes directory recursively. When function fails the caller has to check Os.errno() for the diagnostics.

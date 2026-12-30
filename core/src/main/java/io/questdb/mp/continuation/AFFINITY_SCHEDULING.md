@@ -190,9 +190,11 @@ a Fiber on purpose, for example until a CPU budget refills. Such a session
 calls `SuspensionScope.adviseCarrierNap()` on the carrier that has just
 unmounted the Fiber. At the end of that iteration the Worker moves its idle
 counter to the nap threshold, so the next iteration naps at once if it finds
-no work, and the grant's publication claims the ready bit and unparks it. An
-iteration that finds work resets the counter as usual. A nap threshold of
-`Long.MAX_VALUE` disables napping, and the advice with it.
+no work, and the grant's publication claims the ready bit and unparks it.
+Work that the carrier does after the advice, another Fiber or a Job that finds
+some, cancels it and resets the counter as usual, because the wait may be over
+by then. A Worker whose nap threshold is not below its sleep threshold has no
+nap phase and ignores the advice.
 
 ## Orphan-shard recovery
 

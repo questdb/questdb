@@ -1123,6 +1123,9 @@ final class TemporalJoinBinder implements Mutable {
         if (source.getSampleBy() == null && hasBlockGrouping(model, source)) {
             throw SqlException.$(groupBy.size() > 0 ? groupBy.getQuick(0).position : groupingBlock.getGroupByPosition(), "GROUP BY cannot be used with WINDOW JOIN");
         }
+        if (groupingBlock.getHavingClause() != null) {
+            throw SqlException.$(groupingBlock.getHavingPosition(), "HAVING cannot be used with WINDOW JOIN");
+        }
         final WindowJoinPlan plan = bindWindowJoin(model, model.getColumns(), source, where, null, executionContext);
         final OutputSchema output = plan.getOutput();
         binder.nameWholeQuotedColumns(model, output);

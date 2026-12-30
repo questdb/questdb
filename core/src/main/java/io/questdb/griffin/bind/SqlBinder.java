@@ -757,6 +757,7 @@ public final class SqlBinder implements Mutable {
             }
         }
         validateBlockWindows(model, source);
+        validateHaving(model, source);
         ExpressionNode where = copyWhereClause(source);
         if (joinIndex(source, QueryModel.JOIN_WINDOW) > 0) {
             return temporalJoinBinder.bindWindowJoinQuery(model, source, where, executionContext);
@@ -816,7 +817,7 @@ public final class SqlBinder implements Mutable {
         if (hasWindows) {
             input = windowBinder.bindWindows(model, source, input, executionContext);
             if (sampleByBucket != null && windowBinder.isAggregationFree(model, source)) {
-                throw SqlException.$(source.getSampleBy().position, "at least one aggregation function must be present in 'select' clause");
+                throw SqlException.$(source.getSampleBy().position, "at least one aggregation function must be present in 'select' or 'having' clause");
             }
             sourcePlan = input;
             bindScope.resetAliases();
@@ -826,6 +827,7 @@ public final class SqlBinder implements Mutable {
                 && !model.getColumns().getQuick(0).isWindowExpression()
                 && source.getSampleBy() == null
                 && !hasBlockGrouping(model, source)
+                && groupingBlock(model, source).getHavingClause() == null
                 && bindScope.outerColumnCount() == outerColumnBase
                 && isRowCountColumn(model, 0, executionContext)
                 && orderBinder.isRowCountOrder(model, 0, source, executionContext)) {
@@ -1386,6 +1388,26 @@ public final class SqlBinder implements Mutable {
             candidate = entry.toImmutable();
         }
         return candidate;
+    }
+
+    /**
+     * Rejects a HAVING clause of a block that does not aggregate: it states no GROUP BY or SAMPLE BY, and no selected,
+     * HAVING or ORDER BY expression holds an aggregate. Rejects one of a SAMPLE BY that fills its gaps as well: a
+     * filter of the groups could run before the fill, which fills the gaps it leaves, or after it, and a sub-query
+     * states which one the query means.
+     */
+    private void validateHaving(QueryModel model, QueryModel source) throws SqlException {
+        final QueryModel groupingBlock = groupingBlock(model, source);
+        if (groupingBlock.getHavingClause() == null) {
+            return;
+        }
+        if (source.getSampleBy() == null) {
+            if (!ctx.hasAggregation(model, source)) {
+                throw SqlException.$(groupingBlock.getHavingPosition(), "HAVING requires GROUP BY, SAMPLE BY or an aggregate function");
+            }
+        } else if (SampleByBinder.hasFill(source)) {
+            throw SqlException.$(groupingBlock.getHavingPosition(), "HAVING is not supported with SAMPLE BY FILL, use a sub-query");
+        }
     }
 
     /**
