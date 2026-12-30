@@ -1664,6 +1664,13 @@ public final class BatchPlanGenerator {
         SampleByPlan sampled = null;
         try {
             for (int i = top; i >= base; i--) {
+                // Skip a filter already folded into scan's access path or residual before checking
+                // fan-out: drivers lower with scan == null and would re-lower a folded filter whose
+                // columns may already be pruned (e.g. Empty Scan or indexed/serial-residual scan).
+                if (state.chain.getQuick(i) instanceof FilterPlan filter && BatchOperatorLowering.isScanResidual(filter, scan)) {
+                    attachLevel4RuntimeFilters(operators, metadata, filter);
+                    continue;
+                }
                 if (allowFanOut && state.parallelism().isParallel() && !PhysicalPipeline.hasDeferredProjection(source, operators)) {
                     if (fansOut(base, i, source.rowIdScan() != null && ChainTraits.ofPhysical(operators).isKeepingRowIds())) {
                         drivenTop = i;

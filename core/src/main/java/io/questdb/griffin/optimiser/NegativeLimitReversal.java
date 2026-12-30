@@ -318,12 +318,15 @@ final class NegativeLimitReversal implements OptimiserPass {
         }
         sort.markReversal();
         sort.replaceInput(0, source);
+        sort.deriveOutput();
         limit.of(sort, reversedCount(hi == null ? lo : hi), hi == null ? null : reversedCount(lo), limit.getPosition());
         limit.deriveOutput();
         if (lowerBottom != null) {
             lowerBottom.replaceInput(0, limit);
+            LogicalPlans.deriveTimestamps(lowerTop);
         }
         restored.replaceInput(0, lowerBottom == null ? limit : lowerTop);
+        restored.deriveOutput();
         restoredSorts.add(restored);
         if (upperBottom == limit) {
             return restored;

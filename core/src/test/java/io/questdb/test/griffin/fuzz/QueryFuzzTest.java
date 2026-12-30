@@ -1895,6 +1895,165 @@ public class QueryFuzzTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNegativeLimitReversalPreservesDesignatedTimestamp() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT timestamp_sequence('2024-01-01'::TIMESTAMP, 60_000_000L) ts FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY");
+            final String sql = "WITH cte0 AS (SELECT ts AS ts, count() AS cnt FROM t SAMPLE BY 15m LIMIT -1) "
+                    + "SELECT ts FROM cte0 LATEST ON ts PARTITION BY cnt LIMIT 9";
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            try {
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                final int legacyTs;
+                try (RecordCursorFactory lf = engine.select(sql, sqlExecutionContext)) {
+                    legacyTs = lf.getMetadata().getTimestampIndex();
+                }
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                final int batchTs;
+                try (RecordCursorFactory bf = engine.select(sql, sqlExecutionContext)) {
+                    batchTs = bf.getMetadata().getTimestampIndex();
+                }
+                Assert.assertEquals(0, legacyTs);
+                Assert.assertEquals(legacyTs, batchTs);
+            } finally {
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+        });
+    }
+
+    @Test
+    public void testBatchOnlyWindowFrameSkipsEngineDiffCleanly() throws Exception {
+        // Batch supports SQL:2011 extended window frames (such as CURRENT ROW AND UNBOUNDED FOLLOWING)
+        // that Legacy intentionally rejects; engine diff skips those cleanly rather than flagging divergence.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x::LONG v, (x % 7)::DOUBLE d, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(20)) TIMESTAMP(ts) PARTITION BY DAY");
+            final String sql = "SELECT v, corr(v, d) OVER (ORDER BY ts DESC ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) w FROM t";
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, true, true, false, false, null, false, new ObjList<>(), null, null);
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine primary : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(primary);
+                    final QueryRunner.Result result = runner.run(new GeneratedQuery(sql, true));
+                    Assert.assertFalse("primary=" + primary + " failed: " + result.getFailure(), result.isFailed());
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+        });
+    }
+
+    @Test
+    public void testDictEncodedSwitchLetFilterAndVarcharCopy() throws Exception {
+        // Regression for lazy DictSite hoisting on Op::Let (Room::None) and DictKeyTable VARCHAR arena copy
+        // when a Parquet RLE_DICTIONARY VARCHAR column is the sole column inside a SWITCH/CASE filter or output.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_dict (c3 INT, sym SYMBOL, c5 VARCHAR, c6 VARCHAR PARQUET(RLE_DICTIONARY), c8 INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_dict
+                    SELECT
+                        (x % 50)::INT,
+                        ('s' || (x % 4))::SYMBOL,
+                        ('v' || (x % 5))::VARCHAR,
+                        ('d' || (x % 3))::VARCHAR,
+                        CASE WHEN x % 2 = 0 THEN NULL ELSE x::INT END,
+                        timestamp_sequence('2024-01-01', 60_000_000L)
+                    FROM long_sequence(200)
+                    """);
+            execute("ALTER TABLE t_dict CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            final String filterSql = "SELECT CASE WHEN cast(c3 AS BYTE) > length(sym) THEN 9231::SHORT END, count(), ts "
+                    + "FROM (SELECT * FROM t_dict) "
+                    + "WHERE (c5 >= CASE length('UDWMU'::VARCHAR) WHEN -1 THEN CASE null WHEN -1 THEN (CASE WHEN c8 IS NULL THEN NULL END)::VARCHAR ELSE c6 END END OR ts >= ts) "
+                    + "SAMPLE BY 15m FILL(LINEAR) ALIGN TO CALENDAR";
+            final String projSql = "SELECT CASE WHEN c6 = 'd1' THEN 'alpha'::VARCHAR ELSE 'beta'::VARCHAR END v FROM t_dict ORDER BY ts LIMIT 10";
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, true, true, false, false, null, false, new ObjList<>(), null, null);
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            try {
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                for (String sql : new String[]{filterSql, projSql}) {
+                    final QueryRunner.Result res = runner.run(new GeneratedQuery(sql, true));
+                    Assert.assertFalse("query failed: " + res.getFailure(), res.isFailed());
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+        });
+    }
+
+    @Test
+    public void testParallelFanOutSkipsFoldedScanResidualFilter() throws Exception {
+        // When a pipeline over an Empty Scan or an indexed/serial-residual scan fans out into parallel drivers
+        // (e.g. DISTINCT / GROUP BY / ORDER BY), a FilterPlan already folded into the scan must be skipped before
+        // fan-out so drivers (which lower with scan == null) do not re-lower a pruned or already-applied filter.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT
+                            (x % 10)::INT c1,
+                            rnd_varchar(1, 8, 2) vk,
+                            timestamp_sequence('2024-01-01', 3_600_000_000L) ts
+                        FROM long_sequence(200)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("CREATE TABLE t_pq (sym SYMBOL INDEX, c1 INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_pq
+                    SELECT
+                        CASE WHEN x % 3 = 0 THEN 'a' WHEN x % 3 = 1 THEN 'b' ELSE 'c' END,
+                        (x % 7)::INT,
+                        timestamp_sequence('2024-01-01', 3_600_000_000L)
+                    FROM long_sequence(200)
+                    """);
+            execute("ALTER TABLE t_pq CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            final TestWorkerPool pool = new TestWorkerPool("empty-fanout", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+            try {
+                WorkerPoolUtils.setupQueryJobs(pool, engine, true);
+                pool.start(LOG);
+                try (SqlExecutionContextImpl parallel = new SqlExecutionContextImpl(engine, 4).with(securityContext, bindVariableService, null, -1, null)) {
+                    parallel.setQueryEngine(QueryEngine.BATCH);
+                    final String emptyWhere = "WHERE vk < vk AND ts BETWEEN '2024-01-03T05:45:00.000000Z' AND '2024-01-03T21:00:00.000000Z' AND ts::LONG % 86400000000 = 0";
+                    assertQuery("SELECT DISTINCT c1 FROM t " + emptyWhere + " LIMIT 26")
+                            .withContext(parallel)
+                            .noRandomAccess()
+                            .returns("c1\n");
+                    assertQuery("SELECT c1, count() cnt FROM t " + emptyWhere + " GROUP BY c1")
+                            .withContext(parallel)
+                            .noRandomAccess()
+                            .returns("c1\tcnt\n");
+                    assertQuery("SELECT c1 FROM t " + emptyWhere + " ORDER BY c1")
+                            .withContext(parallel)
+                            .noRandomAccess()
+                            .returns("c1\n");
+                    // Indexed Parquet fetch (fetchIndexRows = true) with sym pruned from scan output
+                    assertQuery("SELECT DISTINCT c1 FROM t_pq WHERE sym = 'a' ORDER BY c1")
+                            .withContext(parallel)
+                            .noRandomAccess()
+                            .returns("""
+                                    c1
+                                    0
+                                    1
+                                    2
+                                    3
+                                    4
+                                    5
+                                    6
+                                    """);
+                    // Serial volatile residual (consumerResidual != null) feeding parallel DISTINCT
+                    assertQuery("SELECT DISTINCT c1 FROM t WHERE c1 < 3 AND rnd_double() >= 0 ORDER BY c1")
+                            .withContext(parallel)
+                            .noRandomAccess()
+                            .returns("""
+                                    c1
+                                    0
+                                    1
+                                    2
+                                    """);
+                }
+            } finally {
+                pool.halt();
+            }
+        });
+    }
+
+    @Test
     public void testOrderOracleRejectionIsRecordedAsFailure() throws Exception {
         // The window numbers groups whose keys are random, so the cut the order oracle captures is no slice of the
         // groups legacy computed for it: the oracle rejects it, and the runner records the rejection as the query's

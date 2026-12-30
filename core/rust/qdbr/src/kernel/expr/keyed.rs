@@ -73,6 +73,7 @@ use crate::kernel::expr::ops::membership::filled;
 use crate::kernel::expr::ops::sets::MAX_LISTED;
 use crate::kernel::expr::pieces::Pieces;
 use crate::kernel::expr::program::{flags, volatility, Instr, Program};
+use crate::kernel::expr::registers::Room;
 use crate::kernel::expr::registry::{Cx, Op, Scope};
 use crate::kernel::expr::symbols::Symbols;
 use crate::kernel::expr::types::{nulls, tag, SqlType};
@@ -409,7 +410,16 @@ fn dict_sites(program: &Program, allocator: &QdbAllocator) -> KernelResult<AcVec
                     Op::Prepared(p)
                         if p.column.is_some_and(|c| program.args(instr).get(c as usize) == Some(&node))
                 );
-            if node != at && !is_direct_dict_kernel && names[at as usize].is_none() {
+            // `DictKeyTable::read_dict` writes into `instr`'s vector and `KeyTables::refresh`
+            // builds tables without output buffers lent, so only instructions with a batch
+            // register (`Room::Register`) can be `DictSite`s. Skipping `Room::None` instructions
+            // (such as non-root/filter `Op::Let` or fixed-width `is_output` roots) lets the walk
+            // descend and still cache eligible `Room::Register` subtrees.
+            if node != at
+                && !is_direct_dict_kernel
+                && names[at as usize].is_none()
+                && matches!(instr.room, Room::Register(_))
+            {
                 if !sites.iter().any(|s: &DictSite| s.instr == at) {
                     sites.push(DictSite { instr: at, column, col_ty, scope })?;
                 }
@@ -495,6 +505,14 @@ impl KeyTables {
             .iter()
             .any(|t| t.is_ready)
             .then_some(self.dict_tables.as_slice())
+    }
+
+    /// Whether any ready dictionary table stores `VARCHAR` texts in state-owned arena memory.
+    #[inline(always)]
+    pub fn has_active_varchar_dict_tables(&self) -> bool {
+        self.dict_tables
+            .iter()
+            .any(|t| t.is_ready && t.ty == SqlType::VARCHAR)
     }
 
     pub fn deactivate_dict_tables(&mut self) {

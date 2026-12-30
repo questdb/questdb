@@ -997,6 +997,7 @@ impl State {
             },
             is_drawn,
         };
+        let has_dict_varchar = keyed.has_active_varchar_dict_tables();
         let roots = program.outputs();
         values.exchange(roots, &mut memory.texts)?;
         let mut run = || -> KernelResult<()> {
@@ -1026,6 +1027,7 @@ impl State {
                     failures,
                     options.lifetime,
                     is_borrowed(root),
+                    has_dict_varchar,
                 )?;
             }
             Ok(())

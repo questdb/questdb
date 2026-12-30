@@ -221,7 +221,13 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
         }
         if (!hasSetRfHints && runtimeFilters != null) {
             final long bound = probeRowBound.get();
-            final boolean isUnfiltered = getSpec().isMasterBuilt() ? isMasterBuildUnfiltered : isSlaveBuildUnfiltered;
+            final boolean isStaticUnfiltered = getSpec().isMasterBuilt() ? isMasterBuildUnfiltered : isSlaveBuildUnfiltered;
+            final long collectedRows = isStaticUnfiltered && expectedRows > 0 ? collectedRowCount() : -1;
+            // A statically unfiltered scan (no static WHERE) may still be selectively filtered at runtime
+            // by an upstream cascaded runtime filter or dynamic pruning. Keep BUILD_HINT_UNFILTERED only
+            // when runtime collection retained at least 7/8 of the raw scan row bound.
+            final boolean isUnfiltered = isStaticUnfiltered
+                    && (collectedRows < 0 || collectedRows >= expectedRows - (expectedRows >>> 3));
             for (int i = 0, n = runtimeFilters.size(); i < n; i++) {
                 final RuntimeFilter rf = runtimeFilters.getQuick(i);
                 if (rf.isUnbuilt()) {
@@ -507,8 +513,19 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
         hasRows = false;
         isComplete = false;
         isRowNumbersDropped = false;
+        for (int i = 0, n = drivers.size(); i < n; i++) {
+            drivers.getQuick(i).pushedRows = 0;
+        }
         input.beginOpen(open);
         open.then(openDriversStep);
+    }
+
+    private long collectedRowCount() {
+        long total = 0;
+        for (int i = 0, n = drivers.size(); i < n; i++) {
+            total += drivers.getQuick(i).pushedRows;
+        }
+        return total;
     }
 
     private int countActiveDriverHandles(int fromIndex) {
@@ -979,6 +996,7 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
         private final @Nullable ExecutionMemory memory;
         private long handle;
         private boolean isOpen;
+        private long pushedRows;
 
         private Driver(@Nullable ExecutionMemory memory) {
             this.memory = memory;
@@ -1029,13 +1047,16 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
 
         private void push(NativeBatch columns, BatchView batch, @Nullable KeptRecords kept) {
             final long descriptors = columns.describeKept(batch, input.retainsNativePages(), kept);
-            if (!NativeJoins.push(rows, handle, descriptors, columns.getColumnCount(), batch.getRowCount(), columns.getLasting())) {
+            final int rowCount = batch.getRowCount();
+            if (!NativeJoins.push(rows, handle, descriptors, columns.getColumnCount(), rowCount, columns.getLasting())) {
                 throw NativeExpressions.cellError(NativeJoins.buildFailure(handle));
             }
+            pushedRows += rowCount;
         }
 
         private @Nullable Throwable release(@Nullable Throwable failure) {
             isOpen = false;
+            pushedRows = 0;
             for (int i = 0, n = batches.size(); i < n; i++) {
                 failure = batches.getQuick(i).release(failure);
             }

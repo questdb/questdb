@@ -1009,3 +1009,662 @@ fn keyed_let_variable_root_does_not_duplicate_register() {
         vec![Some(utf16("aa")), Some(utf16("bcbc")), Some(utf16("")),]
     );
 }
+
+fn dict_varchar_aux(entries: &[Option<&[u8]>]) -> Vec<[u64; 2]> {
+    use crate::kernel::expr::input::{VARCHAR_ASCII, VARCHAR_NULL};
+    entries
+        .iter()
+        .map(|entry| match entry {
+            None => [VARCHAR_NULL, 0],
+            Some(bytes) => {
+                let ascii = if bytes.is_ascii() { VARCHAR_ASCII } else { 0 };
+                [((bytes.len() as u64) << 4) | ascii, bytes.as_ptr() as u64]
+            }
+        })
+        .collect()
+}
+
+fn dict_varchar_desc(
+    codes: &[i32],
+    aux: &[[u64; 2]],
+    dict_id: u64,
+    identity_step: i32,
+) -> ColumnDesc {
+    ColumnDesc {
+        layout: layout::DICT,
+        ty: SqlType::VARCHAR.code(),
+        data: codes.as_ptr() as u64,
+        data_size: std::mem::size_of_val(codes) as u64,
+        aux: aux.as_ptr() as u64,
+        aux_size: std::mem::size_of_val(aux) as u64,
+        identity_step,
+        symbols: dict_id,
+        ..ColumnDesc::default()
+    }
+}
+
+fn dict_fixed_desc<T: Copy>(
+    ty: SqlType,
+    codes: &[i32],
+    dict_vals: &[T],
+    dict_id: u64,
+    identity_step: i32,
+) -> ColumnDesc {
+    ColumnDesc {
+        layout: layout::DICT,
+        ty: ty.code(),
+        data: codes.as_ptr() as u64,
+        data_size: std::mem::size_of_val(codes) as u64,
+        aux: dict_vals.as_ptr() as u64,
+        aux_size: std::mem::size_of_val(dict_vals) as u64,
+        identity_step,
+        symbols: dict_id,
+        ..ColumnDesc::default()
+    }
+}
+
+/// Exact IR reproduction of the QueryFuzzTest WHERE filter:
+/// `c5 >= CASE length('UDWMU'::VARCHAR) WHEN <when_val> THEN CASE null WHEN -1 THEN NULL::VARCHAR ELSE c6 END END OR ts >= ts`
+/// where `c6` is a Parquet dictionary-encoded (`layout::DICT`) VARCHAR column.
+///
+/// The outer `SWITCH` over a non-column key lowers to `Op::Let` with `Room::None`. Hoisting it
+/// as a `DictSite` built the table cleanly (via `Op::Let` aliasing) and then failed on read with
+/// `no room for 1 values of 16 bytes [room=0]`.
+#[test]
+fn dict_let_case_filter_matches_fuzz_query() {
+    use crate::kernel::expr::registers::Room;
+    let tas = TestAllocatorState::new();
+    let c5_col = Column::varchar(&[
+        Some(b"b".to_vec()),
+        Some(b"a".to_vec()),
+        None,
+        Some(b"z".to_vec()),
+    ]);
+    let ts_vals = [10i64, 20, LONG_NULL, 40];
+    let dict_entries = [Some(b"a".as_slice()), Some(b"m"), None];
+    let aux = dict_varchar_aux(&dict_entries);
+    let codes_run = [0i32, 1, 2, -1];
+    let codes_shared = [1i32];
+
+    for (when_val, rhs_is_ts_self) in [(-1i32, true), (5, true), (-1, false), (5, false)] {
+        let mut w = Writer::default();
+        let c5 = w.column(0, SqlType::VARCHAR);
+        let lit = w.constant(SqlType::VARCHAR, b"UDWMU");
+        let len = w.call("LENGTH_VARCHAR", SqlType::INT, &[lit]);
+        let r = w.instr("REF", 0, SqlType::INT, &[len], &[]);
+        let when_k = w.int(when_val);
+        let sw = w.call("SWITCH_KEY", SqlType::INT, &[r, when_k]);
+        let neg1 = w.int(-1);
+        let null_v = w.null(SqlType::VARCHAR);
+        let c6 = w.column(1, SqlType::VARCHAR);
+        let inner_choose = w.instr("CHOOSE", 0, SqlType::VARCHAR, &[neg1, null_v, c6], &[1]);
+        let outer_choose = w.instr("CHOOSE", 0, SqlType::VARCHAR, &[sw, inner_choose], &[0]);
+        let let_expr = w.instr("LET", 0, SqlType::VARCHAR, &[len, outer_choose], &[]);
+        let cmp = w.call_flags(
+            "LT_VARCHAR",
+            flags::NEGATED,
+            SqlType::BOOLEAN,
+            &[c5, let_expr],
+        );
+        let ts1 = w.column(2, SqlType::TIMESTAMP_MICRO);
+        let ts_rhs = if rhs_is_ts_self {
+            w.column(2, SqlType::TIMESTAMP_MICRO)
+        } else {
+            w.constant(SqlType::TIMESTAMP_MICRO, &30i64.to_le_bytes())
+        };
+        let ts_ge = w.call_flags(
+            "LT_TIMESTAMP",
+            flags::NEGATED,
+            SqlType::BOOLEAN,
+            &[ts1, ts_rhs],
+        );
+        let root = w.call("OR", SqlType::BOOLEAN, &[cmp, ts_ge]);
+        w.root(root);
+
+        let program = parse(&w, &tas).unwrap();
+        let let_instr = program.instr(let_expr as usize).unwrap();
+        assert!(matches!(let_instr.op, Op::Let));
+        assert_eq!(let_instr.room, Room::None);
+
+        // QuestDB VARCHAR `>=` (negated `Utf8s.lessThan`): NULL >= NULL is true, non-NULL >= NULL
+        // and NULL >= non-NULL are false; TIMESTAMP `>=` (negated `less_than_long`): `ts >= ts`
+        // is true on every row (including `LONG_NULL`), while `ts >= 30` is true only on row 3.
+        let (exp_shared_1, exp_shared_4, exp_run_1, exp_run_4) = if rhs_is_ts_self {
+            (
+                vec![0u32],
+                vec![0u32, 1, 2, 3],
+                vec![0u32],
+                vec![0u32, 1, 2, 3],
+            )
+        } else if when_val == -1 {
+            // `let_expr` is NULL on every row: row 2 (`NULL >= NULL`) and row 3 (`40 >= 30`).
+            (vec![], vec![2u32, 3], vec![], vec![2u32, 3])
+        } else {
+            // `let_expr` is `c6`:
+            // - shared `"m"`: `"b">="m"` F, `"a">="m"` F, `NULL>="m"` F, `"z">="m"` T
+            // - run `["a", "m", NULL, NULL]`: `"b">="a"` T, `"a">="m"` F, `NULL>=NULL` T, row 3 T
+            (vec![], vec![3u32], vec![0u32], vec![0u32, 2, 3])
+        };
+
+        // 1. Shared mapping (`identity_step == 0`) triggers `out.set_scalar` (`rows = 1`).
+        // 2. Single-row run (`rows = 1`) triggers `out.dense(1)`.
+        // 3. Multi-row run (`rows = 4`) triggers `out.dense(4)`.
+        for (desc_c6, rows, expected_filter) in [
+            (
+                dict_varchar_desc(&codes_shared, &aux, 101, 0),
+                1usize,
+                exp_shared_1,
+            ),
+            (
+                dict_varchar_desc(&codes_shared, &aux, 102, 0),
+                4usize,
+                exp_shared_4,
+            ),
+            (
+                dict_varchar_desc(&codes_run, &aux, 103, 1),
+                1usize,
+                exp_run_1,
+            ),
+            (
+                dict_varchar_desc(&codes_run, &aux, 104, 1),
+                4usize,
+                exp_run_4,
+            ),
+        ] {
+            let columns = [
+                c5_col.desc(),
+                desc_c6,
+                fixed(SqlType::TIMESTAMP_MICRO, &ts_vals),
+            ];
+            let mut s = state(&w, &tas);
+            s.open().unwrap();
+            let mut out_rows = vec![0u32; rows];
+            // SAFETY: `columns` outlives the filter call.
+            let kept = unsafe { s.filter(&columns, rows, 0, 0, None, &mut out_rows) }.unwrap();
+            assert_eq!(
+                &out_rows[..kept],
+                expected_filter.as_slice(),
+                "when_val={when_val} rows={rows}"
+            );
+
+            // Also check `State::evaluate` directly on the boolean root.
+            // SAFETY: `columns` outlives evaluation.
+            unsafe { s.evaluate(&columns, rows) }.unwrap();
+            let got = values::<u8>(&s.outputs()[0], rows);
+            let mut expected_bools = vec![0u8; rows];
+            for &r in &expected_filter {
+                expected_bools[r as usize] = 1;
+            }
+            assert_eq!(got, expected_bools.as_slice());
+        }
+    }
+}
+
+/// Non-root and filter-root `Op::Let` instructions with `Room::None` over a single `layout::DICT`
+/// column across 1-, 4-, 8-, 16-, and 32-byte types, nested `LET`, `COALESCE`, `CASE`, `CHOOSE`,
+/// plus a variable-width `Op::Let` root that does own a `Room::Register`.
+#[test]
+fn dict_let_across_types_widths_and_control_flow() {
+    use crate::kernel::expr::types::null_of;
+    let tas = TestAllocatorState::new();
+
+    // 1. 1-byte BOOLEAN filter-root `Op::Let`: `WHERE CASE length('UDWMU') WHEN 5 THEN c0 = 'a' END`
+    {
+        let entries = [Some(b"a".as_slice()), Some(b"b"), None];
+        let aux = dict_varchar_aux(&entries);
+        let codes = [0i32, 1, 2, -1];
+        for (when_val, expected_rows) in [(-1i32, vec![]), (5, vec![0u32])] {
+            let mut w = Writer::default();
+            let lit = w.constant(SqlType::VARCHAR, b"UDWMU");
+            let len = w.call("LENGTH_VARCHAR", SqlType::INT, &[lit]);
+            let r = w.instr("REF", 0, SqlType::INT, &[len], &[]);
+            let wk = w.int(when_val);
+            let sw = w.call("SWITCH_KEY", SqlType::INT, &[r, wk]);
+            let c0 = w.column(0, SqlType::VARCHAR);
+            let a_lit = w.constant(SqlType::VARCHAR, b"a");
+            let eq = w.call("EQ_VARCHAR", SqlType::BOOLEAN, &[c0, a_lit]);
+            let body = w.instr("CHOOSE", 0, SqlType::BOOLEAN, &[sw, eq], &[0]);
+            let root = w.instr("LET", 0, SqlType::BOOLEAN, &[len, body], &[]);
+            w.root(root);
+
+            let cols = [dict_varchar_desc(&codes, &aux, 201, 1)];
+            let mut s = state(&w, &tas);
+            s.open().unwrap();
+            let mut out = vec![0u32; codes.len()];
+            // SAFETY: `cols` outlives filter.
+            let n = unsafe { s.filter(&cols, codes.len(), 0, 0, None, &mut out) }.unwrap();
+            assert_eq!(&out[..n], expected_rows.as_slice(), "bool when={when_val}");
+        }
+    }
+
+    // 2. 4-byte INT & 8-byte LONG non-root `Op::Let` with nested `LET` and `COALESCE`.
+    {
+        let c0_vals = [10i32, 20, 30, INT_NULL];
+        let dict_i = [10i32, 99];
+        let codes = [0i32, 1, -1, 0];
+
+        let mut w = Writer::default();
+        let c0 = w.column(0, SqlType::INT);
+        let v1 = w.int(5);
+        let r1 = w.instr("REF", 0, SqlType::INT, &[v1], &[]);
+        let k1 = w.int(5);
+        let sw1 = w.call("SWITCH_KEY", SqlType::INT, &[r1, k1]);
+        // Nested LET inside the arm
+        let v2 = w.int(7);
+        let r2 = w.instr("REF", 0, SqlType::INT, &[v2], &[]);
+        let k2 = w.int(7);
+        let sw2 = w.call("SWITCH_KEY", SqlType::INT, &[r2, k2]);
+        let c1 = w.column(1, SqlType::INT);
+        let fallback = w.int(30);
+        let coal = w.call("COALESCE", SqlType::INT, &[c1, fallback]);
+        let inner_body = w.instr("CHOOSE", 0, SqlType::INT, &[sw2, coal], &[0]);
+        let inner_let = w.instr("LET", 0, SqlType::INT, &[v2, inner_body], &[]);
+        let outer_body = w.instr("CHOOSE", 0, SqlType::INT, &[sw1, inner_let], &[0]);
+        let outer_let = w.instr("LET", 0, SqlType::INT, &[v1, outer_body], &[]);
+        let root = w.call("EQ_INT", SqlType::BOOLEAN, &[c0, outer_let]);
+        w.root(root);
+
+        let cols = [
+            fixed(SqlType::INT, &c0_vals),
+            dict_fixed_desc(SqlType::INT, &codes, &dict_i, 202, 1),
+        ];
+        let mut s = state(&w, &tas);
+        s.open().unwrap();
+        let mut out = vec![0u32; 4];
+        // row 0: 10 == 10 (true), row 1: 20 == 99 (false), row 2: 30 == 30 (true), row 3: NULL == 10 (false)
+        // SAFETY: `cols` outlives filter.
+        let n = unsafe { s.filter(&cols, 4, 0, 0, None, &mut out) }.unwrap();
+        assert_eq!(&out[..n], &[0u32, 2]);
+    }
+
+    // 3. 8-byte LONG non-root `Op::Let` with shared dict mapping (`rows = 1` scalar path).
+    {
+        let c0_vals = [100i64, 200];
+        let dict_l = [100i64, 300];
+        let codes_shared = [0i32];
+
+        let mut w = Writer::default();
+        let c0 = w.column(0, SqlType::LONG);
+        let v = w.int(5);
+        let r = w.instr("REF", 0, SqlType::INT, &[v], &[]);
+        let k = w.int(5);
+        let sw = w.call("SWITCH_KEY", SqlType::INT, &[r, k]);
+        let c1 = w.column(1, SqlType::LONG);
+        let body = w.instr("CHOOSE", 0, SqlType::LONG, &[sw, c1], &[0]);
+        let let_e = w.instr("LET", 0, SqlType::LONG, &[v, body], &[]);
+        let root = w.call("EQ_LONG", SqlType::BOOLEAN, &[c0, let_e]);
+        w.root(root);
+
+        let cols = [
+            fixed(SqlType::LONG, &c0_vals),
+            dict_fixed_desc(SqlType::LONG, &codes_shared, &dict_l, 203, 0),
+        ];
+        let mut s = state(&w, &tas);
+        s.open().unwrap();
+        let mut out = vec![0u32; 2];
+        // SAFETY: `cols` outlives filter.
+        let n = unsafe { s.filter(&cols, 2, 0, 0, None, &mut out) }.unwrap();
+        assert_eq!(&out[..n], &[0u32]);
+    }
+
+    // 4. 16-byte STRING, 16-byte non-compactable DECIMAL128, and 32-byte LONG256 / DECIMAL256.
+    {
+        // 4a. STRING (16 bytes)
+        let c0_col = Column::strings(&[Some(utf16("AA")), Some(utf16("BB")), None]);
+        let entries = [Some(b"aa".as_slice()), Some(b"cc")];
+        let aux = dict_varchar_aux(&entries);
+        let codes = [0i32, 1, -1];
+        let mut w = Writer::default();
+        let c0 = w.column(0, SqlType::STRING);
+        let v = w.int(5);
+        let r = w.instr("REF", 0, SqlType::INT, &[v], &[]);
+        let k = w.int(5);
+        let sw = w.call("SWITCH_KEY", SqlType::INT, &[r, k]);
+        let c1 = w.column(1, SqlType::VARCHAR);
+        let up = w.call("UPPER", SqlType::STRING, &[c1]);
+        let body = w.instr("CHOOSE", 0, SqlType::STRING, &[sw, up], &[0]);
+        let let_e = w.instr("LET", 0, SqlType::STRING, &[v, body], &[]);
+        let root = w.call("EQ_STR", SqlType::BOOLEAN, &[c0, let_e]);
+        w.root(root);
+
+        let cols = [c0_col.desc(), dict_varchar_desc(&codes, &aux, 204, 1)];
+        let mut s = state(&w, &tas);
+        s.open().unwrap();
+        let mut out = vec![0u32; 3];
+        // row 0: "AA"=="AA" (true), row 1: "BB"=="CC" (false), row 2: NULL==NULL (true in QuestDB)
+        // SAFETY: `cols` outlives filter.
+        let n = unsafe { s.filter(&cols, 3, 0, 0, None, &mut out) }.unwrap();
+        assert_eq!(&out[..n], &[0u32, 2]);
+    }
+    {
+        // 4b. Non-compactable DECIMAL128 (16 bytes) and DECIMAL256 (32 bytes):
+        // reading the LET through a non-compact root disables `is_compactable` so `dict_sites`
+        // visits the LET.
+        let dec128 = SqlType::decimal(20, 2);
+        let dec256 = SqlType::decimal(40, 2);
+        let one128: [u64; 2] = [0u64, 100u64];
+        let two128: [u64; 2] = [0u64, 200u64];
+        let dict128 = [one128, two128];
+        let codes = [0i32, 1, -1];
+        let mut w = Writer::default();
+        let v = w.int(5);
+        let r = w.instr("REF", 0, SqlType::INT, &[v], &[]);
+        let k = w.int(5);
+        let sw = w.call("SWITCH_KEY", SqlType::INT, &[r, k]);
+        let c0 = w.column(0, dec128);
+        let body = w.instr("CHOOSE", 0, dec128, &[sw, c0], &[0]);
+        let let_e = w.instr("LET", 0, dec128, &[v, body], &[]);
+        // Cast to VARCHAR so the LET is not compactable and not a root.
+        let root = w.call("CAST", SqlType::VARCHAR, &[let_e]);
+        w.root(root);
+
+        let cols = [dict_fixed_desc(dec128, &codes, &dict128, 205, 1)];
+        let mut s = state(&w, &tas);
+        s.open().unwrap();
+        // SAFETY: `cols` outlives evaluation.
+        unsafe { s.evaluate(&cols, 3) }.unwrap();
+        assert_eq!(
+            read(&s.outputs()[0], 3),
+            vec![Some(b"1.00".to_vec()), Some(b"2.00".to_vec()), None]
+        );
+
+        // Same for 32-byte DECIMAL256
+        let one256: [u64; 4] = [0, 0, 0, 123];
+        let dict256 = [one256];
+        let codes256 = [0i32, -1];
+        let mut w2 = Writer::default();
+        let v = w2.int(5);
+        let r = w2.instr("REF", 0, SqlType::INT, &[v], &[]);
+        let k = w2.int(5);
+        let sw = w2.call("SWITCH_KEY", SqlType::INT, &[r, k]);
+        let c0 = w2.column(0, dec256);
+        let body = w2.instr("CHOOSE", 0, dec256, &[sw, c0], &[0]);
+        let let_e = w2.instr("LET", 0, dec256, &[v, body], &[]);
+        let root = w2.call("CAST", SqlType::VARCHAR, &[let_e]);
+        w2.root(root);
+
+        let cols2 = [dict_fixed_desc(dec256, &codes256, &dict256, 206, 1)];
+        let mut s2 = state(&w2, &tas);
+        s2.open().unwrap();
+        // SAFETY: `cols2` outlives evaluation.
+        unsafe { s2.evaluate(&cols2, 2) }.unwrap();
+        assert_eq!(
+            read(&s2.outputs()[0], 2),
+            vec![Some(b"1.23".to_vec()), None]
+        );
+    }
+    {
+        // 4c. 32-byte LONG256 non-root `Op::Let`.
+        let null256 = null_of(SqlType::LONG256).unwrap();
+        let null_words: [u64; 4] = std::array::from_fn(|i| {
+            u64::from_le_bytes(null256[i * 8..(i + 1) * 8].try_into().unwrap())
+        });
+        let a256: [u64; 4] = [7, 0, 0, 0];
+        let b256: [u64; 4] = [9, 0, 0, 0];
+        let c0_vals = [a256, b256, null_words];
+        let dict_vals = [a256, b256];
+        let codes = [0i32, 0, -1];
+
+        let mut w = Writer::default();
+        let c0 = w.column(0, SqlType::LONG256);
+        let v = w.int(5);
+        let r = w.instr("REF", 0, SqlType::INT, &[v], &[]);
+        let k = w.int(5);
+        let sw = w.call("SWITCH_KEY", SqlType::INT, &[r, k]);
+        let c1 = w.column(1, SqlType::LONG256);
+        let body = w.instr("CHOOSE", 0, SqlType::LONG256, &[sw, c1], &[0]);
+        let let_e = w.instr("LET", 0, SqlType::LONG256, &[v, body], &[]);
+        let root = w.call("EQ_LONG256", SqlType::BOOLEAN, &[c0, let_e]);
+        w.root(root);
+
+        let cols = [
+            fixed(SqlType::LONG256, &c0_vals),
+            dict_fixed_desc(SqlType::LONG256, &codes, &dict_vals, 207, 1),
+        ];
+        let mut s = state(&w, &tas);
+        s.open().unwrap();
+        let mut out = vec![0u32; 3];
+        // SAFETY: `cols` outlives filter.
+        let n = unsafe { s.filter(&cols, 3, 0, 0, None, &mut out) }.unwrap();
+        assert_eq!(&out[..n], &[0u32, 2]);
+    }
+
+    // 5. Variable-width `Op::Let` root (owns `Room::Register`): works cleanly as a `DictSite`.
+    {
+        let entries = [Some(b"hello".as_slice()), Some(b"world")];
+        let aux = dict_varchar_aux(&entries);
+        let codes = [0i32, 1, -1];
+        for (when_val, expected) in [
+            (-1i32, vec![None, None, None]),
+            (
+                5,
+                vec![Some(b"hello".to_vec()), Some(b"world".to_vec()), None],
+            ),
+        ] {
+            let mut w = Writer::default();
+            let lit = w.constant(SqlType::VARCHAR, b"UDWMU");
+            let len = w.call("LENGTH_VARCHAR", SqlType::INT, &[lit]);
+            let r = w.instr("REF", 0, SqlType::INT, &[len], &[]);
+            let wk = w.int(when_val);
+            let sw = w.call("SWITCH_KEY", SqlType::INT, &[r, wk]);
+            let c0 = w.column(0, SqlType::VARCHAR);
+            let body = w.instr("CHOOSE", 0, SqlType::VARCHAR, &[sw, c0], &[0]);
+            let root = w.instr("LET", 0, SqlType::VARCHAR, &[len, body], &[]);
+            w.root(root);
+
+            let cols = [dict_varchar_desc(&codes, &aux, 208, 1)];
+            let mut s = state(&w, &tas);
+            s.open().unwrap();
+            // SAFETY: `cols` outlives evaluation.
+            unsafe { s.evaluate(&cols, 3) }.unwrap();
+            assert_eq!(read(&s.outputs()[0], 3), expected);
+        }
+    }
+}
+
+/// Fixed-width projection roots with `is_output == true` (`Room::None`) are not hoisted into
+/// `dict_sites`; instead, `dict_sites` descends and caches eligible `Room::Register` subtrees.
+#[test]
+fn dict_sites_skip_fixed_width_output_root_and_cache_inner_child() {
+    use crate::kernel::expr::registers::Room;
+    let tas = TestAllocatorState::new();
+
+    // Multi-root projection: root 0 is `upper(c0) = 'ALPHA'` (`is_output = true`, `Room::None`),
+    // root 1 is `c1`. `dict_sites` must skip root 0 and hoist `upper(c0)` (`Room::Register`).
+    let mut w = Writer::default();
+    let c0 = w.column(0, SqlType::VARCHAR);
+    let up = w.call("UPPER", SqlType::STRING, &[c0]);
+    let alpha = w.constant(SqlType::STRING, &utf16("ALPHA"));
+    let eq = w.call("EQ_STR", SqlType::BOOLEAN, &[up, alpha]);
+    let c1 = w.column(1, SqlType::INT);
+    w.root(eq);
+    w.root(c1);
+
+    let program = parse(&w, &tas).unwrap();
+    assert!(program.instr(eq as usize).unwrap().is_output);
+    assert_eq!(program.instr(eq as usize).unwrap().room, Room::None);
+    assert!(matches!(
+        program.instr(up as usize).unwrap().room,
+        Room::Register(_)
+    ));
+    let sites = program.dict_sites().unwrap();
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].instr, up);
+
+    let entries = [Some(b"alpha".as_slice()), Some(b"beta")];
+    let aux = dict_varchar_aux(&entries);
+    let codes = [0i32, 1, -1, 0];
+    let ints = [10i32, 20, 30, 40];
+    let cols = [
+        dict_varchar_desc(&codes, &aux, 301, 1),
+        fixed(SqlType::INT, &ints),
+    ];
+    let mut s = state(&w, &tas);
+    s.open().unwrap();
+    // SAFETY: `cols` outlives evaluation.
+    unsafe { s.evaluate(&cols, 4) }.unwrap();
+    assert_eq!(values::<u8>(&s.outputs()[0], 4), &[1, 0, 0, 1]);
+    assert_eq!(values::<i32>(&s.outputs()[1], 4), &[10, 20, 30, 40]);
+}
+
+/// `VARCHAR` outputs fed by an active `DictKeyTable` must copy text out of the table's arena into
+/// `Values` even when `output::roots` classified the expression as `Place::Program` (constants) or
+/// `Place::Batch`, so `Values` remains valid after `State` switches dictionaries, renews, or drops.
+#[test]
+fn dict_varchar_output_copies_out_of_state_arena() {
+    use crate::kernel::expr::output::{Lifetime, Values};
+    let tas = TestAllocatorState::new();
+    let entries1 = [Some(b"a".as_slice()), Some(b"b")];
+    let aux1 = dict_varchar_aux(&entries1);
+    let codes1 = [0i32, 1, -1];
+    let entries2 = [Some(b"x".as_slice()), Some(b"y")];
+    let aux2 = dict_varchar_aux(&entries2);
+    let codes2 = [0i32, 1, 0];
+
+    // 1. Constant-only arms (`Place::Program`): `CASE WHEN c0 = 'a' THEN 'alpha' ELSE 'beta' END`
+    {
+        let mut w = Writer::default();
+        let c0 = w.column(0, SqlType::VARCHAR);
+        let lit_a = w.constant(SqlType::VARCHAR, b"a");
+        let cond = w.call("EQ_VARCHAR", SqlType::BOOLEAN, &[c0, lit_a]);
+        let alpha = w.constant(SqlType::VARCHAR, b"alpha_long_payload");
+        let beta = w.constant(SqlType::VARCHAR, b"beta_long_payload");
+        let root = w.call("CASE", SqlType::VARCHAR, &[cond, alpha, beta]);
+        w.root(root);
+
+        let mut kept_values = Values::new(&tas.allocator());
+        {
+            let mut s = state(&w, &tas);
+            s.open().unwrap();
+            let cols1 = [dict_varchar_desc(&codes1, &aux1, 401, 1)];
+            let opts = Options { lifetime: Lifetime::Values, ..Options::default() };
+            // SAFETY: `cols1` outlives evaluation.
+            let done = unsafe { s.evaluate_into(&mut kept_values, &cols1, 3, opts) }.unwrap();
+            assert_eq!(done, 3);
+            // Switch to a different dictionary and renew+drop `State` while `kept_values` lives.
+            let cols2 = [dict_varchar_desc(&codes2, &aux2, 402, 1)];
+            // SAFETY: `cols2` outlives evaluation.
+            unsafe { s.evaluate(&cols2, 3) }.unwrap();
+            s.renew(&mut Excess::new(usize::MAX));
+        }
+        assert_eq!(
+            read(&kept_values.outputs()[0], 3),
+            vec![
+                Some(b"alpha_long_payload".to_vec()),
+                Some(b"beta_long_payload".to_vec()),
+                Some(b"beta_long_payload".to_vec()),
+            ]
+        );
+    }
+
+    // 2. In-place VARCHAR slice (`LEFT`) over a `DictSite` with `Place::Program` arms.
+    {
+        let mut w = Writer::default();
+        let c0 = w.column(0, SqlType::VARCHAR);
+        let lit_a = w.constant(SqlType::VARCHAR, b"a");
+        let cond = w.call("EQ_VARCHAR", SqlType::BOOLEAN, &[c0, lit_a]);
+        let alpha = w.constant(SqlType::VARCHAR, b"alpha_long_payload");
+        let beta = w.constant(SqlType::VARCHAR, b"beta_long_payload");
+        let chosen = w.call("CASE", SqlType::VARCHAR, &[cond, alpha, beta]);
+        let c1 = w.column(1, SqlType::INT);
+        let root = w.call("LEFT", SqlType::VARCHAR, &[chosen, c1]);
+        w.root(root);
+
+        let lens = [5i32, 4, 2];
+        let mut kept_values = Values::new(&tas.allocator());
+        {
+            let mut s = state(&w, &tas);
+            s.open().unwrap();
+            let cols1 = [
+                dict_varchar_desc(&codes1, &aux1, 403, 1),
+                fixed(SqlType::INT, &lens),
+            ];
+            let opts = Options { lifetime: Lifetime::Values, ..Options::default() };
+            // SAFETY: `cols1` outlives evaluation.
+            let done = unsafe { s.evaluate_into(&mut kept_values, &cols1, 3, opts) }.unwrap();
+            assert_eq!(done, 3);
+            s.renew(&mut Excess::new(usize::MAX));
+        }
+        assert_eq!(
+            read(&kept_values.outputs()[0], 3),
+            vec![
+                Some(b"alpha".to_vec()),
+                Some(b"beta".to_vec()),
+                Some(b"be".to_vec()),
+            ]
+        );
+    }
+
+    // 3. `Place::Batch` arm (`CASE WHEN c0 = 'a' THEN c0 ELSE 'beta_long_payload' END`) under
+    //    both `Lifetime::Batch` and `Lifetime::Values` must stay valid after `State` drops.
+    for lifetime in [Lifetime::Batch, Lifetime::Values] {
+        let mut w = Writer::default();
+        let c0a = w.column(0, SqlType::VARCHAR);
+        let lit_a = w.constant(SqlType::VARCHAR, b"a");
+        let cond = w.call("EQ_VARCHAR", SqlType::BOOLEAN, &[c0a, lit_a]);
+        let c0b = w.column(0, SqlType::VARCHAR);
+        let beta = w.constant(SqlType::VARCHAR, b"beta_long_payload");
+        let root = w.call("CASE", SqlType::VARCHAR, &[cond, c0b, beta]);
+        w.root(root);
+
+        let mut kept_values = Values::new(&tas.allocator());
+        {
+            let mut s = state(&w, &tas);
+            s.open().unwrap();
+            let cols1 = [dict_varchar_desc(&codes1, &aux1, 404, 1)];
+            let opts = Options { lifetime, ..Options::default() };
+            // SAFETY: `cols1` outlives evaluation.
+            let done = unsafe { s.evaluate_into(&mut kept_values, &cols1, 3, opts) }.unwrap();
+            assert_eq!(done, 3);
+            s.renew(&mut Excess::new(usize::MAX));
+        }
+        assert_eq!(
+            read(&kept_values.outputs()[0], 3),
+            vec![
+                Some(b"a".to_vec()),
+                Some(b"beta_long_payload".to_vec()),
+                Some(b"beta_long_payload".to_vec()),
+            ]
+        );
+    }
+
+    // 4. Variable-width `Op::Let` root (owns `Room::Register` and becomes a `DictSite`) returning
+    //    constant `VARCHAR` arms (`Place::Program`).
+    {
+        let mut w = Writer::default();
+        let lit = w.constant(SqlType::VARCHAR, b"UDWMU");
+        let len = w.call("LENGTH_VARCHAR", SqlType::INT, &[lit]);
+        let r = w.instr("REF", 0, SqlType::INT, &[len], &[]);
+        let wk = w.int(5);
+        let sw = w.call("SWITCH_KEY", SqlType::INT, &[r, wk]);
+        let c0 = w.column(0, SqlType::VARCHAR);
+        let lit_a = w.constant(SqlType::VARCHAR, b"a");
+        let cond = w.call("EQ_VARCHAR", SqlType::BOOLEAN, &[c0, lit_a]);
+        let alpha = w.constant(SqlType::VARCHAR, b"alpha_long_payload");
+        let beta = w.constant(SqlType::VARCHAR, b"beta_long_payload");
+        let arm = w.call("CASE", SqlType::VARCHAR, &[cond, alpha, beta]);
+        let body = w.instr("CHOOSE", 0, SqlType::VARCHAR, &[sw, arm], &[0]);
+        let root = w.instr("LET", 0, SqlType::VARCHAR, &[len, body], &[]);
+        w.root(root);
+
+        let mut kept_values = Values::new(&tas.allocator());
+        {
+            let mut s = state(&w, &tas);
+            s.open().unwrap();
+            let cols1 = [dict_varchar_desc(&codes1, &aux1, 405, 1)];
+            let opts = Options { lifetime: Lifetime::Values, ..Options::default() };
+            // SAFETY: `cols1` outlives evaluation.
+            let done = unsafe { s.evaluate_into(&mut kept_values, &cols1, 3, opts) }.unwrap();
+            assert_eq!(done, 3);
+            s.renew(&mut Excess::new(usize::MAX));
+        }
+        assert_eq!(
+            read(&kept_values.outputs()[0], 3),
+            vec![
+                Some(b"alpha_long_payload".to_vec()),
+                Some(b"beta_long_payload".to_vec()),
+                Some(b"beta_long_payload".to_vec()),
+            ]
+        );
+    }
+}

@@ -513,7 +513,9 @@ impl Values {
     /// Adds the values of `piece`, which the vector of the root `index` holds,
     /// to its output, and the type's NULL at each row of the root that failed. The arena
     /// of a VARCHAR output is among `texts`. With `is_borrowed`, the root is a column that
-    /// lends the values of the batch, and the output points at it.
+    /// lends the values of the batch, and the output points at it. With `has_dict_varchar`,
+    /// a ready `DictKeyTable` holds `VARCHAR` views in state-owned memory that a non-column
+    /// `VARCHAR` root must copy into its output arena.
     #[allow(clippy::too_many_arguments)]
     pub fn complete(
         &mut self,
@@ -525,6 +527,7 @@ impl Values {
         failures: &mut Failures,
         lifetime: Lifetime,
         is_borrowed: bool,
+        has_dict_varchar: bool,
     ) -> KernelResult<()> {
         let (Some(buffer), Some(output)) =
             (self.buffers.get_mut(index), self.outputs.get_mut(index))
@@ -552,11 +555,12 @@ impl Values {
             vector.materialize(piece.rows)?;
         }
         if root.ty == SqlType::VARCHAR {
-            let is_copied = match root.texts {
-                Place::Program => false,
-                Place::Batch => lifetime == Lifetime::Values,
-                Place::State => true,
-            };
+            let is_copied = (root.column.is_none() && has_dict_varchar)
+                || match root.texts {
+                    Place::Program => false,
+                    Place::Batch => lifetime == Lifetime::Values,
+                    Place::State => true,
+                };
             let arena = texts.arena_mut(root.arena)?;
             let pool = self.program.as_ref().map(|program| program.pool());
             let copies = is_copied.then_some(pool.unwrap_or_default());

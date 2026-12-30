@@ -27,6 +27,7 @@ package io.questdb.test.griffin.batch;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.plan.logical.AggregatePlan;
+import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
@@ -247,12 +248,17 @@ final class PlanOrder {
             if (latest.getAlgorithm() == LatestByPlan.Algorithm.LIGHT) {
                 mode = Mode.UNORDERED;
             }
-        } else if (node instanceof SortPlan sort && (mode != Mode.SEQUENCE || isLegacyOrder && hasOpenTieOrder(sort))) {
-            mode = Mode.KEYS;
-            keys = new int[sort.getColumnIds().size()];
-            for (int i = 0; i < keys.length; i++) {
-                keys[i] = output.getColumnIndexById(sort.getColumnIds().getQuick(i));
-                Assert.assertTrue("missing sort key", keys[i] >= 0);
+        } else if (node instanceof SortPlan sort) {
+            if (isUniqueGroupingSort(sort)) {
+                mode = Mode.SEQUENCE;
+                keys = null;
+            } else if (mode != Mode.SEQUENCE || isLegacyOrder && hasOpenTieOrder(sort)) {
+                mode = Mode.KEYS;
+                keys = new int[sort.getColumnIds().size()];
+                for (int i = 0; i < keys.length; i++) {
+                    keys[i] = output.getColumnIndexById(sort.getColumnIds().getQuick(i));
+                    Assert.assertTrue("missing sort key", keys[i] >= 0);
+                }
             }
         } else if (node instanceof SetOperationPlan set) {
             // BATCH runs every set operation but UNION ALL as a GROUP BY or a Hash Semi or Anti Join
@@ -483,9 +489,90 @@ final class PlanOrder {
         return input;
     }
 
+    private static boolean isUniqueGroupingSort(SortPlan sort) {
+        final IntList sortIds = sort.getColumnIds();
+        for (LogicalPlan source = sort.getChild(); source != null; source = source.inputAt(0)) {
+            if (source instanceof GroupingPlan group) {
+                if (group instanceof AggregatePlan agg && agg.hasGroupingSets()) {
+                    return false;
+                }
+                final int keyCount = group.getGroupingExpressions().size();
+                if (keyCount == 0) {
+                    return true;
+                }
+                if (sortIds.size() < keyCount) {
+                    return false;
+                }
+                final OutputSchema groupOut = group.getOutput();
+                for (int k = 0; k < keyCount; k++) {
+                    if (!sortCoversColumn(sort, source, groupOut.getColumnId(k), sortIds)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if (source instanceof LatestByPlan latest) {
+                final IntList latestKeys = latest.getKeyColumnIds();
+                if (latestKeys.size() == 0) {
+                    return true;
+                }
+                if (sortIds.size() >= latestKeys.size()) {
+                    boolean isCovered = true;
+                    for (int k = 0, n = latestKeys.size(); k < n; k++) {
+                        if (!sortCoversColumn(sort, source, latestKeys.getQuick(k), sortIds)) {
+                            isCovered = false;
+                            break;
+                        }
+                    }
+                    if (isCovered) {
+                        return true;
+                    }
+                }
+                // LATEST ON only subsets rows from its input, preserving uniqueness of underlying grouping keys.
+                continue;
+            }
+            if (!(source instanceof ProjectPlan || source instanceof FilterPlan || source instanceof LimitPlan
+                    || source instanceof SortPlan || source instanceof DistinctPlan)) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private static boolean sortCoversColumn(SortPlan sort, LogicalPlan source, int targetColumnId, IntList sortIds) {
+        for (int s = 0, sn = sortIds.size(); s < sn; s++) {
+            int id = sortIds.getQuick(s);
+            for (LogicalPlan p = sort.getChild(); p != source && id >= 0; p = p.inputAt(0)) {
+                if (p instanceof ProjectPlan project) {
+                    final ColumnExpression col = LogicalPlans.passedColumn(project, id);
+                    id = col != null && !col.isCast() ? col.getColumnId() : -1;
+                }
+            }
+            if (id == targetColumnId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean joinsKeyedSetOperation(LogicalPlan node, boolean isJoined) {
         if (isJoined && node instanceof SetOperationPlan set && set.getOperation().isRowKeyed()) {
             return true;
+        }
+        if (node instanceof JoinPlan join) {
+            final ObjList<JoinInput> ordered = join.getOrderedInputs();
+            for (int i = 1, n = ordered.size(); i < n; i++) {
+                final JoinInput step = ordered.getQuick(i);
+                if (step.getJoinType() == JoinKind.INNER
+                        && step.isKeyed()
+                        && !step.isMasterBuildHinted()
+                        && (step.getAlgorithm() == JoinInput.Algorithm.HASH
+                        || step.getBuildSide() == BuildSide.FIXED_MASTER)
+                        && step.getInput() != null
+                        && PlanToFactoryRules.copyRejectedColumn(step.getInput()) < 0) {
+                    return true;
+                }
+            }
         }
         for (int i = 0, n = node.inputCount(); i < n; i++) {
             if (joinsKeyedSetOperation(node.inputAt(i), isJoined || node instanceof JoinPlan)) {

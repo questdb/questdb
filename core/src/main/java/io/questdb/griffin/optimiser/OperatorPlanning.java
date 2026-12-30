@@ -1142,6 +1142,18 @@ final class OperatorPlanning implements Mutable {
      * The light one that takes the last row of a key as its latest pins the steps the ascending order of its input
      * relies on, see {@link OrderProof#pin}.
      */
+    private boolean isBatchReversedNonRandomAccess(LogicalPlan base) {
+        if (!context.isBatch()) {
+            return false;
+        }
+        final LogicalPlan node = LogicalPlans.skipProjectsAndFilters(base);
+        return node instanceof SortPlan sort
+                && LogicalPlans.skipProjects(sort.getChild()) instanceof LimitPlan limit
+                && limit.getChild() instanceof SortPlan reversal
+                && reversal.isReversal()
+                && !RowCopyPlanning.isRandomAccess(reversal.getChild());
+    }
+
     private void planLatestBy(LatestByPlan latest) {
         final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);
         if (scan != null) {
@@ -1151,7 +1163,7 @@ final class OperatorPlanning implements Mutable {
         final LogicalPlan base = PlanToFactoryRules.latestByBase(latest);
         final OrderProof proof = this.proof.open();
         final boolean isAscending = PhysicalProperties.isAscendingLatestBy(latest, proof);
-        latest.setAlgorithm(!RowCopyPlanning.isRandomAccess(base)
+        latest.setAlgorithm(!RowCopyPlanning.isRandomAccess(base) || isBatchReversedNonRandomAccess(base)
                 ? isLatestByCopied(base) ? LatestByPlan.Algorithm.COPY : LatestByPlan.Algorithm.MATERIALIZED
                 : isAscending ? LatestByPlan.Algorithm.ASCENDING_LIGHT : LatestByPlan.Algorithm.LIGHT);
         proof.pinIf(latest.getAlgorithm() == LatestByPlan.Algorithm.ASCENDING_LIGHT);

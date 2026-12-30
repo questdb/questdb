@@ -1042,6 +1042,25 @@ public class QueryRunner {
     }
 
     /**
+     * Batch-only SQL:2011 window frames, bounds, and exclusions (such as
+     * {@code ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING}, {@code GROUPS},
+     * {@code EXCLUDE GROUP/TIES}, and non-designated-timestamp {@code RANGE}) succeed in the
+     * batch engine while Legacy intentionally rejects them with a {@link SqlException}.
+     */
+    private static boolean isLegacyUnsupportedBatchWindowFrame(Outcome legacy) {
+        if (!(legacy.failure instanceof SqlException) || legacy.exceptionMessage == null) {
+            return false;
+        }
+        final String msg = legacy.exceptionMessage;
+        return msg.contains("frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING")
+                || msg.contains("frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only")
+                || msg.contains("frame end supports _number_ PRECEDING and CURRENT ROW only")
+                || msg.contains("only EXCLUDE NO OTHERS and EXCLUDE CURRENT ROW exclusion modes are supported")
+                || msg.contains("EXCLUDE CURRENT ROW not supported with UNBOUNDED FOLLOWING frame boundary")
+                || msg.contains("RANGE is supported only for queries ordered by designated timestamp");
+    }
+
+    /**
      * Legacy defect W10: a streamed avg(decimal, scale) whose result is a narrower DECIMAL than its argument lacks the
      * getter of the result's width, whose default in {@link WindowFunction} raises UnsupportedOperationException as
      * the cursor reads the result.
@@ -3047,6 +3066,9 @@ public class QueryRunner {
             final boolean legacyPrimary = primary == QueryEngine.LEGACY;
             final Outcome batch = legacyPrimary ? other : primaryOutcome;
             final Outcome legacy = legacyPrimary ? primaryOutcome : other;
+            if (batch.failure == null && isLegacyUnsupportedBatchWindowFrame(legacy)) {
+                return Result.skipped("batch-only window frame: " + legacy.exceptionMessage);
+            }
             if (batch.failure == null && legacy.failure instanceof ImplicitCastException cast && Chars.equals(primarySchema, peerSchema)) {
                 final CharSequence batchRows = legacyPrimary ? variantRows : pivotRows;
                 if (new PlanOrderOracle(engine, executionContext).matchesConstantSortPrefix(query.sql(), batchRows, legacy.exceptionMessage, cast.getPosition())) {

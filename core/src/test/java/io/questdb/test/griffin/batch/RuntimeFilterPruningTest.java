@@ -318,14 +318,15 @@ public class RuntimeFilterPruningTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 2_048);
         assertOnWorkers((engine, compiler, context, runtime) -> {
             // 1 single large row group (~20,000 rows, small 2 KiB pages -> many pages per column):
-            // - k_mono ascends 1..20_000 (page min/max pruning)
+            // - id / k_mono use explicit PLAIN so projected RG bytes stay above the 128 KiB PageIndex
+            //   threshold and k_mono spans ~80 pages instead of collapsing into 1 DELTA_BINARY_PACKED page
             // - k_step has constant blocks of 500 identical values (500 * 0, 500 * 1000, ..., 500 * 39000);
             //   explicit PLAIN keeps ~80 multi-page constant blocks instead of collapsing into 1 RLE-dict page
             engine.execute(
                     """
                             CREATE TABLE rf_pi_fact (
-                                id LONG,
-                                k_mono LONG,
+                                id LONG PARQUET(PLAIN),
+                                k_mono LONG PARQUET(PLAIN),
                                 k_step LONG PARQUET(PLAIN),
                                 payload VARCHAR,
                                 ts TIMESTAMP

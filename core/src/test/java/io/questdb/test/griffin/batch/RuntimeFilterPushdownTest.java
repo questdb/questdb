@@ -629,6 +629,76 @@ public class RuntimeFilterPushdownTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLargeSnowflakeCascadeDoesNotBypassSelectiveIntermediateBuild() throws Exception {
+        // Multi-hop snowflake (like TPC-H Q5/Q7/Q8/Q9 on SF>=10): intermediate dimension d1 has no static WHERE,
+        // so it looks statically unfiltered, yet upstream d2's cascaded runtime filter cuts d1 from 200_000 rows
+        // to 80_000 rows (> UNFILTERED_BUILD_BLOOM_LIMIT = 65_536). d1 must build and cascade its RF to f rather
+        // than bypassing with BUILD_HINT_UNFILTERED; when d2 keeps >= 7/8 of d1 (non-selective), d1 still bypasses.
+        assertOnWorkers((engine, compiler, context) -> {
+            engine.execute(
+                    """
+                            CREATE TABLE sf_lg_fact AS (
+                                SELECT
+                                    x id,
+                                    (x % 200_000 + 1)::INT k1
+                                FROM long_sequence(250_000)
+                            )""",
+                    context
+            );
+            engine.execute(
+                    """
+                            CREATE TABLE sf_lg_d1 AS (
+                                SELECT
+                                    x::INT k1,
+                                    (x % 20)::INT g
+                                FROM long_sequence(200_000)
+                            )""",
+                    context
+            );
+            engine.execute(
+                    """
+                            CREATE TABLE sf_lg_d2_sel AS (
+                                SELECT x::INT g FROM long_sequence(8)
+                            )""",
+                    context
+            );
+            engine.execute(
+                    """
+                            CREATE TABLE sf_lg_d2_all AS (
+                                SELECT (x - 1)::INT g FROM long_sequence(20)
+                            )""",
+                    context
+            );
+
+            // 1. Selective cascade: d2 keeps 8/20 = 40% of d1 (80_000 rows > 65_536). d1 must NOT bypass rf#1 for cost.
+            final String selectiveSql = "SELECT /*+ leading(f d1 d2) runtime_filter */ count(*) c"
+                    + " FROM sf_lg_fact f"
+                    + " JOIN sf_lg_d1 d1 ON f.k1 = d1.k1"
+                    + " JOIN sf_lg_d2_sel d2 ON d1.g = d2.g";
+            assertRows(selectiveSql, stripRfHint(selectiveSql), compiler, context);
+            final String selectiveAnalyze = explain("EXPLAIN ANALYZE " + selectiveSql, QueryEngine.BATCH, compiler, context);
+            TestUtils.assertContains(selectiveAnalyze, "rf#1: kept ");
+            Assert.assertFalse("selective cascaded build must not bypass rf#1 for cost:\n" + selectiveAnalyze,
+                    selectiveAnalyze.contains("rf#1: bypassed: cost"));
+
+            // 2. Non-selective cascade: d2 keeps 20/20 = 100% of d1 (200_000 rows). d1 must still bypass rf#1 for cost.
+            final String nonSelectiveSql = "SELECT /*+ leading(f d1 d2) runtime_filter */ count(*) c"
+                    + " FROM sf_lg_fact f"
+                    + " JOIN sf_lg_d1 d1 ON f.k1 = d1.k1"
+                    + " JOIN sf_lg_d2_all d2 ON d1.g = d2.g";
+            assertRows(nonSelectiveSql, stripRfHint(nonSelectiveSql), compiler, context);
+            final String nonSelectiveAnalyze = explain("EXPLAIN ANALYZE " + nonSelectiveSql, QueryEngine.BATCH, compiler, context);
+            TestUtils.assertContains(nonSelectiveAnalyze, "rf#1: bypassed: cost");
+
+            // 3. Re-execute selective query to verify per-driver pushedRows resets cleanly across executions.
+            final String selectiveReuseAnalyze = explain("EXPLAIN ANALYZE " + selectiveSql, QueryEngine.BATCH, compiler, context);
+            TestUtils.assertContains(selectiveReuseAnalyze, "rf#1: kept ");
+            Assert.assertFalse("reused selective cascade must not bypass rf#1 for cost:\n" + selectiveReuseAnalyze,
+                    selectiveReuseAnalyze.contains("rf#1: bypassed: cost"));
+        });
+    }
+
+    @Test
     public void testIndexScanAndLatestByWithLevel1RuntimeFilter() throws Exception {
         assertOnWorkers((engine, compiler, context) -> {
             engine.execute(
