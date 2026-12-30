@@ -52,9 +52,9 @@ import org.jetbrains.annotations.Nullable;
 
 /**
  * Factory for the SIMD-vectorized {@code read_csv()} SQL table function.
- * Implements {@link BatchScanProvider} for parallel batch execution in both
- * {@code mmap} and explicit {@code io} / {@code direct_io} read modes, and
- * provides a {@link ReadCsvRecordCursor} for the legacy query engine.
+ * Implements {@link BatchScanProvider} for parallel streaming {@code pread}
+ * batch execution across all read modes without {@code mmap}, and provides a
+ * streaming {@link ReadCsvRecordCursor} for the legacy query engine.
  */
 public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory implements BatchScanProvider {
     private final long dataStartOffset;
@@ -154,8 +154,7 @@ public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory i
                 hasHeader,
                 hasQuotes,
                 dataStartOffset,
-                estimatedRowBytes,
-                true
+                estimatedRowBytes
         );
     }
 
@@ -174,8 +173,7 @@ public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory i
                 hasHeader,
                 hasQuotes,
                 dataStartOffset,
-                estimatedRowBytes,
-                false
+                estimatedRowBytes
         );
     }
 
@@ -320,7 +318,28 @@ public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory i
             return Hash.hashMem64(prefixAddr, want) == prefixHash;
         }
 
+        /**
+         * Verifies that an already-open descriptor still has the same inode, size, and
+         * data modification time captured at compile time. Omits {@code ctime} so an
+         * atomic rename/unlink of the directory entry does not spuriously fail an
+         * in-flight read while in-place writes and truncations are detected.
+         */
+        public boolean matchesOpenFdData(FilesFacade ff, long fd, LPSZ path, long currentSize, long statBuf) {
+            return matchesStatInternal(ff, fd, path, currentSize, statBuf, false);
+        }
+
         public boolean matchesStat(FilesFacade ff, long fd, LPSZ path, long currentSize, long statBuf) {
+            return matchesStatInternal(ff, fd, path, currentSize, statBuf, true);
+        }
+
+        private boolean matchesStatInternal(
+                FilesFacade ff,
+                long fd,
+                LPSZ path,
+                long currentSize,
+                long statBuf,
+                boolean isCheckCtime
+        ) {
             if (currentSize != size) {
                 return false;
             }
@@ -329,13 +348,17 @@ public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory i
                         || ParquetFooterCache.fstatFileIdentity(Files.toOsFd(fd), statBuf) != 0) {
                     return false;
                 }
-                return Unsafe.getLong(statBuf) == dev
+                final boolean isDataMatch = Unsafe.getLong(statBuf) == dev
                         && Unsafe.getLong(statBuf + Long.BYTES) == ino
                         && Unsafe.getLong(statBuf + 2L * Long.BYTES) == size
                         && Unsafe.getLong(statBuf + 3L * Long.BYTES) == mtimeSec
-                        && Unsafe.getLong(statBuf + 4L * Long.BYTES) == mtimeNsec
-                        && Unsafe.getLong(statBuf + 5L * Long.BYTES) == ctimeSec
-                        && Unsafe.getLong(statBuf + 6L * Long.BYTES) == ctimeNsec;
+                        && Unsafe.getLong(statBuf + 4L * Long.BYTES) == mtimeNsec;
+                if (!isDataMatch) {
+                    return false;
+                }
+                return !isCheckCtime
+                        || (Unsafe.getLong(statBuf + 5L * Long.BYTES) == ctimeSec
+                        && Unsafe.getLong(statBuf + 6L * Long.BYTES) == ctimeNsec);
             }
             final long currentLastModified = ff.getLastModified(path);
             return lastModifiedMillis >= 0 && currentLastModified == lastModifiedMillis;

@@ -42,6 +42,7 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.Os;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
@@ -57,8 +58,12 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -1275,6 +1280,614 @@ public class ReadCsvTest extends AbstractCairoTest {
             assertExecutionFailsAllModes("SELECT * FROM read_csv('p1_48_overflow.csv', ',', true, 'val DOUBLE')", "failed to parse CSV field as DOUBLE");
             assertExecutionFailsAllModes("SELECT * FROM read_csv('p1_48_underflow.csv', ',', true, 'val DOUBLE')", "failed to parse CSV field as DOUBLE");
         });
+    }
+
+    @Test
+    public void testReadCsvNeverCallsMmapAcrossAllEnginesAndModes() throws Exception {
+        assertMemoryLeak(() -> {
+            final String smallFile = "p0_16_small_no_mmap.csv";
+            final StringBuilder small = new StringBuilder("id,label,val\n");
+            long expectedSmallSum = 0;
+            for (int i = 1; i <= 300; i++) {
+                small.append(i).append(",\"item_").append(i).append(",x\",").append(i * 2).append('\n');
+                expectedSmallSum += i;
+            }
+            writeCsv(smallFile, small.toString());
+
+            // > 4 MiB file exercising multi-window streaming with multiline quotes, bare CR in quotes, and 4-byte UTF-8.
+            final String largeFile = "p0_16_large_no_mmap.csv";
+            final int largeRows = 52_000;
+            final StringBuilder large = new StringBuilder(5_600_000);
+            large.append("id,note,val\n");
+            long expectedLargeSum = 0;
+            for (int i = 0; i < largeRows; i++) {
+                if (i % 500 == 0) {
+                    large.append(i).append(",\"multi_line_").append(i)
+                            .append("\nsecond_\"\"quoted\"\"_p\r_\uD83D\uDE80_payload_0123456789abcdef0123456789abcdef0123456789\",").append(i).append("\r\n");
+                } else {
+                    large.append(i).append(",\"row_payload_").append(i)
+                            .append("_0123456789abcdef0123456789abcdef0123456789abcdef0123456789\",").append(i).append('\n');
+                }
+                expectedLargeSum += i;
+            }
+            writeCsv(largeFile, large.toString());
+            Assert.assertTrue("large CSV must exceed 4 MiB sliding window",
+                    Files.size(java.nio.file.Path.of(root, largeFile)) > (4L << 20));
+
+            final AtomicBoolean isReadCsvActive = new AtomicBoolean();
+            final FilesFacade forbidMmapFf = new TestFilesFacadeImpl() {
+                @Override
+                public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                    if (isReadCsvActive.get()) {
+                        throw new AssertionError("read_csv must never call mmap [fd=" + fd + ", len=" + len + "]");
+                    }
+                    return super.mmap(fd, len, offset, flags, memoryTag);
+                }
+
+                @Override
+                public long mmapNoCache(long fd, long len, long offset, int flags, int memoryTag) {
+                    if (isReadCsvActive.get()) {
+                        throw new AssertionError("read_csv must never call mmapNoCache [fd=" + fd + ", len=" + len + "]");
+                    }
+                    return super.mmapNoCache(fd, len, offset, flags, memoryTag);
+                }
+            };
+
+            final String expectedSmall = "c\ts\n300\t" + expectedSmallSum + "\n";
+            final String expectedLarge = "c\ts\n" + largeRows + "\t" + expectedLargeSum + "\n";
+
+            for (String mode : ALL_MODES) {
+                final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                    @Override
+                    public ScanReadMode getBatchReadMode() {
+                        return ScanReadMode.of(mode);
+                    }
+
+                    @Override
+                    public int getBatchReadWorkerCount() {
+                        return 2;
+                    }
+
+                    @Override
+                    public FilesFacade getFilesFacade() {
+                        return forbidMmapFf;
+                    }
+
+                    @Override
+                    public CharSequence getSqlCopyInputRoot() {
+                        return root;
+                    }
+
+                    @Override
+                    public ScanReadMode resolveBatchReadMode() {
+                        return ScanReadMode.of(mode);
+                    }
+                };
+                isReadCsvActive.set(false);
+                try (
+                        CairoEngine eng = new CairoEngine(cfg);
+                        SqlCompiler compiler = eng.getSqlCompiler();
+                        SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(eng, 4)
+                ) {
+                    isReadCsvActive.set(true);
+                    final QueryEngine[] engines = "mmap".equals(mode)
+                            ? new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}
+                            : new QueryEngine[]{QueryEngine.BATCH};
+                    for (QueryEngine qe : engines) {
+                        ctx.setQueryEngine(qe);
+                        // Small file: auto-sniff, pass 1 + toTop()
+                        assertNoMmapQuery(compiler, ctx, "SELECT count(*) c, sum(id) s FROM read_csv('" + smallFile + "')", expectedSmall, qe + "/" + mode + "/small");
+                        // Large >4 MiB file: auto-sniff, explicit schema, WHERE, LIMIT, pass 1 + toTop()
+                        assertNoMmapQuery(compiler, ctx, "SELECT count(*) c, sum(id) s FROM read_csv('" + largeFile + "')", expectedLarge, qe + "/" + mode + "/large");
+                        assertNoMmapQuery(compiler, ctx, "SELECT count(*) c, sum(id) s FROM read_csv('" + largeFile + "', ',', true, 'id LONG, note VARCHAR, val LONG')", expectedLarge, qe + "/" + mode + "/large-explicit");
+                        assertNoMmapQuery(compiler, ctx, "SELECT count(*) c FROM read_csv('" + largeFile + "') WHERE id >= 50000", "c\n2000\n", qe + "/" + mode + "/where");
+                        assertNoMmapQuery(compiler, ctx, "SELECT id FROM read_csv('" + largeFile + "') LIMIT 3", "id\n0\n1\n2\n", qe + "/" + mode + "/limit");
+                    }
+                } finally {
+                    isReadCsvActive.set(false);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testMalformedMidFieldQuoteRejectedAndColumnDedupClean() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Exact P0-14 small reproducer: stray mid-field quotes must error, never drop rows.
+            writeCsv("p0_14_small.csv", "id,size\n1,\"a, b\"\n2,5\" pipe\n3,6\" pipe\n4,z\n");
+            assertExecutionFailsAllModes("SELECT * FROM read_csv('p0_14_small.csv')", "malformed quoted field");
+
+            // 2. Exact P0-14 large reproducer: stray quotes past 256-row sample must error, never drop rows.
+            final StringBuilder lost = new StringBuilder(200_000);
+            lost.append("id,size\n");
+            lost.append("0,\"quoted, seed\"\n");
+            for (int i = 1; i < 10_000; i++) {
+                if (i == 300) {
+                    lost.append(i).append(",5\" pipe\n");
+                } else if (i == 9_990) {
+                    lost.append(i).append(",6\" pipe\n");
+                } else {
+                    lost.append(i).append(",ok_").append(i).append('\n');
+                }
+            }
+            writeCsv("p0_14_lost.csv", lost.toString());
+            assertExecutionFailsAllModes("SELECT count(*) FROM read_csv('p0_14_lost.csv')", "malformed quoted field");
+
+            // LIMIT before a malformed quote in a later batch (past BATCH_ROW_COUNT) must succeed cleanly.
+            final StringBuilder lateBad = new StringBuilder(120_000);
+            lateBad.append("id,size\n");
+            lateBad.append("0,\"quoted, seed\"\n");
+            for (int i = 1; i < 6_000; i++) {
+                if (i == 5_000) {
+                    lateBad.append(i).append(",5\" pipe\n");
+                } else {
+                    lateBad.append(i).append(",ok_").append(i).append('\n');
+                }
+            }
+            writeCsv("p0_14_late_bad.csv", lateBad.toString());
+            assertExecutionFailsAllModes("SELECT count(*) FROM read_csv('p0_14_late_bad.csv')", "malformed quoted field");
+            assertAllModesExact(
+                    "SELECT id, size FROM read_csv('p0_14_late_bad.csv') LIMIT 3",
+                    "id\tsize\n0\tquoted, seed\n1\tok_1\n2\tok_2\n"
+            );
+
+            // 3. Cross-chunk (>4 MiB) stray mid-field quote opens non-RFC quote near chunk boundary without closing.
+            final StringBuilder crossChunk = new StringBuilder(6_000_000);
+            crossChunk.append("id,note\n");
+            crossChunk.append("0,\"seed, quoted\"\n");
+            for (int i = 1; i <= 60_000; i++) {
+                if (i == 51_000) {
+                    crossChunk.append(i).append(",5\" stray_cross_chunk_payload_0123456789abcdef0123456789abcdef0123456789abcdef\n");
+                } else {
+                    crossChunk.append(i).append(",plain_payload_").append(i)
+                            .append("_0123456789abcdef0123456789abcdef0123456789abcdef0123456789\n");
+                }
+            }
+            writeCsv("p0_14_cross_chunk.csv", crossChunk.toString());
+            Assert.assertTrue(Files.size(java.nio.file.Path.of(root, "p0_14_cross_chunk.csv")) > (4L << 20));
+            assertExecutionFailsAllModes("SELECT count(*) FROM read_csv('p0_14_cross_chunk.csv')", "malformed quoted field");
+
+            // 4. Column sanitization + deduplication without Rust double-suffixing (`a_b`, `a_b_1`, `a_b_2`).
+            writeCsv("dedup_cols.csv", "a.b,a_b,a.b\n1,2,3\n");
+            assertAllModesExact(
+                    "SELECT * FROM read_csv('dedup_cols.csv')",
+                    "a_b\ta_b_1\ta_b_2\n1\t2\t3\n"
+            );
+        });
+    }
+
+    @Test
+    public void testLargeMultiWindowStreamingParallelOomAndCancellation() throws Exception {
+        assertMemoryLeak(() -> {
+            // > 5 MiB CSV with multiline quoted fields crossing the 4 MiB boundary, quoted bare CR,
+            // escaped quotes, and 4-byte UTF-8.
+            final String file = "p0_16_multi_window.csv";
+            final int totalRows = 65_000;
+            final StringBuilder sb = new StringBuilder(6_000_000);
+            sb.append("id,note,v\n");
+            long expectedSum = 0;
+            for (int i = 0; i < totalRows; i++) {
+                if (i == 0 || i % 401 == 0) {
+                    sb.append(i).append(",\"line1_").append(i)
+                            .append("\nline2_\"\"esc\"\"_p\r_\uD83D\uDE80_padding_0123456789abcdef0123456789abcdef0123456789\",").append(i * 3L).append('\n');
+                } else {
+                    sb.append(i).append(",\"body_").append(i)
+                            .append("_padding_0123456789abcdef0123456789abcdef0123456789abcdef\",").append(i * 3L).append('\n');
+                }
+                expectedSum += i * 3L;
+            }
+            writeCsv(file, sb.toString());
+            Assert.assertTrue("file must span multiple 4 MiB windows",
+                    Files.size(java.nio.file.Path.of(root, file)) > (4L << 20));
+
+            final String aggSql = "SELECT count(*) c, sum(v) s FROM read_csv('" + file + "')";
+            final String expectedAgg = "c\ts\n" + totalRows + "\t" + expectedSum + "\n";
+
+            // Parity across LEGACY and BATCH (mmap, io, direct_io) including cursor.toTop() two-pass replay.
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine qe : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    final String[] modes = qe == QueryEngine.LEGACY ? new String[]{"mmap"} : ALL_MODES;
+                    sqlExecutionContext.setQueryEngine(qe);
+                    for (String mode : modes) {
+                        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
+                        try (RecordCursorFactory factory = select(aggSql);
+                             RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            final StringSink pass1 = new StringSink();
+                            CursorPrinter.println(cursor, factory.getMetadata(), pass1);
+                            TestUtils.assertEquals(qe + "/" + mode + " pass1", expectedAgg, pass1);
+                            cursor.toTop();
+                            final StringSink pass2 = new StringSink();
+                            CursorPrinter.println(cursor, factory.getMetadata(), pass2);
+                            TestUtils.assertEquals(qe + "/" + mode + " toTop", expectedAgg, pass2);
+                        }
+                    }
+                }
+
+                // Multi-driver 4-worker parallel CsvMorselScan over >4 MiB file (full scan + toTop + LIMIT).
+                TestUtils.execute(
+                        new TestWorkerPool("p0-16-csv-stream", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST),
+                        (poolEngine, poolCompiler, poolCtx) -> {
+                            final QueryEngine pPrev = poolCtx.getQueryEngine();
+                            poolCtx.setQueryEngine(QueryEngine.BATCH);
+                            try (RecordCursorFactory f = poolCompiler.compile(aggSql, poolCtx).getRecordCursorFactory();
+                                 RecordCursor c = f.getCursor(poolCtx)) {
+                                final StringSink out1 = new StringSink();
+                                CursorPrinter.println(c, f.getMetadata(), out1);
+                                TestUtils.assertEquals("4-worker pass1", expectedAgg, out1);
+                                c.toTop();
+                                final StringSink out2 = new StringSink();
+                                CursorPrinter.println(c, f.getMetadata(), out2);
+                                TestUtils.assertEquals("4-worker toTop", expectedAgg, out2);
+                            } finally {
+                                poolCtx.setQueryEngine(pPrev);
+                            }
+                        },
+                        configuration,
+                        LOG
+                );
+
+                // Tight MemoryTracker OOM in LEGACY and BATCH (mmap, io, direct_io) -> zero leaks.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 128 * 1024);
+                try {
+                    assertExecutionFailsAllModes(aggSql, "memory limit");
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                }
+
+                // Mid-stream cancellation via TripAtCheckCircuitBreaker in LEGACY and BATCH -> zero leaks.
+                for (QueryEngine qe : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    final TripAtCheckCircuitBreaker breaker = new TripAtCheckCircuitBreaker(sqlExecutionContext.getCircuitBreaker(), 2);
+                    try (SqlExecutionContextImpl cancelCtx = new SqlExecutionContextImpl(engine, 1)) {
+                        cancelCtx.with(breaker);
+                        cancelCtx.setQueryEngine(qe);
+                        try (RecordCursorFactory factory = select(aggSql);
+                             RecordCursor cursor = factory.getCursor(cancelCtx)) {
+                            while (cursor.hasNext()) {
+                                cursor.getRecord();
+                            }
+                            Assert.fail("expected cancellation in " + qe);
+                        } catch (CairoException e) {
+                            Assert.assertTrue("expected cancelled error in " + qe + ": " + e.getFlyweightMessage(),
+                                    e.isInterruption());
+                        }
+                    }
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+        });
+    }
+
+    @Test
+    public void testConcurrentTruncationOverwriteAndAtomicRenameSafety() throws Exception {
+        final AtomicBoolean isTruncateNextChunk = new AtomicBoolean();
+        final java.nio.file.Path truncPath = java.nio.file.Path.of(root, "p0_16_trunc.csv");
+        final TestFilesFacadeImpl truncFf = new TestFilesFacadeImpl() {
+            @Override
+            public long read(long fd, long buf, long len, long offset) {
+                if (offset > 0 && isTruncateNextChunk.compareAndSet(true, false)) {
+                    try (FileChannel ch = FileChannel.open(truncPath, StandardOpenOption.WRITE)) {
+                        ch.truncate(1024);
+                    } catch (IOException e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+                return super.read(fd, buf, len, offset);
+            }
+        };
+
+        // 1. Mid-scan truncation of a >4 MiB file must cleanly throw CairoException without SIGBUS or leaks.
+        assertMemoryLeak(truncFf, () -> {
+            final StringBuilder large = new StringBuilder(6_000_000);
+            large.append("id,note\n");
+            for (int i = 0; i < 65_000; i++) {
+                large.append(i).append(",\"payload_row_").append(i)
+                        .append("_0123456789abcdef0123456789abcdef0123456789abcdef0123456789\"\n");
+            }
+            final String largeContent = large.toString();
+            writeCsv("p0_16_healthy.csv", "id,v\n1,10\n2,20\n");
+
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine qe : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    final String[] modes = qe == QueryEngine.LEGACY ? new String[]{"mmap"} : ALL_MODES;
+                    sqlExecutionContext.setQueryEngine(qe);
+                    for (String mode : modes) {
+                        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
+                        writeCsv("p0_16_trunc.csv", largeContent);
+                        Assert.assertTrue(Files.size(truncPath) > (4L << 20));
+                        try (RecordCursorFactory factory = select("SELECT count(*) FROM read_csv('p0_16_trunc.csv')")) {
+                            isTruncateNextChunk.set(true);
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                while (cursor.hasNext()) {
+                                    cursor.getRecord();
+                                }
+                                Assert.fail("expected truncation error in " + qe + "/" + mode);
+                            } catch (CairoException e) {
+                                TestUtils.assertContains(qe + "/" + mode + ": " + e.getFlyweightMessage(),
+                                        e.getFlyweightMessage(), "CSV file changed while it was read");
+                            } finally {
+                                isTruncateNextChunk.set(false);
+                            }
+                        }
+                        // Engine must remain healthy after concurrent truncation error.
+                        final StringSink ok = new StringSink();
+                        printSql("SELECT sum(v) s FROM read_csv('p0_16_healthy.csv')", ok);
+                        TestUtils.assertEquals("post-truncation health " + qe + "/" + mode, "s\n30\n", ok);
+                    }
+                }
+            } finally {
+                isTruncateNextChunk.set(false);
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+        });
+
+        // 2. Small-file in-place overwrite between first row and EOF, and Unix atomic rename safety.
+        assertMemoryLeak(() -> {
+            final StringBuilder small = new StringBuilder(80_000);
+            small.append("id,v\n");
+            for (int i = 0; i < 3_000; i++) {
+                small.append(i).append(',').append(i * 10).append('\n');
+            }
+            final String smallContent = small.toString();
+
+            final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine qe : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    final String[] modes = qe == QueryEngine.LEGACY ? new String[]{"mmap"} : ALL_MODES;
+                    sqlExecutionContext.setQueryEngine(qe);
+                    for (String mode : modes) {
+                        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
+                        writeCsv("p0_16_overwrite.csv", smallContent);
+                        try (RecordCursorFactory factory = select("SELECT id, v FROM read_csv('p0_16_overwrite.csv')");
+                             RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            // Overwrite in place (truncating & changing size/mtime).
+                            writeCsv("p0_16_overwrite.csv", "id,v\n99,990\n");
+                            try {
+                                while (cursor.hasNext()) {
+                                    cursor.getRecord();
+                                }
+                                Assert.fail("expected in-place overwrite error in " + qe + "/" + mode);
+                            } catch (CairoException e) {
+                                TestUtils.assertContains(qe + "/" + mode + ": " + e.getFlyweightMessage(),
+                                        e.getFlyweightMessage(), "CSV file changed while it was read");
+                            }
+                        }
+                    }
+                }
+
+                // Atomic mv replacement on Unix: already-open descriptor must finish reading its
+                // original unlinked inode cleanly, while a subsequent query sees the new file.
+                if (!Os.isWindows()) {
+                    final int origRows = 65_000;
+                    final StringBuilder orig = new StringBuilder(6_000_000);
+                    orig.append("id,note\n");
+                    for (int i = 0; i < origRows; i++) {
+                        orig.append(i).append(",\"orig_payload_").append(i)
+                                .append("_0123456789abcdef0123456789abcdef0123456789abcdef0123456789\"\n");
+                    }
+                    final String origContent = orig.toString();
+                    for (QueryEngine qe : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                        final String[] modes = qe == QueryEngine.LEGACY ? new String[]{"mmap"} : ALL_MODES;
+                        sqlExecutionContext.setQueryEngine(qe);
+                        for (String mode : modes) {
+                            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
+                            writeCsv("p0_16_atomic.csv", origContent);
+                            writeCsv("p0_16_atomic.csv.tmp", "id,note\n1,new_row\n2,new_row_2\n");
+                            try (RecordCursorFactory factory = select("SELECT id, note FROM read_csv('p0_16_atomic.csv')");
+                                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                int seen = 0;
+                                Assert.assertTrue(cursor.hasNext());
+                                seen++;
+                                Files.move(
+                                        java.nio.file.Path.of(root, "p0_16_atomic.csv.tmp"),
+                                        java.nio.file.Path.of(root, "p0_16_atomic.csv"),
+                                        StandardCopyOption.REPLACE_EXISTING,
+                                        StandardCopyOption.ATOMIC_MOVE
+                                );
+                                while (cursor.hasNext()) {
+                                    seen++;
+                                }
+                                Assert.assertEquals("atomic mv must preserve open-fd snapshot in " + qe + "/" + mode,
+                                        origRows, seen);
+                            }
+                            final StringSink afterMv = new StringSink();
+                            printSql("SELECT count(*) c FROM read_csv('p0_16_atomic.csv')", afterMv);
+                            TestUtils.assertEquals("new query sees replaced file " + qe + "/" + mode, "c\n2\n", afterMv);
+                        }
+                    }
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
+                sqlExecutionContext.setQueryEngine(prev);
+            }
+        });
+    }
+
+    @Test
+    public void testCrossChunkHeaderValidationQuotedHeaderOnlyAndBomToTop() throws Exception {
+        assertMemoryLeak(() -> {
+            final int legacyWindow = 4 << 20;
+            final int batchSmallChunk = 256 << 10;
+
+            // 1. >4 MiB quoted header-only CSV ending in `\n` must succeed with 0 rows (pass 1 + toTop).
+            {
+                final String file = "l3_quoted_header_only_gt4m.csv";
+                final byte[] data = new byte[legacyWindow + 64];
+                data[0] = '"';
+                data[1] = 'a';
+                data[2] = '"';
+                data[3] = ',';
+                data[4] = '"';
+                java.util.Arrays.fill(data, 5, data.length - 2, (byte) 'h');
+                data[data.length - 2] = '"';
+                data[data.length - 1] = '\n';
+                Files.write(java.nio.file.Path.of(root, file), data);
+                final String sql = "SELECT count(*) c FROM read_csv('" + file + "', ',', true, 'a INT, b VARCHAR')";
+                assertAllModesWithToTop(sql, "c\n0\n");
+            }
+
+            // 2. Cross-chunk header boundary validation at BOTH 256 KiB (CsvMorselScan chunk 0/1)
+            // and 4 MiB (ReadCsvRecordCursor window 0/1):
+            //   (a) mid-field opening `"` at chunk 1 byte 0 -> rejected
+            //   (b) trailing junk after closing `"` at end of chunk 0 -> rejected
+            //   (c) `"\r` at end of chunk 0 + non-LF junk at chunk 1 byte 0 -> rejected
+            //   (d) valid `"\r\n` split across exact chunk 0/1 boundary -> succeeds with exact rows
+            final int[] boundaries = {batchSmallChunk, legacyWindow};
+            for (int bIdx = 0; bIdx < boundaries.length; bIdx++) {
+                final int boundary = boundaries[bIdx];
+                final String tag = "b" + bIdx;
+
+                // (a) Mid-field opening `"` at chunk 1 byte 0: `a,bbb...b` | `"c\n1,ok\n`
+                final byte[] midSuffix = "\"c\n1,ok\n".getBytes(StandardCharsets.UTF_8);
+                final byte[] midFile = new byte[boundary + midSuffix.length];
+                midFile[0] = 'a';
+                midFile[1] = ',';
+                java.util.Arrays.fill(midFile, 2, boundary, (byte) 'b');
+                System.arraycopy(midSuffix, 0, midFile, boundary, midSuffix.length);
+                Files.write(java.nio.file.Path.of(root, "l3_hdr_mid_" + tag + ".csv"), midFile);
+                assertExecutionFailsAllModes(
+                        "SELECT * FROM read_csv('l3_hdr_mid_" + tag + ".csv', ',', true, 'a INT, b VARCHAR')",
+                        "unterminated quoted field in CSV header"
+                );
+
+                // (b) Trailing junk after closing `"` at exact end of chunk 0: `"a","bbb...b"` | `junk\n1,ok\n`
+                final byte[] junkSuffix = "junk\n1,ok\n".getBytes(StandardCharsets.UTF_8);
+                final byte[] closeJunkFile = new byte[boundary + junkSuffix.length];
+                closeJunkFile[0] = '"';
+                closeJunkFile[1] = 'a';
+                closeJunkFile[2] = '"';
+                closeJunkFile[3] = ',';
+                closeJunkFile[4] = '"';
+                java.util.Arrays.fill(closeJunkFile, 5, boundary - 1, (byte) 'b');
+                closeJunkFile[boundary - 1] = '"';
+                System.arraycopy(junkSuffix, 0, closeJunkFile, boundary, junkSuffix.length);
+                Files.write(java.nio.file.Path.of(root, "l3_hdr_close_junk_" + tag + ".csv"), closeJunkFile);
+                assertExecutionFailsAllModes(
+                        "SELECT * FROM read_csv('l3_hdr_close_junk_" + tag + ".csv', ',', true, 'a INT, b VARCHAR')",
+                        "unterminated quoted field in CSV header"
+                );
+
+                // (c) `"\r` at exact end of chunk 0 + junk at chunk 1 byte 0: `"a","bbb...b"\r` | `junk\n1,ok\n`
+                final byte[] crJunkFile = new byte[boundary + junkSuffix.length];
+                crJunkFile[0] = '"';
+                crJunkFile[1] = 'a';
+                crJunkFile[2] = '"';
+                crJunkFile[3] = ',';
+                crJunkFile[4] = '"';
+                java.util.Arrays.fill(crJunkFile, 5, boundary - 2, (byte) 'b');
+                crJunkFile[boundary - 2] = '"';
+                crJunkFile[boundary - 1] = '\r';
+                System.arraycopy(junkSuffix, 0, crJunkFile, boundary, junkSuffix.length);
+                Files.write(java.nio.file.Path.of(root, "l3_hdr_cr_junk_" + tag + ".csv"), crJunkFile);
+                assertExecutionFailsAllModes(
+                        "SELECT * FROM read_csv('l3_hdr_cr_junk_" + tag + ".csv', ',', true, 'a INT, b VARCHAR')",
+                        "unterminated quoted field in CSV header"
+                );
+
+                // (d) Valid `"\r\n` split across exact chunk 0/1 boundary: `"a","bbb...b"\r` | `\n1,ok\n2,done\n`
+                final byte[] validCrSuffix = "\n1,ok\n2,done\n".getBytes(StandardCharsets.UTF_8);
+                final byte[] validCrFile = new byte[boundary + validCrSuffix.length];
+                validCrFile[0] = '"';
+                validCrFile[1] = 'a';
+                validCrFile[2] = '"';
+                validCrFile[3] = ',';
+                validCrFile[4] = '"';
+                java.util.Arrays.fill(validCrFile, 5, boundary - 2, (byte) 'b');
+                validCrFile[boundary - 2] = '"';
+                validCrFile[boundary - 1] = '\r';
+                System.arraycopy(validCrSuffix, 0, validCrFile, boundary, validCrSuffix.length);
+                Files.write(java.nio.file.Path.of(root, "l3_hdr_cr_ok_" + tag + ".csv"), validCrFile);
+                assertAllModesWithToTop(
+                        "SELECT * FROM read_csv('l3_hdr_cr_ok_" + tag + ".csv', ',', true, 'a INT, b VARCHAR')",
+                        "a\tb\n1\tok\n2\tdone\n"
+                );
+            }
+
+            // 3. >4 MiB UTF-8 BOM CSV (with header and headerless) + cursor.toTop() across LEGACY and BATCH.
+            final int bomRows = 65_000;
+            final StringBuilder bomBody = new StringBuilder(6_000_000);
+            long expectedBomSum = 0;
+            for (int i = 0; i < bomRows; i++) {
+                bomBody.append(i).append(",\"bom_payload_").append(i)
+                        .append("_0123456789abcdef0123456789abcdef0123456789abcdef0123456789\"\n");
+                expectedBomSum += i;
+            }
+            final byte[] utf8Bom = {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF};
+            final byte[] bodyBytes = bomBody.toString().getBytes(StandardCharsets.UTF_8);
+            final byte[] hdrBytes = "id,note\n".getBytes(StandardCharsets.UTF_8);
+
+            final ByteArrayOutputStream bomWithHdr = new ByteArrayOutputStream(3 + hdrBytes.length + bodyBytes.length);
+            bomWithHdr.write(utf8Bom);
+            bomWithHdr.write(hdrBytes);
+            bomWithHdr.write(bodyBytes);
+            Files.write(java.nio.file.Path.of(root, "l3_bom_hdr_gt4m.csv"), bomWithHdr.toByteArray());
+            Assert.assertTrue(Files.size(java.nio.file.Path.of(root, "l3_bom_hdr_gt4m.csv")) > legacyWindow);
+            assertAllModesWithToTop(
+                    "SELECT count(*) c, sum(id) s FROM read_csv('l3_bom_hdr_gt4m.csv')",
+                    "c\ts\n" + bomRows + "\t" + expectedBomSum + "\n"
+            );
+
+            final ByteArrayOutputStream bomNoHdr = new ByteArrayOutputStream(3 + bodyBytes.length);
+            bomNoHdr.write(utf8Bom);
+            bomNoHdr.write(bodyBytes);
+            Files.write(java.nio.file.Path.of(root, "l3_bom_nohdr_gt4m.csv"), bomNoHdr.toByteArray());
+            Assert.assertTrue(Files.size(java.nio.file.Path.of(root, "l3_bom_nohdr_gt4m.csv")) > legacyWindow);
+            assertAllModesWithToTop(
+                    "SELECT count(*) c, sum(id) s FROM read_csv('l3_bom_nohdr_gt4m.csv', ',', false, 'id LONG, note VARCHAR')",
+                    "c\ts\n" + bomRows + "\t" + expectedBomSum + "\n"
+            );
+        });
+    }
+
+    private void assertAllModesWithToTop(String sql, String expected) throws Exception {
+        final QueryEngine prev = sqlExecutionContext.getQueryEngine();
+        try {
+            for (QueryEngine qe : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                final String[] modes = qe == QueryEngine.LEGACY ? new String[]{"mmap"} : ALL_MODES;
+                sqlExecutionContext.setQueryEngine(qe);
+                for (String mode : modes) {
+                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
+                    try (RecordCursorFactory factory = select(sql);
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        final StringSink pass1 = new StringSink();
+                        CursorPrinter.println(cursor, factory.getMetadata(), pass1);
+                        TestUtils.assertEquals(qe + "/" + mode + " pass1: " + sql, expected, pass1);
+                        cursor.toTop();
+                        final StringSink pass2 = new StringSink();
+                        CursorPrinter.println(cursor, factory.getMetadata(), pass2);
+                        TestUtils.assertEquals(qe + "/" + mode + " toTop: " + sql, expected, pass2);
+                    }
+                }
+            }
+        } finally {
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
+            sqlExecutionContext.setQueryEngine(prev);
+        }
+    }
+
+    private static void assertNoMmapQuery(
+            SqlCompiler compiler,
+            SqlExecutionContextImpl ctx,
+            String sql,
+            String expected,
+            String label
+    ) throws SqlException {
+        try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory();
+             RecordCursor cursor = factory.getCursor(ctx)) {
+            final StringSink out1 = new StringSink();
+            CursorPrinter.println(cursor, factory.getMetadata(), out1);
+            TestUtils.assertEquals(label + " pass1", expected, out1);
+            cursor.toTop();
+            final StringSink out2 = new StringSink();
+            CursorPrinter.println(cursor, factory.getMetadata(), out2);
+            TestUtils.assertEquals(label + " toTop", expected, out2);
+        }
     }
 
     private void assertAllModesExact(String sql, String expected) throws Exception {

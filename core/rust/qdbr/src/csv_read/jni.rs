@@ -324,47 +324,47 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder
     }
 }
 
-/// Scans a raw mapped chunk in a single SIMD pass and writes three `i64` values to `out_desc_addr`:
-/// `[quote_parity (0 or 1), first_even_nl (-1 if none), first_odd_nl (-1 if none)]`.
+/// Scans `buf_addr[..buf_len]` in one SIMD pass to detect non-RFC-4180 quotes
+/// (an opening `"` in the middle of an unquoted field or non-delimiter text
+/// after a closing `"`) when a carried record crosses a chunk boundary inside quotes.
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_scanMappedChunkBoundary(
+pub extern "system" fn Java_io_questdb_griffin_engine_table_csv_CsvNativeDecoder_hasMalformedQuote(
     mut env: JNIEnv,
     _class: JClass,
     buf_addr: *const u8,
     buf_len: jlong,
     delimiter: jbyte,
-    out_desc_addr: *mut i64,
-) {
+    prev_byte: jint,
+    is_start_in_quote: jboolean,
+) -> jboolean {
     let env = &mut env;
-    match catch_unwind(AssertUnwindSafe(|| -> Result<(), CsvError> {
-        if buf_len < 0 || (buf_len > 0 && buf_addr.is_null()) || out_desc_addr.is_null() {
+    match catch_unwind(AssertUnwindSafe(|| -> Result<jboolean, CsvError> {
+        if buf_len < 0 || (buf_len > 0 && buf_addr.is_null()) {
             return Err(CsvError::invalid_config(
-                "invalid buffer passed to CsvNativeDecoder.scanMappedChunkBoundary",
+                "invalid buffer passed to CsvNativeDecoder.hasMalformedQuote",
             ));
         }
-        let st = if buf_len == 0 {
-            Default::default()
+        if buf_len == 0 {
+            return Ok(JNI_FALSE);
+        }
+        // SAFETY: caller guarantees `buf_addr` is readable for `buf_len` bytes.
+        let bytes = unsafe { slice::from_raw_parts(buf_addr, buf_len as usize) };
+        let prev = if prev_byte >= 0 {
+            Some(prev_byte as u8)
         } else {
-            // SAFETY: caller guarantees `buf_addr` is readable for `buf_len` bytes.
-            let bytes = unsafe { slice::from_raw_parts(buf_addr, buf_len as usize) };
-            scan_chunk_boundary(bytes, delimiter as u8, None, None, None, Tier::detect())
+            None
         };
-        // SAFETY: caller guarantees `out_desc_addr` points to at least 3 writable `i64` values.
-        unsafe {
-            *out_desc_addr = st.quote_parity as i64;
-            *out_desc_addr.add(1) = st.first_even_nl.map_or(-1, |v| v as i64);
-            *out_desc_addr.add(2) = st.first_odd_nl.map_or(-1, |v| v as i64);
-        }
-        Ok(())
+        let st = scan_chunk_boundary(bytes, delimiter as u8, prev, None, None, Tier::detect());
+        let is_bad = if is_start_in_quote != 0 {
+            st.had_non_rfc_quote_odd
+        } else {
+            st.had_non_rfc_quote_even
+        };
+        Ok(if is_bad { JNI_TRUE } else { JNI_FALSE })
     })) {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            throw_csv_err::<()>(env, err);
-        }
-        Err(_) => {
-            CairoException::new("panic in CsvNativeDecoder.scanMappedChunkBoundary")
-                .throw::<()>(env);
-        }
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => throw_csv_err(env, err),
+        Err(_) => CairoException::new("panic in CsvNativeDecoder.hasMalformedQuote").throw(env),
     }
 }
 

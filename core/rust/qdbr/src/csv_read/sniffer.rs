@@ -31,7 +31,7 @@
 use qdb_core::col_type::{ColumnType, ColumnTypeTag};
 
 use super::parsers::{
-    is_null_keyword, parse_date, parse_f64, parse_i64, parse_ipv4_dotted, parse_timestamp_us,
+    is_null_keyword, parse_date, parse_f64_copy, parse_i64, parse_ipv4_dotted, parse_timestamp_us,
     parse_uuid,
 };
 use super::{CsvError, CsvResult};
@@ -114,9 +114,15 @@ fn classify_value(raw: &[u8], was_quoted: bool) -> InferredKind {
     if parse_i64(raw).is_ok() {
         return InferredKind::Long;
     }
-    // Exclude non-finite words ("inf", "infinity", "nan") from numeric sniffing so text
-    // columns or header names containing them are not misclassified as DOUBLE.
-    if parse_f64(raw).is_ok_and(|v| v.is_finite()) {
+    // Exclude non-finite words ("inf", "infinity", "nan"), Java float suffixes ("10d"/"5f"),
+    // hex floats ("0x1p3"), and surrounding whitespace from numeric sniffing while matching
+    // parse_f64_copy's exact overflow/underflow rules so sniffed DOUBLE columns always parse.
+    if raw.last().is_some_and(|&b| b.is_ascii_digit() || b == b'.')
+        && matches!(raw[0], b'0'..=b'9' | b'+' | b'-' | b'.')
+        && !raw.contains(&b'x')
+        && !raw.contains(&b'X')
+        && parse_f64_copy(raw).is_ok_and(|v| v.is_finite())
+    {
         return InferredKind::Double;
     }
     if raw.len() == 10 && raw[4] == b'-' && parse_date(raw).is_ok() {
@@ -505,9 +511,8 @@ pub fn sniff_sample_with_eof(
     let column_types: Vec<ColumnType> = final_kinds.iter().map(|k| k.to_column_type()).collect();
 
     let mut column_names = Vec::with_capacity(col_count);
-    let mut used_names = std::collections::HashSet::new();
     for (c, header_field) in rows[0].fields.iter().enumerate().take(col_count) {
-        let base_name = if has_header {
+        let name = if has_header {
             let raw = String::from_utf8_lossy(&header_field.bytes)
                 .trim()
                 .to_string();
@@ -519,14 +524,6 @@ pub fn sniff_sample_with_eof(
         } else {
             format!("f{c}")
         };
-        let mut name = base_name.clone();
-        let mut key = name.to_ascii_lowercase();
-        let mut suffix = 1usize;
-        while !used_names.insert(key) {
-            name = format!("{base_name}_{suffix}");
-            key = name.to_ascii_lowercase();
-            suffix += 1;
-        }
         column_names.push(name);
     }
 

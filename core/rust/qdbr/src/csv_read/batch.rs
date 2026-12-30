@@ -167,6 +167,93 @@ impl CsvColumnBuffer {
     }
 }
 
+/// Result of framing one L2-hot tile of rows from the current window.
+enum TileFrameOutcome {
+    Ready { has_irregular_cols: bool },
+    EofUnterminatedQuote,
+}
+
+/// Streaming SIMD structural scan cursor within one `<= 1 GiB` input window,
+/// shared by both `parse_batch` (`read_csv`) and `parse_batch_copy` (`COPY`).
+struct WindowScanner {
+    scan_pos: usize,
+    in_quote: bool,
+    tok_len: usize,
+    tok_cur: usize,
+    row_start: usize,
+    had_quotes: bool,
+    is_ascii: bool,
+    first_malformed_quote: Option<usize>,
+}
+
+impl WindowScanner {
+    fn new() -> Self {
+        Self {
+            scan_pos: 0,
+            in_quote: false,
+            tok_len: 0,
+            tok_cur: 0,
+            row_start: 0,
+            had_quotes: false,
+            is_ascii: true,
+            first_malformed_quote: None,
+        }
+    }
+
+    fn refill_tokens(
+        &mut self,
+        tokens: &mut AcVec<u32>,
+        window: &[u8],
+        config: ScanConfig,
+        want_tokens: usize,
+        tier: Tier,
+    ) -> CsvResult<()> {
+        // Compact leftover partial-row tokens to the front of `tokens`.
+        let leftover = self.tok_len - self.tok_cur;
+        if leftover > 0 && self.tok_cur > 0 {
+            // SAFETY: ranges lie inside `tokens`.
+            unsafe {
+                ptr::copy(
+                    tokens.as_ptr().add(self.tok_cur),
+                    tokens.as_mut_ptr(),
+                    leftover,
+                );
+            }
+        }
+        self.tok_cur = 0;
+        self.tok_len = leftover;
+
+        // Ensure enough headroom in `tokens` beyond leftover tokens.
+        if tokens.len() - self.tok_len < 64 {
+            let new_len = tokens.len() + DEFAULT_TOKEN_CAP;
+            tokens.resize(new_len, 0)?;
+        }
+
+        // Bound each SIMD scan to what the remaining batch rows need (+ headroom)
+        // so narrow schemas do not scan and discard 8x excess tokens per batch.
+        let avail = tokens.len() - self.tok_len;
+        let cap = want_tokens.max(256).min(avail);
+        let out = scan_structural(
+            window,
+            self.scan_pos,
+            window.len(),
+            config,
+            self.in_quote,
+            &mut tokens[self.tok_len..self.tok_len + cap],
+            tier,
+        );
+        self.scan_pos += out.bytes_consumed;
+        self.tok_len += out.tokens_written;
+        self.in_quote = out.in_quote;
+        self.had_quotes |= out.had_quotes;
+        self.is_ascii &= out.is_all_ascii;
+        if self.first_malformed_quote.is_none() {
+            self.first_malformed_quote = out.malformed_quote_offset;
+        }
+        Ok(())
+    }
+}
+
 /// Reusable per-batch columnar buffers and SIMD staging memory, tracked through
 /// QuestDB's `QdbAllocator` / `MemoryTracker`.
 pub struct CsvBatchBuffers {
@@ -340,6 +427,256 @@ impl CsvBatchBuffers {
         Ok(())
     }
 
+    fn validate_and_prepare(&mut self, num_file_cols: usize, max_rows: usize) -> CsvResult<()> {
+        if num_file_cols == 0 {
+            return Err(CsvError::invalid_config(
+                "CSV file column count must be > 0",
+            ));
+        }
+        for spec in &self.specs {
+            if spec.file_col_idx >= num_file_cols {
+                return Err(CsvError::invalid_config(format!(
+                    "projected CSV column index {} out of bounds for file with {num_file_cols} columns",
+                    spec.file_col_idx
+                )));
+            }
+        }
+        // Ensure token buffer can hold at least a full row + 64 SIMD headroom slots.
+        let min_tokens = (num_file_cols.saturating_mul(4)).max(DEFAULT_TOKEN_CAP) + 64;
+        if self.tokens.len() < min_tokens {
+            self.tokens.resize(min_tokens, 0)?;
+        }
+        self.reset_for_batch(max_rows)
+    }
+
+    /// Frames up to `row_limit` complete rows into `row_starts` / `row_tok_starts`
+    /// (and `row_col_counts` when `IS_COPY` is true), refilling SIMD structural tokens
+    /// as needed.
+    #[allow(clippy::too_many_arguments)]
+    fn frame_tile<const IS_COPY: bool>(
+        &mut self,
+        window: &[u8],
+        window_base: usize,
+        window_is_eof: bool,
+        config: ScanConfig,
+        num_file_cols: usize,
+        row_limit: usize,
+        rows_remaining: usize,
+        has_omitted_cols: bool,
+        tier: Tier,
+        scanner: &mut WindowScanner,
+    ) -> CsvResult<TileFrameOutcome> {
+        let window_len = window.len();
+        self.row_starts.clear();
+        self.row_tok_starts.clear();
+        if IS_COPY {
+            self.row_col_counts.clear();
+        }
+        let mut has_irregular_cols = false;
+
+        loop {
+            while self.row_starts.len() < row_limit && scanner.tok_cur < scanner.tok_len {
+                let row_tok_start = scanner.tok_cur;
+                if num_file_cols == 1 {
+                    let t = self.tokens[scanner.tok_cur];
+                    if (t & NL_BIT) != 0 {
+                        let line_end = (t & POS_MASK) as usize;
+                        if !IS_COPY {
+                            if let Some(bad_off) = scanner.first_malformed_quote {
+                                if bad_off <= line_end {
+                                    return Err(malformed_quote_error(window_base + bad_off));
+                                }
+                            }
+                        } else if line_end == scanner.row_start
+                            || (line_end == scanner.row_start + 1
+                                && window[scanner.row_start] == b'\r')
+                        {
+                            // Blank line: skip matching AbstractTextLexer.onLineEnd.
+                            scanner.row_start = line_end + 1;
+                            scanner.tok_cur += 1;
+                            continue;
+                        }
+                        self.row_starts.push(scanner.row_start as u32)?;
+                        self.row_tok_starts.push(row_tok_start as u32)?;
+                        if IS_COPY {
+                            self.row_col_counts.push(1)?;
+                        }
+                        scanner.row_start = line_end + 1;
+                        scanner.tok_cur += 1;
+                        continue;
+                    }
+                }
+
+                let mut c = scanner.tok_cur;
+                let mut found_nl = false;
+                while c < scanner.tok_len {
+                    let t = self.tokens[c];
+                    if (t & NL_BIT) != 0 {
+                        let line_end = (t & POS_MASK) as usize;
+                        let col_count = (c - row_tok_start) + 1;
+                        if IS_COPY {
+                            if col_count == 1
+                                && (line_end == scanner.row_start
+                                    || (line_end == scanner.row_start + 1
+                                        && window[scanner.row_start] == b'\r'))
+                            {
+                                // Blank line: skip matching AbstractTextLexer.onLineEnd.
+                                scanner.row_start = line_end + 1;
+                                scanner.tok_cur = c + 1;
+                                found_nl = true;
+                                break;
+                            }
+                            if col_count > num_file_cols && has_omitted_cols {
+                                return Err(CsvError::fallback(
+                                    "extra trailing CSV fields with omitted target columns",
+                                ));
+                            }
+                            if col_count != num_file_cols {
+                                has_irregular_cols = true;
+                            }
+                            self.row_col_counts.push(col_count as u32)?;
+                        } else {
+                            if let Some(bad_off) = scanner.first_malformed_quote {
+                                if bad_off <= line_end {
+                                    return Err(malformed_quote_error(window_base + bad_off));
+                                }
+                            }
+                            if col_count != num_file_cols {
+                                return Err(CsvError::syntax(format!(
+                                    "CSV row has {col_count} columns, expected {num_file_cols} [byteOffset={}]",
+                                    window_base + scanner.row_start
+                                )));
+                            }
+                        }
+                        self.row_starts.push(scanner.row_start as u32)?;
+                        self.row_tok_starts.push(row_tok_start as u32)?;
+                        scanner.row_start = line_end + 1;
+                        scanner.tok_cur = c + 1;
+                        found_nl = true;
+                        break;
+                    }
+                    c += 1;
+                }
+                if !found_nl {
+                    if !IS_COPY {
+                        if let Some(bad_off) = scanner.first_malformed_quote {
+                            if bad_off >= scanner.row_start && self.row_starts.is_empty() {
+                                return Err(malformed_quote_error(window_base + bad_off));
+                            }
+                        }
+                        let seen = scanner.tok_len - row_tok_start;
+                        if seen >= num_file_cols {
+                            return Err(CsvError::syntax(format!(
+                                "CSV row has more than {num_file_cols} columns [byteOffset={}]",
+                                window_base + scanner.row_start
+                            )));
+                        }
+                    }
+                    break;
+                }
+            }
+
+            if self.row_starts.len() >= row_limit {
+                return Ok(TileFrameOutcome::Ready { has_irregular_cols });
+            }
+
+            if scanner.scan_pos < window_len {
+                // Flush already-framed rows BEFORE compacting `self.tokens`, so
+                // `self.row_tok_starts` indexes remain valid during column sweeping.
+                if !self.row_starts.is_empty() {
+                    return Ok(TileFrameOutcome::Ready { has_irregular_cols });
+                }
+                let want_tokens = rows_remaining
+                    .saturating_mul(num_file_cols)
+                    .saturating_add(64);
+                scanner.refill_tokens(&mut self.tokens, window, config, want_tokens, tier)?;
+                continue;
+            }
+
+            // Reached end of window (`scanner.scan_pos == window_len`).
+            if !self.row_starts.is_empty() {
+                return Ok(TileFrameOutcome::Ready { has_irregular_cols });
+            }
+
+            if !IS_COPY {
+                if let Some(bad_off) = scanner.first_malformed_quote {
+                    if bad_off >= scanner.row_start {
+                        return Err(malformed_quote_error(window_base + bad_off));
+                    }
+                }
+            }
+
+            if window_is_eof {
+                if scanner.in_quote {
+                    return Ok(TileFrameOutcome::EofUnterminatedQuote);
+                }
+                if scanner.row_start < window_len {
+                    let row_tok_start = scanner.tok_cur;
+                    let col_count = (scanner.tok_len - row_tok_start) + 1;
+                    if IS_COPY {
+                        if col_count == 1
+                            && scanner.row_start + 1 == window_len
+                            && window[scanner.row_start] == b'\r'
+                        {
+                            scanner.row_start = window_len;
+                            scanner.tok_cur = scanner.tok_len;
+                            return Ok(TileFrameOutcome::Ready { has_irregular_cols });
+                        }
+                        if col_count > num_file_cols && has_omitted_cols {
+                            return Err(CsvError::fallback(
+                                "extra trailing CSV fields with omitted target columns",
+                            ));
+                        }
+                        if col_count != num_file_cols {
+                            has_irregular_cols = true;
+                        }
+                        self.row_col_counts.push(col_count as u32)?;
+                    } else if col_count != num_file_cols {
+                        return Err(CsvError::syntax(format!(
+                            "CSV row at EOF has {col_count} columns, expected {num_file_cols} [byteOffset={}]",
+                            window_base + scanner.row_start
+                        )));
+                    }
+                    // Final line without trailing `\n`: synthesize an implicit NL token at `window_len`.
+                    if scanner.tok_len >= self.tokens.len() {
+                        self.tokens.push(0)?;
+                    }
+                    self.tokens[scanner.tok_len] = (window_len as u32) | NL_BIT;
+                    scanner.tok_len += 1;
+                    self.row_starts.push(scanner.row_start as u32)?;
+                    self.row_tok_starts.push(row_tok_start as u32)?;
+                    scanner.row_start = window_len;
+                    scanner.tok_cur = scanner.tok_len;
+                }
+            }
+            return Ok(TileFrameOutcome::Ready { has_irregular_cols });
+        }
+    }
+
+    fn finish_window(
+        &mut self,
+        cursor: &mut usize,
+        window_base: usize,
+        row_start: usize,
+        row_count: usize,
+    ) {
+        // Convert any spilled VARCHAR/SYMBOL arena offsets to stable absolute pointers now that
+        // `self.unescape_arena` will no longer reallocate for this batch.
+        if self.has_spilled_varchar {
+            let arena_base = self.unescape_arena.as_ptr() as u64;
+            for (col, spec) in self.columns.iter_mut().zip(self.specs.iter()) {
+                if matches!(
+                    spec.col_type.tag(),
+                    ColumnTypeTag::Varchar | ColumnTypeTag::VarcharSlice | ColumnTypeTag::Symbol
+                ) {
+                    fixup_spilled_varchar_slices(&mut col.aux_vec, arena_base);
+                }
+            }
+        }
+        *cursor = window_base + row_start;
+        self.row_count = row_count;
+    }
+
     /// Parses up to `max_rows` complete rows from `input[*cursor..end]` into
     /// this batch's columnar buffers, advancing `*cursor` past the last parsed
     /// row.
@@ -388,37 +725,19 @@ impl CsvBatchBuffers {
         tier: Tier,
         max_window_bytes: usize,
     ) -> CsvResult<usize> {
+        let end = end.min(input.len());
         if num_file_cols == 0 {
             return Err(CsvError::invalid_config(
                 "CSV file column count must be > 0",
             ));
         }
-        for spec in &self.specs {
-            if spec.file_col_idx >= num_file_cols {
-                return Err(CsvError::invalid_config(format!(
-                    "projected CSV column index {} out of bounds for file with {num_file_cols} columns",
-                    spec.file_col_idx
-                )));
-            }
-        }
-        let end = end.min(input.len());
         if *cursor >= end || max_rows == 0 {
-            self.row_count = 0;
+            self.validate_and_prepare(num_file_cols, 0)?;
             return Ok(0);
         }
-
-        // Ensure token buffer can hold at least a full row + 64 SIMD headroom slots.
-        let min_tokens = (num_file_cols.saturating_mul(4)).max(DEFAULT_TOKEN_CAP) + 64;
-        if self.tokens.len() < min_tokens {
-            self.tokens.resize(min_tokens, 0)?;
-        }
-
-        self.reset_for_batch(max_rows)?;
+        self.validate_and_prepare(num_file_cols, max_rows)?;
 
         let config = ScanConfig { delimiter, has_quotes };
-        let mut total_rows = 0usize;
-
-        // Bound each window to <= max_window_bytes (1 GiB) so relative u32 offsets never overflow.
         let window_base = *cursor;
         let window_end =
             end.min(window_base.saturating_add(max_window_bytes.min(MAX_WINDOW_BYTES)));
@@ -426,155 +745,31 @@ impl CsvBatchBuffers {
         let window = &input[window_base..window_end];
         let window_len = window.len();
 
-        let mut scan_pos = 0usize;
-        let mut in_quote = false;
-        let mut tok_len = 0usize;
-        let mut tok_cur = 0usize;
-        let mut row_start = 0usize;
-        let mut window_had_quotes = false;
-        let mut window_is_ascii = true;
+        let mut scanner = WindowScanner::new();
+        let mut total_rows = 0usize;
 
         while total_rows < max_rows {
-            let tile_want = (max_rows - total_rows).min(TILE_ROWS);
-            self.row_starts.clear();
-            self.row_tok_starts.clear();
-
-            // Fill a tile of complete rows, scanning additional 64B SIMD blocks as needed.
-            loop {
-                // Frame as many complete rows as available in `tokens[tok_cur..tok_len]`.
-                while self.row_starts.len() < tile_want && tok_cur < tok_len {
-                    let row_tok_start = tok_cur;
-                    // Fast path: check if the expected newline token sits at `row_tok_start + num_file_cols - 1`.
-                    if num_file_cols == 1 {
-                        let t = self.tokens[tok_cur];
-                        if (t & NL_BIT) != 0 {
-                            self.row_starts.push(row_start as u32)?;
-                            self.row_tok_starts.push(row_tok_start as u32)?;
-                            row_start = ((t & POS_MASK) as usize) + 1;
-                            tok_cur += 1;
-                            continue;
-                        }
-                    }
-
-                    // Scan tokens of this row until NL_BIT or end of buffered tokens.
-                    let mut c = tok_cur;
-                    let mut found_nl = false;
-                    while c < tok_len {
-                        let t = self.tokens[c];
-                        if (t & NL_BIT) != 0 {
-                            let col_count = (c - row_tok_start) + 1;
-                            if col_count != num_file_cols {
-                                return Err(CsvError::syntax(format!(
-                                    "CSV row has {col_count} columns, expected {num_file_cols} [byteOffset={}]",
-                                    window_base + row_start
-                                )));
-                            }
-                            self.row_starts.push(row_start as u32)?;
-                            self.row_tok_starts.push(row_tok_start as u32)?;
-                            row_start = ((t & POS_MASK) as usize) + 1;
-                            tok_cur = c + 1;
-                            found_nl = true;
-                            break;
-                        }
-                        c += 1;
-                    }
-                    if !found_nl {
-                        let seen = tok_len - row_tok_start;
-                        if seen >= num_file_cols {
-                            return Err(CsvError::syntax(format!(
-                                "CSV row has more than {num_file_cols} columns [byteOffset={}]",
-                                window_base + row_start
-                            )));
-                        }
-                        break;
-                    }
+            let rows_remaining = max_rows - total_rows;
+            let tile_want = rows_remaining.min(TILE_ROWS);
+            match self.frame_tile::<false>(
+                window,
+                window_base,
+                window_is_eof,
+                config,
+                num_file_cols,
+                tile_want,
+                rows_remaining,
+                false,
+                tier,
+                &mut scanner,
+            )? {
+                TileFrameOutcome::EofUnterminatedQuote => {
+                    return Err(CsvError::syntax(format!(
+                        "unterminated quoted field at EOF [byteOffset={}]",
+                        window_base + scanner.row_start
+                    )));
                 }
-
-                if self.row_starts.len() >= tile_want {
-                    break;
-                }
-
-                // Need more structural tokens from SIMD scanner.
-                if scan_pos < window_len {
-                    // Flush already-framed rows BEFORE compacting `self.tokens`, so
-                    // `self.row_tok_starts` indexes remain valid during column sweeping.
-                    if !self.row_starts.is_empty() {
-                        break;
-                    }
-
-                    // Compact leftover partial-row tokens to the front of `self.tokens`.
-                    let leftover = tok_len - tok_cur;
-                    if leftover > 0 && tok_cur > 0 {
-                        // SAFETY: ranges lie inside `self.tokens`.
-                        unsafe {
-                            ptr::copy(
-                                self.tokens.as_ptr().add(tok_cur),
-                                self.tokens.as_mut_ptr(),
-                                leftover,
-                            );
-                        }
-                    }
-                    tok_cur = 0;
-                    tok_len = leftover;
-
-                    // Ensure enough headroom in `self.tokens` beyond leftover tokens.
-                    if self.tokens.len() - tok_len < 64 {
-                        let new_len = self.tokens.len() + DEFAULT_TOKEN_CAP;
-                        self.tokens.resize(new_len, 0)?;
-                    }
-
-                    let out = scan_structural(
-                        window,
-                        scan_pos,
-                        window_len,
-                        config,
-                        in_quote,
-                        &mut self.tokens[tok_len..],
-                        tier,
-                    );
-                    scan_pos += out.bytes_consumed;
-                    tok_len += out.tokens_written;
-                    in_quote = out.in_quote;
-                    window_had_quotes |= out.had_quotes;
-                    window_is_ascii &= out.is_all_ascii;
-                    continue;
-                }
-
-                // Reached end of window (`scan_pos == window_len`).
-                if !self.row_starts.is_empty() {
-                    // Flush already-framed rows before handling EOF tail.
-                    break;
-                }
-
-                if window_is_eof {
-                    if in_quote {
-                        return Err(CsvError::syntax(format!(
-                            "unterminated quoted field at EOF [byteOffset={}]",
-                            window_base + row_start
-                        )));
-                    }
-                    if row_start < window_len {
-                        // Final line without trailing `\n`: synthesize an implicit NL token at `window_len`.
-                        let row_tok_start = tok_cur;
-                        let col_count = (tok_len - row_tok_start) + 1;
-                        if col_count != num_file_cols {
-                            return Err(CsvError::syntax(format!(
-                                "CSV row at EOF has {col_count} columns, expected {num_file_cols} [byteOffset={}]",
-                                window_base + row_start
-                            )));
-                        }
-                        if tok_len >= self.tokens.len() {
-                            self.tokens.push(0)?;
-                        }
-                        self.tokens[tok_len] = (window_len as u32) | NL_BIT;
-                        tok_len += 1;
-                        self.row_starts.push(row_start as u32)?;
-                        self.row_tok_starts.push(row_tok_start as u32)?;
-                        row_start = window_len;
-                        tok_cur = tok_len;
-                    }
-                }
-                break;
+                TileFrameOutcome::Ready { .. } => {}
             }
 
             let tile_n = self.row_starts.len();
@@ -582,53 +777,42 @@ impl CsvBatchBuffers {
                 break;
             }
 
-            // Sweep ONLY projected columns in column-major order across this L2-hot tile!
+            // Sweep ONLY projected columns in column-major order across this L2-hot tile.
             for proj_idx in 0..self.specs.len() {
                 let spec = self.specs[proj_idx];
-                self.parse_column_tile(
+                self.parse_column_tile::<false>(
                     window,
                     proj_idx,
                     spec,
+                    TS_FMT_ISO_FLEXIBLE,
                     num_file_cols,
                     tile_n,
-                    window_had_quotes,
-                    window_is_ascii,
+                    scanner.had_quotes,
+                    scanner.is_ascii,
                 )?;
             }
 
             total_rows += tile_n;
 
-            if row_start >= window_len && scan_pos >= window_len {
+            if scanner.row_start >= window_len && scanner.scan_pos >= window_len {
                 break;
             }
-            if !window_is_eof && scan_pos >= window_len && tok_cur >= tok_len {
+            if !window_is_eof
+                && scanner.scan_pos >= window_len
+                && scanner.tok_cur >= scanner.tok_len
+            {
                 // Stop before an incomplete trailing line in a non-EOF chunk.
                 break;
             }
         }
 
-        if total_rows == 0 && row_start == 0 && window_end < end {
+        if total_rows == 0 && scanner.row_start == 0 && window_end < end {
             return Err(CsvError::syntax(format!(
                 "CSV record exceeds maximum supported length of {max_window_bytes} bytes [byteOffset={window_base}]"
             )));
         }
 
-        // Convert any spilled VARCHAR/SYMBOL arena offsets to stable absolute pointers now that
-        // `self.unescape_arena` will no longer reallocate for this batch.
-        if self.has_spilled_varchar {
-            let arena_base = self.unescape_arena.as_ptr() as u64;
-            for (col, spec) in self.columns.iter_mut().zip(self.specs.iter()) {
-                if matches!(
-                    spec.col_type.tag(),
-                    ColumnTypeTag::Varchar | ColumnTypeTag::VarcharSlice | ColumnTypeTag::Symbol
-                ) {
-                    fixup_spilled_varchar_slices(&mut col.aux_vec, arena_base);
-                }
-            }
-        }
-
-        *cursor = window_base + row_start;
-        self.row_count = total_rows;
+        self.finish_window(cursor, window_base, scanner.row_start, total_rows);
         Ok(total_rows)
     }
 
@@ -655,30 +839,12 @@ impl CsvBatchBuffers {
         opts: CsvCopyOptions<'_>,
         tier: Tier,
     ) -> Result<CopyBatchOutcome, CopyBatchError> {
-        if num_file_cols == 0 {
-            return Err(CsvError::invalid_config("CSV file column count must be > 0").into());
-        }
-        for spec in &self.specs {
-            if spec.file_col_idx >= num_file_cols {
-                return Err(CsvError::invalid_config(format!(
-                    "projected CSV column index {} out of bounds for file with {num_file_cols} columns",
-                    spec.file_col_idx
-                ))
-                .into());
-            }
-        }
         let end = end.min(input.len());
         if *cursor >= end || max_rows == 0 {
-            self.row_count = 0;
+            self.validate_and_prepare(num_file_cols, 0)?;
             return Ok(CopyBatchOutcome::default());
         }
-
-        let min_tokens = (num_file_cols.saturating_mul(4)).max(DEFAULT_TOKEN_CAP) + 64;
-        if self.tokens.len() < min_tokens {
-            self.tokens.resize(min_tokens, 0).map_err(CsvError::from)?;
-        }
-
-        self.reset_for_batch(max_rows)?;
+        self.validate_and_prepare(num_file_cols, max_rows)?;
 
         let config = ScanConfig { delimiter, has_quotes };
         let mut outcome = CopyBatchOutcome::default();
@@ -689,223 +855,58 @@ impl CsvBatchBuffers {
         let window_is_eof = is_eof && window_end == end;
         let window = &input[window_base..window_end];
         let window_len = window.len();
-
         let num_proj = self.specs.len();
 
-        let mut scan_pos = 0usize;
-        let mut in_quote = false;
-        let mut tok_len = 0usize;
-        let mut tok_cur = 0usize;
-        let mut row_start = 0usize;
-        let mut window_had_quotes = false;
-        let mut window_is_ascii = true;
+        let mut scanner = WindowScanner::new();
         let mut cur_line = opts.start_line_num;
 
         while outcome.rows_valid < max_rows && outcome.rows_seen < max_seen_rows {
-            let tile_want = (max_rows - outcome.rows_valid).min(TILE_ROWS);
-            self.row_starts.clear();
-            self.row_tok_starts.clear();
-            self.row_col_counts.clear();
-            let mut tile_has_irregular_cols = false;
+            let rows_remaining =
+                (max_rows - outcome.rows_valid).min(max_seen_rows - outcome.rows_seen);
+            let tile_want = rows_remaining.min(TILE_ROWS);
             let tile_start_line = cur_line;
 
-            loop {
-                while self.row_starts.len() < tile_want
-                    && outcome.rows_seen + self.row_starts.len() < max_seen_rows
-                    && tok_cur < tok_len
-                {
-                    let row_tok_start = tok_cur;
-                    if num_file_cols == 1 {
-                        let t = self.tokens[tok_cur];
-                        if (t & NL_BIT) != 0 {
-                            let line_end = (t & POS_MASK) as usize;
-                            if line_end == row_start
-                                || (line_end == row_start + 1 && window[row_start] == b'\r')
-                            {
-                                // Blank line: skip matching AbstractTextLexer.onLineEnd.
-                                row_start = line_end + 1;
-                                tok_cur += 1;
-                                continue;
-                            }
-                            self.row_starts
-                                .push(row_start as u32)
-                                .map_err(CsvError::from)?;
-                            self.row_tok_starts
-                                .push(row_tok_start as u32)
-                                .map_err(CsvError::from)?;
-                            self.row_col_counts.push(1).map_err(CsvError::from)?;
-                            row_start = line_end + 1;
-                            tok_cur += 1;
-                            continue;
-                        }
+            let tile_has_irregular_cols = match self.frame_tile::<true>(
+                window,
+                window_base,
+                window_is_eof,
+                config,
+                num_file_cols,
+                tile_want,
+                rows_remaining,
+                opts.has_omitted_cols,
+                tier,
+                &mut scanner,
+            )? {
+                TileFrameOutcome::EofUnterminatedQuote => {
+                    let abs_off = window_base + scanner.row_start;
+                    if !opts.skip_bad_rows {
+                        return Err(CopyBatchError {
+                            is_oom: false,
+                            is_fallback: false,
+                            is_ts_error: false,
+                            is_ts_oob: false,
+                            line_num: cur_line,
+                            byte_offset: abs_off,
+                            file_col_idx: 0,
+                            next_line_num: cur_line,
+                            message: format!(
+                                "unterminated quoted field at EOF [byteOffset={abs_off}]"
+                            ),
+                        });
                     }
-
-                    let mut c = tok_cur;
-                    let mut found_nl = false;
-                    while c < tok_len {
-                        let t = self.tokens[c];
-                        if (t & NL_BIT) != 0 {
-                            let line_end = (t & POS_MASK) as usize;
-                            let col_count = (c - row_tok_start) + 1;
-                            if col_count == 1
-                                && (line_end == row_start
-                                    || (line_end == row_start + 1 && window[row_start] == b'\r'))
-                            {
-                                // Blank line: skip matching AbstractTextLexer.onLineEnd.
-                                row_start = line_end + 1;
-                                tok_cur = c + 1;
-                                found_nl = true;
-                                break;
-                            }
-                            if col_count > num_file_cols && opts.has_omitted_cols {
-                                return Err(CsvError::fallback(
-                                    "extra trailing CSV fields with omitted target columns",
-                                )
-                                .into());
-                            }
-                            if col_count != num_file_cols {
-                                tile_has_irregular_cols = true;
-                            }
-                            self.row_starts
-                                .push(row_start as u32)
-                                .map_err(CsvError::from)?;
-                            self.row_tok_starts
-                                .push(row_tok_start as u32)
-                                .map_err(CsvError::from)?;
-                            self.row_col_counts
-                                .push(col_count as u32)
-                                .map_err(CsvError::from)?;
-                            row_start = line_end + 1;
-                            tok_cur = c + 1;
-                            found_nl = true;
-                            break;
-                        }
-                        c += 1;
-                    }
-                    if !found_nl {
-                        break;
-                    }
-                }
-
-                if self.row_starts.len() >= tile_want
-                    || outcome.rows_seen + self.row_starts.len() >= max_seen_rows
-                {
+                    outcome.col_errors += 1;
+                    outcome.rows_seen += 1;
+                    scanner.row_start = window_len;
+                    scanner.tok_cur = scanner.tok_len;
                     break;
                 }
-
-                if scan_pos < window_len {
-                    if !self.row_starts.is_empty() {
-                        break;
-                    }
-                    let leftover = tok_len - tok_cur;
-                    if leftover > 0 && tok_cur > 0 {
-                        // SAFETY: ranges lie inside `self.tokens`.
-                        unsafe {
-                            ptr::copy(
-                                self.tokens.as_ptr().add(tok_cur),
-                                self.tokens.as_mut_ptr(),
-                                leftover,
-                            );
-                        }
-                    }
-                    tok_cur = 0;
-                    tok_len = leftover;
-
-                    if self.tokens.len() - tok_len < 64 {
-                        let new_len = self.tokens.len() + DEFAULT_TOKEN_CAP;
-                        self.tokens.resize(new_len, 0).map_err(CsvError::from)?;
-                    }
-
-                    let out = scan_structural(
-                        window,
-                        scan_pos,
-                        window_len,
-                        config,
-                        in_quote,
-                        &mut self.tokens[tok_len..],
-                        tier,
-                    );
-                    scan_pos += out.bytes_consumed;
-                    tok_len += out.tokens_written;
-                    in_quote = out.in_quote;
-                    window_had_quotes |= out.had_quotes;
-                    window_is_ascii &= out.is_all_ascii;
-                    continue;
-                }
-
-                if !self.row_starts.is_empty() {
-                    break;
-                }
-
-                if window_is_eof {
-                    if in_quote {
-                        let abs_off = window_base + row_start;
-                        if !opts.skip_bad_rows {
-                            return Err(CopyBatchError {
-                                is_oom: false,
-                                is_fallback: false,
-                                is_ts_error: false,
-                                is_ts_oob: false,
-                                line_num: cur_line,
-                                byte_offset: abs_off,
-                                file_col_idx: 0,
-                                next_line_num: cur_line,
-                                message: format!(
-                                    "unterminated quoted field at EOF [byteOffset={abs_off}]"
-                                ),
-                            });
-                        }
-                        outcome.col_errors += 1;
-                        outcome.rows_seen += 1;
-                        cur_line += 1;
-                        row_start = window_len;
-                        tok_cur = tok_len;
-                        break;
-                    }
-                    if row_start < window_len {
-                        let row_tok_start = tok_cur;
-                        let col_count = (tok_len - row_tok_start) + 1;
-                        if col_count == 1
-                            && row_start + 1 == window_len
-                            && window[row_start] == b'\r'
-                        {
-                            row_start = window_len;
-                            tok_cur = tok_len;
-                            break;
-                        }
-                        if col_count > num_file_cols && opts.has_omitted_cols {
-                            return Err(CsvError::fallback(
-                                "extra trailing CSV fields with omitted target columns",
-                            )
-                            .into());
-                        }
-                        if col_count != num_file_cols {
-                            tile_has_irregular_cols = true;
-                        }
-                        if tok_len >= self.tokens.len() {
-                            self.tokens.push(0).map_err(CsvError::from)?;
-                        }
-                        self.tokens[tok_len] = (window_len as u32) | NL_BIT;
-                        tok_len += 1;
-                        self.row_starts
-                            .push(row_start as u32)
-                            .map_err(CsvError::from)?;
-                        self.row_tok_starts
-                            .push(row_tok_start as u32)
-                            .map_err(CsvError::from)?;
-                        self.row_col_counts
-                            .push(col_count as u32)
-                            .map_err(CsvError::from)?;
-                        row_start = window_len;
-                        tok_cur = tok_len;
-                    }
-                }
-                break;
-            }
+                TileFrameOutcome::Ready { has_irregular_cols } => has_irregular_cols,
+            };
 
             let tile_n = self.row_starts.len();
             if tile_n == 0 {
-                if scan_pos >= window_len {
+                if scanner.scan_pos >= window_len {
                     break;
                 }
                 continue;
@@ -930,18 +931,17 @@ impl CsvBatchBuffers {
                         .get(ts_proj)
                         .copied()
                         .unwrap_or(TS_FMT_ISO_FLEXIBLE);
-                    match self.parse_column_tile_copy(
+                    match self.parse_column_tile::<true>(
                         window,
                         ts_proj,
                         spec,
                         ts_mode,
                         num_file_cols,
                         tile_n,
-                        window_had_quotes,
-                        window_is_ascii,
+                        scanner.had_quotes,
+                        scanner.is_ascii,
                     ) {
                         Ok(()) => {
-                            // Validate all tile_n designated timestamps are within QuestDB bounds.
                             let ts_col = &self.columns[ts_proj].data_vec;
                             let start_byte = self.saved_data_lens[ts_proj];
                             let ptr = ts_col.as_ptr();
@@ -975,15 +975,15 @@ impl CsvBatchBuffers {
                         .get(proj_idx)
                         .copied()
                         .unwrap_or(TS_FMT_ISO_FLEXIBLE);
-                    match self.parse_column_tile_copy(
+                    match self.parse_column_tile::<true>(
                         window,
                         proj_idx,
                         spec,
                         ts_mode,
                         num_file_cols,
                         tile_n,
-                        window_had_quotes,
-                        window_is_ascii,
+                        scanner.had_quotes,
+                        scanner.is_ascii,
                     ) {
                         Ok(()) => {}
                         Err(e) if e.is_oom || e.is_fallback => return Err(e.into()),
@@ -1000,7 +1000,6 @@ impl CsvBatchBuffers {
                 outcome.rows_seen += tile_n;
                 cur_line += tile_n as u64;
             } else {
-                // Rewind the tile and run the cold row-by-row error recovery path.
                 for c in 0..num_proj {
                     self.columns[c].data_vec.truncate(self.saved_data_lens[c]);
                     self.columns[c].aux_vec.truncate(self.saved_aux_lens[c]);
@@ -1012,16 +1011,14 @@ impl CsvBatchBuffers {
                     window,
                     window_base,
                     tile_n,
-                    window_had_quotes,
-                    window_is_ascii,
+                    scanner.had_quotes,
+                    scanner.is_ascii,
                     opts,
                     tile_start_line,
                     &mut outcome,
                 ) {
                     if !err.is_oom && !err.is_fallback && !err.is_ts_error {
-                        // Advance cursor past this tile (whose designated timestamps were all
-                        // validated) so parallel COPY can continue checking remaining timestamps.
-                        *cursor = window_base + row_start;
+                        *cursor = window_base + scanner.row_start;
                         err.next_line_num = tile_start_line + tile_n as u64;
                     }
                     return Err(err);
@@ -1029,15 +1026,19 @@ impl CsvBatchBuffers {
                 cur_line += tile_n as u64;
             }
 
-            if row_start >= window_len && scan_pos >= window_len {
+            if scanner.row_start >= window_len && scanner.scan_pos >= window_len {
                 break;
             }
-            if !window_is_eof && scan_pos >= window_len {
+            if !window_is_eof && scanner.scan_pos >= window_len {
                 break;
             }
         }
 
-        if outcome.rows_valid == 0 && outcome.rows_seen == 0 && row_start == 0 && window_end < end {
+        if outcome.rows_valid == 0
+            && outcome.rows_seen == 0
+            && scanner.row_start == 0
+            && window_end < end
+        {
             return Err(CopyBatchError::from_csv_err(
                 CsvError::syntax(format!(
                     "CSV record exceeds maximum supported length of {MAX_WINDOW_BYTES} bytes [byteOffset={window_base}]"
@@ -1048,20 +1049,7 @@ impl CsvBatchBuffers {
             ));
         }
 
-        if self.has_spilled_varchar {
-            let arena_base = self.unescape_arena.as_ptr() as u64;
-            for (col, spec) in self.columns.iter_mut().zip(self.specs.iter()) {
-                if matches!(
-                    spec.col_type.tag(),
-                    ColumnTypeTag::Varchar | ColumnTypeTag::VarcharSlice | ColumnTypeTag::Symbol
-                ) {
-                    fixup_spilled_varchar_slices(&mut col.aux_vec, arena_base);
-                }
-            }
-        }
-
-        *cursor = window_base + row_start;
-        self.row_count = outcome.rows_valid;
+        self.finish_window(cursor, window_base, scanner.row_start, outcome.rows_valid);
         Ok(outcome)
     }
 
@@ -1424,67 +1412,16 @@ impl CsvBatchBuffers {
         block_is_ascii: bool,
         validate_utf8: bool,
     ) -> CsvResult<()> {
+        let entry = encode_varchar_quoted_cell(
+            raw,
+            had_quotes,
+            block_is_ascii,
+            true,
+            validate_utf8,
+            &mut self.unescape_arena,
+            &mut self.has_spilled_varchar,
+        )?;
         let col = &mut self.columns[proj_idx];
-        let entry: [u64; 2] = if raw.is_empty() {
-            [SLICE_NULL_HEADER, 0]
-        } else if had_quotes && raw[0] == b'"' {
-            if raw.len() < 2 || raw[raw.len() - 1] != b'"' {
-                return Err(CsvError::syntax(
-                    "malformed quoted field: missing closing quote or trailing characters",
-                ));
-            }
-            let inner = &raw[1..raw.len() - 1];
-            if inner.is_empty() {
-                // COPY treats quoted empty "" as NULL (matching AbstractTextLexer + dus.size() == 0).
-                [SLICE_NULL_HEADER, 0]
-            } else if !inner.contains(&b'"') {
-                let len = inner.len();
-                if len >= VARCHAR_LENGTH_LIMIT_BYTES {
-                    return Err(varchar_too_long(len));
-                }
-                let is_ascii = block_is_ascii || is_ascii_bytes_inline(inner);
-                if validate_utf8 && !is_ascii && std::str::from_utf8(inner).is_err() {
-                    return Err(CsvError::parse("invalid UTF-8 in SYMBOL field"));
-                }
-                let flags = HEADER_FLAG_INLINED | if is_ascii { HEADER_FLAG_ASCII } else { 0 };
-                [
-                    ((len as u64) << HEADER_FLAGS_WIDTH) | flags,
-                    inner.as_ptr() as u64,
-                ]
-            } else {
-                let arena_off = self.unescape_arena.len();
-                unescape_quotes_into(inner, &mut self.unescape_arena)?;
-                let len = self.unescape_arena.len() - arena_off;
-                if len >= VARCHAR_LENGTH_LIMIT_BYTES {
-                    return Err(varchar_too_long(len));
-                }
-                let unescaped = &self.unescape_arena[arena_off..];
-                let is_ascii = block_is_ascii || is_ascii_bytes_inline(unescaped);
-                if validate_utf8 && !is_ascii && std::str::from_utf8(unescaped).is_err() {
-                    return Err(CsvError::parse("invalid UTF-8 in SYMBOL field"));
-                }
-                let flags = HEADER_FLAG_INLINED | if is_ascii { HEADER_FLAG_ASCII } else { 0 };
-                self.has_spilled_varchar = true;
-                [
-                    (((len as u64) << HEADER_FLAGS_WIDTH) | flags) | SPILL_MARKER,
-                    arena_off as u64,
-                ]
-            }
-        } else {
-            let len = raw.len();
-            if len >= VARCHAR_LENGTH_LIMIT_BYTES {
-                return Err(varchar_too_long(len));
-            }
-            let is_ascii = block_is_ascii || is_ascii_bytes_inline(raw);
-            if validate_utf8 && !is_ascii && std::str::from_utf8(raw).is_err() {
-                return Err(CsvError::parse("invalid UTF-8 in SYMBOL field"));
-            }
-            let flags = HEADER_FLAG_INLINED | if is_ascii { HEADER_FLAG_ASCII } else { 0 };
-            [
-                ((len as u64) << HEADER_FLAGS_WIDTH) | flags,
-                raw.as_ptr() as u64,
-            ]
-        };
         let old_len = col.aux_vec.len();
         col.aux_vec.reserve(16)?;
         // SAFETY: reserved 16 bytes.
@@ -1506,75 +1443,20 @@ impl CsvBatchBuffers {
         had_quotes: bool,
         block_is_ascii: bool,
     ) -> CsvResult<()> {
-        let col = &mut self.columns[proj_idx];
-        if raw.is_empty() {
-            col.data_vec.extend_from_slice(&(-1i32).to_ne_bytes())?;
-            col.aux_vec
-                .extend_from_slice(&(col.data_vec.len() as u64).to_ne_bytes())?;
-            return Ok(());
-        }
-        let slice = if !had_quotes {
-            raw
-        } else {
-            unquote_into_scratch(raw, &mut self.field_scratch)?
-        };
-        let byte_len = slice.len();
-        if byte_len == 0 {
-            // COPY treats quoted empty "" as STRING NULL (-1i32).
-            col.data_vec.extend_from_slice(&(-1i32).to_ne_bytes())?;
-            col.aux_vec
-                .extend_from_slice(&(col.data_vec.len() as u64).to_ne_bytes())?;
-            return Ok(());
-        }
-        let max_out = 4usize
-            .checked_add(
-                byte_len
-                    .checked_mul(2)
-                    .ok_or_else(|| CsvError::parse("STRING field exceeds addressable size"))?,
-            )
-            .ok_or_else(|| CsvError::parse("STRING field exceeds addressable size"))?;
-        let old_data = col.data_vec.len();
-        col.data_vec.reserve(max_out)?;
-        if block_is_ascii || is_ascii_bytes_inline(slice) {
-            if byte_len > i32::MAX as usize {
-                return Err(CsvError::parse("STRING field exceeds i32::MAX units"));
-            }
-            // SAFETY: reserved `max_out`.
-            unsafe {
-                let dst = col.data_vec.as_mut_ptr().add(old_data);
-                dst.cast::<i32>().write_unaligned(byte_len as i32);
-                let u16_dst = dst.add(4).cast::<u16>();
-                for (i, &b) in slice.iter().enumerate() {
-                    u16_dst.add(i).write_unaligned(b as u16);
-                }
-                col.data_vec.set_len(old_data + 4 + byte_len * 2);
-            }
-        } else {
-            let text = std::str::from_utf8(slice)
-                .map_err(|err| CsvError::parse(format!("invalid UTF-8 in STRING field: {err}")))?;
-            let mut units = 0usize;
-            // SAFETY: UTF-16 code units <= UTF-8 byte length.
-            unsafe {
-                let dst = col.data_vec.as_mut_ptr().add(old_data);
-                let u16_dst = dst.add(4).cast::<u16>();
-                for u in text.encode_utf16() {
-                    u16_dst.add(units).write_unaligned(u);
-                    units += 1;
-                }
-                if units > i32::MAX as usize {
-                    return Err(CsvError::parse("STRING field exceeds i32::MAX units"));
-                }
-                dst.cast::<i32>().write_unaligned(units as i32);
-                col.data_vec.set_len(old_data + 4 + units * 2);
-            }
-        }
-        col.aux_vec
-            .extend_from_slice(&(col.data_vec.len() as u64).to_ne_bytes())?;
-        Ok(())
+        write_string_cell(
+            &mut self.columns[proj_idx],
+            raw,
+            had_quotes,
+            block_is_ascii,
+            true,
+            &mut self.field_scratch,
+        )
     }
 
+    /// Parses one projected column across all `tile_n` rows of the current tile
+    /// in either `read_csv` (`IS_COPY = false`) or `COPY` (`IS_COPY = true`) mode.
     #[allow(clippy::too_many_arguments)]
-    fn parse_column_tile_copy(
+    fn parse_column_tile<const IS_COPY: bool>(
         &mut self,
         window: &[u8],
         proj_idx: usize,
@@ -1599,10 +1481,10 @@ impl CsvBatchBuffers {
                 tile_n,
                 had_quotes,
                 block_is_ascii,
-                true,
+                IS_COPY,
                 false,
             ),
-            ColumnTypeTag::Symbol => self.parse_varchar_tile_impl(
+            ColumnTypeTag::Symbol if IS_COPY => self.parse_varchar_tile_impl(
                 window,
                 proj_idx,
                 file_col,
@@ -1621,7 +1503,7 @@ impl CsvBatchBuffers {
                 tile_n,
                 had_quotes,
                 block_is_ascii,
-                true,
+                IS_COPY,
             ),
             ColumnTypeTag::Long => self.parse_fixed_tile::<i64, _>(
                 window,
@@ -1630,7 +1512,7 @@ impl CsvBatchBuffers {
                 is_last_col,
                 tile_n,
                 had_quotes,
-                parse_i64_copy,
+                if IS_COPY { parse_i64_copy } else { parse_i64 },
             ),
             ColumnTypeTag::Int => self.parse_fixed_tile::<i32, _>(
                 window,
@@ -1639,7 +1521,7 @@ impl CsvBatchBuffers {
                 is_last_col,
                 tile_n,
                 had_quotes,
-                parse_i32_copy,
+                if IS_COPY { parse_i32_copy } else { parse_i32 },
             ),
             ColumnTypeTag::Short => self.parse_fixed_tile::<i16, _>(
                 window,
@@ -1648,7 +1530,7 @@ impl CsvBatchBuffers {
                 is_last_col,
                 tile_n,
                 had_quotes,
-                parse_i16_copy,
+                if IS_COPY { parse_i16_copy } else { parse_i16 },
             ),
             ColumnTypeTag::Byte => self.parse_fixed_tile::<i8, _>(
                 window,
@@ -1657,7 +1539,7 @@ impl CsvBatchBuffers {
                 is_last_col,
                 tile_n,
                 had_quotes,
-                parse_i8_copy,
+                if IS_COPY { parse_i8_copy } else { parse_i8 },
             ),
             ColumnTypeTag::Double => self.parse_fixed_tile::<f64, _>(
                 window,
@@ -1684,19 +1566,10 @@ impl CsvBatchBuffers {
                 is_last_col,
                 tile_n,
                 had_quotes,
-                parse_bool_copy,
+                if IS_COPY { parse_bool_copy } else { parse_bool },
             ),
-            ColumnTypeTag::Date => self.parse_fixed_tile::<i64, _>(
-                window,
-                proj_idx,
-                file_col,
-                is_last_col,
-                tile_n,
-                had_quotes,
-                |s| parse_date_copy(s, ts_mode),
-            ),
-            ColumnTypeTag::Timestamp => {
-                if is_ts_ns {
+            ColumnTypeTag::Date => {
+                if IS_COPY {
                     self.parse_fixed_tile::<i64, _>(
                         window,
                         proj_idx,
@@ -1704,7 +1577,7 @@ impl CsvBatchBuffers {
                         is_last_col,
                         tile_n,
                         had_quotes,
-                        |s| parse_timestamp_ns_copy(s, ts_mode),
+                        |s| parse_date_copy(s, ts_mode),
                     )
                 } else {
                     self.parse_fixed_tile::<i64, _>(
@@ -1714,10 +1587,48 @@ impl CsvBatchBuffers {
                         is_last_col,
                         tile_n,
                         had_quotes,
-                        |s| parse_timestamp_us_copy(s, ts_mode),
+                        parse_date,
                     )
                 }
             }
+            ColumnTypeTag::Timestamp => match (IS_COPY, is_ts_ns) {
+                (true, true) => self.parse_fixed_tile::<i64, _>(
+                    window,
+                    proj_idx,
+                    file_col,
+                    is_last_col,
+                    tile_n,
+                    had_quotes,
+                    |s| parse_timestamp_ns_copy(s, ts_mode),
+                ),
+                (true, false) => self.parse_fixed_tile::<i64, _>(
+                    window,
+                    proj_idx,
+                    file_col,
+                    is_last_col,
+                    tile_n,
+                    had_quotes,
+                    |s| parse_timestamp_us_copy(s, ts_mode),
+                ),
+                (false, true) => self.parse_fixed_tile::<i64, _>(
+                    window,
+                    proj_idx,
+                    file_col,
+                    is_last_col,
+                    tile_n,
+                    had_quotes,
+                    parse_timestamp_ns,
+                ),
+                (false, false) => self.parse_fixed_tile::<i64, _>(
+                    window,
+                    proj_idx,
+                    file_col,
+                    is_last_col,
+                    tile_n,
+                    had_quotes,
+                    parse_timestamp_us,
+                ),
+            },
             ColumnTypeTag::Uuid => self.parse_fixed_tile::<[i64; 2], _>(
                 window,
                 proj_idx,
@@ -1725,7 +1636,7 @@ impl CsvBatchBuffers {
                 is_last_col,
                 tile_n,
                 had_quotes,
-                parse_uuid_copy,
+                if IS_COPY { parse_uuid_copy } else { parse_uuid },
             ),
             ColumnTypeTag::IPv4 => self.parse_fixed_tile::<i32, _>(
                 window,
@@ -1734,7 +1645,7 @@ impl CsvBatchBuffers {
                 is_last_col,
                 tile_n,
                 had_quotes,
-                parse_ipv4_copy,
+                if IS_COPY { parse_ipv4_copy } else { parse_ipv4 },
             ),
             ColumnTypeTag::Char => self.parse_fixed_tile::<u16, _>(
                 window,
@@ -1743,172 +1654,7 @@ impl CsvBatchBuffers {
                 is_last_col,
                 tile_n,
                 had_quotes,
-                parse_char_copy,
-            ),
-            _ => Err(CsvError::invalid_config(format!(
-                "unsupported CSV column type: {}",
-                tag.name()
-            ))),
-        }
-    }
-
-    /// Parses one projected column across all `tile_n` rows of the current tile.
-    #[allow(clippy::too_many_arguments)]
-    fn parse_column_tile(
-        &mut self,
-        window: &[u8],
-        proj_idx: usize,
-        spec: CsvColumnSpec,
-        num_file_cols: usize,
-        tile_n: usize,
-        had_quotes: bool,
-        block_is_ascii: bool,
-    ) -> CsvResult<()> {
-        let file_col = spec.file_col_idx;
-        let is_last_col = file_col + 1 == num_file_cols;
-        let tag = spec.col_type.tag();
-        let is_ts_ns = spec.col_type.has_flag(QDB_TIMESTAMP_NS_COLUMN_TYPE_FLAG);
-
-        match tag {
-            ColumnTypeTag::Varchar | ColumnTypeTag::VarcharSlice => self.parse_varchar_tile(
-                window,
-                proj_idx,
-                file_col,
-                is_last_col,
-                tile_n,
-                had_quotes,
-                block_is_ascii,
-            ),
-            ColumnTypeTag::String => self.parse_string_tile(
-                window,
-                proj_idx,
-                file_col,
-                is_last_col,
-                tile_n,
-                had_quotes,
-                block_is_ascii,
-            ),
-            ColumnTypeTag::Long => self.parse_fixed_tile::<i64, _>(
-                window,
-                proj_idx,
-                file_col,
-                is_last_col,
-                tile_n,
-                had_quotes,
-                parse_i64,
-            ),
-            ColumnTypeTag::Int => self.parse_fixed_tile::<i32, _>(
-                window,
-                proj_idx,
-                file_col,
-                is_last_col,
-                tile_n,
-                had_quotes,
-                parse_i32,
-            ),
-            ColumnTypeTag::Short => self.parse_fixed_tile::<i16, _>(
-                window,
-                proj_idx,
-                file_col,
-                is_last_col,
-                tile_n,
-                had_quotes,
-                parse_i16,
-            ),
-            ColumnTypeTag::Byte => self.parse_fixed_tile::<i8, _>(
-                window,
-                proj_idx,
-                file_col,
-                is_last_col,
-                tile_n,
-                had_quotes,
-                parse_i8,
-            ),
-            ColumnTypeTag::Double => self.parse_fixed_tile::<f64, _>(
-                window,
-                proj_idx,
-                file_col,
-                is_last_col,
-                tile_n,
-                had_quotes,
-                parse_f64_copy,
-            ),
-            ColumnTypeTag::Float => self.parse_fixed_tile::<f32, _>(
-                window,
-                proj_idx,
-                file_col,
-                is_last_col,
-                tile_n,
-                had_quotes,
-                parse_f32_copy,
-            ),
-            ColumnTypeTag::Boolean => self.parse_fixed_tile::<u8, _>(
-                window,
-                proj_idx,
-                file_col,
-                is_last_col,
-                tile_n,
-                had_quotes,
-                parse_bool,
-            ),
-            ColumnTypeTag::Date => self.parse_fixed_tile::<i64, _>(
-                window,
-                proj_idx,
-                file_col,
-                is_last_col,
-                tile_n,
-                had_quotes,
-                parse_date,
-            ),
-            ColumnTypeTag::Timestamp => {
-                if is_ts_ns {
-                    self.parse_fixed_tile::<i64, _>(
-                        window,
-                        proj_idx,
-                        file_col,
-                        is_last_col,
-                        tile_n,
-                        had_quotes,
-                        parse_timestamp_ns,
-                    )
-                } else {
-                    self.parse_fixed_tile::<i64, _>(
-                        window,
-                        proj_idx,
-                        file_col,
-                        is_last_col,
-                        tile_n,
-                        had_quotes,
-                        parse_timestamp_us,
-                    )
-                }
-            }
-            ColumnTypeTag::Uuid => self.parse_fixed_tile::<[i64; 2], _>(
-                window,
-                proj_idx,
-                file_col,
-                is_last_col,
-                tile_n,
-                had_quotes,
-                parse_uuid,
-            ),
-            ColumnTypeTag::IPv4 => self.parse_fixed_tile::<i32, _>(
-                window,
-                proj_idx,
-                file_col,
-                is_last_col,
-                tile_n,
-                had_quotes,
-                parse_ipv4,
-            ),
-            ColumnTypeTag::Char => self.parse_fixed_tile::<u16, _>(
-                window,
-                proj_idx,
-                file_col,
-                is_last_col,
-                tile_n,
-                had_quotes,
-                parse_char,
+                if IS_COPY { parse_char_copy } else { parse_char },
             ),
             _ => Err(CsvError::invalid_config(format!(
                 "unsupported CSV column type: {}",
@@ -1987,31 +1733,7 @@ impl CsvBatchBuffers {
         Ok(())
     }
 
-    /// Parses a `VARCHAR` column into zero-copy `LAYOUT_VARCHAR_SLICE` entries.
-    #[allow(clippy::too_many_arguments)]
-    fn parse_varchar_tile(
-        &mut self,
-        window: &[u8],
-        proj_idx: usize,
-        file_col: usize,
-        is_last_col: bool,
-        tile_n: usize,
-        had_quotes: bool,
-        block_is_ascii: bool,
-    ) -> CsvResult<()> {
-        self.parse_varchar_tile_impl(
-            window,
-            proj_idx,
-            file_col,
-            is_last_col,
-            tile_n,
-            had_quotes,
-            block_is_ascii,
-            false,
-            false,
-        )
-    }
-
+    /// Parses a `VARCHAR` or `SYMBOL` column into zero-copy `LAYOUT_VARCHAR_SLICE` entries.
     #[allow(clippy::too_many_arguments)]
     fn parse_varchar_tile_impl(
         &mut self,
@@ -2114,74 +1836,15 @@ impl CsvBatchBuffers {
                 );
                 // SAFETY: `s <= e <= window.len()`.
                 let raw = unsafe { window.get_unchecked(s..e) };
-                let entry = if raw.is_empty() {
-                    [SLICE_NULL_HEADER, 0]
-                } else if raw[0] == b'"' {
-                    if raw.len() < 2 || raw[raw.len() - 1] != b'"' {
-                        return Err(CsvError::syntax(
-                            "malformed quoted field: missing closing quote or trailing characters",
-                        ));
-                    }
-                    let inner = &raw[1..raw.len() - 1];
-                    if inner.is_empty() {
-                        if empty_quoted_as_null {
-                            [SLICE_NULL_HEADER, 0]
-                        } else {
-                            // Quoted empty string `""` is empty non-null VARCHAR (len=0, ASCII=true).
-                            [HEADER_FLAG_INLINED | HEADER_FLAG_ASCII, 0]
-                        }
-                    } else if !inner.contains(&b'"') {
-                        // Quoted without escaped inner quotes: still ZERO-COPY!
-                        let len = inner.len();
-                        if len >= VARCHAR_LENGTH_LIMIT_BYTES {
-                            return Err(varchar_too_long(len));
-                        }
-                        let is_ascii = block_is_ascii || is_ascii_bytes_inline(inner);
-                        if validate_utf8 && !is_ascii && std::str::from_utf8(inner).is_err() {
-                            return Err(CsvError::parse("invalid UTF-8 in SYMBOL field"));
-                        }
-                        let flags =
-                            HEADER_FLAG_INLINED | if is_ascii { HEADER_FLAG_ASCII } else { 0 };
-                        [
-                            ((len as u64) << HEADER_FLAGS_WIDTH) | flags,
-                            inner.as_ptr() as u64,
-                        ]
-                    } else {
-                        // Unescape `""` -> `"` into reusable `unescape_arena`.
-                        let arena_off = arena.len();
-                        unescape_quotes_into(inner, arena)?;
-                        let len = arena.len() - arena_off;
-                        if len >= VARCHAR_LENGTH_LIMIT_BYTES {
-                            return Err(varchar_too_long(len));
-                        }
-                        let unescaped = &arena[arena_off..];
-                        let is_ascii = block_is_ascii || is_ascii_bytes_inline(unescaped);
-                        if validate_utf8 && !is_ascii && std::str::from_utf8(unescaped).is_err() {
-                            return Err(CsvError::parse("invalid UTF-8 in SYMBOL field"));
-                        }
-                        let flags =
-                            HEADER_FLAG_INLINED | if is_ascii { HEADER_FLAG_ASCII } else { 0 };
-                        spilled = true;
-                        [
-                            (((len as u64) << HEADER_FLAGS_WIDTH) | flags) | SPILL_MARKER,
-                            arena_off as u64,
-                        ]
-                    }
-                } else {
-                    let len = raw.len();
-                    if len >= VARCHAR_LENGTH_LIMIT_BYTES {
-                        return Err(varchar_too_long(len));
-                    }
-                    let is_ascii = block_is_ascii || is_ascii_bytes_inline(raw);
-                    if validate_utf8 && !is_ascii && std::str::from_utf8(raw).is_err() {
-                        return Err(CsvError::parse("invalid UTF-8 in SYMBOL field"));
-                    }
-                    let flags = HEADER_FLAG_INLINED | if is_ascii { HEADER_FLAG_ASCII } else { 0 };
-                    [
-                        ((len as u64) << HEADER_FLAGS_WIDTH) | flags,
-                        raw.as_ptr() as u64,
-                    ]
-                };
+                let entry = encode_varchar_quoted_cell(
+                    raw,
+                    true,
+                    block_is_ascii,
+                    empty_quoted_as_null,
+                    validate_utf8,
+                    arena,
+                    &mut spilled,
+                )?;
                 // SAFETY: `r < tile_n`.
                 unsafe { out_ptr.add(r).write_unaligned(entry) };
             }
@@ -2194,29 +1857,6 @@ impl CsvBatchBuffers {
     }
 
     /// Parses a `STRING` column into QuestDB UTF-16 (`LAYOUT_STRING`) buffers.
-    #[allow(clippy::too_many_arguments)]
-    fn parse_string_tile(
-        &mut self,
-        window: &[u8],
-        proj_idx: usize,
-        file_col: usize,
-        is_last_col: bool,
-        tile_n: usize,
-        had_quotes: bool,
-        block_is_ascii: bool,
-    ) -> CsvResult<()> {
-        self.parse_string_tile_impl(
-            window,
-            proj_idx,
-            file_col,
-            is_last_col,
-            tile_n,
-            had_quotes,
-            block_is_ascii,
-            false,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn parse_string_tile_impl(
         &mut self,
@@ -2249,79 +1889,175 @@ impl CsvBatchBuffers {
             );
             // SAFETY: `s <= e <= window.len()`.
             let raw = unsafe { window.get_unchecked(s..e) };
-
-            if raw.is_empty() {
-                // Unquoted empty -> STRING NULL (-1i32).
-                col.data_vec.extend_from_slice(&(-1i32).to_ne_bytes())?;
-                col.aux_vec
-                    .extend_from_slice(&(col.data_vec.len() as u64).to_ne_bytes())?;
-                continue;
-            }
-
-            let slice = if !had_quotes {
-                raw
-            } else {
-                unquote_into_scratch(raw, scratch)?
-            };
-
-            let byte_len = slice.len();
-            if byte_len == 0 {
-                let len_hdr: i32 = if empty_quoted_as_null { -1 } else { 0 };
-                col.data_vec.extend_from_slice(&len_hdr.to_ne_bytes())?;
-                col.aux_vec
-                    .extend_from_slice(&(col.data_vec.len() as u64).to_ne_bytes())?;
-                continue;
-            }
-
-            let max_out = 4usize
-                .checked_add(
-                    byte_len
-                        .checked_mul(2)
-                        .ok_or_else(|| CsvError::parse("STRING field exceeds addressable size"))?,
-                )
-                .ok_or_else(|| CsvError::parse("STRING field exceeds addressable size"))?;
-            let old_data = col.data_vec.len();
-            col.data_vec.reserve(max_out)?;
-
-            if block_is_ascii || is_ascii_bytes_inline(slice) {
-                if byte_len > i32::MAX as usize {
-                    return Err(CsvError::parse("STRING field exceeds i32::MAX units"));
-                }
-                // SAFETY: `reserve(max_out)` ensures room for 4 + 2 * byte_len bytes.
-                unsafe {
-                    let dst = col.data_vec.as_mut_ptr().add(old_data);
-                    dst.cast::<i32>().write_unaligned(byte_len as i32);
-                    let u16_dst = dst.add(4).cast::<u16>();
-                    for (i, &b) in slice.iter().enumerate() {
-                        u16_dst.add(i).write_unaligned(b as u16);
-                    }
-                    col.data_vec.set_len(old_data + 4 + byte_len * 2);
-                }
-            } else {
-                let text = std::str::from_utf8(slice).map_err(|err| {
-                    CsvError::parse(format!("invalid UTF-8 in STRING field: {err}"))
-                })?;
-                let mut units = 0usize;
-                // SAFETY: `reserve(max_out)` guarantees UTF-16 length <= `byte_len`.
-                unsafe {
-                    let dst = col.data_vec.as_mut_ptr().add(old_data);
-                    let u16_dst = dst.add(4).cast::<u16>();
-                    for u in text.encode_utf16() {
-                        u16_dst.add(units).write_unaligned(u);
-                        units += 1;
-                    }
-                    if units > i32::MAX as usize {
-                        return Err(CsvError::parse("STRING field exceeds i32::MAX units"));
-                    }
-                    dst.cast::<i32>().write_unaligned(units as i32);
-                    col.data_vec.set_len(old_data + 4 + units * 2);
-                }
-            }
-            col.aux_vec
-                .extend_from_slice(&(col.data_vec.len() as u64).to_ne_bytes())?;
+            write_string_cell(
+                col,
+                raw,
+                had_quotes,
+                block_is_ascii,
+                empty_quoted_as_null,
+                scratch,
+            )?;
         }
         Ok(())
     }
+}
+
+#[inline(always)]
+fn encode_varchar_quoted_cell(
+    raw: &[u8],
+    had_quotes: bool,
+    block_is_ascii: bool,
+    empty_quoted_as_null: bool,
+    validate_utf8: bool,
+    arena: &mut AcVec<u8>,
+    spilled: &mut bool,
+) -> CsvResult<[u64; 2]> {
+    if raw.is_empty() {
+        return Ok([SLICE_NULL_HEADER, 0]);
+    }
+    if had_quotes && raw[0] == b'"' {
+        if raw.len() < 2 || raw[raw.len() - 1] != b'"' {
+            return Err(CsvError::syntax(
+                "malformed quoted field: missing closing quote or trailing characters",
+            ));
+        }
+        let inner = &raw[1..raw.len() - 1];
+        if inner.is_empty() {
+            return Ok(if empty_quoted_as_null {
+                [SLICE_NULL_HEADER, 0]
+            } else {
+                [HEADER_FLAG_INLINED | HEADER_FLAG_ASCII, 0]
+            });
+        }
+        if !inner.contains(&b'"') {
+            let len = inner.len();
+            if len >= VARCHAR_LENGTH_LIMIT_BYTES {
+                return Err(varchar_too_long(len));
+            }
+            let is_ascii = block_is_ascii || is_ascii_bytes_inline(inner);
+            if validate_utf8 && !is_ascii && std::str::from_utf8(inner).is_err() {
+                return Err(CsvError::parse("invalid UTF-8 in SYMBOL field"));
+            }
+            let flags = HEADER_FLAG_INLINED | if is_ascii { HEADER_FLAG_ASCII } else { 0 };
+            return Ok([
+                ((len as u64) << HEADER_FLAGS_WIDTH) | flags,
+                inner.as_ptr() as u64,
+            ]);
+        }
+        let arena_off = arena.len();
+        unescape_quotes_into(inner, arena)?;
+        let len = arena.len() - arena_off;
+        if len >= VARCHAR_LENGTH_LIMIT_BYTES {
+            return Err(varchar_too_long(len));
+        }
+        let unescaped = &arena[arena_off..];
+        let is_ascii = block_is_ascii || is_ascii_bytes_inline(unescaped);
+        if validate_utf8 && !is_ascii && std::str::from_utf8(unescaped).is_err() {
+            return Err(CsvError::parse("invalid UTF-8 in SYMBOL field"));
+        }
+        let flags = HEADER_FLAG_INLINED | if is_ascii { HEADER_FLAG_ASCII } else { 0 };
+        *spilled = true;
+        return Ok([
+            (((len as u64) << HEADER_FLAGS_WIDTH) | flags) | SPILL_MARKER,
+            arena_off as u64,
+        ]);
+    }
+    let len = raw.len();
+    if len >= VARCHAR_LENGTH_LIMIT_BYTES {
+        return Err(varchar_too_long(len));
+    }
+    let is_ascii = block_is_ascii || is_ascii_bytes_inline(raw);
+    if validate_utf8 && !is_ascii && std::str::from_utf8(raw).is_err() {
+        return Err(CsvError::parse("invalid UTF-8 in SYMBOL field"));
+    }
+    let flags = HEADER_FLAG_INLINED | if is_ascii { HEADER_FLAG_ASCII } else { 0 };
+    Ok([
+        ((len as u64) << HEADER_FLAGS_WIDTH) | flags,
+        raw.as_ptr() as u64,
+    ])
+}
+
+#[inline(always)]
+fn write_string_cell(
+    col: &mut CsvColumnBuffer,
+    raw: &[u8],
+    had_quotes: bool,
+    block_is_ascii: bool,
+    empty_quoted_as_null: bool,
+    scratch: &mut AcVec<u8>,
+) -> CsvResult<()> {
+    if raw.is_empty() {
+        col.data_vec.extend_from_slice(&(-1i32).to_ne_bytes())?;
+        col.aux_vec
+            .extend_from_slice(&(col.data_vec.len() as u64).to_ne_bytes())?;
+        return Ok(());
+    }
+    let slice = if !had_quotes {
+        raw
+    } else {
+        unquote_into_scratch(raw, scratch)?
+    };
+    let byte_len = slice.len();
+    if byte_len == 0 {
+        let len_hdr: i32 = if empty_quoted_as_null { -1 } else { 0 };
+        col.data_vec.extend_from_slice(&len_hdr.to_ne_bytes())?;
+        col.aux_vec
+            .extend_from_slice(&(col.data_vec.len() as u64).to_ne_bytes())?;
+        return Ok(());
+    }
+    let max_out = 4usize
+        .checked_add(
+            byte_len
+                .checked_mul(2)
+                .ok_or_else(|| CsvError::parse("STRING field exceeds addressable size"))?,
+        )
+        .ok_or_else(|| CsvError::parse("STRING field exceeds addressable size"))?;
+    let old_data = col.data_vec.len();
+    col.data_vec.reserve(max_out)?;
+    if block_is_ascii || is_ascii_bytes_inline(slice) {
+        if byte_len > i32::MAX as usize {
+            return Err(CsvError::parse("STRING field exceeds i32::MAX units"));
+        }
+        // SAFETY: `reserve(max_out)` ensures room for 4 + 2 * byte_len bytes.
+        unsafe {
+            let dst = col.data_vec.as_mut_ptr().add(old_data);
+            dst.cast::<i32>().write_unaligned(byte_len as i32);
+            let u16_dst = dst.add(4).cast::<u16>();
+            for (i, &b) in slice.iter().enumerate() {
+                u16_dst.add(i).write_unaligned(b as u16);
+            }
+            col.data_vec.set_len(old_data + 4 + byte_len * 2);
+        }
+    } else {
+        let text = std::str::from_utf8(slice)
+            .map_err(|err| CsvError::parse(format!("invalid UTF-8 in STRING field: {err}")))?;
+        let mut units = 0usize;
+        // SAFETY: `reserve(max_out)` guarantees UTF-16 length <= `byte_len`.
+        unsafe {
+            let dst = col.data_vec.as_mut_ptr().add(old_data);
+            let u16_dst = dst.add(4).cast::<u16>();
+            for u in text.encode_utf16() {
+                u16_dst.add(units).write_unaligned(u);
+                units += 1;
+            }
+            if units > i32::MAX as usize {
+                return Err(CsvError::parse("STRING field exceeds i32::MAX units"));
+            }
+            dst.cast::<i32>().write_unaligned(units as i32);
+            col.data_vec.set_len(old_data + 4 + units * 2);
+        }
+    }
+    col.aux_vec
+        .extend_from_slice(&(col.data_vec.len() as u64).to_ne_bytes())?;
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn malformed_quote_error(byte_offset: usize) -> CsvError {
+    CsvError::syntax(format!(
+        "malformed quoted field: unexpected double quote [byteOffset={byte_offset}]"
+    ))
 }
 
 /// Computes `(start, end)` byte offsets for column `file_col` of a framed row,

@@ -64,6 +64,9 @@ import java.nio.file.LinkOption;
  * {@code cairo.sql.copy.root} path-traversal security checks.
  */
 public class ReadCsvFunctionFactory implements FunctionFactory {
+    public static final int HEADER_FLAG_ENDED_CLOSE_CR = 4;
+    public static final int HEADER_FLAG_MALFORMED = 1;
+    private static final int FLAG_HAS_QUOTED = 2;
     private static final Log LOG = LogFactory.getLog(ReadCsvFunctionFactory.class);
 
     @Override
@@ -170,26 +173,10 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
             }
 
             if (fileSize == 0) {
-                if (explicitMeta != null) {
-                    final ReadCsvRecordCursorFactory.FileIdentity fileIdentity =
-                            ReadCsvRecordCursorFactory.FileIdentity.capture(ff, fd, path.$(), 0, statBuf, 0, 0);
-                    final byte delim = explicitDelim >= 0 ? (byte) explicitDelim : (byte) ',';
-                    final boolean hasHeader = explicitHeader == CsvNativeDecoder.EXPLICIT_HEADER_TRUE;
-                    final boolean hasQuotes = delim != '\t';
-                    final Function result = new CursorFunction(new ReadCsvRecordCursorFactory(
-                            path,
-                            explicitMeta,
-                            fileIdentity,
-                            delim,
-                            hasHeader,
-                            hasQuotes,
-                            0,
-                            64
-                    ));
-                    Misc.freeObjList(args);
-                    return result;
-                }
-                throw SqlException.$(argPos.getQuick(0), "csv file is empty: ").put(filePath);
+                final ReadCsvRecordCursorFactory.FileIdentity fileIdentity = explicitMeta != null
+                        ? ReadCsvRecordCursorFactory.FileIdentity.capture(ff, fd, path.$(), 0, statBuf, 0, 0)
+                        : null;
+                return createEmptyCsvFunction(args, argPos, filePath, path, explicitMeta, fileIdentity, explicitDelim, explicitHeader, 0);
             }
 
             final long wantBytes = Math.min(fileSize, CsvNativeDecoder.DEFAULT_SNIFF_BYTES);
@@ -228,29 +215,12 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
             }
             if (sampleLen == bomLen) {
                 // BOM-only file: behave identically to a 0-byte file.
-                if (explicitMeta != null) {
-                    final byte delim = explicitDelim >= 0 ? (byte) explicitDelim : (byte) ',';
-                    final boolean hasHeader = explicitHeader == CsvNativeDecoder.EXPLICIT_HEADER_TRUE;
-                    final boolean hasQuotes = delim != '\t';
-                    final Function result = new CursorFunction(new ReadCsvRecordCursorFactory(
-                            path,
-                            explicitMeta,
-                            fileIdentity,
-                            delim,
-                            hasHeader,
-                            hasQuotes,
-                            bomLen,
-                            64
-                    ));
-                    Misc.freeObjList(args);
-                    return result;
-                }
-                throw SqlException.$(argPos.getQuick(0), "csv file is empty: ").put(filePath);
+                return createEmptyCsvFunction(args, argPos, filePath, path, explicitMeta, fileIdentity, explicitDelim, explicitHeader, bomLen);
             }
 
             final byte candidateDelim = explicitDelim >= 0 ? (byte) explicitDelim : (byte) ',';
             final boolean isCandidateQuotes = candidateDelim != '\t'
-                    || hasLeadingTsvQuotedField(bufAddr, bomLen, sampleLen);
+                    || ((scanFirstLineQuoteFlags(bufAddr, bomLen, sampleLen, (byte) '\t', false) & (HEADER_FLAG_MALFORMED | FLAG_HAS_QUOTED)) == FLAG_HAS_QUOTED);
             final boolean hasCompleteSampleRow = isFullFile
                     || CsvNativeDecoder.findFirstUnquotedNewline(
                     bufAddr + bomLen,
@@ -573,79 +543,92 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
     }
 
     public static boolean hasMalformedHeaderQuote(long bufAddr, long start, long end, byte delim, boolean isStartsInQuote) {
-        long pos = start;
-        if (isStartsInQuote) {
-            boolean isClosed = false;
-            while (pos < end) {
-                final byte b = Unsafe.getByte(bufAddr + pos++);
-                if (b == (byte) '"') {
-                    if (pos < end && Unsafe.getByte(bufAddr + pos) == (byte) '"') {
-                        pos++;
-                    } else {
-                        isClosed = true;
-                        break;
-                    }
-                }
-            }
-            if (!isClosed || pos == end) {
-                return false;
-            }
-            final byte after = Unsafe.getByte(bufAddr + pos);
-            if (after == delim) {
-                pos++;
-            } else if (after == (byte) '\n'
-                    || (after == (byte) '\r' && (pos + 1 == end || Unsafe.getByte(bufAddr + pos + 1) == (byte) '\n'))) {
-                return false;
-            } else {
-                return true;
-            }
+        return (scanFirstLineQuoteFlags(bufAddr, start, end, delim, isStartsInQuote) & HEADER_FLAG_MALFORMED) != 0;
+    }
+
+    public static boolean isValidAfterClosingQuote(byte b, byte delim) {
+        return b == delim || b == (byte) '\n' || b == (byte) '\r' || b == (byte) '"';
+    }
+
+    /**
+     * Validates one header chunk (initial or continuation) when {@code hasQuotes} is enabled.
+     * Checks cross-chunk transitions using {@code prevByte} ({@code -1} on the initial chunk)
+     * and {@code isAfterCloseCr}, then scans the chunk's first line.
+     *
+     * @return bitmask of {@link #HEADER_FLAG_MALFORMED} and {@link #HEADER_FLAG_ENDED_CLOSE_CR}
+     */
+    public static int validateHeaderChunk(
+            long bufAddr,
+            long start,
+            long end,
+            byte delim,
+            boolean isStartsInQuote,
+            int prevByte,
+            boolean isAfterCloseCr
+    ) {
+        if (start >= end) {
+            return isAfterCloseCr ? HEADER_FLAG_ENDED_CLOSE_CR : 0;
         }
-        while (pos < end) {
-            final byte first = Unsafe.getByte(bufAddr + pos);
-            if (first == (byte) '"') {
-                pos++;
-                boolean isClosed = false;
-                while (pos < end) {
-                    final byte b = Unsafe.getByte(bufAddr + pos++);
-                    if (b == (byte) '"') {
-                        if (pos < end && Unsafe.getByte(bufAddr + pos) == (byte) '"') {
-                            pos++;
-                        } else {
-                            isClosed = true;
-                            break;
-                        }
-                    }
-                }
-                if (!isClosed || pos == end) {
-                    return false;
-                }
-                final byte after = Unsafe.getByte(bufAddr + pos);
-                if (after == delim) {
-                    pos++;
-                    continue;
-                }
-                if (after == (byte) '\n'
-                        || (after == (byte) '\r' && (pos + 1 == end || Unsafe.getByte(bufAddr + pos + 1) == (byte) '\n'))) {
-                    return false;
-                }
-                return true;
-            }
-            while (pos < end) {
-                final byte b = Unsafe.getByte(bufAddr + pos);
-                if (b == delim) {
-                    pos++;
-                    break;
-                }
-                if (b == (byte) '\n') {
-                    return false;
-                }
-                if (b == (byte) '"') {
-                    return true;
-                }
-                pos++;
-            }
+        final byte firstByte = Unsafe.getByte(bufAddr + start);
+        if (isAfterCloseCr) {
+            return firstByte == (byte) '\n' ? 0 : HEADER_FLAG_MALFORMED;
         }
-        return false;
+        if (!isStartsInQuote && prevByte == '"') {
+            if (!isValidAfterClosingQuote(firstByte, delim)) {
+                return HEADER_FLAG_MALFORMED;
+            }
+            if (firstByte == (byte) '\r') {
+                if (start + 1 == end) {
+                    return HEADER_FLAG_ENDED_CLOSE_CR;
+                }
+                return Unsafe.getByte(bufAddr + start + 1) == (byte) '\n' ? 0 : HEADER_FLAG_MALFORMED;
+            }
+            if (firstByte == (byte) '\n') {
+                return 0;
+            }
+            if (firstByte == delim) {
+                return scanFirstLineQuoteFlags(bufAddr, start + 1, end, delim, false);
+            }
+            // Escaped `""` straddling the chunk boundary: resume inside the quoted field.
+            return scanFirstLineQuoteFlags(bufAddr, start + 1, end, delim, true);
+        }
+        if (!isStartsInQuote && prevByte >= 0
+                && prevByte != delim && prevByte != '\n' && prevByte != '"'
+                && firstByte == (byte) '"') {
+            return HEADER_FLAG_MALFORMED;
+        }
+        return scanFirstLineQuoteFlags(bufAddr, start, end, delim, isStartsInQuote);
+    }
+
+    private static Function createEmptyCsvFunction(
+            ObjList<Function> args,
+            IntList argPos,
+            CharSequence filePath,
+            Path path,
+            @Nullable GenericRecordMetadata explicitMeta,
+            @Nullable ReadCsvRecordCursorFactory.FileIdentity fileIdentity,
+            int explicitDelim,
+            int explicitHeader,
+            long dataStartOffset
+    ) throws SqlException {
+        if (explicitMeta == null || fileIdentity == null) {
+            throw SqlException.$(argPos.getQuick(0), "csv file is empty: ").put(filePath);
+        }
+        final byte delim = explicitDelim >= 0 ? (byte) explicitDelim : (byte) ',';
+        final boolean hasHeader = explicitHeader == CsvNativeDecoder.EXPLICIT_HEADER_TRUE;
+        final boolean hasQuotes = delim != '\t';
+        final Function result = new CursorFunction(new ReadCsvRecordCursorFactory(
+                path,
+                explicitMeta,
+                fileIdentity,
+                delim,
+                hasHeader,
+                hasQuotes,
+                dataStartOffset,
+                64
+        ));
+        Misc.freeObjList(args);
+        return result;
     }
 
     private static boolean hasMalformedHeaderQuote(long bufAddr, long start, long end, int explicitDelim) {
@@ -659,20 +642,22 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * Scans fields of the first line (up to the first '\n' or end of sample) for a TSV field
-     * starting with '"' (at {@code start} or immediately after '\t') that is either still open
-     * at the end of the sample (e.g. a multi-line or >256 KiB quoted field) or closed cleanly
-     * immediately before '\t', '\r\n', or '\n'. Distinguishes quoted huge TSV rows like
-     * {@code 1\t"line1\n<300 KiB>"} and {@code 1\t"a\tb<300 KiB>"} from unquoted TSV fields with
-     * literal quotes like {@code 1\t5"_pipe} and {@code 1\t"Breaking News" at 10}.
+     * Scans the first line up to {@code '\n'} or {@code end}, returning a bitmask of
+     * {@link #HEADER_FLAG_MALFORMED} (unquoted mid-field quote or trailing non-delimiter
+     * text after a closing quote), {@link #FLAG_HAS_QUOTED} (valid RFC-4180 quoted field
+     * observed), and {@link #HEADER_FLAG_ENDED_CLOSE_CR} (chunk ended on a closing quote
+     * followed by {@code '\r'}).
      */
-    private static boolean hasLeadingTsvQuotedField(long bufAddr, long start, long end) {
+    private static int scanFirstLineQuoteFlags(long bufAddr, long start, long end, byte delim, boolean isStartsInQuote) {
         long pos = start;
         boolean hasValidQuoted = false;
+        boolean isContinuingQuote = isStartsInQuote;
         while (pos < end) {
-            final byte first = Unsafe.getByte(bufAddr + pos);
-            if (first == (byte) '"') {
-                pos++;
+            if (isContinuingQuote || Unsafe.getByte(bufAddr + pos) == (byte) '"') {
+                if (!isContinuingQuote) {
+                    pos++;
+                }
+                isContinuingQuote = false;
                 boolean isClosed = false;
                 while (pos < end) {
                     final byte b = Unsafe.getByte(bufAddr + pos++);
@@ -686,37 +671,43 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
                     }
                 }
                 if (!isClosed || pos == end) {
-                    return true;
+                    return FLAG_HAS_QUOTED;
                 }
                 final byte after = Unsafe.getByte(bufAddr + pos);
-                if (after == (byte) '\t') {
+                if (after == delim) {
                     hasValidQuoted = true;
                     pos++;
                     continue;
                 }
-                if (after == (byte) '\n'
-                        || (after == (byte) '\r' && (pos + 1 == end || Unsafe.getByte(bufAddr + pos + 1) == (byte) '\n'))) {
-                    return true;
+                if (after == (byte) '\n') {
+                    return FLAG_HAS_QUOTED;
                 }
-                // Closing '"' followed by non-delimiter/non-EOL text (e.g. `"Breaking News" at 10`).
-                return false;
+                if (after == (byte) '\r') {
+                    if (pos + 1 == end) {
+                        return FLAG_HAS_QUOTED | HEADER_FLAG_ENDED_CLOSE_CR;
+                    }
+                    if (Unsafe.getByte(bufAddr + pos + 1) == (byte) '\n') {
+                        return FLAG_HAS_QUOTED;
+                    }
+                }
+                return HEADER_FLAG_MALFORMED;
             }
             while (pos < end) {
                 final byte b = Unsafe.getByte(bufAddr + pos);
-                if (b == (byte) '\t') {
+                if (b == delim) {
                     pos++;
                     break;
                 }
                 if (b == (byte) '\n') {
-                    return hasValidQuoted;
+                    return hasValidQuoted ? FLAG_HAS_QUOTED : 0;
                 }
                 if (b == (byte) '"') {
-                    return false;
+                    return HEADER_FLAG_MALFORMED;
                 }
                 pos++;
             }
         }
-        return hasValidQuoted;
+        return hasValidQuoted ? FLAG_HAS_QUOTED : 0;
     }
 
     private static int resolveCsvColumnType(String typeToken, int pos) throws SqlException {

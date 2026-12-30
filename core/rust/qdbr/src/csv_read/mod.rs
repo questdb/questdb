@@ -134,8 +134,8 @@ pub type CsvResult<T> = Result<T, CsvError>;
 mod tests {
     use super::batch::{CsvBatchBuffers, CsvColumnSpec};
     use super::parsers::{
-        parse_bool, parse_char, parse_date, parse_f32, parse_f64, parse_i16, parse_i32, parse_i64,
-        parse_i8, parse_ipv4, parse_timestamp_ns, parse_timestamp_us, parse_uuid,
+        parse_bool, parse_char, parse_date, parse_f32_copy, parse_f64_copy, parse_i16, parse_i32,
+        parse_i64, parse_i8, parse_ipv4, parse_timestamp_ns, parse_timestamp_us, parse_uuid,
     };
     use super::simd_scan::{
         find_first_unquoted_nl, find_last_unquoted_nl, scan_quote_parity, scan_structural,
@@ -303,19 +303,26 @@ mod tests {
         assert!(parse_i64(b"-9223372036854775808").is_err()); // QuestDB LONG_NULL sentinel
         assert!(parse_i64(b"9223372036854775808").is_err());
 
-        // Floats & Doubles
-        assert!(parse_f64(b"").unwrap().is_nan());
-        assert!(parse_f64(b"NaN").unwrap().is_nan());
-        assert_eq!(parse_f64(b"-0.0").unwrap().to_bits(), (-0.0f64).to_bits());
-        assert_eq!(parse_f64(b"Infinity").unwrap(), f64::INFINITY);
-        assert_eq!(parse_f64(b"-Infinity").unwrap(), f64::NEG_INFINITY);
-        assert_eq!(parse_f64(b"12345.6789").unwrap(), 12345.6789);
-        assert_eq!(parse_f64(b"-1.7976931348623157e308").unwrap(), f64::MIN);
-        assert_eq!(parse_f64(b"5e-324").unwrap(), f64::from_bits(1));
-        assert!(parse_f32(b"").unwrap().is_nan());
-        assert_eq!(parse_f32(b"3.5").unwrap(), 3.5f32);
-        assert_eq!(parse_f32(b"-inf").unwrap(), f32::NEG_INFINITY);
-        assert!(parse_f64(b"not_a_float").is_err());
+        // Floats & Doubles (unified parse_f64_copy / parse_f32_copy used by both read_csv and COPY)
+        assert!(parse_f64_copy(b"").unwrap().is_nan());
+        assert!(parse_f64_copy(b"NaN").unwrap().is_nan());
+        assert_eq!(
+            parse_f64_copy(b"-0.0").unwrap().to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert_eq!(parse_f64_copy(b"Infinity").unwrap(), f64::INFINITY);
+        assert_eq!(parse_f64_copy(b"-Infinity").unwrap(), f64::NEG_INFINITY);
+        assert_eq!(parse_f64_copy(b"12345.6789").unwrap(), 12345.6789);
+        assert_eq!(
+            parse_f64_copy(b"-1.7976931348623157e308").unwrap(),
+            f64::MIN
+        );
+        assert_eq!(parse_f64_copy(b"5e-324").unwrap(), f64::from_bits(1));
+        assert!(parse_f32_copy(b"").unwrap().is_nan());
+        assert_eq!(parse_f32_copy(b"3.5").unwrap(), 3.5f32);
+        assert_eq!(parse_f32_copy(b"-Infinity").unwrap(), f32::NEG_INFINITY);
+        assert_eq!(parse_f32_copy(b"1.2345679").unwrap(), 1.2345679f32);
+        assert!(parse_f64_copy(b"not_a_float").is_err());
 
         // Boolean
         assert_eq!(parse_bool(b"").unwrap(), 0);
@@ -1007,14 +1014,15 @@ mod tests {
         assert!(parse_ipv4(b"4294967296").is_err());
         assert!(parse_ipv4(b"-2147483649").is_err());
 
-        // M5: Sniffer excludes inf/infinity/nan from DOUBLE inference and deduplicates x,x,x -> x,x_1,x_2.
+        // M5: Sniffer excludes inf/infinity/nan/1e-400/10d from DOUBLE inference; Java CsvNativeDecoder
+        // owns post-sanitization Unicode case-insensitive column-name deduplication.
         let s_nonfinite = sniff_sample(
             b"id,x,x,x\n1,inf,infinity,nan\n2,-inf,NaN,Infinity\n",
             SniffOptions::default(),
         )
         .unwrap();
         assert!(s_nonfinite.has_header);
-        assert_eq!(s_nonfinite.column_names, vec!["id", "x", "x_1", "x_2"]);
+        assert_eq!(s_nonfinite.column_names, vec!["id", "x", "x", "x"]);
         assert_eq!(s_nonfinite.column_types[0].tag(), ColumnTypeTag::Long);
         assert_eq!(s_nonfinite.column_types[1].tag(), ColumnTypeTag::Varchar);
         assert_eq!(s_nonfinite.column_types[2].tag(), ColumnTypeTag::Varchar);
@@ -1025,11 +1033,26 @@ mod tests {
             SniffOptions { delimiter: None, has_header: Some(true) },
         )
         .unwrap();
-        assert_eq!(s_dup_only.column_names, vec!["x", "x_1", "x_2"]);
+        assert_eq!(s_dup_only.column_names, vec!["x", "x", "x"]);
         assert!(s_dup_only
             .column_types
             .iter()
             .all(|t| t.tag() == ColumnTypeTag::Varchar));
+
+        // M5 consistency: underflow/Java-suffix tokens that parse_f64_copy rejects or shouldn't auto-type
+        // stay VARCHAR in sniffer rather than failing during scan.
+        let s_underflow = sniff_sample(
+            b"a,b,c\n1e-400,10d,0x1p3\n1.5,2.5,3.5\n",
+            SniffOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(s_underflow.column_types[0].tag(), ColumnTypeTag::Varchar);
+        assert_eq!(s_underflow.column_types[1].tag(), ColumnTypeTag::Varchar);
+        assert_eq!(s_underflow.column_types[2].tag(), ColumnTypeTag::Varchar);
+
+        // Leading ASCII control bytes (0x00..=0x1F) must NOT classify as DOUBLE.
+        let s_ctrl = sniff_sample(b"c\n\x011.5\n", SniffOptions::default()).unwrap();
+        assert_eq!(s_ctrl.column_types[0].tag(), ColumnTypeTag::Varchar);
 
         // H5: Sniffer & SIMD scanner reconciliation for literal `"` in TSV & CSV vs quoted TSV.
         let tsv_lit = b"1\t5\" pipe\n2\tplain\n";
@@ -2747,5 +2770,254 @@ mod tests {
         assert_eq!(col_err.error_kind, super::copy_ingest::COPY_ERR_COL_SYNTAX);
         assert_eq!(col_err.error_line_num, 0);
         assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn p0_14_malformed_quote_rejected_across_all_simd_tiers_and_boundaries() {
+        use super::simd_scan::{scan_structural, scan_structural_narrow_for_test, ScanConfig};
+        use crate::kernel::simd::Isa;
+
+        let tier = Tier::detect();
+        let scalar_tier = Tier::new(Isa::Scalar).unwrap();
+        let cfg = ScanConfig { delimiter: b',', has_quotes: true };
+
+        // 1. Exact P0-14 reproducer: stray mid-field quotes across two rows must NOT silently
+        // swallow the newline and merge/drop rows.
+        let cases: &[(&[u8], Option<usize>)] = &[
+            (b"1,\"a, b\"\n2,5\" pipe\n3,6\" pipe\n4,z\n", Some(12)),
+            (b"1,\"abc\"junk\n", Some(6)),
+            (b"1,\"abc\"\"def\"junk\n", Some(11)),
+            (b"1,a\r\"b\"\n", Some(4)),
+            (b"1,\"abc\"\rjunk\n", Some(6)),
+            (b"1,5\"\"6\n", Some(3)),
+            // Valid RFC-4180 cases must report None.
+            (b"1,\"a, b\"\n2,\"p\r\"\n3,\"\"\"x\"\"\"\n4,\"\"\n", None),
+            (b"\"first\",\"second\"\r\n\"third\",\"fourth\"\r\n", None),
+        ];
+
+        let mut tok_w = vec![0u32; 256];
+        let mut tok_n = vec![0u32; 256];
+        let mut tok_s = vec![0u32; 256];
+        for &(input, expected) in cases {
+            let ow = scan_structural(input, 0, input.len(), cfg, false, &mut tok_w, tier);
+            let on = scan_structural_narrow_for_test(input, 0, input.len(), cfg, false, &mut tok_n);
+            let os = scan_structural(input, 0, input.len(), cfg, false, &mut tok_s, scalar_tier);
+            assert_eq!(
+                ow.malformed_quote_offset,
+                expected,
+                "wide: {:?}",
+                std::str::from_utf8(input)
+            );
+            assert_eq!(
+                on.malformed_quote_offset,
+                expected,
+                "narrow: {:?}",
+                std::str::from_utf8(input)
+            );
+            assert_eq!(
+                os.malformed_quote_offset,
+                expected,
+                "scalar: {:?}",
+                std::str::from_utf8(input)
+            );
+            assert_eq!(&tok_w[..ow.tokens_written], &tok_s[..os.tokens_written]);
+            assert_eq!(&tok_n[..on.tokens_written], &tok_s[..os.tokens_written]);
+        }
+
+        // 2. Boundary sweep: place opening/closing quotes, CRLF, and bare CR right across the
+        // 32-byte and 64-byte SIMD block edges.
+        for pad in 0..=70usize {
+            let mut valid_crlf = vec![b'a'; pad];
+            valid_crlf.extend_from_slice(b",\"xy\"\r\n");
+            let ow = scan_structural(
+                &valid_crlf,
+                0,
+                valid_crlf.len(),
+                cfg,
+                false,
+                &mut tok_w,
+                tier,
+            );
+            let on = scan_structural_narrow_for_test(
+                &valid_crlf,
+                0,
+                valid_crlf.len(),
+                cfg,
+                false,
+                &mut tok_n,
+            );
+            let os = scan_structural(
+                &valid_crlf,
+                0,
+                valid_crlf.len(),
+                cfg,
+                false,
+                &mut tok_s,
+                scalar_tier,
+            );
+            assert_eq!(ow.malformed_quote_offset, None, "valid_crlf pad={pad}");
+            assert_eq!(
+                on.malformed_quote_offset, None,
+                "valid_crlf narrow pad={pad}"
+            );
+            assert_eq!(
+                os.malformed_quote_offset, None,
+                "valid_crlf scalar pad={pad}"
+            );
+
+            let mut valid_escaped = vec![b'a'; pad];
+            valid_escaped.extend_from_slice(b",\"x\"\"y\"\n");
+            let ow = scan_structural(
+                &valid_escaped,
+                0,
+                valid_escaped.len(),
+                cfg,
+                false,
+                &mut tok_w,
+                tier,
+            );
+            let on = scan_structural_narrow_for_test(
+                &valid_escaped,
+                0,
+                valid_escaped.len(),
+                cfg,
+                false,
+                &mut tok_n,
+            );
+            let os = scan_structural(
+                &valid_escaped,
+                0,
+                valid_escaped.len(),
+                cfg,
+                false,
+                &mut tok_s,
+                scalar_tier,
+            );
+            assert_eq!(ow.malformed_quote_offset, None, "valid_escaped pad={pad}");
+            assert_eq!(
+                on.malformed_quote_offset, None,
+                "valid_escaped narrow pad={pad}"
+            );
+            assert_eq!(
+                os.malformed_quote_offset, None,
+                "valid_escaped scalar pad={pad}"
+            );
+
+            let mut bad_mid = vec![b'a'; pad];
+            bad_mid.extend_from_slice(b",5\" pipe\n");
+            let exp_mid = Some(pad + 2);
+            let ow = scan_structural(&bad_mid, 0, bad_mid.len(), cfg, false, &mut tok_w, tier);
+            let on =
+                scan_structural_narrow_for_test(&bad_mid, 0, bad_mid.len(), cfg, false, &mut tok_n);
+            let os = scan_structural(
+                &bad_mid,
+                0,
+                bad_mid.len(),
+                cfg,
+                false,
+                &mut tok_s,
+                scalar_tier,
+            );
+            assert_eq!(ow.malformed_quote_offset, exp_mid, "bad_mid pad={pad}");
+            assert_eq!(
+                on.malformed_quote_offset, exp_mid,
+                "bad_mid narrow pad={pad}"
+            );
+            assert_eq!(
+                os.malformed_quote_offset, exp_mid,
+                "bad_mid scalar pad={pad}"
+            );
+
+            let mut bad_cr_after_close = vec![b'a'; pad];
+            bad_cr_after_close.extend_from_slice(b",\"xy\"\rz\n");
+            let exp_cr = Some(pad + 4);
+            let ow = scan_structural(
+                &bad_cr_after_close,
+                0,
+                bad_cr_after_close.len(),
+                cfg,
+                false,
+                &mut tok_w,
+                tier,
+            );
+            let on = scan_structural_narrow_for_test(
+                &bad_cr_after_close,
+                0,
+                bad_cr_after_close.len(),
+                cfg,
+                false,
+                &mut tok_n,
+            );
+            let os = scan_structural(
+                &bad_cr_after_close,
+                0,
+                bad_cr_after_close.len(),
+                cfg,
+                false,
+                &mut tok_s,
+                scalar_tier,
+            );
+            assert_eq!(ow.malformed_quote_offset, exp_cr, "bad_cr pad={pad}");
+            assert_eq!(on.malformed_quote_offset, exp_cr, "bad_cr narrow pad={pad}");
+            assert_eq!(os.malformed_quote_offset, exp_cr, "bad_cr scalar pad={pad}");
+        }
+
+        // 3. End-to-end parse_batch: LIMIT 1 before malformed row 2 succeeds, then row 2 errors.
+        let tas = TestAllocatorState::new();
+        let specs = [
+            CsvColumnSpec {
+                file_col_idx: 0,
+                col_type: ColumnType::new(ColumnTypeTag::Int, 0),
+            },
+            CsvColumnSpec {
+                file_col_idx: 1,
+                col_type: ColumnType::new(ColumnTypeTag::Varchar, 0),
+            },
+        ];
+        let mut bufs = CsvBatchBuffers::new(tas.allocator(), &specs).unwrap();
+        let csv = b"1,\"a, b\"\n2,5\" pipe\n3,6\" pipe\n4,z\n";
+
+        let mut cur = 0usize;
+        let rows = bufs
+            .parse_batch(csv, &mut cur, csv.len(), true, b',', true, 2, 1, tier)
+            .expect("LIMIT 1 before malformed row must succeed");
+        assert_eq!(rows, 1);
+        assert_eq!(cur, 9);
+
+        let err = bufs
+            .parse_batch(csv, &mut cur, csv.len(), true, b',', true, 2, 16, tier)
+            .unwrap_err();
+        assert!(
+            err.message.contains("malformed quoted field"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("byteOffset=12"),
+            "expected byteOffset=12 in: {}",
+            err.message
+        );
+
+        // Full batch without LIMIT also rejects immediately instead of merging rows 2 and 3.
+        let mut cur_all = 0usize;
+        let err_all = bufs
+            .parse_batch(csv, &mut cur_all, csv.len(), true, b',', true, 2, 16, tier)
+            .unwrap_err();
+        assert!(err_all.message.contains("malformed quoted field"));
+        assert!(err_all.message.contains("byteOffset=12"));
+
+        // Single-column CSV with stray quote on row 2 must also reject via the 1-col fast path.
+        let specs1 = [CsvColumnSpec {
+            file_col_idx: 0,
+            col_type: ColumnType::new(ColumnTypeTag::Varchar, 0),
+        }];
+        let mut bufs1 = CsvBatchBuffers::new(tas.allocator(), &specs1).unwrap();
+        let csv1 = b"\"ok\"\n5\" pipe\n6\" pipe\n";
+        let mut cur1 = 0usize;
+        let err1 = bufs1
+            .parse_batch(csv1, &mut cur1, csv1.len(), true, b',', true, 1, 16, tier)
+            .unwrap_err();
+        assert!(err1.message.contains("malformed quoted field"));
+        assert!(err1.message.contains("byteOffset=6"));
     }
 }

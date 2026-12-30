@@ -41,22 +41,26 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
-import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Unsafe;
+import io.questdb.std.Vect;
 import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Path;
 import org.jetbrains.annotations.Nullable;
 
 /**
  * Legacy-engine {@code RecordCursor} over a CSV/TSV file powered by the same
- * Rust SIMD {@link CsvNativeDecoder} batch engine. Keeps the mapped file open
- * across {@link #toTop()} so rewinds observe a stable snapshot.
+ * Rust SIMD {@link CsvNativeDecoder} batch engine. Streams the file through a
+ * bounded sliding {@code pread} window without {@code mmap} so concurrent
+ * truncation or overwrite raises {@link CairoException} instead of SIGBUS.
  */
 final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
+    private static final long DEFAULT_WINDOW_BYTES = 4L << 20;
     private static final Log LOG = LogFactory.getLog(ReadCsvRecordCursor.class);
+    private static final long MAX_RECORD_BYTES = 1L << 30;
 
     private final BatchRecord batchRecord = new BatchRecord();
     private final BatchView batchView;
@@ -67,19 +71,30 @@ final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
     private final ReadCsvRecordCursorFactory.FileIdentity fileIdentity;
     private final boolean hasHeader;
     private final boolean hasQuotes;
+    private final Path openPath = new Path();
     private final DirectLongList outDesc;
     private final DirectIntList projColTypes;
     private final DirectIntList projFileCols;
 
     private int batchRowCount;
+    private long bufCompleteEnd;
+    private long bufCursor;
+    private long bufValidLen;
     private long buffersPtr;
     private @Nullable SqlExecutionCircuitBreaker circuitBreaker;
-    private long cursorOffset;
     private long dataStartOffset;
     private long fd = -1;
     private long fileSize;
-    private long mapAddr;
+    private boolean isBufEof;
+    private boolean isEndVerified;
+    private boolean isTailInQuote;
+    private boolean isTailMalformed;
+    private boolean isWholeFileBuffered;
+    private long nextFileOffset;
+    private long readBuf;
+    private long readBufCap;
     private int rowInBatch;
+    private @Nullable MemoryTracker tracker;
 
     ReadCsvRecordCursor(
             FilesFacade ff,
@@ -126,6 +141,7 @@ final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
             cleanup = Misc.freeBestEffort(cleanup, types);
             cleanup = Misc.freeBestEffort(cleanup, cols);
             cleanup = Misc.freeBestEffort(cleanup, bv);
+            cleanup = Misc.freeBestEffort(cleanup, openPath);
             Misc.freeBestEffort(cleanup, batchRecord);
             throw th;
         }
@@ -147,6 +163,7 @@ final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
         failure = Misc.freeBestEffort(failure, projFileCols);
         failure = Misc.freeBestEffort(failure, projColTypes);
         failure = Misc.freeBestEffort(failure, outDesc);
+        failure = Misc.freeBestEffort(failure, openPath);
         CairoException.rethrowCleanupFailure(failure);
     }
 
@@ -166,32 +183,143 @@ final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
 
     public void of(LPSZ path, SqlExecutionContext executionContext) {
         CairoException.rethrowCleanupFailure(closeOpenState(null));
-        circuitBreaker = executionContext.getCircuitBreaker();
-        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
-        final MemoryTracker tracker = executionContext.getMemoryTracker();
+        final SqlExecutionCircuitBreaker breaker = executionContext.getCircuitBreaker();
+        breaker.statefulThrowExceptionIfTrippedTimeThrottled();
+        circuitBreaker = breaker;
+        final MemoryTracker execTracker = executionContext.getMemoryTracker();
+        openPath.of(path);
 
         final long openedFd = TableUtils.openRO(ff, path, LOG);
-        long addr = 0;
+        long buf = 0;
+        long bufCap = 0;
         long size = 0;
+        long firstRead = 0;
         long dataStart = 0;
         long nativeBufs = 0;
+        boolean isWholeFile = true;
+        boolean hasPrimedFirstChunk = false;
         try {
             size = ff.length(openedFd);
             if (size < 0) {
-                throw CairoException.critical(ff.errno()).put("could not read CSV file size [path=").put(path).put(']');
+                throw CairoException.critical(ff.errno())
+                        .put("could not read CSV file size [path=").put(path).put(']');
             }
             if (!fileIdentity.matchesStat(ff, openedFd, path, size, outDesc.getAddress())) {
                 throw TableReferenceOutOfDateException.of(path);
             }
             if (size > 0) {
-                addr = TableUtils.mapRO(ff, openedFd, size, MemoryTag.MMAP_IMPORT);
-                ff.madvise(addr, size, Files.POSIX_MADV_SEQUENTIAL);
-                if (!fileIdentity.matchesPrefix(addr, size)) {
+                final long wantFirst = Math.min(size, DEFAULT_WINDOW_BYTES);
+                bufCap = wantFirst;
+                buf = Unsafe.malloc(bufCap, MemoryTag.NATIVE_TEXT_PARSER_RSS, execTracker);
+                firstRead = ff.read(openedFd, buf, wantFirst, 0);
+                if (firstRead < 0) {
+                    throw CairoException.critical(ff.errno())
+                            .put("could not read CSV prefix [path=").put(path).put(']');
+                }
+                final long wantPrefix = Math.min(size, ReadCsvRecordCursorFactory.FileIdentity.PREFIX_HASH_BYTES);
+                if (firstRead < wantPrefix || !fileIdentity.matchesPrefix(buf, firstRead)) {
                     throw TableReferenceOutOfDateException.of(path);
                 }
+                if (firstRead < wantFirst) {
+                    throw CairoException.nonCritical()
+                            .put("CSV file changed while it was read [path=").put(path)
+                            .put(", offset=0, expected=").put(wantFirst)
+                            .put(", read=").put(firstRead).put(']');
+                }
+
+                long pos = 0;
+                if (firstRead >= 3
+                        && Unsafe.getByte(buf) == (byte) 0xEF
+                        && Unsafe.getByte(buf + 1) == (byte) 0xBB
+                        && Unsafe.getByte(buf + 2) == (byte) 0xBF) {
+                    pos = 3;
+                }
+                if (!hasHeader) {
+                    dataStart = pos;
+                    isWholeFile = size <= DEFAULT_WINDOW_BYTES;
+                    hasPrimedFirstChunk = !isWholeFile && dataStart < firstRead;
+                } else {
+                    int headerFlags = 0;
+                    if (hasQuotes) {
+                        headerFlags = ReadCsvFunctionFactory.validateHeaderChunk(buf, pos, firstRead, delimiter, false, -1, false);
+                        if ((headerFlags & ReadCsvFunctionFactory.HEADER_FLAG_MALFORMED) != 0) {
+                            throw CairoException.nonCritical().put("unterminated quoted field in CSV header");
+                        }
+                    }
+                    final long nl = CsvNativeDecoder.findFirstUnquotedNewline(buf + pos, firstRead - pos, false, hasQuotes);
+                    if (nl >= 0) {
+                        dataStart = pos + nl + 1;
+                        isWholeFile = size <= DEFAULT_WINDOW_BYTES;
+                        hasPrimedFirstChunk = !isWholeFile && dataStart < firstRead;
+                    } else if (firstRead >= size) {
+                        if (hasQuotes && CsvNativeDecoder.scanQuoteParity(buf + pos, firstRead - pos) != 0) {
+                            throw CairoException.nonCritical().put("unterminated quoted field in CSV header");
+                        }
+                        dataStart = size;
+                        isWholeFile = true;
+                    } else {
+                        // Header spans past the first 4 MiB window; stream through `buf` until `\n` or EOF.
+                        boolean isInQuote = hasQuotes
+                                && CsvNativeDecoder.scanQuoteParity(buf + pos, firstRead - pos) != 0;
+                        int headerLastByte = hasQuotes && pos < firstRead
+                                ? (Unsafe.getByte(buf + firstRead - 1) & 0xFF)
+                                : -1;
+                        boolean isHeaderAfterCloseCr = (headerFlags & ReadCsvFunctionFactory.HEADER_FLAG_ENDED_CLOSE_CR) != 0;
+                        long scanOffset = firstRead;
+                        dataStart = size;
+                        while (scanOffset < size) {
+                            breaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                            final long want = Math.min(bufCap, size - scanOffset);
+                            final long n = ff.read(openedFd, buf, want, scanOffset);
+                            if (n < 0) {
+                                throw CairoException.critical(ff.errno())
+                                        .put("could not read CSV chunk [offset=").put(scanOffset)
+                                        .put(", expected=").put(want).put(", read=").put(n).put(']');
+                            }
+                            if (n < want) {
+                                throw CairoException.nonCritical()
+                                        .put("CSV file changed while it was read [path=").put(path)
+                                        .put(", offset=").put(scanOffset)
+                                        .put(", expected=").put(want).put(", read=").put(n).put(']');
+                            }
+                            int chunkFlags = 0;
+                            if (hasQuotes) {
+                                chunkFlags = ReadCsvFunctionFactory.validateHeaderChunk(
+                                        buf,
+                                        0,
+                                        n,
+                                        delimiter,
+                                        isInQuote,
+                                        headerLastByte,
+                                        isHeaderAfterCloseCr
+                                );
+                                if ((chunkFlags & ReadCsvFunctionFactory.HEADER_FLAG_MALFORMED) != 0) {
+                                    throw CairoException.nonCritical().put("unterminated quoted field in CSV header");
+                                }
+                            }
+                            final long chunkNl = CsvNativeDecoder.findFirstUnquotedNewline(buf, n, isInQuote, hasQuotes);
+                            if (chunkNl >= 0) {
+                                dataStart = scanOffset + chunkNl + 1;
+                                isInQuote = false;
+                                break;
+                            }
+                            if (hasQuotes) {
+                                if (n > 0) {
+                                    headerLastByte = Unsafe.getByte(buf + n - 1) & 0xFF;
+                                }
+                                isHeaderAfterCloseCr = (chunkFlags & ReadCsvFunctionFactory.HEADER_FLAG_ENDED_CLOSE_CR) != 0;
+                                isInQuote ^= (CsvNativeDecoder.scanQuoteParity(buf, n) != 0);
+                            }
+                            scanOffset += n;
+                        }
+                        if (dataStart == size && isInQuote) {
+                            throw CairoException.nonCritical().put("unterminated quoted field in CSV header");
+                        }
+                        isWholeFile = false;
+                    }
+                }
             }
-            dataStart = computeDataStart(addr, size);
-            final long allocator = Unsafe.getNativeAllocator(MemoryTag.NATIVE_TEXT_PARSER_RSS, tracker);
+            final long allocator = Unsafe.getNativeAllocator(MemoryTag.NATIVE_TEXT_PARSER_RSS, execTracker);
             nativeBufs = CsvNativeDecoder.createBatchBuffers(
                     allocator,
                     projFileCols.getAddress(),
@@ -202,19 +330,48 @@ final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
             if (nativeBufs != 0) {
                 CsvNativeDecoder.destroyBatchBuffers(nativeBufs);
             }
-            if (addr != 0) {
-                ff.munmap(addr, size, MemoryTag.MMAP_IMPORT);
+            if (buf != 0) {
+                Unsafe.free(buf, bufCap, MemoryTag.NATIVE_TEXT_PARSER_RSS, execTracker);
             }
             ff.close(openedFd);
+            circuitBreaker = null;
             throw th;
         }
 
         this.fd = openedFd;
-        this.mapAddr = addr;
         this.fileSize = size;
+        this.tracker = execTracker;
+        this.readBuf = buf;
+        this.readBufCap = bufCap;
         this.buffersPtr = nativeBufs;
         this.dataStartOffset = dataStart;
-        toTop();
+        this.isWholeFileBuffered = isWholeFile;
+
+        if (hasPrimedFirstChunk) {
+            // Reuse the already-read first 4 MiB chunk on pass 1 to avoid a redundant pread.
+            clearBatch();
+            bufCursor = dataStart;
+            bufValidLen = firstRead;
+            nextFileOffset = firstRead;
+            isBufEof = false;
+            isEndVerified = false;
+            final long sliceLen = firstRead - dataStart;
+            final long packed = CsvNativeDecoder.findLastUnquotedNewline(readBuf + dataStart, sliceLen, false, hasQuotes);
+            if (packed >= 0) {
+                bufCompleteEnd = dataStart + (packed >>> 1) + 1;
+                final long tailLen = bufValidLen - bufCompleteEnd;
+                isTailInQuote = (packed & 1L) != 0;
+                isTailMalformed = tailLen > 0 && hasQuotes
+                        && CsvNativeDecoder.hasMalformedQuote(readBuf + bufCompleteEnd, tailLen, delimiter, -1, false);
+            } else {
+                bufCompleteEnd = dataStart;
+                isTailInQuote = (packed == -2L);
+                isTailMalformed = hasQuotes
+                        && CsvNativeDecoder.hasMalformedQuote(readBuf + dataStart, sliceLen, delimiter, -1, false);
+            }
+        } else {
+            toTop();
+        }
     }
 
     @Override
@@ -229,36 +386,60 @@ final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
 
     @Override
     public void toTop() {
-        cursorOffset = dataStartOffset;
-        rowInBatch = 0;
+        clearBatch();
+        isEndVerified = false;
+        isTailInQuote = false;
+        isTailMalformed = false;
+        if (isWholeFileBuffered) {
+            bufCursor = dataStartOffset;
+            bufCompleteEnd = fileSize;
+            bufValidLen = fileSize;
+            nextFileOffset = fileSize;
+            isBufEof = true;
+        } else {
+            bufCursor = 0;
+            bufCompleteEnd = 0;
+            bufValidLen = 0;
+            nextFileOffset = dataStartOffset;
+            isBufEof = dataStartOffset >= fileSize;
+        }
+    }
+
+    private void clearBatch() {
         batchRowCount = 0;
+        rowInBatch = 0;
         batchRecord.of(null);
     }
 
     private @Nullable Throwable closeOpenState(@Nullable Throwable failure) {
-        batchRecord.of(null);
-        batchRowCount = 0;
-        rowInBatch = 0;
-        cursorOffset = 0;
+        clearBatch();
+        bufCursor = 0;
+        bufCompleteEnd = 0;
+        bufValidLen = 0;
+        nextFileOffset = 0;
         dataStartOffset = 0;
+        fileSize = 0;
+        isBufEof = false;
+        isEndVerified = false;
+        isTailInQuote = false;
+        isTailMalformed = false;
+        isWholeFileBuffered = false;
         circuitBreaker = null;
         if (buffersPtr != 0) {
             final long ptr = buffersPtr;
             buffersPtr = 0;
             CsvNativeDecoder.destroyBatchBuffers(ptr);
         }
-        if (mapAddr != 0) {
-            final long addr = mapAddr;
-            final long size = fileSize;
-            mapAddr = 0;
-            fileSize = 0;
-            try {
-                ff.munmap(addr, size, MemoryTag.MMAP_IMPORT);
-            } catch (Throwable th) {
-                failure = Misc.foldCleanupFailure(failure, th);
-            }
+        if (readBuf != 0) {
+            final long addr = readBuf;
+            final long cap = readBufCap;
+            final MemoryTracker tr = tracker;
+            readBuf = 0;
+            readBufCap = 0;
+            tracker = null;
+            Unsafe.free(addr, cap, MemoryTag.NATIVE_TEXT_PARSER_RSS, tr);
         } else {
-            fileSize = 0;
+            tracker = null;
         }
         if (fd != -1) {
             final long f = fd;
@@ -272,79 +453,178 @@ final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
         return failure;
     }
 
-    private long computeDataStart(long addr, long size) {
-        if (addr == 0 || size == 0) {
-            return size;
-        }
-        long start = 0;
-        if (size >= 3
-                && Unsafe.getByte(addr) == (byte) 0xEF
-                && Unsafe.getByte(addr + 1) == (byte) 0xBB
-                && Unsafe.getByte(addr + 2) == (byte) 0xBF) {
-            start = 3;
-        }
-        if (!hasHeader) {
-            return start;
-        }
-        if (hasQuotes && ReadCsvFunctionFactory.hasMalformedHeaderQuote(addr, start, size, delimiter)) {
-            throw CairoException.nonCritical().put("unterminated quoted field in CSV header");
-        }
-        final long nl = CsvNativeDecoder.findFirstUnquotedNewline(addr + start, size - start, false, hasQuotes);
-        if (nl < 0) {
-            if (hasQuotes && CsvNativeDecoder.scanQuoteParity(addr + start, size - start) != 0) {
-                throw CairoException.nonCritical().put("unterminated quoted field in CSV header");
-            }
-            return size;
-        }
-        return start + nl + 1;
-    }
-
     private boolean loadNextBatch() {
         if (circuitBreaker != null) {
             circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
         }
-        if (cursorOffset >= fileSize || buffersPtr == 0) {
-            batchRowCount = 0;
-            rowInBatch = 0;
-            batchRecord.of(null);
+        if (buffersPtr == 0) {
+            clearBatch();
             return false;
         }
-        final long descAddr = outDesc.getAddress();
-        final int rows = CsvNativeDecoder.parseBatch(
-                buffersPtr,
-                mapAddr,
-                cursorOffset,
-                fileSize,
-                true,
-                delimiter,
-                hasQuotes,
-                fileColumnCount,
-                BatchRuntime.BATCH_ROW_COUNT,
-                descAddr
-        );
-        cursorOffset = Unsafe.getLong(descAddr);
-        if (rows <= 0) {
-            batchRowCount = 0;
-            rowInBatch = 0;
-            batchRecord.of(null);
-            return false;
+        while (true) {
+            if (bufCursor >= bufCompleteEnd) {
+                if (isBufEof) {
+                    if (!isEndVerified) {
+                        isEndVerified = true;
+                        verifyUnchanged();
+                    }
+                    clearBatch();
+                    return false;
+                }
+                refillWindow();
+                if (bufCursor >= bufCompleteEnd) {
+                    if (isBufEof) {
+                        if (!isEndVerified) {
+                            isEndVerified = true;
+                            verifyUnchanged();
+                        }
+                        clearBatch();
+                        return false;
+                    }
+                    continue;
+                }
+            }
+            final long descAddr = outDesc.getAddress();
+            final int rows = CsvNativeDecoder.parseBatch(
+                    buffersPtr,
+                    readBuf,
+                    bufCursor,
+                    bufCompleteEnd,
+                    true,
+                    delimiter,
+                    hasQuotes,
+                    fileColumnCount,
+                    BatchRuntime.BATCH_ROW_COUNT,
+                    descAddr
+            );
+            bufCursor = Unsafe.getLong(descAddr);
+            if (rows <= 0) {
+                continue;
+            }
+            for (int i = 0, n = columnLayouts.length; i < n; i++) {
+                final long base = descAddr + 16L + (long) i * 32L;
+                final long dataPtr = Unsafe.getLong(base);
+                final long dataLen = Unsafe.getLong(base + 8L);
+                final long auxPtr = Unsafe.getLong(base + 16L);
+                final long auxLen = Unsafe.getLong(base + 24L);
+                final ColumnView col = batchView.getColumn(i);
+                col.of(columnLayouts[i], dataPtr, dataLen, auxPtr, auxLen, null);
+                col.mapIdentity(0);
+            }
+            batchView.clearRowIds();
+            batchView.setRowCount(rows);
+            batchRecord.of(batchView);
+            batchRowCount = rows;
+            rowInBatch = 1;
+            batchRecord.setRow(0);
+            return true;
         }
-        for (int i = 0, n = columnLayouts.length; i < n; i++) {
-            final long base = descAddr + 16L + (long) i * 32L;
-            final long dataPtr = Unsafe.getLong(base);
-            final long dataLen = Unsafe.getLong(base + 8L);
-            final long auxPtr = Unsafe.getLong(base + 16L);
-            final long auxLen = Unsafe.getLong(base + 24L);
-            final ColumnView col = batchView.getColumn(i);
-            col.of(columnLayouts[i], dataPtr, dataLen, auxPtr, auxLen, null);
-            col.mapIdentity(0);
+    }
+
+    private void refillWindow() {
+        if (isTailMalformed) {
+            throw CairoException.nonCritical().put("malformed quoted field: unexpected double quote");
         }
-        batchView.clearRowIds();
-        batchView.setRowCount(rows);
-        batchRecord.of(batchView);
-        batchRowCount = rows;
-        rowInBatch = 1;
-        batchRecord.setRow(0);
-        return true;
+        final long tailLen = bufValidLen - bufCompleteEnd;
+        if (tailLen > 0 && bufCompleteEnd > 0) {
+            Vect.memmove(readBuf, readBuf + bufCompleteEnd, tailLen);
+        }
+        bufCursor = 0;
+        bufCompleteEnd = 0;
+        bufValidLen = tailLen;
+
+        while (bufCompleteEnd == 0 && !isBufEof) {
+            if (circuitBreaker != null) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            }
+            final long remaining = fileSize - nextFileOffset;
+            if (remaining <= 0) {
+                isBufEof = true;
+                break;
+            }
+            long freeSpace = readBufCap - bufValidLen;
+            if (freeSpace == 0 || (freeSpace < remaining && freeSpace < (DEFAULT_WINDOW_BYTES >> 1) && readBufCap < MAX_RECORD_BYTES)) {
+                if (readBufCap >= MAX_RECORD_BYTES) {
+                    throw CairoException.nonCritical()
+                            .put("CSV record exceeds maximum supported length of ")
+                            .put(MAX_RECORD_BYTES)
+                            .put(" bytes");
+                }
+                final long nextCap = readBufCap >= MAX_RECORD_BYTES / 2
+                        ? MAX_RECORD_BYTES
+                        : Math.max(readBufCap * 2, readBufCap + DEFAULT_WINDOW_BYTES);
+                readBuf = Unsafe.realloc(readBuf, readBufCap, nextCap, MemoryTag.NATIVE_TEXT_PARSER_RSS, tracker);
+                readBufCap = nextCap;
+                freeSpace = readBufCap - bufValidLen;
+            }
+            final long want = Math.min(freeSpace, Math.min(DEFAULT_WINDOW_BYTES, remaining));
+            final long n = ff.read(fd, readBuf + bufValidLen, want, nextFileOffset);
+            if (n < 0) {
+                throw CairoException.critical(ff.errno())
+                        .put("could not read CSV chunk [offset=").put(nextFileOffset)
+                        .put(", expected=").put(want).put(", read=").put(n).put(']');
+            }
+            if (n < want) {
+                throw CairoException.nonCritical()
+                        .put("CSV file changed while it was read [path=").put(openPath)
+                        .put(", offset=").put(nextFileOffset)
+                        .put(", expected=").put(want).put(", read=").put(n).put(']');
+            }
+            final long newStart = bufValidLen;
+            bufValidLen += n;
+            nextFileOffset += n;
+            if (nextFileOffset >= fileSize) {
+                isBufEof = true;
+                verifyUnchanged();
+                bufCompleteEnd = bufValidLen;
+                isTailInQuote = false;
+                isTailMalformed = false;
+                return;
+            }
+
+            final long packed = CsvNativeDecoder.findLastUnquotedNewline(readBuf + newStart, n, isTailInQuote, hasQuotes);
+            if (packed >= 0) {
+                bufCompleteEnd = newStart + (packed >>> 1) + 1;
+                final long newTailLen = bufValidLen - bufCompleteEnd;
+                isTailInQuote = (packed & 1L) != 0;
+                isTailMalformed = newTailLen > 0 && hasQuotes
+                        && CsvNativeDecoder.hasMalformedQuote(readBuf + bufCompleteEnd, newTailLen, delimiter, -1, false);
+                return;
+            }
+
+            // Single record spans this entire chunk; fail fast on non-RFC quotes before growing further.
+            if (hasQuotes) {
+                final int prevByte = newStart > 0 ? (Unsafe.getByte(readBuf + newStart - 1) & 0xFF) : -1;
+                if (!isTailInQuote && prevByte == '"'
+                        && !ReadCsvFunctionFactory.isValidAfterClosingQuote(Unsafe.getByte(readBuf + newStart), delimiter)) {
+                    throw CairoException.nonCritical().put("malformed quoted field: unexpected double quote");
+                }
+                if (CsvNativeDecoder.hasMalformedQuote(readBuf + newStart, n, delimiter, prevByte, isTailInQuote)) {
+                    throw CairoException.nonCritical().put("malformed quoted field: unexpected double quote");
+                }
+            }
+            isTailInQuote = (packed == -2L);
+        }
+        if (isBufEof) {
+            verifyUnchanged();
+            bufCompleteEnd = bufValidLen;
+            isTailInQuote = false;
+            isTailMalformed = false;
+        }
+    }
+
+    private void verifyUnchanged() {
+        if (fd == -1) {
+            return;
+        }
+        final long currentSize = ff.length(fd);
+        if (currentSize < 0) {
+            throw CairoException.critical(ff.errno())
+                    .put("could not read CSV file size [path=").put(openPath).put(']');
+        }
+        if (!fileIdentity.matchesOpenFdData(ff, fd, openPath.$(), currentSize, outDesc.getAddress())) {
+            throw CairoException.nonCritical()
+                    .put("CSV file changed while it was read [path=").put(openPath).put(']');
+        }
     }
 }

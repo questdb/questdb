@@ -250,165 +250,8 @@ const POW10_F64: [f64; 23] = [
     1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
 ];
 
-/// Fast exact decimal `f64` parser for common analytical floats (up to 15
-/// significant digits and up to 22 fractional digits), falling back to Rust's
-/// Eisel-Lemire `str::parse::<f64>()` for scientific notation, subnormals, and
-/// exact rounding boundaries.
-#[inline(always)]
-pub fn parse_f64(s: &[u8]) -> CsvResult<f64> {
-    if s.is_empty() || is_null_keyword(s) {
-        return Ok(f64::NAN);
-    }
-    let len = s.len();
-    let ptr = s.as_ptr();
-    let mut i = 0usize;
-    let neg = match s[0] {
-        b'-' => {
-            i = 1;
-            true
-        }
-        b'+' => {
-            i = 1;
-            false
-        }
-        _ => false,
-    };
-    if i < len && s[i].is_ascii_digit() {
-        let mut mantissa: u64 = 0;
-        let mut sig_digits: usize = 0;
-        let mut frac_digits: usize = 0;
-        let mut has_dot = false;
-        let mut fast_ok = true;
-
-        while i < len {
-            // SAFETY: `i < len`.
-            let b = unsafe { *ptr.add(i) };
-            let d = b.wrapping_sub(b'0');
-            if d <= 9 {
-                if mantissa != 0 || d != 0 {
-                    sig_digits += 1;
-                    if sig_digits > 15 {
-                        fast_ok = false;
-                        break;
-                    }
-                }
-                mantissa = mantissa * 10 + d as u64;
-                if has_dot {
-                    frac_digits += 1;
-                }
-                i += 1;
-            } else if b == b'.' && !has_dot {
-                has_dot = true;
-                i += 1;
-            } else {
-                fast_ok = false;
-                break;
-            }
-        }
-
-        if fast_ok && frac_digits <= 22 {
-            // IEEE-754 guarantees `(mantissa as f64) / POW10_F64[frac_digits]` is
-            // correctly rounded to nearest-even whenever `mantissa < 2^53` (<= 15 digits)
-            // and `frac_digits <= 22` (both operands are exact in f64!).
-            let v = if frac_digits == 0 {
-                mantissa as f64
-            } else {
-                (mantissa as f64) / POW10_F64[frac_digits]
-            };
-            return Ok(if neg { -v } else { v });
-        }
-    }
-    parse_f64_slow(s)
-}
-
-#[cold]
-#[inline(never)]
-fn parse_f64_slow(s: &[u8]) -> CsvResult<f64> {
-    if let Ok(text) = std::str::from_utf8(s) {
-        if let Ok(v) = text.parse::<f64>() {
-            return Ok(v);
-        }
-    }
-    Err(bad_value("DOUBLE", s))
-}
-
-/// Parses an `f32`. Empty or `"null"` returns `f32::NAN`.
-#[inline(always)]
-pub fn parse_f32(s: &[u8]) -> CsvResult<f32> {
-    if s.is_empty() || is_null_keyword(s) {
-        return Ok(f32::NAN);
-    }
-    // Fast path for up to 7 significant digits (exact in f32 without double rounding).
-    let len = s.len();
-    let ptr = s.as_ptr();
-    let mut i = 0usize;
-    let neg = match s[0] {
-        b'-' => {
-            i = 1;
-            true
-        }
-        b'+' => {
-            i = 1;
-            false
-        }
-        _ => false,
-    };
-    if i < len && s[i].is_ascii_digit() {
-        let mut mantissa: u32 = 0;
-        let mut sig_digits: usize = 0;
-        let mut frac_digits: usize = 0;
-        let mut has_dot = false;
-        let mut fast_ok = true;
-
-        while i < len {
-            // SAFETY: `i < len`.
-            let b = unsafe { *ptr.add(i) };
-            let d = b.wrapping_sub(b'0');
-            if d <= 9 {
-                if mantissa != 0 || d != 0 {
-                    sig_digits += 1;
-                    if sig_digits > 7 {
-                        fast_ok = false;
-                        break;
-                    }
-                }
-                mantissa = mantissa * 10 + d as u32;
-                if has_dot {
-                    frac_digits += 1;
-                }
-                i += 1;
-            } else if b == b'.' && !has_dot {
-                has_dot = true;
-                i += 1;
-            } else {
-                fast_ok = false;
-                break;
-            }
-        }
-
-        if fast_ok && frac_digits <= 10 {
-            const POW10_F32: [f32; 11] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
-            let v = if frac_digits == 0 {
-                mantissa as f32
-            } else {
-                (mantissa as f32) / POW10_F32[frac_digits]
-            };
-            return Ok(if neg { -v } else { v });
-        }
-    }
-    parse_f32_slow(s)
-}
-
-#[cold]
-#[inline(never)]
-fn parse_f32_slow(s: &[u8]) -> CsvResult<f32> {
-    if let Ok(text) = std::str::from_utf8(s) {
-        if let Ok(v) = text.parse::<f32>() {
-            return Ok(v);
-        }
-    }
-    Err(bad_value("FLOAT", s))
-}
+/// Exact powers of 10 representable in IEEE-754 `f32` (10^0 .. 10^10).
+const POW10_F32: [f32; 11] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
 
 /// Parses a QuestDB `BOOLEAN` (`0` or `1`). Accepts case-insensitive
 /// `true`/`false`/`t`/`f`/`1`/`0`; empty or `"null"` returns `0`.
@@ -885,13 +728,23 @@ pub fn parse_char_copy(s: &[u8]) -> CsvResult<u16> {
     Ok((s[0] as i8) as i16 as u16)
 }
 
-/// Parses a QuestDB `DOUBLE` matching `DoubleAdapter` (`Numbers.parseDouble` ->
-/// `FastDoubleParser.parseDouble(..., rejectOverflow = true)`).
+/// Decoded decimal floating-point components shared by `parse_f64_copy` and `parse_f32_copy`.
+struct DecimalFloat {
+    neg: bool,
+    mantissa: u64,
+    sig_digits: usize,
+    frac_digits: i32,
+    exp10: i32,
+    has_exp: bool,
+    is_truncated: bool,
+}
+
+/// Parses an ASCII decimal floating-point token (optional sign, up to 19 significant
+/// digits + truncation bit, optional fractional part, optional `e`/`E` exponent)
+/// without heap allocation. Returns `None` for non-decimal forms (whitespace, NaN,
+/// Infinity, hex floats, type suffixes, huge exponents) to fall back to the slow path.
 #[inline(always)]
-pub fn parse_f64_copy(s: &[u8]) -> CsvResult<f64> {
-    if s.is_empty() || is_null_keyword(s) {
-        return Ok(f64::NAN);
-    }
+fn parse_decimal_float(s: &[u8]) -> Option<DecimalFloat> {
     let len = s.len();
     let ptr = s.as_ptr();
     let mut i = 0usize;
@@ -906,124 +759,140 @@ pub fn parse_f64_copy(s: &[u8]) -> CsvResult<f64> {
         }
         _ => false,
     };
-    if i < len && (s[i].is_ascii_digit() || s[i] == b'.') {
-        let mut mantissa: u64 = 0;
-        let mut sig_digits: usize = 0;
-        let mut frac_digits: i32 = 0;
-        let mut extra_int_digits: i32 = 0;
-        let mut has_dot = false;
-        let mut has_digit = false;
-        let mut is_truncated = false;
-        let mut explicit_exp: i32 = 0;
-        let mut has_exp = false;
-        let mut fast_ok = true;
+    if i >= len || !(s[i].is_ascii_digit() || s[i] == b'.') {
+        return None;
+    }
 
-        while i < len {
-            // SAFETY: `i < len`.
-            let b = unsafe { *ptr.add(i) };
-            let d = b.wrapping_sub(b'0');
-            if d <= 9 {
-                has_digit = true;
-                if mantissa != 0 || d != 0 {
-                    if sig_digits < 19 {
-                        sig_digits += 1;
-                        mantissa = mantissa * 10 + d as u64;
-                        if has_dot {
-                            frac_digits = frac_digits.saturating_add(1);
-                        }
-                    } else {
-                        if d != 0 {
-                            is_truncated = true;
-                        }
-                        if !has_dot {
-                            extra_int_digits = extra_int_digits.saturating_add(1);
-                        }
+    let mut mantissa: u64 = 0;
+    let mut sig_digits: usize = 0;
+    let mut frac_digits: i32 = 0;
+    let mut extra_int_digits: i32 = 0;
+    let mut has_dot = false;
+    let mut has_digit = false;
+    let mut is_truncated = false;
+    let mut explicit_exp: i32 = 0;
+    let mut has_exp = false;
+
+    while i < len {
+        // SAFETY: `i < len`.
+        let b = unsafe { *ptr.add(i) };
+        let d = b.wrapping_sub(b'0');
+        if d <= 9 {
+            has_digit = true;
+            if mantissa != 0 || d != 0 {
+                if sig_digits < 19 {
+                    sig_digits += 1;
+                    mantissa = mantissa * 10 + d as u64;
+                    if has_dot {
+                        frac_digits = frac_digits.saturating_add(1);
                     }
-                } else if has_dot {
-                    // Leading zeros after '.' before any non-zero digit still shift the decimal point.
-                    // Tracked once a non-zero digit arrives via `frac_digits`, or ignored if value is 0.
-                    frac_digits = frac_digits.saturating_add(1);
+                } else {
+                    if d != 0 {
+                        is_truncated = true;
+                    }
+                    if !has_dot {
+                        extra_int_digits = extra_int_digits.saturating_add(1);
+                    }
                 }
-                i += 1;
-            } else if b == b'.' && !has_dot {
-                has_dot = true;
-                i += 1;
-            } else if (b == b'e' || b == b'E') && has_digit {
-                has_exp = true;
-                i += 1;
-                let exp_neg = if i < len {
-                    // SAFETY: `i < len`.
-                    let eb = unsafe { *ptr.add(i) };
-                    if eb == b'-' {
-                        i += 1;
-                        true
-                    } else if eb == b'+' {
-                        i += 1;
-                        false
-                    } else {
-                        false
-                    }
+            } else if has_dot {
+                frac_digits = frac_digits.saturating_add(1);
+            }
+            i += 1;
+        } else if b == b'.' && !has_dot {
+            has_dot = true;
+            i += 1;
+        } else if (b == b'e' || b == b'E') && has_digit {
+            has_exp = true;
+            i += 1;
+            let exp_neg = if i < len {
+                // SAFETY: `i < len`.
+                let eb = unsafe { *ptr.add(i) };
+                if eb == b'-' {
+                    i += 1;
+                    true
+                } else if eb == b'+' {
+                    i += 1;
+                    false
                 } else {
                     false
-                };
-                let mut exp_digits = 0usize;
-                let mut exp_val: i32 = 0;
-                while i < len {
-                    // SAFETY: `i < len`.
-                    let eb = unsafe { *ptr.add(i) };
-                    let ed = eb.wrapping_sub(b'0');
-                    if ed <= 9 {
-                        exp_digits += 1;
-                        if exp_val < 10_000 {
-                            exp_val = exp_val * 10 + ed as i32;
-                        } else {
-                            fast_ok = false;
-                            break;
-                        }
-                        i += 1;
-                    } else {
-                        fast_ok = false;
-                        break;
-                    }
                 }
-                if exp_digits == 0 || exp_val >= 10_000 {
-                    fast_ok = false;
-                } else {
-                    explicit_exp = if exp_neg { -exp_val } else { exp_val };
-                }
-                break;
             } else {
-                fast_ok = false;
-                break;
-            }
-        }
-
-        if fast_ok && has_digit && frac_digits < 10_000 && extra_int_digits < 10_000 {
-            if mantissa == 0 {
-                return Ok(if neg { -0.0 } else { 0.0 });
-            }
-            if !has_exp && !is_truncated && sig_digits <= 15 && frac_digits <= 22 {
-                let v = if frac_digits == 0 {
-                    mantissa as f64
+                false
+            };
+            let mut exp_digits = 0usize;
+            let mut exp_val: i32 = 0;
+            while i < len {
+                // SAFETY: `i < len`.
+                let eb = unsafe { *ptr.add(i) };
+                let ed = eb.wrapping_sub(b'0');
+                if ed <= 9 {
+                    exp_digits += 1;
+                    if exp_val < 10_000 {
+                        exp_val = exp_val * 10 + ed as i32;
+                    } else {
+                        return None;
+                    }
+                    i += 1;
                 } else {
-                    (mantissa as f64) / POW10_F64[frac_digits as usize]
-                };
-                return Ok(if neg { -v } else { v });
-            }
-            let exp10 = explicit_exp
-                .saturating_add(extra_int_digits)
-                .saturating_sub(frac_digits);
-            if let Some(v) =
-                crate::kernel::expr::ops::digits::nearest::<f64>(mantissa, exp10, is_truncated)
-            {
-                if v.is_infinite() || v == 0.0 {
-                    return Err(bad_value("DOUBLE", s));
+                    return None;
                 }
-                return Ok(if neg { -v } else { v });
             }
+            if exp_digits == 0 || exp_val >= 10_000 {
+                return None;
+            }
+            explicit_exp = if exp_neg { -exp_val } else { exp_val };
+            break;
+        } else {
+            return None;
         }
     }
-    parse_f64_copy_slow(s)
+
+    if !has_digit || frac_digits >= 10_000 || extra_int_digits >= 10_000 {
+        return None;
+    }
+    let exp10 = explicit_exp
+        .saturating_add(extra_int_digits)
+        .saturating_sub(frac_digits);
+    Some(DecimalFloat {
+        neg,
+        mantissa,
+        sig_digits,
+        frac_digits,
+        exp10,
+        has_exp,
+        is_truncated,
+    })
+}
+
+/// Parses a QuestDB `DOUBLE` matching `DoubleAdapter` (`Numbers.parseDouble` ->
+/// `FastDoubleParser.parseDouble(..., rejectOverflow = true)`).
+#[inline(always)]
+pub fn parse_f64_copy(s: &[u8]) -> CsvResult<f64> {
+    if s.is_empty() || is_null_keyword(s) {
+        return Ok(f64::NAN);
+    }
+    if let Some(df) = parse_decimal_float(s) {
+        if df.mantissa == 0 {
+            return Ok(if df.neg { -0.0 } else { 0.0 });
+        }
+        if !df.has_exp && !df.is_truncated && df.sig_digits <= 15 && df.frac_digits <= 22 {
+            let v = if df.frac_digits == 0 {
+                df.mantissa as f64
+            } else {
+                (df.mantissa as f64) / POW10_F64[df.frac_digits as usize]
+            };
+            return Ok(if df.neg { -v } else { v });
+        }
+        if let Some(v) =
+            crate::kernel::expr::ops::digits::nearest::<f64>(df.mantissa, df.exp10, df.is_truncated)
+        {
+            if v.is_infinite() || v == 0.0 {
+                return Err(bad_value("DOUBLE", s));
+            }
+            return Ok(if df.neg { -v } else { v });
+        }
+    }
+    parse_float_copy_slow::<f64>(s)
 }
 
 /// Parses a QuestDB `FLOAT` matching `FloatAdapter` (`Numbers.parseFloat` ->
@@ -1033,64 +902,28 @@ pub fn parse_f32_copy(s: &[u8]) -> CsvResult<f32> {
     if s.is_empty() || is_null_keyword(s) {
         return Ok(f32::NAN);
     }
-    let len = s.len();
-    let ptr = s.as_ptr();
-    let mut i = 0usize;
-    let neg = match s[0] {
-        b'-' => {
-            i = 1;
-            true
+    if let Some(df) = parse_decimal_float(s) {
+        if df.mantissa == 0 {
+            return Ok(if df.neg { -0.0 } else { 0.0 });
         }
-        b'+' => {
-            i = 1;
-            false
-        }
-        _ => false,
-    };
-    if i < len && s[i].is_ascii_digit() {
-        let mut mantissa: u32 = 0;
-        let mut sig_digits: usize = 0;
-        let mut frac_digits: usize = 0;
-        let mut has_dot = false;
-        let mut fast_ok = true;
-
-        while i < len {
-            // SAFETY: `i < len`.
-            let b = unsafe { *ptr.add(i) };
-            let d = b.wrapping_sub(b'0');
-            if d <= 9 {
-                if mantissa != 0 || d != 0 {
-                    sig_digits += 1;
-                    if sig_digits > 7 {
-                        fast_ok = false;
-                        break;
-                    }
-                }
-                mantissa = mantissa * 10 + d as u32;
-                if has_dot {
-                    frac_digits += 1;
-                }
-                i += 1;
-            } else if b == b'.' && !has_dot {
-                has_dot = true;
-                i += 1;
+        if !df.has_exp && !df.is_truncated && df.sig_digits <= 7 && df.frac_digits <= 10 {
+            let v = if df.frac_digits == 0 {
+                df.mantissa as f32
             } else {
-                fast_ok = false;
-                break;
-            }
-        }
-
-        if fast_ok && frac_digits <= 10 {
-            const POW10_F32: [f32; 11] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
-            let v = if frac_digits == 0 {
-                mantissa as f32
-            } else {
-                (mantissa as f32) / POW10_F32[frac_digits]
+                (df.mantissa as f32) / POW10_F32[df.frac_digits as usize]
             };
-            return Ok(if neg { -v } else { v });
+            return Ok(if df.neg { -v } else { v });
+        }
+        if let Some(v) =
+            crate::kernel::expr::ops::digits::nearest::<f32>(df.mantissa, df.exp10, df.is_truncated)
+        {
+            if v.is_infinite() || v == 0.0 {
+                return Err(bad_value("FLOAT", s));
+            }
+            return Ok(if df.neg { -v } else { v });
         }
     }
-    parse_f32_copy_slow(s)
+    parse_float_copy_slow::<f32>(s)
 }
 
 #[inline]
@@ -1320,17 +1153,69 @@ fn parse_java_hex_float(trimmed: &[u8], is_f32: bool) -> Result<f64, ()> {
     }
 }
 
+trait CopyFloat: Copy {
+    const TYPE_NAME: &'static str;
+    const IS_F32: bool;
+    const NAN: Self;
+    const INF: Self;
+    const NEG_INF: Self;
+    fn from_hex_f64(v: f64) -> Self;
+    fn parse_std(text: &str) -> Option<Self>;
+    fn is_inf(self) -> bool;
+    fn is_zero(self) -> bool;
+}
+
+impl CopyFloat for f64 {
+    const TYPE_NAME: &'static str = "DOUBLE";
+    const IS_F32: bool = false;
+    const NAN: Self = f64::NAN;
+    const INF: Self = f64::INFINITY;
+    const NEG_INF: Self = f64::NEG_INFINITY;
+    fn from_hex_f64(v: f64) -> Self {
+        v
+    }
+    fn parse_std(text: &str) -> Option<Self> {
+        text.parse::<f64>().ok()
+    }
+    fn is_inf(self) -> bool {
+        self.is_infinite()
+    }
+    fn is_zero(self) -> bool {
+        self == 0.0
+    }
+}
+
+impl CopyFloat for f32 {
+    const TYPE_NAME: &'static str = "FLOAT";
+    const IS_F32: bool = true;
+    const NAN: Self = f32::NAN;
+    const INF: Self = f32::INFINITY;
+    const NEG_INF: Self = f32::NEG_INFINITY;
+    fn from_hex_f64(v: f64) -> Self {
+        v as f32
+    }
+    fn parse_std(text: &str) -> Option<Self> {
+        text.parse::<f32>().ok()
+    }
+    fn is_inf(self) -> bool {
+        self.is_infinite()
+    }
+    fn is_zero(self) -> bool {
+        self == 0.0
+    }
+}
+
 #[cold]
 #[inline(never)]
-fn parse_f64_copy_slow(s: &[u8]) -> CsvResult<f64> {
+fn parse_float_copy_slow<F: CopyFloat>(s: &[u8]) -> CsvResult<F> {
     let trimmed = trim_java_ws(s);
     if trimmed.is_empty() {
-        return Err(bad_value("DOUBLE", s));
+        return Err(bad_value(F::TYPE_NAME, s));
     }
     match trimmed {
-        b"NaN" | b"+NaN" | b"-NaN" => return Ok(f64::NAN),
-        b"Infinity" | b"+Infinity" => return Ok(f64::INFINITY),
-        b"-Infinity" => return Ok(f64::NEG_INFINITY),
+        b"NaN" | b"+NaN" | b"-NaN" => return Ok(F::NAN),
+        b"Infinity" | b"+Infinity" => return Ok(F::INF),
+        b"-Infinity" => return Ok(F::NEG_INF),
         _ => {}
     }
     let unsigned = match trimmed[0] {
@@ -1338,14 +1223,16 @@ fn parse_f64_copy_slow(s: &[u8]) -> CsvResult<f64> {
         _ => trimmed,
     };
     if unsigned.is_empty() {
-        return Err(bad_value("DOUBLE", s));
+        return Err(bad_value(F::TYPE_NAME, s));
     }
     if unsigned.len() >= 2 && unsigned[0] == b'0' && (unsigned[1] | 0x20) == b'x' {
-        return parse_java_hex_float(trimmed, false).map_err(|()| bad_value("DOUBLE", s));
+        return parse_java_hex_float(trimmed, F::IS_F32)
+            .map(F::from_hex_f64)
+            .map_err(|()| bad_value(F::TYPE_NAME, s));
     }
     // Reject non-numeric literals such as "inf", "nan", "NAN", "+inf", etc.
     if !(unsigned[0].is_ascii_digit() || unsigned[0] == b'.') {
-        return Err(bad_value("DOUBLE", s));
+        return Err(bad_value(F::TYPE_NAME, s));
     }
     // Optional trailing Java float type suffix: f, F, d, D.
     let core = if matches!(trimmed[trimmed.len() - 1], b'f' | b'F' | b'd' | b'D') {
@@ -1357,7 +1244,6 @@ fn parse_f64_copy_slow(s: &[u8]) -> CsvResult<f64> {
         Some(b'+' | b'-') => &core[1..],
         _ => core,
     };
-    // Must contain at least one ASCII digit before any exponent and no stray non-ASCII/letters.
     let mut has_nonzero = false;
     for &b in core_unsigned {
         if b == b'e' || b == b'E' {
@@ -1368,71 +1254,14 @@ fn parse_f64_copy_slow(s: &[u8]) -> CsvResult<f64> {
         }
     }
     if let Ok(text) = std::str::from_utf8(core) {
-        if let Ok(v) = text.parse::<f64>() {
-            if v.is_infinite() || (v == 0.0 && has_nonzero) {
-                return Err(bad_value("DOUBLE", s));
+        if let Some(v) = F::parse_std(text) {
+            if v.is_inf() || (v.is_zero() && has_nonzero) {
+                return Err(bad_value(F::TYPE_NAME, s));
             }
             return Ok(v);
         }
     }
-    Err(bad_value("DOUBLE", s))
-}
-
-#[cold]
-#[inline(never)]
-fn parse_f32_copy_slow(s: &[u8]) -> CsvResult<f32> {
-    let trimmed = trim_java_ws(s);
-    if trimmed.is_empty() {
-        return Err(bad_value("FLOAT", s));
-    }
-    match trimmed {
-        b"NaN" | b"+NaN" | b"-NaN" => return Ok(f32::NAN),
-        b"Infinity" | b"+Infinity" => return Ok(f32::INFINITY),
-        b"-Infinity" => return Ok(f32::NEG_INFINITY),
-        _ => {}
-    }
-    let unsigned = match trimmed[0] {
-        b'+' | b'-' => &trimmed[1..],
-        _ => trimmed,
-    };
-    if unsigned.is_empty() {
-        return Err(bad_value("FLOAT", s));
-    }
-    if unsigned.len() >= 2 && unsigned[0] == b'0' && (unsigned[1] | 0x20) == b'x' {
-        return parse_java_hex_float(trimmed, true)
-            .map(|v| v as f32)
-            .map_err(|()| bad_value("FLOAT", s));
-    }
-    if !(unsigned[0].is_ascii_digit() || unsigned[0] == b'.') {
-        return Err(bad_value("FLOAT", s));
-    }
-    let core = if matches!(trimmed[trimmed.len() - 1], b'f' | b'F' | b'd' | b'D') {
-        &trimmed[..trimmed.len() - 1]
-    } else {
-        trimmed
-    };
-    let core_unsigned = match core.first().copied() {
-        Some(b'+' | b'-') => &core[1..],
-        _ => core,
-    };
-    let mut has_nonzero = false;
-    for &b in core_unsigned {
-        if b == b'e' || b == b'E' {
-            break;
-        }
-        if (b'1'..=b'9').contains(&b) {
-            has_nonzero = true;
-        }
-    }
-    if let Ok(text) = std::str::from_utf8(core) {
-        if let Ok(v) = text.parse::<f32>() {
-            if v.is_infinite() || (v == 0.0 && has_nonzero) {
-                return Err(bad_value("FLOAT", s));
-            }
-            return Ok(v);
-        }
-    }
-    Err(bad_value("FLOAT", s))
+    Err(bad_value(F::TYPE_NAME, s))
 }
 
 /// Parses a QuestDB `INT` matching `IntAdapter` / `Numbers.parseInt0`:

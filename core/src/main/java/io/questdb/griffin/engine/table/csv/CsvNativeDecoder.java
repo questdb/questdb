@@ -239,6 +239,14 @@ public final class CsvNativeDecoder {
             boolean hasQuotes
     );
 
+    public static native boolean hasMalformedQuote(
+            long bufAddr,
+            long bufLen,
+            byte delimiter,
+            int prevByte,
+            boolean isStartInQuote
+    ) throws CairoException;
+
     public static native int parseBatch(
             long buffersPtr,
             long inputAddr,
@@ -274,8 +282,6 @@ public final class CsvNativeDecoder {
     public static native long retainedCapacity(long buffersPtr);
 
     public static native int scanCopyPreflight(long bufAddr, long bufLen, byte delimiter) throws CairoException;
-
-    public static native void scanMappedChunkBoundary(long bufAddr, long bufLen, byte delimiter, long outDescAddr) throws CairoException;
 
     public static native int scanQuoteParity(long bufAddr, long bufLen);
 
