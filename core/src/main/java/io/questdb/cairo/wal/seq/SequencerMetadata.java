@@ -83,7 +83,7 @@ public class SequencerMetadata extends AbstractRecordMetadata implements TableRe
             roMetaMem = metaMem = Vm.getCMARWInstance();
         } else {
             metaMem = null;
-            roMetaMem = Vm.getCMRInstance(configuration.getBypassWalFdCache());
+            roMetaMem = Vm.getCMRInstance(configuration);
         }
     }
 

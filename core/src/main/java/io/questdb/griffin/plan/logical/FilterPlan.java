@@ -31,6 +31,7 @@ import java.util.Objects;
 public final class FilterPlan extends ForwardingPlan {
     public static final ObjectFactory<FilterPlan> FACTORY = FilterPlan::new;
     private Algorithm algorithm;
+    private boolean isHaving;
     private boolean isJitEligible;
     private BoundExpression limitCount;
     private BoundExpression predicate;
@@ -39,6 +40,7 @@ public final class FilterPlan extends ForwardingPlan {
     public void clear() {
         super.clear();
         algorithm = null;
+        isHaving = false;
         isJitEligible = false;
         limitCount = null;
         predicate = null;
@@ -65,6 +67,15 @@ public final class FilterPlan extends ForwardingPlan {
     }
 
     /**
+     * True for the HAVING clause of a block: its input is the projection of the block's groups, over the grouping, and
+     * the block's select list reads that projection. A WHERE over a derived table may have the same shape, but its input
+     * is a block of its own, which names and orders the columns the derived table shows.
+     */
+    public boolean isHaving() {
+        return isHaving;
+    }
+
+    /**
      * Whether the generator compiles the predicate with the JIT, which operator planning records for a filter it runs
      * in parallel, see {@link Algorithm#PARALLEL}, where the execution context enables the JIT. The generator builds the
      * Java filter when the JIT declines the predicate.
@@ -72,6 +83,10 @@ public final class FilterPlan extends ForwardingPlan {
     public boolean isJitEligible() {
         checkPhysicalRead("FilterPlan.isJitEligible");
         return isJitEligible;
+    }
+
+    public void markHaving() {
+        isHaving = true;
     }
 
     public FilterPlan of(LogicalPlan input, BoundExpression predicate, int position) {
@@ -98,6 +113,7 @@ public final class FilterPlan extends ForwardingPlan {
     public void visitFacts(PlanFactRecorder visitor) {
         super.visitFacts(visitor);
         visitor.fact("algorithm", algorithm);
+        visitor.fact("isHaving", isHaving);
         visitor.fact("isJitEligible", isJitEligible);
     }
 

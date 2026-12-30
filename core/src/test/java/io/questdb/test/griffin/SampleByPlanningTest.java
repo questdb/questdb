@@ -451,7 +451,7 @@ public class SampleByPlanningTest extends AbstractCairoTest {
             execute("CREATE TABLE lp_sample_no_ts(v DOUBLE,ts TIMESTAMP)");
             assertQuery("SELECT ts,count() FROM lp_sample SAMPLE BY 1h GROUP BY ts").noLeakCheck().fails(55, "SELECT query must not contain both GROUP BY and SAMPLE BY");
             assertQuery("SELECT *,count() FROM lp_sample SAMPLE BY 1h").noLeakCheck().fails(7, "wildcard column select is not allowed in sample-by queries");
-            assertQuery("SELECT ts FROM lp_sample SAMPLE BY 1h").noLeakCheck().fails(35, "at least one aggregation function must be present in 'select' clause");
+            assertQuery("SELECT ts FROM lp_sample SAMPLE BY 1h").noLeakCheck().fails(35, "at least one aggregation function must be present in 'select' or 'having' clause");
             assertQuery("SELECT ts,count() FROM lp_sample_no_ts SAMPLE BY 1h FROM '2024-01-01'").noLeakCheck().fails(49, "Sample by requires a designated TIMESTAMP");
             assertQuery("SELECT ts,count() FROM lp_sample SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE 'No/SuchZone'").noLeakCheck().fails(74, "invalid timezone: No/SuchZone");
             assertQuery("SELECT ts,count() FROM lp_sample SAMPLE BY 1h ALIGN TO CALENDAR WITH OFFSET 'invalid'").noLeakCheck().fails(76, "invalid offset: invalid");
