@@ -748,7 +748,6 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
                 createTablesToWaitFor(serverMain);
                 boolean isStreamParked = false;
                 for (int txn = 1; !isStreamParked; txn++) {
-                    final long waitsBefore = awaitedTracker(serverMain).getWaiterRegistrationCount();
                     try (WireClient wire = new WireClient()) {
                         // The first 20,000 rows pass without a wait, enough for the first batch.
                         wire.sendBinary(QwpWireTestFixtures.buildQueryRequest(
@@ -763,7 +762,7 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
                             continue;
                         }
                         QwpWireTestFixtures.assertQwpMessageKind(wire.readFrame(WebSocketOpcode.BINARY), QwpEgressMsgKind.RESULT_BATCH);
-                        assertQueryWorkersWait(serverMain, waitsBefore);
+                        assertQueryWorkersWait(serverMain);
                         final byte[] credit = QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, QwpWireTestFixtures.buildCreditFrame(1, 1 << 20));
                         wire.send(Arrays.copyOf(credit, 5));
                         wire.assertClosed();
@@ -969,16 +968,15 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
                     client.connect();
                     final QueryOutcome outcome = new QueryOutcome(client, false);
                     final Thread query = startQuery(client, sql + " /* cancel_wait */", outcome);
-                    assertQueryWorkersWait(serverMain, 0);
+                    assertQueryWorkersWait(serverMain);
                     client.cancel();
                     joinCancelled(serverMain, query, "cancel_wait");
                     outcome.assertCancelled();
                     assertSelect42(client);
                 }
                 try (WireClient wire = new WireClient()) {
-                    final long waitsBefore = awaitedTracker(serverMain).getWaiterRegistrationCount();
                     wire.sendBinary(QwpWireTestFixtures.buildQueryRequest(1, sql));
-                    assertQueryWorkersWait(serverMain, waitsBefore);
+                    assertQueryWorkersWait(serverMain);
                     final int pingCount = 200;
                     for (int i = 0; i < pingCount; i++) {
                         wire.send(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.PING, PING_PAYLOAD));
@@ -1031,9 +1029,10 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
         }
     }
 
-    // The thread that serves the connection waits for one page frame at most, so a second wait is a query worker's.
-    private static void assertQueryWorkersWait(TestServerMain serverMain, long waitsBefore) throws Exception {
-        TestUtils.assertEventually(() -> Assert.assertTrue(awaitedTracker(serverMain).getWaiterRegistrationCount() > waitsBefore + 1));
+    // The thread that serves the connection waits for one page frame at a time, so a second wait at the same time is a
+    // query worker's. It starts its wait again at every wake interval, so the waits started so far would not tell.
+    private static void assertQueryWorkersWait(TestServerMain serverMain) throws Exception {
+        TestUtils.assertEventually(() -> Assert.assertTrue(awaitedTracker(serverMain).getWaiterCount() > 1));
     }
 
     // The connection still serves queries.
