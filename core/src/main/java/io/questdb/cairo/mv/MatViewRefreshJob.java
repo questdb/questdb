@@ -84,6 +84,7 @@ import io.questdb.std.QuietCloseable;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.datetime.TimeZoneRules;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.StringSink;
@@ -1539,17 +1540,19 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
      * bucket of their own. Explicit user RANGE refreshes and FULL refreshes do not call this method so they can
      * still repair dropped partitions while the base table retains the rows.
      */
-    private @Nullable LongList clipDroppedPartitions(
+    private boolean clipDroppedPartitions(
             @NotNull MatViewDefinition viewDefinition,
             int viewTimestampType,
             @NotNull TimestampDriver driver,
-            @Nullable LongList workingIntervals,
+            @NotNull LongList workingIntervals,
             long minTs,
             long maxTs
     ) {
         final TableToken viewToken = viewDefinition.getMatViewToken();
-        if (!engine.hasMatViewPartitionDropPolicy(viewToken)) {
-            return null;
+        final TimestampDriver viewDriver = ColumnType.getTimestampDriver(viewTimestampType);
+        final long cutoffUpperBoundView = engine.getMatViewDroppedPartitionCutoffUpperBound(viewToken, viewDriver);
+        if (cutoffUpperBoundView == Long.MIN_VALUE) {
+            return false;
         }
         final SampleByIntervalIterator bucketIterator = intervalIterator(
                 driver,
@@ -1564,26 +1567,28 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 refreshContext.stepPerInterval
         );
         final long iteratorMinTs = bucketIterator.getMinTimestamp();
+        final long iteratorMinTsView = driver.getTimestampType() == ColumnType.TIMESTAMP_NANO
+                && viewTimestampType == ColumnType.TIMESTAMP_MICRO
+                ? Math.floorDiv(iteratorMinTs, Micros.MICRO_NANOS)
+                : viewDriver.from(iteratorMinTs, driver.getTimestampType());
+        if (cutoffUpperBoundView != Long.MAX_VALUE && iteratorMinTsView >= cutoffUpperBoundView) {
+            return false;
+        }
         sealedIntervals.clear();
         try (TableReader viewReader = engine.getReader(viewToken)) {
             final TxReader txFile = viewReader.getTxFile();
             final int n = txFile.getPartitionCount();
             if (n == 0) {
-                return null;
+                return false;
             }
-            final TimestampDriver viewDriver = ColumnType.getTimestampDriver(viewTimestampType);
             final long cutoffViewUnits = engine.getMatViewDroppedPartitionCutoff(viewToken, txFile, viewDriver);
-            if (cutoffViewUnits == Long.MIN_VALUE) {
-                return null;
+            if (cutoffViewUnits == Long.MIN_VALUE || iteratorMinTsView >= cutoffViewUnits) {
+                return false;
             }
             final long cutoffBaseUnits = driver.from(cutoffViewUnits, viewTimestampType);
-            if (iteratorMinTs >= cutoffBaseUnits) {
-                return null;
-            }
             final TimestampDriver.TimestampCeilMethod viewPartitionCeilMethod = viewDriver.getPartitionCeilMethod(viewReader.getPartitionedBy());
             // A view is a WAL table, which is always partitioned by time.
             assert viewPartitionCeilMethod != null;
-            final long iteratorMinTsView = viewDriver.from(iteratorMinTs, driver.getTimestampType());
             final int firstIndex = Math.max(0, viewReader.getPartitionIndexByTimestamp(iteratorMinTsView));
             long gapLoView = Long.MIN_VALUE;
             for (int i = firstIndex; i < n; i++) {
@@ -1618,11 +1623,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             LOG.info().$("materialized view reader is busy, refresh does not leave out policy-dropped partitions [view=").$(viewToken)
                     .$(", reason=").$safe(e.getReason())
                     .I$();
-            return null;
+            return false;
         }
         final int clippedSize = sealedIntervals.size();
         if (clippedSize == 0) {
-            return null;
+            return false;
         }
 
         LOG.info().$("materialized view refresh skips policy-dropped partitions [view=").$(viewToken)
@@ -1630,17 +1635,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 .$(", from=").$ts(driver, Math.max(sealedIntervals.getQuick(0), minTs))
                 .$(", to=").$ts(driver, Math.min(sealedIntervals.getQuick(clippedSize - 1), maxTs))
                 .I$();
-        LongList intervals = workingIntervals;
-        if (intervals == null) {
-            // clusteredIntervals is free, since only the branch that leaves the working intervals non-null fills it.
-            clusteredIntervals.clear();
-            clusteredIntervals.add(minTs, maxTs);
-            intervals = clusteredIntervals;
-        }
-        final int dividerIndex = intervals.size();
-        intervals.addAll(sealedIntervals);
-        IntervalUtils.subtract(intervals, dividerIndex);
-        return intervals;
+        final int dividerIndex = workingIntervals.size();
+        workingIntervals.addAll(sealedIntervals);
+        IntervalUtils.subtract(workingIntervals, dividerIndex);
+        return true;
     }
 
     /**
@@ -2506,16 +2504,15 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         // recreate a dropped partition with a partial set of buckets. Explicit user RANGE and FULL refreshes
         // skip this clip so they can still rebuild dropped partitions while the base table retains the rows.
         if ((incrementalRefresh || (rangeRefresh && rangeFrom == Numbers.LONG_NULL)) && !isFirstBuild && minTs <= maxTs) {
-            final LongList clippedIntervals = clipDroppedPartitions(
+            assert refreshIntervals != null;
+            if (clipDroppedPartitions(
                     viewDefinition,
                     walWriter.getMetadata().getTimestampType(),
                     driver,
                     refreshIntervals,
                     minTs,
                     maxTs
-            );
-            if (clippedIntervals != null) {
-                refreshIntervals = clippedIntervals;
+            )) {
                 if (refreshIntervals.size() > 0) {
                     minTs = refreshIntervals.getQuick(0);
                     maxTs = refreshIntervals.getQuick(refreshIntervals.size() - 1);

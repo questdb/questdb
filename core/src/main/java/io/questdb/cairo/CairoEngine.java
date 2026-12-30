@@ -2661,6 +2661,21 @@ public class CairoEngine implements Closeable, WriterSource {
         return Long.MIN_VALUE;
     }
 
+    /**
+     * Returns an upper bound, in the view's timestamp units, on
+     * {@link #getMatViewDroppedPartitionCutoff(TableToken, TxReader, TimestampDriver)} without opening the
+     * view's reader: {@link Long#MIN_VALUE} when no drop policy applies, {@link Long#MAX_VALUE} when a drop
+     * policy applies and no tighter bound can be computed without reading the view's {@code _txn} (for example,
+     * when wall-clock TTL is disabled), or a finite exclusive upper bound in the view's timestamp units.
+     * Refreshes whose first bucket starts at or after this bound return without opening the view's reader.
+     */
+    public long getMatViewDroppedPartitionCutoffUpperBound(
+            @NotNull TableToken viewToken,
+            @NotNull TimestampDriver viewDriver
+    ) {
+        return Long.MIN_VALUE;
+    }
+
     public @NotNull MatViewStateStore getMatViewStateStore() {
         return matViewStateStore;
     }
@@ -3313,14 +3328,6 @@ public class CairoEngine implements Closeable, WriterSource {
                 }
             }
         }
-    }
-
-    /**
-     * Whether an external retention policy drops partitions of the materialized view. A fast check that lets a
-     * refresh avoid opening the view reader when no drop policy applies.
-     */
-    public boolean hasMatViewPartitionDropPolicy(@NotNull TableToken viewToken) {
-        return false;
     }
 
     /**
