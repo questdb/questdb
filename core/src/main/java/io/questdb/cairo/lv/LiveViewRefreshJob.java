@@ -649,7 +649,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         this.walFrameCursor = new WalSegmentPageFrameCursor(engine.getConfiguration());
         this.memoryPool = new PageFrameMemoryPool(engine.getConfiguration(), 0L);
         this.walRecordCursor = new WalSegmentRecordCursor(addressCache, memoryPool);
-        this.walTimestampMem = Vm.getCMRInstance(engine.getConfiguration().getBypassWalFdCache());
+        this.walTimestampMem = Vm.getCMRInstance(engine.getConfiguration());
         this.rowsBounds = new LiveViewCheckpointRowsBounds(engine.getConfiguration());
     }
 

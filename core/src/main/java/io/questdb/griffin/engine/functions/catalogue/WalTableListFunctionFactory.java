@@ -359,7 +359,9 @@ public class WalTableListFunctionFactory implements FunctionFactory {
                             rootLen = rootPath.size();
                             rootPath.concat(tableToken).concat(SEQ_DIR);
 
-                            txnFd = TableUtils.openRO(ff, rootPath, TXNLOG_FILE_NAME, LOG);
+                            txnFd = engine.getConfiguration().getBypassWalFdCache()
+                                    ? TableUtils.openRONoCache(ff, rootPath, TXNLOG_FILE_NAME, LOG)
+                                    : TableUtils.openRO(ff, rootPath, TXNLOG_FILE_NAME, LOG);
                             sequencerTxn = ff.readNonNegativeLong(txnFd, TableTransactionLogFile.MAX_TXN_OFFSET_64);
                             rootPath.trimTo(rootLen).concat(tableToken).concat(TableUtils.TXN_FILE_NAME).$();
                             if (!ff.exists(rootPath.$())) {

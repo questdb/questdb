@@ -82,14 +82,14 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
     private static final VarHandle VALUE_HASH = MethodHandles.arrayElementVarHandle(long[].class);
     private static final int VALUE_HASHES_SIZE = 1024;
     private final AtomicReference<SymbolMapCachePool> cachePool = new AtomicReference<>();
-    private final MemoryCMR charMem = Vm.getCMRInstance();
+    private final MemoryCMR charMem;
     private final StringSink columnNameSink = new StringSink();
-    private final ConcurrentBitmapIndexFwdReader indexReader = new ConcurrentBitmapIndexFwdReader();
+    private final ConcurrentBitmapIndexFwdReader indexReader;
     // keyOf() must not rebind the valueOf() flyweight supplied by its caller.
     private final DirectString keyOfView = new DirectString();
     // The left runs of keys that a sort of the symbol keys merges, freed once the sort ends, see sortNewKeys().
     private final DirectIntList mergedKeys = new DirectIntList(0, MemoryTag.NATIVE_TABLE_READER, true);
-    private final MemoryCMR offsetMem = Vm.getCMRInstance();
+    private final MemoryCMR offsetMem;
     private final SymbolTableView ownView = new SymbolTableView();
     private final Path path = new Path();
     // The keys of the first sortedKeyCount symbols in the order of their values, see sortNewKeys().
@@ -116,6 +116,9 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
     private long[] valueHashes;
 
     public SymbolMapReaderImpl() {
+        this.charMem = Vm.getCMRInstance();
+        this.offsetMem = Vm.getCMRInstance();
+        this.indexReader = new ConcurrentBitmapIndexFwdReader();
     }
 
     public SymbolMapReaderImpl(
@@ -125,6 +128,22 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
             long columnNameTxn,
             int symbolCount
     ) {
+        this(configuration, pathToTableDir, columnName, columnNameTxn, symbolCount, false);
+    }
+
+    public SymbolMapReaderImpl(
+            CairoConfiguration configuration,
+            @Transient Utf8Sequence pathToTableDir,
+            @Transient CharSequence columnName,
+            long columnNameTxn,
+            int symbolCount,
+            boolean bypassWalFdCache
+    ) {
+        this.charMem = bypassWalFdCache ? Vm.getCMRInstance(configuration) : Vm.getCMRInstance();
+        this.offsetMem = bypassWalFdCache ? Vm.getCMRInstance(configuration) : Vm.getCMRInstance();
+        this.indexReader = bypassWalFdCache
+                ? new ConcurrentBitmapIndexFwdReader(configuration)
+                : new ConcurrentBitmapIndexFwdReader();
         of(configuration, pathToTableDir, columnName, columnNameTxn, symbolCount);
     }
 
@@ -137,6 +156,7 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
             @Nullable SymbolMapCachePool cachePool,
             long truncateVersion
     ) {
+        this();
         of(configuration, pathToTableDir, columnName, columnNameTxn, symbolCount, cachePool, truncateVersion);
     }
 

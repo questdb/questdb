@@ -40,6 +40,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
+import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.concurrent.atomic.AtomicLong;
@@ -62,8 +63,8 @@ public abstract class AbstractBitmapIndexReader implements IndexReader {
     // a 30-45 ns lookup over a cached symbol table.
     protected static final long DEADLINE_UNARMED = Long.MIN_VALUE;
     protected static final Log LOG = LogFactory.getLog(BitmapIndexBwdReader.class);
-    protected final MemoryMR keyMem = Vm.getCMRInstance();
-    protected final MemoryMR valueMem = Vm.getCMRInstance();
+    protected final MemoryMR keyMem;
+    protected final MemoryMR valueMem;
     private final RangeCountSeeker rangeCountSeeker = new RangeCountSeeker();
     protected int blockCapacity;
     protected int blockValueCountMod;
@@ -85,6 +86,16 @@ public abstract class AbstractBitmapIndexReader implements IndexReader {
     private long operatingThreadId = -1L;
     private long partitionTxn;
     private long valueMemSize = -1;
+
+    protected AbstractBitmapIndexReader() {
+        this.keyMem = Vm.getCMRInstance();
+        this.valueMem = Vm.getCMRInstance();
+    }
+
+    protected AbstractBitmapIndexReader(@NotNull CairoConfiguration configuration) {
+        this.keyMem = Vm.getCMRInstance(configuration);
+        this.valueMem = Vm.getCMRInstance(configuration);
+    }
 
     @TestOnly
     public static void resetTestCounters() {

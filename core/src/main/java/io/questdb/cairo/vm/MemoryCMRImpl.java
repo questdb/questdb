@@ -34,6 +34,8 @@ import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.str.LPSZ;
+import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.ParanoiaState.VM_PARANOIA_MODE;
 
@@ -41,6 +43,7 @@ import static io.questdb.ParanoiaState.VM_PARANOIA_MODE;
 public class MemoryCMRImpl extends AbstractMemoryCR implements MemoryCMR {
     private static final Log LOG = LogFactory.getLog(MemoryCMRImpl.class);
     private final boolean bypassFdCache;
+    private final @Nullable CairoConfiguration configuration;
     protected long fd = -1;
     protected int memoryTag = MemoryTag.MMAP_DEFAULT;
     private long hugePageMinBytes;
@@ -49,6 +52,7 @@ public class MemoryCMRImpl extends AbstractMemoryCR implements MemoryCMR {
 
     public MemoryCMRImpl(FilesFacade ff, LPSZ name, long size, int memoryTag) {
         bypassFdCache = false;
+        configuration = null;
         of(ff, name, 0, size, memoryTag, 0);
     }
 
@@ -58,6 +62,12 @@ public class MemoryCMRImpl extends AbstractMemoryCR implements MemoryCMR {
 
     public MemoryCMRImpl(boolean bypassFdCache) {
         this.bypassFdCache = bypassFdCache;
+        this.configuration = null;
+    }
+
+    public MemoryCMRImpl(@NotNull CairoConfiguration configuration) {
+        this.bypassFdCache = false;
+        this.configuration = configuration;
     }
 
     @Override
@@ -217,7 +227,7 @@ public class MemoryCMRImpl extends AbstractMemoryCR implements MemoryCMR {
     private void openFile(FilesFacade ff, LPSZ name) {
         close();
         this.ff = ff;
-        if (bypassFdCache) {
+        if (isBypassFdCache()) {
             fd = TableUtils.openRONoCache(ff, name, LOG);
         } else {
             fd = TableUtils.openRO(ff, name, LOG);
@@ -250,6 +260,10 @@ public class MemoryCMRImpl extends AbstractMemoryCR implements MemoryCMR {
         size = newSize;
         ff.madvise(pageAddress, size, madviseOpts);
         adviseHugePageIfNeeded();
+    }
+
+    protected boolean isBypassFdCache() {
+        return configuration != null ? configuration.getBypassWalFdCache() : bypassFdCache;
     }
 
     protected void map(FilesFacade ff, LPSZ name, final long size) {
