@@ -133,6 +133,21 @@ public class FilterOnValuesRecordCursorFactory extends AbstractPageFrameRecordCu
     }
 
     @Override
+    public boolean isNonDeterministic() {
+        if (filter != null && filter.isNonDeterministic()) {
+            return true;
+        }
+        if (cursorFactories != null) {
+            for (int i = 0, n = cursorFactories.size(); i < n; i++) {
+                if (cursorFactories.getQuick(i).getFunction().isNonDeterministic()) {
+                    return true;
+                }
+            }
+        }
+        return partitionFrameCursorFactory.isNonDeterministic();
+    }
+
+    @Override
     public boolean isStableAcrossRewinds() {
         if (filter != null && !filter.isStableWithinExecution()) {
             return false;

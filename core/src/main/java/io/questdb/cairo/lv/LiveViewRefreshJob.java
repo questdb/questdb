@@ -3264,13 +3264,17 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         }
                         break;
                     }
-                    if (WalTxnType.isDownstreamType(eventCursor.getType())) {
+                    if ((walWriter != null || isLeadDrain) && WalTxnType.isDownstreamType(eventCursor.getType())) {
                         // A downstream WAL event (such as PARTITION_SEAL) can freeze a partition
                         // read-only so later DATA commits aimed at it are dropped during apply.
                         // Wait for apply to process it before draining past it from raw WAL; if
                         // apply leaves read-only partitions at or above the view's frontier, or
                         // has already skipped rows in a commit this view has not processed, stop
                         // here so the next turn routes through the applied-base check.
+                        // Skip during checkpoint timeline replay (walWriter == null && !isLeadDrain):
+                        // replayToApplied() only reconstructs window state up to durableBaseSeqTxn
+                        // and restoreFromTimeline() verifies the rebuilt row count and frontier
+                        // against the durable output immediately afterward.
                         final SeqTxnTracker baseTracker = engine.getTableSequencerAPI().getTxnTracker(baseToken);
                         // Check writerTxn BEFORE reading maxReadOnlyPartitionCeil: TableWriter.commitSeqTxn()
                         // publishes maxReadOnlyPartitionCeil before ApplyWal2TableJob advances writerTxn.
@@ -4980,7 +4984,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             TableToken baseToken,
             SeqTxnTracker tracker,
             long lastProcessedSeqTxn,
-            long knownAppliedSeqTxn
+            long knownAppliedSeqTxn,
+            long knownTruncateVersion
     ) {
         if (lastProcessedSeqTxn < 0) {
             return false;
@@ -4991,6 +4996,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         if (trackedFrom != Numbers.LONG_NULL && lastProcessedSeqTxn + 1 >= trackedFrom) {
             return false;
         }
+        long truncateVersion = knownTruncateVersion;
         final long appliedSeqTxn;
         if (tracker.isInitialised()) {
             appliedSeqTxn = tracker.getWriterTxn();
@@ -4999,6 +5005,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         } else {
             try (TableReader reader = engine.getReader(baseToken)) {
                 appliedSeqTxn = reader.getTxFile().getSeqTxn();
+                truncateVersion = reader.getTxFile().getTruncateVersion();
             } catch (CairoException e) {
                 if (e.isTableDoesNotExist() || e.isTableDropped()) {
                     return false;
@@ -5022,6 +5029,25 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         }
         if (instance.hasCachedPreRestartReadOnlyRisk(lastProcessedSeqTxn, preRestartAppliedHi)) {
             return instance.isCachedPreRestartReadOnlyRisk();
+        }
+        if (truncateVersion == Numbers.LONG_NULL) {
+            try (TableReader reader = engine.getReader(baseToken)) {
+                truncateVersion = reader.getTxFile().getTruncateVersion();
+            } catch (CairoException e) {
+                if (e.isTableDoesNotExist() || e.isTableDropped()) {
+                    return false;
+                }
+                throw e;
+            }
+        }
+        // Non-WAL partition drops (e.g. FORCE DROP PARTITION, TableWriter.enforceTtl inside a
+        // DATA commit, or direct writer partition removal) bump truncateVersion without writing
+        // a non-DATA WAL transaction. Route this single post-restart catch-up cycle through the
+        // applied base so a pre-restart DATA commit that discarded rows on a now-dropped read-only
+        // partition cannot be materialized from raw WAL.
+        if (truncateVersion != 0) {
+            instance.cachePreRestartReadOnlyRisk(lastProcessedSeqTxn, preRestartAppliedHi, true);
+            return true;
         }
         if (preRestartAppliedHi - lastProcessedSeqTxn > 256) {
             instance.cachePreRestartReadOnlyRisk(lastProcessedSeqTxn, preRestartAppliedHi, true);
@@ -5072,11 +5098,13 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(baseToken);
         long ceil = tracker.getMaxReadOnlyPartitionCeil();
         long knownAppliedSeqTxn = Numbers.LONG_NULL;
+        long knownTruncateVersion = Numbers.LONG_NULL;
         if (ceil == SeqTxnTracker.READ_ONLY_PARTITION_CEIL_UNKNOWN) {
             // Cold after restart before any TableWriter has opened this table: inspect _txn once.
             try (TableReader reader = engine.getReader(baseToken)) {
                 tracker.initMaxReadOnlyPartitionCeil(reader.getTxFile().getMaxReadOnlyPartitionCeil());
                 knownAppliedSeqTxn = reader.getTxFile().getSeqTxn();
+                knownTruncateVersion = reader.getTxFile().getTruncateVersion();
                 ceil = tracker.getMaxReadOnlyPartitionCeil();
             } catch (CairoException e) {
                 if (!e.isTableDoesNotExist() && !e.isTableDropped()) {
@@ -5102,7 +5130,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         // applied commits ahead of this view may have skipped rows on a subsequently cleared
         // read-only partition, route catch-up through the applied base so rows dropped on that
         // partition cannot be materialized from raw WAL.
-        return hasPreRestartReadOnlyRisk(instance, baseToken, tracker, lastProcessedSeqTxn, knownAppliedSeqTxn);
+        return hasPreRestartReadOnlyRisk(instance, baseToken, tracker, lastProcessedSeqTxn, knownAppliedSeqTxn, knownTruncateVersion);
     }
 
     private boolean isDedupBase(LiveViewInstance instance) {

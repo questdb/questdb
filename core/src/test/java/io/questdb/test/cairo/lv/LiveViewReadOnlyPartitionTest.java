@@ -30,8 +30,10 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.lv.LiveViewCheckpointRecoveryPhase;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
+import io.questdb.cairo.wal.WalTxnTypeHandler;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.SqlExecutionContext;
@@ -1254,6 +1256,313 @@ public class LiveViewReadOnlyPartitionTest extends AbstractLiveViewTest {
                                 2025-01-02T00:00:00.000000Z\ta\t5\t25.0
                                 2025-01-04T00:00:00.000000Z\ta\t20\t45.0
                                 """);
+            }
+        });
+    }
+
+    @Test
+    public void testColdRestartTimelineRestoreAcrossDownstreamEvent() throws Exception {
+        // B1: checkpoint timeline replay (replayToApplied) must not break or throw
+        // LiveViewApplyLagException on downstream WAL events (types 64..67), whether
+        // CheckWalTransactionsJob initialized writerTxn first (leaving maxReadOnlyPartitionCeil
+        // UNKNOWN) or LiveViewRefreshJob ran first (writerTxn == -1).
+        for (final boolean initTrackerBeforeRestore : new boolean[]{false, true}) {
+            assertMemoryLeak(() -> {
+                final long day1 = MicrosTimestampDriver.floor("2024-01-01");
+                final long day2 = MicrosTimestampDriver.floor("2024-01-02");
+                final byte downstreamType = 66;
+                currentMicros = day1;
+
+                final File coldRoot = temp.newFolder();
+                final CairoConfiguration coldConfig = new DefaultTestCairoConfiguration(coldRoot.getAbsolutePath()) {
+                    @Override
+                    public MicrosecondClock getMicrosecondClock() {
+                        return () -> currentMicros;
+                    }
+                };
+                final WalTxnTypeHandler noOpHandler = (walTxnType, writer, cursor, seqTxn) -> 0;
+
+                try (CairoEngine warmEngine = new CairoEngine(coldConfig) {
+                    @Override
+                    public WalTxnTypeHandler getWalTxnTypeHandler() {
+                        return noOpHandler;
+                    }
+                }) {
+                    warmEngine.load();
+                    warmEngine.buildViewGraphs();
+                    try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(warmEngine);
+                         LiveViewRefreshJob refreshJob = new LiveViewRefreshJob(0, warmEngine, 1)) {
+                        warmEngine.execute("CREATE TABLE base_cp_ds (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
+                        warmEngine.execute("CREATE LIVE VIEW lv_cp_ds FLUSH EVERY 1s START FROM BEGINNING AS "
+                                + "SELECT ts, k, v, sum(v) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN 7 DAYS PRECEDING AND CURRENT ROW) AS total FROM base_cp_ds", ctx);
+                        warmEngine.execute("INSERT INTO base_cp_ds VALUES ('2024-01-01T01:00:00', 'a', 10), ('2024-01-02T01:00:00', 'a', 20)", ctx);
+                        drainWalQueue(warmEngine);
+
+                        // First flush seals checkpoint root #1 at baseSeqTxn=1.
+                        currentMicros += 2 * Micros.SECOND_MICROS;
+                        while (refreshJob.run(Job.RUNNING_STATUS)) {
+                        }
+                        drainWalQueue(warmEngine);
+
+                        // Drop older partition retained by the live view so a fallback rebuild would
+                        // be refused by the restatement guard, then append a downstream WAL event + DATA
+                        // within the 5-minute checkpoint cadence so the replay gap spans the event.
+                        warmEngine.execute("ALTER TABLE base_cp_ds DROP PARTITION LIST '2024-01-01'", ctx);
+                        final TableToken baseToken = warmEngine.verifyTableName("base_cp_ds");
+                        try (WalWriter walWriter = warmEngine.getWalWriter(baseToken)) {
+                            walWriter.appendCustomEvent(downstreamType, mem -> mem.putLong(day2));
+                        }
+                        warmEngine.execute("INSERT INTO base_cp_ds VALUES ('2024-01-02T02:00:00', 'a', 30)", ctx);
+                        drainWalQueue(warmEngine);
+
+                        currentMicros += 2 * Micros.SECOND_MICROS;
+                        while (refreshJob.run(Job.RUNNING_STATUS)) {
+                        }
+                        drainWalQueue(warmEngine);
+
+                        final LiveViewInstance warmInstance = warmEngine.getLiveViewRegistry().getViewInstance("lv_cp_ds");
+                        Assert.assertNotNull(warmInstance);
+                        Assert.assertTrue("replay gap must span the downstream event",
+                                warmInstance.getLastProcessedSeqTxn() > warmInstance.getHeadCheckpointBaseSeqTxn());
+                    }
+                }
+
+                try (CairoEngine coldEngine = new CairoEngine(coldConfig) {
+                    @Override
+                    public WalTxnTypeHandler getWalTxnTypeHandler() {
+                        return noOpHandler;
+                    }
+                }) {
+                    coldEngine.load();
+                    coldEngine.buildViewGraphs();
+                    if (initTrackerBeforeRestore) {
+                        // Mirror CheckWalTransactionsJob initializing writerTxn while maxReadOnlyPartitionCeil stays UNKNOWN.
+                        drainWalQueue(coldEngine);
+                    }
+                    final TableToken baseToken = coldEngine.verifyTableName("base_cp_ds");
+                    final SeqTxnTracker tracker = coldEngine.getTableSequencerAPI().getTxnTracker(baseToken);
+                    Assert.assertEquals(SeqTxnTracker.READ_ONLY_PARTITION_CEIL_UNKNOWN, tracker.getMaxReadOnlyPartitionCeil());
+
+                    try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(coldEngine);
+                         LiveViewRefreshJob refreshJob = new LiveViewRefreshJob(0, coldEngine, 1)) {
+                        currentMicros += 2 * Micros.SECOND_MICROS;
+                        while (refreshJob.run(Job.RUNNING_STATUS)) {
+                        }
+                        drainWalQueue(coldEngine);
+
+                        final LiveViewInstance coldInstance = coldEngine.getLiveViewRegistry().getViewInstance("lv_cp_ds");
+                        Assert.assertNotNull(coldInstance);
+                        Assert.assertEquals(
+                                "timeline restore must succeed with initTrackerBeforeRestore=" + initTrackerBeforeRestore,
+                                LiveViewCheckpointRecoveryPhase.ROUTE_TIMELINE_RESTORE,
+                                coldInstance.getCheckpointRestoreRoute()
+                        );
+                        Assert.assertFalse(coldInstance.isInvalid());
+                        Assert.assertEquals(0L, coldInstance.getCheckpointRebuildAttempts());
+                        Assert.assertEquals(0L, coldInstance.getCheckpointTimelineResets());
+
+                        // Subsequent writes must keep refreshing normally after timeline restore.
+                        coldEngine.execute("INSERT INTO base_cp_ds VALUES ('2024-01-02T03:00:00', 'a', 40)", ctx);
+                        drainWalQueue(coldEngine);
+                        currentMicros += 2 * Micros.SECOND_MICROS;
+                        while (refreshJob.run(Job.RUNNING_STATUS)) {
+                        }
+                        drainWalQueue(coldEngine);
+
+                        assertQuery("SELECT ts, k, v, total FROM lv_cp_ds")
+                                .withEngine(coldEngine)
+                                .withContext(ctx)
+                                .timestamp("ts")
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("""
+                                        ts\tk\tv\ttotal
+                                        2024-01-01T01:00:00.000000Z\ta\t10\t10.0
+                                        2024-01-02T01:00:00.000000Z\ta\t20\t30.0
+                                        2024-01-02T02:00:00.000000Z\ta\t30\t60.0
+                                        2024-01-02T03:00:00.000000Z\ta\t40\t100.0
+                                        """);
+                    }
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPreRestartNonWalDropAfterReadOnlySkipExcludesDroppedRow() throws Exception {
+        // D1: when a read-only partition discards a pre-restart DATA commit and is then dropped
+        // before restart without writing a non-DATA WAL transaction (via enforceTtl() inside a DATA
+        // commit or via FORCE DROP PARTITION), post-restart catch-up must still route through the
+        // applied base rather than materializing the discarded row from raw WAL.
+        for (final boolean useTtlDrop : new boolean[]{true, false}) {
+            assertMemoryLeak(() -> {
+                final long day1 = MicrosTimestampDriver.floor("2024-01-01");
+                currentMicros = day1;
+
+                final File coldRoot = temp.newFolder();
+                final CairoConfiguration coldConfig = new DefaultTestCairoConfiguration(coldRoot.getAbsolutePath()) {
+                    @Override
+                    public MicrosecondClock getMicrosecondClock() {
+                        return () -> currentMicros;
+                    }
+                };
+
+                try (CairoEngine warmEngine = new CairoEngine(coldConfig)) {
+                    warmEngine.load();
+                    warmEngine.buildViewGraphs();
+                    try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(warmEngine);
+                         LiveViewRefreshJob refreshJob = new LiveViewRefreshJob(0, warmEngine, 1)) {
+                        final String ddl = useTtlDrop
+                                ? "CREATE TABLE base_nonwal_drop (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY TTL 2 DAYS WAL"
+                                : "CREATE TABLE base_nonwal_drop (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL";
+                        warmEngine.execute(ddl, ctx);
+                        warmEngine.execute("CREATE LIVE VIEW lv_nonwal_drop FLUSH EVERY 60s START FROM BEGINNING AS "
+                                + "SELECT ts, k, v, sum(v) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN 7 DAYS PRECEDING AND CURRENT ROW) AS total FROM base_nonwal_drop WHERE k = 'a'", ctx);
+                        warmEngine.execute("INSERT INTO base_nonwal_drop VALUES ('2024-01-01T01:00:00', 'a', 10), ('2024-01-02T01:00:00', 'b', 20)", ctx);
+                        drainWalQueue(warmEngine);
+
+                        attachPartitionSoftLink(warmEngine, ctx, "base_nonwal_drop", "2024-01-01");
+
+                        currentMicros += 2 * Micros.SECOND_MICROS;
+                        while (refreshJob.run(Job.RUNNING_STATUS)) {
+                        }
+                        drainWalQueue(warmEngine);
+
+                        // Pre-restart DATA commit into read-only day 1 is discarded on apply.
+                        warmEngine.execute("INSERT INTO base_nonwal_drop VALUES ('2024-01-01T02:00:00', 'a', 999)", ctx);
+                        drainWalQueue(warmEngine);
+
+                        if (useTtlDrop) {
+                            // Advance clock past TTL and insert day 5 so enforceTtl() drops day 1 inside a DATA commit.
+                            currentMicros = MicrosTimestampDriver.floor("2024-01-05") + Micros.HOUR_MICROS;
+                            warmEngine.execute("INSERT INTO base_nonwal_drop VALUES ('2024-01-05T01:00:00', 'a', 30)", ctx);
+                            drainWalQueue(warmEngine);
+                        } else {
+                            // Drop read-only day 1 via FORCE DROP PARTITION (bypasses WAL).
+                            warmEngine.execute("ALTER TABLE base_nonwal_drop FORCE DROP PARTITION LIST '2024-01-01'", ctx);
+                            warmEngine.execute("INSERT INTO base_nonwal_drop VALUES ('2024-01-05T01:00:00', 'a', 30)", ctx);
+                            drainWalQueue(warmEngine);
+                        }
+                    }
+                }
+
+                try (CairoEngine coldEngine = new CairoEngine(coldConfig)) {
+                    coldEngine.load();
+                    coldEngine.buildViewGraphs();
+                    drainWalQueue(coldEngine);
+                    try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(coldEngine);
+                         LiveViewRefreshJob refreshJob = new LiveViewRefreshJob(0, coldEngine, 1)) {
+                        currentMicros += 120 * Micros.SECOND_MICROS;
+                        while (refreshJob.run(Job.RUNNING_STATUS)) {
+                        }
+                        drainWalQueue(coldEngine);
+
+                        assertQuery("SELECT ts, k, v, total FROM lv_nonwal_drop")
+                                .withEngine(coldEngine)
+                                .withContext(ctx)
+                                .timestamp("ts")
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("""
+                                        ts\tk\tv\ttotal
+                                        2024-01-01T01:00:00.000000Z\ta\t10\t10.0
+                                        2024-01-05T01:00:00.000000Z\ta\t30\t40.0
+                                        """);
+                    }
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testRuntimeRestoreAcrossDownstreamEventWithReadOnlyPartitionAboveRoot() throws Exception {
+        // B1: warm runtime restore (triggered by benign base metadata drift + O3 write) must not
+        // break on downstream WAL events when a read-only partition sits above the checkpoint root.
+        assertMemoryLeak(() -> {
+            final long day1 = MicrosTimestampDriver.floor("2024-01-01");
+            final byte sealType = 64;
+            currentMicros = day1;
+
+            final File rootDir = temp.newFolder();
+            final CairoConfiguration cfg = new DefaultTestCairoConfiguration(rootDir.getAbsolutePath()) {
+                @Override
+                public MicrosecondClock getMicrosecondClock() {
+                    return () -> currentMicros;
+                }
+            };
+            final WalTxnTypeHandler noOpHandler = (walTxnType, writer, cursor, seqTxn) -> 0;
+
+            try (CairoEngine customEngine = new CairoEngine(cfg) {
+                @Override
+                public WalTxnTypeHandler getWalTxnTypeHandler() {
+                    return noOpHandler;
+                }
+            }) {
+                customEngine.load();
+                customEngine.buildViewGraphs();
+                try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(customEngine);
+                     LiveViewRefreshJob refreshJob = new LiveViewRefreshJob(0, customEngine, 1)) {
+                    customEngine.execute("CREATE TABLE base_rt_ds (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
+                    customEngine.execute("CREATE LIVE VIEW lv_rt_ds FLUSH EVERY 1s START FROM BEGINNING AS "
+                            + "SELECT ts, k, v, sum(v) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN 7 DAYS PRECEDING AND CURRENT ROW) AS total FROM base_rt_ds", ctx);
+                    customEngine.execute("INSERT INTO base_rt_ds VALUES ('2023-12-31T01:00:00', 'a', 10), ('2024-01-01T01:00:00', 'a', 20)", ctx);
+                    drainWalQueue(customEngine);
+
+                    // First flush seals checkpoint root #1 at baseSeqTxn=1.
+                    currentMicros += 2 * Micros.SECOND_MICROS;
+                    while (refreshJob.run(Job.RUNNING_STATUS)) {
+                    }
+                    drainWalQueue(customEngine);
+
+                    // Drop older retained partition, advance active partition to day 2 so day 1 can be
+                    // soft-link attached read-only (above root's 2024-01-01T01:00), emit a downstream WAL
+                    // event, and flush day 2 data within the 5-minute checkpoint cadence.
+                    customEngine.execute("ALTER TABLE base_rt_ds DROP PARTITION LIST '2023-12-31'", ctx);
+                    customEngine.execute("INSERT INTO base_rt_ds VALUES ('2024-01-02T01:00:00', 'a', 30)", ctx);
+                    drainWalQueue(customEngine);
+                    attachPartitionSoftLink(customEngine, ctx, "base_rt_ds", "2024-01-01");
+                    final TableToken baseToken = customEngine.verifyTableName("base_rt_ds");
+                    try (WalWriter walWriter = customEngine.getWalWriter(baseToken)) {
+                        walWriter.appendCustomEvent(sealType, mem -> mem.putLong(day1));
+                    }
+                    customEngine.execute("INSERT INTO base_rt_ds VALUES ('2024-01-02T02:00:00', 'a', 40)", ctx);
+                    drainWalQueue(customEngine);
+
+                    currentMicros += 2 * Micros.SECOND_MICROS;
+                    while (refreshJob.run(Job.RUNNING_STATUS)) {
+                    }
+                    drainWalQueue(customEngine);
+
+                    // Trigger runtime restore via benign ADD COLUMN + O3 write into writable day 2.
+                    customEngine.execute("ALTER TABLE base_rt_ds ADD COLUMN extra INT", ctx);
+                    customEngine.execute("INSERT INTO base_rt_ds VALUES ('2024-01-02T00:30:00', 'a', 5, 1)", ctx);
+                    drainWalQueue(customEngine);
+
+                    currentMicros += 2 * Micros.SECOND_MICROS;
+                    while (refreshJob.run(Job.RUNNING_STATUS)) {
+                    }
+                    drainWalQueue(customEngine);
+
+                    final LiveViewInstance instance = customEngine.getLiveViewRegistry().getViewInstance("lv_rt_ds");
+                    Assert.assertNotNull(instance);
+                    Assert.assertFalse("runtime restore must not enter REBUILD_BLOCKED", instance.isInvalid());
+                    Assert.assertTrue("expected checkpoint runtime restore to succeed",
+                            instance.getCheckpointRuntimeRestores() >= 1);
+                    assertQuery("SELECT ts, k, v, total FROM lv_rt_ds")
+                            .withEngine(customEngine)
+                            .withContext(ctx)
+                            .timestamp("ts")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    ts\tk\tv\ttotal
+                                    2023-12-31T01:00:00.000000Z\ta\t10\t10.0
+                                    2024-01-01T01:00:00.000000Z\ta\t20\t30.0
+                                    2024-01-02T00:30:00.000000Z\ta\t5\t35.0
+                                    2024-01-02T01:00:00.000000Z\ta\t30\t65.0
+                                    2024-01-02T02:00:00.000000Z\ta\t40\t105.0
+                                    """);
+                }
             }
         });
     }

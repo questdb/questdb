@@ -843,6 +843,109 @@ public class UpdateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUpdateBeforeTrailingParquetCapsPass2ForNowSetAndIndexedSymbolFilters() throws Exception {
+        // D2: SET expressions (e.g. now()) do not affect row selection, and indexed SYMBOL filters
+        // with deterministic keys are deterministic; Pass 2 must stop at preScanLastRowId rather than
+        // re-opening/re-decoding trailing Parquet partitions.
+        node1.setProperty(PropertyKey.CAIRO_SQL_ALL_PARTITION_OPERATIONS_ALLOWED, true);
+        final AtomicBoolean counting = new AtomicBoolean();
+        final AtomicInteger p1ParquetOpens = new AtomicInteger();
+        assertMemoryLeak(() -> {
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public long openRO(LPSZ name) {
+                    if (counting.get() && Utf8s.containsAscii(name, "2024-01-02") && Utf8s.endsWithAscii(name, "data.parquet")) {
+                        p1ParquetOpens.incrementAndGet();
+                    }
+                    return super.openRO(name);
+                }
+            };
+            execute("CREATE TABLE up_idx (ts TIMESTAMP, x INT, updated_at TIMESTAMP, sym SYMBOL INDEX, tag VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO up_idx VALUES
+                        ('2024-01-01T00:00:00', 1, NULL, 'p0_a', 'p0_only'),
+                        ('2024-01-01T01:00:00', 2, NULL, 'p0_b', 'other'),
+                        ('2024-01-02T00:00:00', 3, NULL, 'p1_only', 'p1_only')
+                    """);
+            execute("ALTER TABLE up_idx CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
+            drainWalQueue();
+
+            // Verify selection factories report determinism accurately: deterministic indexed SYMBOL
+            // filters report false, while non-deterministic indexed keys remain fail-safe true.
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                try (RecordCursorFactory eqFactory = compiler.compile("SELECT * FROM up_idx WHERE sym = 'p0_a'", sqlExecutionContext).getRecordCursorFactory()) {
+                    Assert.assertFalse("deterministic single indexed SYMBOL filter must be deterministic", eqFactory.isNonDeterministic());
+                }
+                try (RecordCursorFactory inFactory = compiler.compile("SELECT * FROM up_idx WHERE sym IN ('p0_a', 'p0_b')", sqlExecutionContext).getRecordCursorFactory()) {
+                    Assert.assertFalse("deterministic indexed SYMBOL IN filter must be deterministic", inFactory.isNonDeterministic());
+                }
+                try (RecordCursorFactory rndFactory = compiler.compile("SELECT * FROM up_idx WHERE sym = rnd_symbol('p0_a', 'p0_b')", sqlExecutionContext).getRecordCursorFactory()) {
+                    Assert.assertTrue("non-deterministic indexed SYMBOL filter must stay non-deterministic", rndFactory.isNonDeterministic());
+                }
+                try (RecordCursorFactory rndEqFilteredFactory = compiler.compile("SELECT * FROM up_idx WHERE sym = 'p0_a' AND rnd_double() > 0.5", sqlExecutionContext).getRecordCursorFactory()) {
+                    Assert.assertTrue("non-deterministic residual filter on indexed SYMBOL scan must stay non-deterministic", rndEqFilteredFactory.isNonDeterministic());
+                }
+                try (RecordCursorFactory rndInFactory = compiler.compile("SELECT * FROM up_idx WHERE sym IN ('p0_a', 'p0_b') AND rnd_double() > 0.5", sqlExecutionContext).getRecordCursorFactory()) {
+                    Assert.assertTrue("non-deterministic residual filter on indexed SYMBOL IN must stay non-deterministic", rndInFactory.isNonDeterministic());
+                }
+            }
+
+            // 1. Non-deterministic SET (now()) with deterministic WHERE caps Pass 2.
+            engine.releaseInactive();
+            p1ParquetOpens.set(0);
+            counting.set(true);
+            try {
+                update("UPDATE up_idx SET updated_at = now() WHERE tag = 'p0_only'");
+                drainWalQueue();
+            } finally {
+                counting.set(false);
+            }
+            Assert.assertEquals("SET now() with deterministic WHERE must cap Pass 2", 1, p1ParquetOpens.get());
+
+            // 2. Deterministic indexed SYMBOL equality filter caps Pass 2.
+            engine.releaseInactive();
+            p1ParquetOpens.set(0);
+            counting.set(true);
+            try {
+                update("UPDATE up_idx SET x = 10 WHERE sym = 'p0_a'");
+                drainWalQueue();
+            } finally {
+                counting.set(false);
+            }
+            Assert.assertEquals("deterministic indexed SYMBOL equality must cap Pass 2", 1, p1ParquetOpens.get());
+
+            // 3. Deterministic indexed SYMBOL IN filter (FilterOnValuesRecordCursorFactory) caps Pass 2.
+            engine.releaseInactive();
+            p1ParquetOpens.set(0);
+            counting.set(true);
+            try {
+                update("UPDATE up_idx SET x = 20 WHERE sym IN ('p0_a', 'p0_b')");
+                drainWalQueue();
+            } finally {
+                counting.set(false);
+            }
+            Assert.assertEquals("deterministic indexed SYMBOL IN filter must cap Pass 2", 1, p1ParquetOpens.get());
+
+            final TableToken tt = engine.verifyTableName("up_idx");
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tt));
+            try (TableReader reader = getReader(tt)) {
+                Assert.assertFalse(reader.getTxFile().isPartitionParquet(0));
+                Assert.assertTrue(reader.getTxFile().isPartitionParquet(1));
+            }
+            assertQuery("SELECT ts, x, updated_at IS NOT NULL AS has_updated, sym, tag FROM up_idx")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tx\thas_updated\tsym\ttag
+                            2024-01-01T00:00:00.000000Z\t20\ttrue\tp0_a\tp0_only
+                            2024-01-01T01:00:00.000000Z\t20\tfalse\tp0_b\tother
+                            2024-01-02T00:00:00.000000Z\t3\tfalse\tp1_only\tp1_only
+                            """);
+        });
+    }
+
+    @Test
     public void testUpdateAlternatingNativeParquetSkipsPreScanWhenBoundPrecedesTrailingParquet() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_SQL_ALL_PARTITION_OPERATIONS_ALLOWED, true);
         final AtomicBoolean counting = new AtomicBoolean();

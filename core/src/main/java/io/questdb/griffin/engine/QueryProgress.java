@@ -431,6 +431,11 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
     }
 
     @Override
+    public boolean isNonDeterministic() {
+        return base.isNonDeterministic();
+    }
+
+    @Override
     public boolean isStableAcrossRewinds() {
         return base.isStableAcrossRewinds();
     }

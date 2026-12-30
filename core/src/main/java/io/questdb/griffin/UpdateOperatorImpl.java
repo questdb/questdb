@@ -50,6 +50,7 @@ import io.questdb.cairo.vm.api.MemoryCM;
 import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.cairo.vm.api.MemoryCMR;
 import io.questdb.griffin.engine.ops.UpdateOperation;
+import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Decimal128;
@@ -180,16 +181,17 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                         // last matched row so trailing untouched parquet partitions are not re-decompressed
                         // (convertPartitionParquetToNativeForUpdate preserves partition indices and local row IDs).
                         allowPreScan = false;
-                        stopAfterRowId = !op.getFactory().isNonDeterministic() && !op.hasCursorOrSubquery()
+                        stopAfterRowId = isRowSelectionDeterministic(op)
                                 ? preScanLastRowId
                                 : Long.MIN_VALUE;
                     } else {
                         assert rowsUpdated == UPDATE_PRE_SCAN_NO_PARQUET;
                         // Pre-scan confirmed this UPDATE touches no parquet partitions; execute the write pass.
-                        // For deterministic scans without cursor functions or subqueries, cap Pass 2 at Pass 1's
-                        // last matched row so trailing parquet partitions are not re-scanned or re-decompressed.
+                        // For deterministic row selection without cursor functions or subqueries, cap Pass 2
+                        // at Pass 1's last matched row so trailing parquet partitions are not re-scanned or
+                        // re-decompressed.
                         allowPreScan = false;
-                        stopAfterRowId = !op.getFactory().isNonDeterministic() && !op.hasCursorOrSubquery()
+                        stopAfterRowId = isRowSelectionDeterministic(op)
                                 ? preScanLastRowId
                                 : Long.MIN_VALUE;
                     }
@@ -226,6 +228,19 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
             return Math.min(firstUpdatedPartitionRowId, columnTop);
         }
         return firstUpdatedPartitionRowId;
+    }
+
+    private static boolean isRowSelectionDeterministic(UpdateOperation op) {
+        if (op.hasCursorOrSubquery()) {
+            return false;
+        }
+        // The outer VirtualRecordCursorFactory evaluates SET column expressions, which do not
+        // affect which rows match WHERE; inspect its base selection factory for Pass-2 capping.
+        RecordCursorFactory selectionFactory = op.getFactory();
+        if (selectionFactory instanceof VirtualRecordCursorFactory) {
+            selectionFactory = selectionFactory.getBaseFactory();
+        }
+        return selectionFactory != null && !selectionFactory.isNonDeterministic();
     }
 
     private void checkPartitionCanUpdate(TableToken tableToken, int rowPartitionIndex) {

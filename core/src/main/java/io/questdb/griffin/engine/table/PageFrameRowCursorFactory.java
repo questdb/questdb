@@ -79,6 +79,11 @@ public class PageFrameRowCursorFactory implements RowCursorFactory {
     }
 
     @Override
+    public boolean isNonDeterministic() {
+        return false;
+    }
+
+    @Override
     public boolean isStableAcrossRewinds() {
         return true;
     }
