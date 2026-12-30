@@ -4778,6 +4778,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return txWriter.isPartitionParquet(partitionIndex)
                 && !txWriter.isPartitionReadOnly(partitionIndex)
                 && !txWriter.isPartitionRemotelyServed(partitionIndex)
+                && !txWriter.isPartitionDeltaActive(partitionIndex)
+                && !txWriter.getPartitionHasDelta(partitionIndex)
                 && columnVersionWriter.getColumnNameTxn(txWriter.getPartitionTimestampByIndex(partitionIndex), columnIndex) >= txWriter.txn;
     }
 
@@ -8671,7 +8673,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 if (!ff.exists(path.$())) {
                     throw previousTxnException(isTxnTorn, txn, "a partition it reads is missing").put(", path=").put(path).put(']');
                 }
-                if (txWriter.isPartitionParquet(i)) {
+                if (!isPartitionBaseNative(i)) {
                     continue;
                 }
                 final int partitionPathLen = path.size();

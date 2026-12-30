@@ -391,8 +391,8 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
                 // no seqTxn (non-WAL, or unstamped/legacy) resolves to 0 or -1; render null so a
                 // converted partition doesn't show 0 where its native form shows nothing.
                 seqTxn = resolvedSeqTxn > 0 ? resolvedSeqTxn : Numbers.LONG_NULL;
-                numRows = isDeltaSelfContained ? 0L : tableTxReader.getPartitionSize(partitionIndex);
-                long physicalRows = isDeltaSelfContained ? 0L : tableReader.getPartitionPhysicalRowCount(partitionIndex);
+                numRows = hasDelta ? tableReader.getPartitionRowCountFromMetadata(partitionIndex) : tableTxReader.getPartitionSize(partitionIndex);
+                long physicalRows = hasDelta ? numRows : tableReader.getPartitionPhysicalRowCount(partitionIndex);
                 deadRows = physicalRows - numRows;
                 pieceCount = tableReader.getGeometry().getPieceCount(partitionIndex);
                 long lastWriteMicros = tableReader.getGeometry().getLastWriteMicros(partitionIndex);
@@ -507,6 +507,8 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
                     minTimestamp = Long.MIN_VALUE;
                     maxTimestamp = Long.MIN_VALUE;
                 }
+            } else if (isParquet || isDeltaParquet) {
+                closeParquetMeta();
             }
             if (hasDelta) {
                 numRows = deltaStats.getRowCount();

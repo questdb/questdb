@@ -3684,7 +3684,7 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
 
     /**
      * Wraps a {@link PartitionFrameCursorFactory} to attach a custom {@link PartitionFrameState}
-     * onto one native partition, simulating a custom-decoded NATIVE partition (e.g. RunGrid Delta).
+     * onto one native partition, simulating a custom-decoded NATIVE partition (e.g. self-contained Delta).
      */
     private static final class CustomStatePartitionFrameCursorFactory implements PartitionFrameCursorFactory {
         private final PartitionFrameCursorFactory delegate;

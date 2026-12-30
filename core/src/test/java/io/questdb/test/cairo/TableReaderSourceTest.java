@@ -30,6 +30,8 @@ import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.FullBwdPartitionFrameCursor;
+import io.questdb.cairo.FullFwdPartitionFrameCursor;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.PartitionDeltaStats;
 import io.questdb.cairo.PartitionDeltaWriter;
@@ -38,6 +40,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.PartitionFormat;
+import io.questdb.cairo.sql.PartitionFrame;
 import io.questdb.cairo.sql.PartitionFrameSource;
 import io.questdb.cairo.sql.PartitionFrameState;
 import io.questdb.cairo.sql.PartitionFrameStateFactory;
@@ -180,6 +183,88 @@ public class TableReaderSourceTest extends AbstractCairoTest {
                 Assert.assertTrue(writer.removePartition(86_400_000_000L));
                 Assert.assertEquals(minTs, writer.getMinTimestamp());
                 Assert.assertEquals(maxTs, writer.getMaxTimestamp());
+            }
+        });
+    }
+
+    @Test
+    public void testEmptyDeltaPartitionSkippedByFullPartitionFrameCursors() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE empty_delta (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO empty_delta VALUES (1, '1970-01-01T01:00:00'), (2, '1970-01-02T01:00:00')");
+            TableToken token = engine.verifyTableName("empty_delta");
+            final long nameTxn;
+            try (TableReader reader = engine.getReader(token)) {
+                nameTxn = reader.getTxFile().getPartitionNameTxn(0);
+            }
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            try (TableWriter writer = newOffPoolWriter(configuration, "empty_delta")) {
+                writer.getTxWriter().setPartitionDeltaActiveByTimestamp(0);
+                writer.getTxWriter().setPartitionHasDelta(0, true);
+                writer.bumpPartitionTableVersion();
+            }
+
+            // Partition 0 is a 0-row self-contained DELTA partition with hasCustomFrames == false.
+            final AtomicReference<Source> selected = new AtomicReference<>(
+                    new Source(PartitionFrameSource.DELTA, nameTxn, -1, 0, -1, 0)
+            );
+            CairoConfiguration bindingConfig = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public PartitionFrameStateFactory newPartitionFrameStateFactory(TableToken ignored) {
+                    return new SourceFactory(selected, configuration, token) {
+                        @Override
+                        public void bind(long state) {
+                        }
+                    };
+                }
+            };
+
+            try (TableReader reader = newOffPoolReader(bindingConfig, "empty_delta");
+                 FullFwdPartitionFrameCursor fwd = new FullFwdPartitionFrameCursor();
+                 FullBwdPartitionFrameCursor bwd = new FullBwdPartitionFrameCursor()) {
+                fwd.of(reader);
+                PartitionFrame f = fwd.next(0);
+                Assert.assertNotNull(f);
+                Assert.assertEquals(1, f.getPartitionIndex());
+                Assert.assertEquals(1, f.getRowHi() - f.getRowLo());
+                Assert.assertNull(fwd.next(0));
+
+                bwd.of(reader);
+                PartitionFrame b = bwd.next(0);
+                Assert.assertNotNull(b);
+                Assert.assertEquals(1, b.getPartitionIndex());
+                Assert.assertEquals(1, b.getRowHi() - b.getRowLo());
+                Assert.assertNull(bwd.next(0));
+            }
+        });
+    }
+
+    @Test
+    public void testForeignParquetColumnVersionIgnoredOnDeltaPartition() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE delta_foreign_cv (sym SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO delta_foreign_cv VALUES ('a', '1970-01-01T01:00:00'), ('b', '1970-01-02T01:00:00')");
+            execute("ALTER TABLE delta_foreign_cv CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            try (TableWriter writer = newOffPoolWriter(configuration, "delta_foreign_cv")) {
+                final long foreignTxn = writer.getTxn() + 100;
+                writer.getColumnVersionWriter().upsert(0, 0, foreignTxn, 0);
+                Assert.assertTrue(
+                        "non-Delta Parquet partition with columnNameTxn >= txn must be flagged foreign",
+                        writer.isForeignParquetColumnVersion(0, 0)
+                );
+                writer.getTxWriter().setPartitionDeltaActiveByTimestamp(0);
+                Assert.assertFalse(
+                        "Delta-active Parquet partition must never be relocated by foreign column version logic",
+                        writer.isForeignParquetColumnVersion(0, 0)
+                );
+                writer.getTxWriter().setPartitionHasDelta(0, true);
+                Assert.assertFalse(
+                        "hasDelta Parquet partition must never be relocated by foreign column version logic",
+                        writer.isForeignParquetColumnVersion(0, 0)
+                );
             }
         });
     }

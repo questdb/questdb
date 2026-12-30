@@ -99,7 +99,10 @@ public class FullFwdPartitionFrameCursor extends AbstractFullPartitionFrameCurso
                         return frame;
                     }
                 }
-                return nextSlow();
+                final FullTablePartitionFrame resolved = nextSlow();
+                if (resolved != null) {
+                    return resolved;
+                }
             }
         }
         return null;
@@ -130,6 +133,9 @@ public class FullFwdPartitionFrameCursor extends AbstractFullPartitionFrameCurso
                 frame.partitionFrameState = state;
                 frame.rowHi = PartitionFrameState.getLogicalPartitionRowCount(state);
             }
+        }
+        if (frame.rowHi <= frame.rowLo) {
+            return null;
         }
         if (format == PartitionFormat.PARQUET) {
             frame.parquetMetaDecoder = reader.getAndInitParquetPartitionDecoder(frame.partitionIndex);
