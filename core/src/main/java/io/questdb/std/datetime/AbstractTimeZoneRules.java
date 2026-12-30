@@ -133,7 +133,9 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
         transitionsL2Cache = ruleCount > 0 ? new ConcurrentIntHashMap<>() : null;
     }
 
-    /** As {@link #toSink}, for a zone that never changes its offset. */
+    /**
+     * As {@link #toSink}, for a zone that never changes its offset.
+     */
     public static void fixedToSink(long offsetSeconds, DirectByteSink sink) {
         sink.putInt(1);
         sink.putInt((int) offsetSeconds);

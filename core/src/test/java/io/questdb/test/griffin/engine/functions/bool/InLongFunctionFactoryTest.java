@@ -214,7 +214,7 @@ public class InLongFunctionFactoryTest extends AbstractCairoTest {
                     |  1 | └─Group By     |       |       1 |
                     |* 2 |   └─Table Scan | bench |       1 |
                     -----------------------------------------
-
+                    
                       0 - keys: [l]
                           limit: 5
                       1 - keys: [l]
@@ -304,7 +304,7 @@ public class InLongFunctionFactoryTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | bench |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [l]
                                   limit: 5
                               1 - keys: [l]

@@ -230,7 +230,7 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |* 5 |       └─Table Scan | nu_a  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [k1]
                               1 - columns: [a.k, b.k AS k1]
                               2 - condition: a.k = b.k
@@ -922,7 +922,7 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                             |  10 |     └─Hash Build       |       |       1 |
                             |  11 |       └─Table Scan     | tc_d  |       1 |
                             --------------------------------------------------
-
+                            
                                0 - keys: [v, x]
                                1 - columns: [u.v, c.x, d.x AS dx]
                                2 - condition: c.x = d.x

@@ -298,12 +298,12 @@ public class KeyTableOuterJoinTest extends AbstractCairoTest {
                             |  5 |   └─Hash Build      |       |       1 |
                             |  6 |     └─Table Scan    | c     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [a.v, b.v AS v1]
                               1 - condition: a.k = c.k
                               2 - condition: a.k = b.k
                                   filter: a.v < b.v
-
+                            
                             Note
                               - operation 2 builds the input that reports fewer rows when it executes and probes the other
                             """)

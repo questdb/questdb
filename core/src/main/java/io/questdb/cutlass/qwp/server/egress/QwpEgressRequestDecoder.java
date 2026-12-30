@@ -102,7 +102,9 @@ public class QwpEgressRequestDecoder {
      */
     private boolean bindIsNull;
 
-    /** The key remains valid until this connection decodes another query. */
+    /**
+     * The key remains valid until this connection decodes another query.
+     */
     public CharSequence buildSelectCacheKey(QueryEngine engine, @Nullable CharSequence scope, BindVariableService bindVars) {
         int bindCount = bindVars.getIndexedVariableCount();
         if (bindCount == 0) {

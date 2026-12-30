@@ -233,19 +233,19 @@ public class AdaptiveWindowTest extends AbstractCairoTest {
                 createTable(engine, context, "t", 20_000);
                 engine.execute(
                         """
-                        CREATE TABLE peers_t AS (
-                            SELECT
-                                x,
-                                CASE
-                                    WHEN x % 5 = 0 THEN -0.0
-                                    WHEN x % 5 = 1 THEN 0.0
-                                    WHEN x % 5 = 2 THEN 0.0 / 0.0
-                                    WHEN x % 5 = 3 THEN 1.0 / 0.0
-                                    ELSE -1.0 / 0.0
-                                END d
-                            FROM long_sequence(5_000)
-                        )
-                        """,
+                                CREATE TABLE peers_t AS (
+                                    SELECT
+                                        x,
+                                        CASE
+                                            WHEN x % 5 = 0 THEN -0.0
+                                            WHEN x % 5 = 1 THEN 0.0
+                                            WHEN x % 5 = 2 THEN 0.0 / 0.0
+                                            WHEN x % 5 = 3 THEN 1.0 / 0.0
+                                            ELSE -1.0 / 0.0
+                                        END d
+                                    FROM long_sequence(5_000)
+                                )
+                                """,
                         context
                 );
 
@@ -603,36 +603,36 @@ public class AdaptiveWindowTest extends AbstractCairoTest {
             TestUtils.execute(pool, (engine, compiler, context) -> {
                 engine.execute(
                         """
-                        CREATE TABLE t_sym AS (
-                            SELECT
-                                timestamp_sequence('2024-01-01', 700_000) ts,
-                                x v,
-                                (x % 50)::INT k,
-                                CASE WHEN x % 9 = 0 THEN NULL ELSE concat('s', x % 13) END::SYMBOL sym,
-                                CASE WHEN x % 7 = 0 THEN NULL ELSE (x * 17 % 251) / 2.0 END d
-                            FROM long_sequence(8_000)
-                        ) TIMESTAMP(ts) PARTITION BY HOUR
-                        """,
+                                CREATE TABLE t_sym AS (
+                                    SELECT
+                                        timestamp_sequence('2024-01-01', 700_000) ts,
+                                        x v,
+                                        (x % 50)::INT k,
+                                        CASE WHEN x % 9 = 0 THEN NULL ELSE concat('s', x % 13) END::SYMBOL sym,
+                                        CASE WHEN x % 7 = 0 THEN NULL ELSE (x * 17 % 251) / 2.0 END d
+                                    FROM long_sequence(8_000)
+                                ) TIMESTAMP(ts) PARTITION BY HOUR
+                                """,
                         context
                 );
                 engine.execute(
                         """
-                        CREATE TABLE t_dim AS (
-                            SELECT (x % 50)::INT k, (x * 3) w FROM long_sequence(50)
-                        )
-                        """,
+                                CREATE TABLE t_dim AS (
+                                    SELECT (x % 50)::INT k, (x * 3) w FROM long_sequence(50)
+                                )
+                                """,
                         context
                 );
                 engine.execute(
                         """
-                        CREATE TABLE t_single AS (
-                            SELECT
-                                timestamp_sequence('2024-01-01', 1_000_000) ts,
-                                x v,
-                                CASE WHEN x % 5 = 0 THEN NULL ELSE concat('sym', x % 7) END::SYMBOL sym
-                            FROM long_sequence(6_000)
-                        ) TIMESTAMP(ts)
-                        """,
+                                CREATE TABLE t_single AS (
+                                    SELECT
+                                        timestamp_sequence('2024-01-01', 1_000_000) ts,
+                                        x v,
+                                        CASE WHEN x % 5 = 0 THEN NULL ELSE concat('sym', x % 7) END::SYMBOL sym
+                                    FROM long_sequence(6_000)
+                                ) TIMESTAMP(ts)
+                                """,
                         context
                 );
 
@@ -797,13 +797,13 @@ public class AdaptiveWindowTest extends AbstractCairoTest {
             TestUtils.execute(pool, (engine, compiler, context) -> {
                 engine.execute(
                         """
-                        CREATE TABLE t_arr AS (
-                            SELECT
-                                timestamp_sequence('2024-01-01', 1_000_000) ts,
-                                ARRAY[x::DOUBLE, (x + 1)::DOUBLE, (x + 2)::DOUBLE] a
-                            FROM long_sequence(200)
-                        ) TIMESTAMP(ts) PARTITION BY DAY
-                        """,
+                                CREATE TABLE t_arr AS (
+                                    SELECT
+                                        timestamp_sequence('2024-01-01', 1_000_000) ts,
+                                        ARRAY[x::DOUBLE, (x + 1)::DOUBLE, (x + 2)::DOUBLE] a
+                                    FROM long_sequence(200)
+                                ) TIMESTAMP(ts) PARTITION BY DAY
+                                """,
                         context
                 );
                 // 1. Nested (chained) heavy adaptive windows over UNNEST (exercises DriverPipeline.leaveMorsel).

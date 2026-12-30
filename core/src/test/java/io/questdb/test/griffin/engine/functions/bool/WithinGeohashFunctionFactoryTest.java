@@ -91,9 +91,9 @@ public class WithinGeohashFunctionFactoryTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | trips |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: within(pickup_geohash, $1, $2)
-
+                        
                         Note
                           - output ordered by pickup_datetime
                         """)
@@ -149,7 +149,7 @@ public class WithinGeohashFunctionFactoryTest extends AbstractCairoTest {
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [true AS column]
                           1 - count: 1
                         """)
@@ -179,9 +179,9 @@ public class WithinGeohashFunctionFactoryTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | trips |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: within(GEOHASH(12c) constant, pickup_geohash)
-
+                        
                         Note
                           - output ordered by pickup_datetime
                         """)
@@ -284,9 +284,9 @@ public class WithinGeohashFunctionFactoryTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | trips |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: within(pickup_geohash, GEOHASH(3c) constant, GEOHASH(3c) constant)
-
+                        
                         Note
                           - output ordered by pickup_datetime
                         """)
@@ -348,12 +348,12 @@ public class WithinGeohashFunctionFactoryTest extends AbstractCairoTest {
                             |  0 | Latest By    |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [sym]
                                   timestamp: pickup_datetime
                               1 - filter: within(pickup_geohash, GEOHASH(3c) constant)
                                   order: pickup_datetime desc
-
+                            
                             Note
                               - output ordered by pickup_datetime
                             """)
@@ -385,12 +385,12 @@ public class WithinGeohashFunctionFactoryTest extends AbstractCairoTest {
                             |  0 | Latest By    |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [sym]
                                   timestamp: pickup_datetime
                               1 - filter: within(pickup_geohash, GEOHASH(3c) constant)
                                   order: pickup_datetime desc
-
+                            
                             Note
                               - output ordered by pickup_datetime
                             """)
@@ -421,12 +421,12 @@ public class WithinGeohashFunctionFactoryTest extends AbstractCairoTest {
                             |* 0 | Latest By    |       |       1 |
                             |  1 | └─Index Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [sym]
                                   timestamp: pickup_datetime
                                   filter: within(pickup_geohash, GEOHASH(3c) constant)
                               1 - order: pickup_datetime desc
-
+                            
                             Note
                               - output ordered by pickup_datetime
                             """)
@@ -464,12 +464,12 @@ public class WithinGeohashFunctionFactoryTest extends AbstractCairoTest {
                             |  0 | Latest By    |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [sym]
                                   timestamp: pickup_datetime
                               1 - filter: within(pickup_geohash, GEOHASH(3c) constant)
                                   order: pickup_datetime desc
-
+                            
                             Note
                               - output ordered by pickup_datetime
                             """)
@@ -501,12 +501,12 @@ public class WithinGeohashFunctionFactoryTest extends AbstractCairoTest {
                             |  0 | Latest By    |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [sym]
                                   timestamp: pickup_datetime
                               1 - filter: within(pickup_geohash, GEOHASH(3c) constant)
                                   order: pickup_datetime desc
-
+                            
                             Note
                               - output ordered by pickup_datetime
                             """)
@@ -537,12 +537,12 @@ public class WithinGeohashFunctionFactoryTest extends AbstractCairoTest {
                             |* 0 | Latest By    |       |       1 |
                             |  1 | └─Index Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [sym]
                                   timestamp: pickup_datetime
                                   filter: within(pickup_geohash, GEOHASH(3c) constant)
                               1 - order: pickup_datetime desc
-
+                            
                             Note
                               - output ordered by pickup_datetime
                             """)

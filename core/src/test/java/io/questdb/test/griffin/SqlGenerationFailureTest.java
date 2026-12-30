@@ -83,7 +83,7 @@ public class SqlGenerationFailureTest extends AbstractCairoTest {
                                 |* 0 | Filter       |       |       1 |
                                 |  1 | └─Table Scan | t     |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - filter: owned_long(length(v::STRING)) > 0
                                 """)
                         .assertsPlanContaining("Async Filter workers:");
@@ -127,7 +127,7 @@ public class SqlGenerationFailureTest extends AbstractCairoTest {
                                 |  0 | Projection   |       |       1 |
                                 |* 1 | └─Table Scan | tj    |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - columns: [v]
                                   1 - filter: s = 'a'
                                 """)
@@ -183,12 +183,12 @@ public class SqlGenerationFailureTest extends AbstractCairoTest {
                                 |  3 |   │ └─Table Scan | trades |       1 |
                                 |  4 |   └─Table Scan   | quotes |       1 |
                                 --------------------------------------------
-
+                                
                                   0 - columns: [t.ts, t.sym, h.offset, q.bid]
                                   1 - offsets: [0s]
                                       condition: t.sym = q.sym
                                   2 - filter: owned_long(t.v) > 0
-
+                                
                                 Note
                                   - output ordered by ts
                                 """)

@@ -737,7 +737,8 @@ final class RuntimeFilterPushdown {
             case ColumnType.BYTE, ColumnType.DECIMAL8 -> raw = Unsafe.getByte(ptr);
             case ColumnType.SHORT, ColumnType.DECIMAL16 -> raw = Unsafe.getShort(ptr);
             case ColumnType.INT, ColumnType.DECIMAL32 -> raw = Unsafe.getInt(ptr);
-            case ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.DECIMAL64 -> raw = Unsafe.getLong(ptr);
+            case ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.DECIMAL64 ->
+                    raw = Unsafe.getLong(ptr);
             default -> {
                 return UNSUPPORTED_EXACT;
             }

@@ -814,7 +814,7 @@ public class SymbolIndexTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Frame Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count(), sum(v)]
                               1 - key filter: s NOT IN ('k0', 'k2', 'k4')
@@ -878,9 +878,9 @@ public class SymbolIndexTest extends AbstractCairoTest {
                             -----------------------------------------
                             |* 0 | Index Scan | telemetry |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: s = 'device_42'
-
+                            
                             Note
                               - output ordered by ts
                             """,
@@ -903,9 +903,9 @@ public class SymbolIndexTest extends AbstractCairoTest {
                             -----------------------------------------
                             |* 0 | Index Scan | telemetry |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: s = null
-
+                            
                             Note
                               - output ordered by ts
                             """,
@@ -928,9 +928,9 @@ public class SymbolIndexTest extends AbstractCairoTest {
                             -----------------------------------------
                             |* 0 | Index Scan | telemetry |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: s = 'é'
-
+                            
                             Note
                               - output ordered by ts
                             """,
@@ -959,9 +959,9 @@ public class SymbolIndexTest extends AbstractCairoTest {
                             -----------------------------------------
                             |* 0 | Index Scan | telemetry |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: s != 'device_42'
-
+                            
                             Note
                               - output ordered by ts
                             """,
@@ -971,10 +971,10 @@ public class SymbolIndexTest extends AbstractCairoTest {
                             -----------------------------------------
                             |* 0 | Frame Scan | telemetry |       1 |
                             -----------------------------------------
-
+                            
                               0 - filter: s != 'device_42'
                                   selectivity: at least 1 of 4 sampled rows, threshold 1/20
-
+                            
                             Note
                               - output ordered by ts
                             """,
@@ -1002,9 +1002,9 @@ public class SymbolIndexTest extends AbstractCairoTest {
                             -----------------------------------------
                             |* 0 | Index Scan | telemetry |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: s IN ('device_42', 'é')
-
+                            
                             Note
                               - output ordered by ts
                             """,
@@ -1014,10 +1014,10 @@ public class SymbolIndexTest extends AbstractCairoTest {
                             -----------------------------------------
                             |* 0 | Frame Scan | telemetry |       1 |
                             -----------------------------------------
-
+                            
                               0 - filter: s IN ('device_42', 'é')
                                   selectivity: at least 1 of 4 sampled rows, threshold 1/20
-
+                            
                             Note
                               - output ordered by ts
                             """,
@@ -1045,9 +1045,9 @@ public class SymbolIndexTest extends AbstractCairoTest {
                             -----------------------------------------
                             |* 0 | Index Scan | telemetry |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: s NOT IN ('device_42', null)
-
+                            
                             Note
                               - output ordered by ts
                             """,
@@ -1057,10 +1057,10 @@ public class SymbolIndexTest extends AbstractCairoTest {
                             -----------------------------------------
                             |* 0 | Frame Scan | telemetry |       1 |
                             -----------------------------------------
-
+                            
                               0 - filter: s NOT IN ('device_42', null)
                                   selectivity: at least 1 of 4 sampled rows, threshold 1/20
-
+                            
                             Note
                               - output ordered by ts
                             """,
@@ -1084,9 +1084,9 @@ public class SymbolIndexTest extends AbstractCairoTest {
                             -----------------------------------------
                             |* 0 | Index Scan | telemetry |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: s = 'device_42'
-
+                            
                             Note
                               - output ordered by ts
                             """,
@@ -1110,12 +1110,12 @@ public class SymbolIndexTest extends AbstractCairoTest {
                             |  0 | Latest By    |           |       1 |
                             |* 1 | └─Index Scan | telemetry |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [s]
                                   timestamp: ts
                               1 - keys: s = 'device_42'
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """,
@@ -1138,12 +1138,12 @@ public class SymbolIndexTest extends AbstractCairoTest {
                             |  0 | Latest By    |           |       1 |
                             |* 1 | └─Index Scan | telemetry |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [s]
                                   timestamp: ts
                               1 - keys: s IN ('device_42', 'é')
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """,
@@ -1167,12 +1167,12 @@ public class SymbolIndexTest extends AbstractCairoTest {
                             |* 0 | Latest By    |           |       1 |
                             |  1 | └─Table Scan | telemetry |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [s]
                                   timestamp: ts
                                   filter: s NOT IN ('b', null)
                               1 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """,

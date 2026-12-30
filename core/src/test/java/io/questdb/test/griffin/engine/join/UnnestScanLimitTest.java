@@ -214,7 +214,7 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                             |  2 |   └─Unnest       |       |       1 |
                             |* 3 |     └─Table Scan | ta    |       1 |
                             -------------------------------------------
-
+                            
                               0 - limit: -2
                               1 - columns: [t.id, u.val]
                               2 - expressions: [t.arr]
@@ -248,7 +248,7 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                             |  2 |   └─Unnest       |       |       1 |
                             |* 3 |     └─Table Scan | ta    |       1 |
                             -------------------------------------------
-
+                            
                               0 - limit: 2
                               1 - columns: [t.id, u.val]
                               2 - expressions: [t.arr]
@@ -475,7 +475,7 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                                     |  2 |   └─Unnest       |       |       1 |
                                     |* 3 |     └─Table Scan | tj    |       1 |
                                     -------------------------------------------
-
+                                    
                                       0 - limit: -3
                                       1 - columns: [t.id, u.v]
                                       2 - expressions: [json_extract(t.d, '$.a')]
@@ -509,7 +509,7 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                                     |  2 |   └─Unnest       |       |       1 |
                                     |* 3 |     └─Table Scan | tj    |       1 |
                                     -------------------------------------------
-
+                                    
                                       0 - limit: 3
                                       1 - columns: [t.id, u.v]
                                       2 - expressions: [json_extract(t.d, '$.a')]
@@ -546,7 +546,7 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                                     |  2 |   └─Unnest       |       |       1 |
                                     |* 3 |     └─Table Scan | tj    |       1 |
                                     -------------------------------------------
-
+                                    
                                       0 - limit: $1
                                       1 - columns: [t.id, u.v]
                                       2 - expressions: [json_extract(t.d, '$.a')]
@@ -581,7 +581,7 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                                     |  2 |   └─Unnest       |       |       1 |
                                     |* 3 |     └─Table Scan | tj    |       1 |
                                     -------------------------------------------
-
+                                    
                                       0 - limit: $1
                                       1 - columns: [t.id, u.v]
                                       2 - expressions: [json_extract(t.d, '$.a')]
@@ -616,7 +616,7 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                                     |  2 |   └─Unnest       |       |       1 |
                                     |* 3 |     └─Table Scan | tj    |       1 |
                                     -------------------------------------------
-
+                                    
                                       0 - limit: -3
                                       1 - columns: [t.id, u.v]
                                       2 - expressions: [case(t.x > 0, json_extract(t.d, '$.a'), '[]')]
@@ -653,7 +653,7 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                                     |  2 |   └─Unnest       |       |       1 |
                                     |* 3 |     └─Table Scan | tj    |       1 |
                                     -------------------------------------------
-
+                                    
                                       0 - limit: -3
                                       1 - columns: [t.id, u.v]
                                       2 - expressions: [json_extract(t.d, '$.a')]

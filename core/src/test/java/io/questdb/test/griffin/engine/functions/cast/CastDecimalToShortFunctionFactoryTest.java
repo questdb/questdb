@@ -109,7 +109,7 @@ public class CastDecimalToShortFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::SHORT]
                                       1 - columns: [DECIMAL(5,2) constant AS value]
                                       2 - count: 1
@@ -133,7 +133,7 @@ public class CastDecimalToShortFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::SHORT]
                                       1 - columns: [DECIMAL(3,0) constant AS value]
                                       2 - count: 1
@@ -156,7 +156,7 @@ public class CastDecimalToShortFunctionFactoryTest extends AbstractCairoTest {
                                     |  0 | Projection      |               |       1 |
                                     |  1 | └─Function Scan | long_sequence |       1 |
                                     --------------------------------------------------
-
+                                    
                                       0 - columns: [123 AS cast]
                                       1 - count: 1
                                     """)
@@ -184,7 +184,7 @@ public class CastDecimalToShortFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::SHORT]
                                       1 - columns: [DECIMAL(2,0) constant AS value]
                                       2 - count: 1
@@ -208,7 +208,7 @@ public class CastDecimalToShortFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::SHORT]
                                       1 - columns: [DECIMAL(4,0) constant AS value]
                                       2 - count: 1
@@ -232,7 +232,7 @@ public class CastDecimalToShortFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::SHORT]
                                       1 - columns: [DECIMAL(5,0) constant AS value]
                                       2 - count: 1
@@ -256,7 +256,7 @@ public class CastDecimalToShortFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::SHORT]
                                       1 - columns: [DECIMAL(10,0) constant AS value]
                                       2 - count: 1
@@ -280,7 +280,7 @@ public class CastDecimalToShortFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::SHORT]
                                       1 - columns: [DECIMAL(19,0) constant AS value]
                                       2 - count: 1
@@ -304,7 +304,7 @@ public class CastDecimalToShortFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::SHORT]
                                       1 - columns: [DECIMAL(40,0) constant AS value]
                                       2 - count: 1
@@ -328,7 +328,7 @@ public class CastDecimalToShortFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::SHORT]
                                       1 - columns: [DECIMAL(4,2) constant AS value]
                                       2 - count: 1
@@ -351,7 +351,7 @@ public class CastDecimalToShortFunctionFactoryTest extends AbstractCairoTest {
                                     |  0 | Projection      |               |       1 |
                                     |  1 | └─Function Scan | long_sequence |       1 |
                                     --------------------------------------------------
-
+                                    
                                       0 - columns: [99 AS cast]
                                       1 - count: 1
                                     """)
@@ -370,7 +370,7 @@ public class CastDecimalToShortFunctionFactoryTest extends AbstractCairoTest {
                                     |  0 | Projection      |               |       1 |
                                     |  1 | └─Function Scan | long_sequence |       1 |
                                     --------------------------------------------------
-
+                                    
                                       0 - columns: [9999 AS cast]
                                       1 - count: 1
                                     """)
@@ -389,7 +389,7 @@ public class CastDecimalToShortFunctionFactoryTest extends AbstractCairoTest {
                                     |  0 | Projection      |               |       1 |
                                     |  1 | └─Function Scan | long_sequence |       1 |
                                     --------------------------------------------------
-
+                                    
                                       0 - columns: [32767 AS cast]
                                       1 - count: 1
                                     """)
@@ -409,7 +409,7 @@ public class CastDecimalToShortFunctionFactoryTest extends AbstractCairoTest {
                                     |  0 | Projection      |               |       1 |
                                     |  1 | └─Function Scan | long_sequence |       1 |
                                     --------------------------------------------------
-
+                                    
                                       0 - columns: [123 AS cast]
                                       1 - count: 1
                                     """)
@@ -428,7 +428,7 @@ public class CastDecimalToShortFunctionFactoryTest extends AbstractCairoTest {
                                     |  0 | Projection      |               |       1 |
                                     |  1 | └─Function Scan | long_sequence |       1 |
                                     --------------------------------------------------
-
+                                    
                                       0 - columns: [99 AS cast]
                                       1 - count: 1
                                     """)

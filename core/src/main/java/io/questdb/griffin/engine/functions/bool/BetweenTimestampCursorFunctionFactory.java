@@ -371,14 +371,20 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
             }
         }
 
-        /** The function of sub-query bound {@code index}. */
+        /**
+         * The function of sub-query bound {@code index}.
+         */
         protected abstract Function cursorBound(int index);
 
-        /** Copies the values of the sub-query bounds into {@code that}, an instance of the same class. */
+        /**
+         * Copies the values of the sub-query bounds into {@code that}, an instance of the same class.
+         */
         protected abstract void donateValueTo(AbstractCursorFunc that);
     }
 
-    /** A BETWEEN with a sub-query bound and a bound that each row computes. */
+    /**
+     * A BETWEEN with a sub-query bound and a bound that each row computes.
+     */
     private static class CursorRowFunc extends AbstractCursorFunc {
         private final CursorBound cursorBound = new CursorBound();
         private final int cursorColumnType;
@@ -449,7 +455,9 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
         }
     }
 
-    /** A BETWEEN whose bounds have one value in an execution, which it normalizes to a range once. */
+    /**
+     * A BETWEEN whose bounds have one value in an execution, which it normalizes to a range once.
+     */
     private abstract static class AbstractRangeFunc extends AbstractCursorFunc {
         private long hiEpoch = Numbers.LONG_NULL;
         private long loEpoch = Numbers.LONG_NULL;
@@ -477,7 +485,9 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
             thatF.hiEpoch = hiEpoch;
         }
 
-        /** Takes the bounds, each rounded up and down to the precision of the argument, in either order. */
+        /**
+         * Takes the bounds, each rounded up and down to the precision of the argument, in either order.
+         */
         protected void ofBounds(long ceil1, long floor1, long ceil2, long floor2) {
             if (ceil1 == Numbers.LONG_NULL || ceil2 == Numbers.LONG_NULL) {
                 loEpoch = hiEpoch = Numbers.LONG_NULL;
@@ -488,7 +498,9 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
         }
     }
 
-    /** A BETWEEN with a sub-query bound and a constant or runtime-constant bound. */
+    /**
+     * A BETWEEN with a sub-query bound and a constant or runtime-constant bound.
+     */
     private static class CursorScalarFunc extends AbstractRangeFunc {
         private final CursorBound cursorBound = new CursorBound();
         private final int cursorColumnType;

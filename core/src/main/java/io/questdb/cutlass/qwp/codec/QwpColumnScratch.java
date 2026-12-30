@@ -1642,7 +1642,9 @@ final class QwpColumnScratch implements QuietCloseable {
         }
     }
 
-    /** Binds the dictionary of the keys this column appends: the keys of another dictionary mean other values. */
+    /**
+     * Binds the dictionary of the keys this column appends: the keys of another dictionary mean other values.
+     */
     void bindKeyDictionary(SymbolTable dictionary) {
         if (keyDictionary != dictionary) {
             clearConnKeyMap();

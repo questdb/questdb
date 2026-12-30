@@ -225,7 +225,9 @@ public class NativeProjectionTest extends AbstractCairoTest {
         });
     }
 
-    /** The bytes one execution of {@code factory} allocates on the heap of this thread. */
+    /**
+     * The bytes one execution of {@code factory} allocates on the heap of this thread.
+     */
     private static long allocatedBy(RecordCursorFactory factory, com.sun.management.ThreadMXBean bean) throws Exception {
         final long before = bean.getCurrentThreadAllocatedBytes();
         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {

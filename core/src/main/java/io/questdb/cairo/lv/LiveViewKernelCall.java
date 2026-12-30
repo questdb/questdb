@@ -507,7 +507,8 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
                             false
                     )
             );
-            default -> throw new AssertionError("unsupported fused window projection kind: " + windowStateProjectionKind);
+            default ->
+                    throw new AssertionError("unsupported fused window projection kind: " + windowStateProjectionKind);
         }
     }
 
@@ -736,7 +737,8 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
             case ColumnType.SYMBOL -> keyFn.getInt(record) >= 0;
             case ColumnType.VARCHAR -> keyFn.getVarcharSize(record) != TableUtils.NULL_LEN;
             case ColumnType.STRING -> keyFn.getStrLen(record) != TableUtils.NULL_LEN;
-            default -> throw new AssertionError("unsupported partition key guard type: " + ColumnType.nameOf(keyFn.getType()));
+            default ->
+                    throw new AssertionError("unsupported partition key guard type: " + ColumnType.nameOf(keyFn.getType()));
         };
     }
 
@@ -782,7 +784,8 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
             }
             case ColumnType.SHORT -> record.getShort(windowStateArgColumnIndex);
             case ColumnType.BYTE -> record.getByte(windowStateArgColumnIndex);
-            default -> throw new AssertionError("unsupported fused double argument type: " + ColumnType.nameOf(windowStateArgTag));
+            default ->
+                    throw new AssertionError("unsupported fused double argument type: " + ColumnType.nameOf(windowStateArgTag));
         };
     }
 
@@ -797,7 +800,8 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
             }
             case ColumnType.SHORT -> record.getShort(windowStateArgColumnIndex);
             case ColumnType.BYTE -> record.getByte(windowStateArgColumnIndex);
-            default -> throw new AssertionError("unsupported fused long argument type: " + ColumnType.nameOf(windowStateArgTag));
+            default ->
+                    throw new AssertionError("unsupported fused long argument type: " + ColumnType.nameOf(windowStateArgTag));
         };
     }
 

@@ -40,7 +40,9 @@ import java.util.function.Consumer;
 
 public interface BatchSource extends SymbolTableSource, QuietCloseable {
 
-    /** Keeps the primary failure even when an extension throws while its source is being released. */
+    /**
+     * Keeps the primary failure even when an extension throws while its source is being released.
+     */
     static @Nullable Throwable releaseSafely(BatchSource source, @Nullable Throwable failure) {
         try {
             return source.release(failure);
@@ -200,7 +202,9 @@ public interface BatchSource extends SymbolTableSource, QuietCloseable {
     default void startScanAhead() {
     }
 
-    /** Releases the execution, preserving the primary failure and adding any cleanup failures to it. */
+    /**
+     * Releases the execution, preserving the primary failure and adding any cleanup failures to it.
+     */
     public @Nullable Throwable release(@Nullable Throwable failure);
 
     /**
@@ -228,7 +232,9 @@ public interface BatchSource extends SymbolTableSource, QuietCloseable {
         return reportedSize();
     }
 
-    /** The value for a direct COUNT of this source, or -1 when it requires reading the rows. */
+    /**
+     * The value for a direct COUNT of this source, or -1 when it requires reading the rows.
+     */
     default long calculateSizeForCount() {
         return calculateSize();
     }
@@ -239,7 +245,9 @@ public interface BatchSource extends SymbolTableSource, QuietCloseable {
     default void stop() {
     }
 
-    /** The consumer has finished using the last batch. Symbol tables remain available until release. */
+    /**
+     * The consumer has finished using the last batch. Symbol tables remain available until release.
+     */
     default void finishRead() {
     }
 }

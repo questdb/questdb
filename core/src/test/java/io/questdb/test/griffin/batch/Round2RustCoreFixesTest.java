@@ -142,15 +142,15 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
         runParallel(4, (engine, compiler, context) -> {
             engine.execute(
                     """
-                    CREATE TABLE sb_p05 AS (
-                        SELECT
-                            (1_700_000_000_000_000L + x * 100L)::TIMESTAMP ts,
-                            CASE WHEN x % 200 < 4 THEN (10_000 + (x % 4))::LONG ELSE (x % 1024)::LONG END v,
-                            ('s_' || (x % 256))::VARCHAR s,
-                            (x % 4)::INT g
-                        FROM long_sequence(80_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY
-                    """,
+                            CREATE TABLE sb_p05 AS (
+                                SELECT
+                                    (1_700_000_000_000_000L + x * 100L)::TIMESTAMP ts,
+                                    CASE WHEN x % 200 < 4 THEN (10_000 + (x % 4))::LONG ELSE (x % 1024)::LONG END v,
+                                    ('s_' || (x % 256))::VARCHAR s,
+                                    (x % 4)::INT g
+                                FROM long_sequence(80_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """,
                     context
             );
             assertParallelBatchMatchesLegacy(
@@ -178,41 +178,41 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
             execute("CREATE TABLE re_p14 (id INT, v VARCHAR, s STRING)");
             execute(
                     """
-                    INSERT INTO re_p14 VALUES
-                        (1, '😔', '😔'),
-                        (2, 'd丰😔', 'd丰😔'),
-                        (3, '😔😔', '😔😔'),
-                        (4, 'a😔', 'a😔'),
-                        (5, 'a,😔', 'a,😔'),
-                        (6, 'foobar', 'foobar'),
-                        (7, NULL, NULL)
-                    """
+                            INSERT INTO re_p14 VALUES
+                                (1, '😔', '😔'),
+                                (2, 'd丰😔', 'd丰😔'),
+                                (3, '😔😔', '😔😔'),
+                                (4, 'a😔', 'a😔'),
+                                (5, 'a,😔', 'a,😔'),
+                                (6, 'foobar', 'foobar'),
+                                (7, NULL, NULL)
+                            """
             );
             assertBatchAndLegacy(
                     """
-                    SELECT
-                        id,
-                        regexp_replace(v, '\\D{2}', 'X') r_d,
-                        regexp_replace(v, '\\W{2}', 'X') r_w,
-                        regexp_replace(v, '\\S{2}', 'X') r_s,
-                        regexp_replace(v, '[^,]{2}', 'X') r_c,
-                        v ~ '^\\D{2}(?!x)' lk,
-                        v ~ '^foo^bar' c5a,
-                        v ~ '^foo\\A' c5b,
-                        regexp_replace(s, '\\D{2}', 'X') rs_d
-                    FROM re_p14
-                    ORDER BY id
-                    """,
+                            SELECT
+                                id,
+                                regexp_replace(v, '\\D{2}', 'X') r_d,
+                                regexp_replace(v, '\\W{2}', 'X') r_w,
+                                regexp_replace(v, '\\S{2}', 'X') r_s,
+                                regexp_replace(v, '[^,]{2}', 'X') r_c,
+                                v ~ '^\\D{2}(?!x)' lk,
+                                v ~ '^foo^bar' c5a,
+                                v ~ '^foo\\A' c5b,
+                                regexp_replace(s, '\\D{2}', 'X') rs_d
+                            FROM re_p14
+                            ORDER BY id
+                            """,
                     """
-                    id\tr_d\tr_w\tr_s\tr_c\tlk\tc5a\tc5b\trs_d
-                    1\t😔\t😔\t😔\t😔\tfalse\tfalse\tfalse\t😔
-                    2\tX😔\tdX\tX😔\tX😔\ttrue\tfalse\tfalse\tX😔
-                    3\tX\tX\tX\tX\ttrue\tfalse\tfalse\tX
-                    4\tX\ta😔\tX\tX\ttrue\tfalse\tfalse\tX
-                    5\tX😔\taX\tX😔\ta,😔\ttrue\tfalse\tfalse\tX😔
-                    6\tXXX\tfoobar\tXXX\tXXX\ttrue\tfalse\tfalse\tXXX
-                    7\t\t\t\t\tfalse\tfalse\tfalse\t
-                    """
+                            id\tr_d\tr_w\tr_s\tr_c\tlk\tc5a\tc5b\trs_d
+                            1\t😔\t😔\t😔\t😔\tfalse\tfalse\tfalse\t😔
+                            2\tX😔\tdX\tX😔\tX😔\ttrue\tfalse\tfalse\tX😔
+                            3\tX\tX\tX\tX\ttrue\tfalse\tfalse\tX
+                            4\tX\ta😔\tX\tX\ttrue\tfalse\tfalse\tX
+                            5\tX😔\taX\tX😔\ta,😔\ttrue\tfalse\tfalse\tX😔
+                            6\tXXX\tfoobar\tXXX\tXXX\ttrue\tfalse\tfalse\tXXX
+                            7\t\t\t\t\tfalse\tfalse\tfalse\t
+                            """
             );
         });
     }
@@ -226,27 +226,27 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
             execute("CREATE TABLE piv_p15 (f FLOAT, v LONG)");
             execute(
                     """
-                    INSERT INTO piv_p15 VALUES
-                        (1.0f, 1),
-                        (2.0f, 10),
-                        (NULL, 100),
-                        (17.0f, 170),
-                        (18.0f, 180),
-                        (0.0f, 5),
-                        (-0.0f, 6)
-                    """
+                            INSERT INTO piv_p15 VALUES
+                                (1.0f, 1),
+                                (2.0f, 10),
+                                (NULL, 100),
+                                (17.0f, 170),
+                                (18.0f, 180),
+                                (0.0f, 5),
+                                (-0.0f, 6)
+                            """
             );
             assertBatchAndLegacy(
                     """
-                    SELECT * FROM piv_p15
-                    PIVOT (
-                        sum(v) FOR f IN (
-                            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0,
-                            10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0,
-                            NULL AS n
-                        )
-                    )
-                    """,
+                            SELECT * FROM piv_p15
+                            PIVOT (
+                                sum(v) FOR f IN (
+                                    0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0,
+                                    10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0,
+                                    NULL AS n
+                                )
+                            )
+                            """,
                     "0.0\t1.0\t2.0\t3.0\t4.0\t5.0\t6.0\t7.0\t8.0\t9.0\t10.0\t11.0\t12.0\t13.0\t14.0\t15.0\t16.0\t17.0\t18.0\tn\n"
                             + "11\t1\t10\tnull\tnull\tnull\tnull\tnull\tnull\tnull\tnull\tnull\tnull\tnull\tnull\tnull\tnull\t170\t180\t100\n"
             );
@@ -262,25 +262,25 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
         runParallel(4, (engine, compiler, context) -> {
             engine.execute(
                     """
-                    CREATE TABLE sym_big AS (
-                        SELECT
-                            (1_700_000_000_000_000L + x * 1000L)::TIMESTAMP ts,
-                            CASE WHEN x % 500 = 0 THEN NULL ELSE ('sym_' || (x % 8000))::SYMBOL END s,
-                            x v
-                        FROM long_sequence(20_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY
-                    """,
+                            CREATE TABLE sym_big AS (
+                                SELECT
+                                    (1_700_000_000_000_000L + x * 1000L)::TIMESTAMP ts,
+                                    CASE WHEN x % 500 = 0 THEN NULL ELSE ('sym_' || (x % 8000))::SYMBOL END s,
+                                    x v
+                                FROM long_sequence(20_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """,
                     context
             );
             engine.execute(
                     """
-                    CREATE TABLE sym_small AS (
-                        SELECT
-                            CASE WHEN x = 1 THEN NULL ELSE ('sym_' || (x * 200))::SYMBOL END s,
-                            x * 10 w
-                        FROM long_sequence(25)
-                    )
-                    """,
+                            CREATE TABLE sym_small AS (
+                                SELECT
+                                    CASE WHEN x = 1 THEN NULL ELSE ('sym_' || (x * 200))::SYMBOL END s,
+                                    x * 10 w
+                                FROM long_sequence(25)
+                            )
+                            """,
                     context
             );
             // P1-8: large stored SYMBOL probe (8,000 symbols) vs small build (25 symbols + NULL).
@@ -299,14 +299,14 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
                     compiler,
                     context,
                     """
-                    SELECT count() c, sum(u.v) sv
-                    FROM (
-                        SELECT s, v FROM sym_big WHERE v <= 10_000
-                        UNION ALL
-                        SELECT s, v FROM sym_big WHERE v > 10_000
-                    ) u
-                    JOIN sym_small b ON u.s = b.s
-                    """
+                            SELECT count() c, sum(u.v) sv
+                            FROM (
+                                SELECT s, v FROM sym_big WHERE v <= 10_000
+                                UNION ALL
+                                SELECT s, v FROM sym_big WHERE v > 10_000
+                            ) u
+                            JOIN sym_small b ON u.s = b.s
+                            """
             );
         });
     }
@@ -320,40 +320,40 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
         runParallel(4, (engine, compiler, context) -> {
             engine.execute(
                     """
-                    CREATE TABLE tj_left AS (
-                        SELECT
-                            (1_700_000_000_000_000L + x * 5_000L)::TIMESTAMP ts,
-                            (x % 2048)::LONG k,
-                            ('k_' || (x % 5000))::SYMBOL sym,
-                            x v
-                        FROM long_sequence(8_000)
-                    ) TIMESTAMP(ts) PARTITION BY HOUR
-                    """,
+                            CREATE TABLE tj_left AS (
+                                SELECT
+                                    (1_700_000_000_000_000L + x * 5_000L)::TIMESTAMP ts,
+                                    (x % 2048)::LONG k,
+                                    ('k_' || (x % 5000))::SYMBOL sym,
+                                    x v
+                                FROM long_sequence(8_000)
+                            ) TIMESTAMP(ts) PARTITION BY HOUR
+                            """,
                     context
             );
             engine.execute(
                     """
-                    CREATE TABLE tj_r1 AS (
-                        SELECT
-                            (1_700_000_000_000_000L + x * 1_000L)::TIMESTAMP ts,
-                            (x % 2048)::LONG k,
-                            ('k_' || (x % 5000))::SYMBOL sym,
-                            (x * 3)::LONG r1v
-                        FROM long_sequence(40_000)
-                    ) TIMESTAMP(ts) PARTITION BY HOUR
-                    """,
+                            CREATE TABLE tj_r1 AS (
+                                SELECT
+                                    (1_700_000_000_000_000L + x * 1_000L)::TIMESTAMP ts,
+                                    (x % 2048)::LONG k,
+                                    ('k_' || (x % 5000))::SYMBOL sym,
+                                    (x * 3)::LONG r1v
+                                FROM long_sequence(40_000)
+                            ) TIMESTAMP(ts) PARTITION BY HOUR
+                            """,
                     context
             );
             engine.execute(
                     """
-                    CREATE TABLE tj_r2 AS (
-                        SELECT
-                            (1_700_000_000_000_000L + x * 1_000L)::TIMESTAMP ts,
-                            ((x + 17) % 2048)::LONG k,
-                            (x * 7)::LONG r2v
-                        FROM long_sequence(40_000)
-                    ) TIMESTAMP(ts) PARTITION BY HOUR
-                    """,
+                            CREATE TABLE tj_r2 AS (
+                                SELECT
+                                    (1_700_000_000_000_000L + x * 1_000L)::TIMESTAMP ts,
+                                    ((x + 17) % 2048)::LONG k,
+                                    (x * 7)::LONG r2v
+                                FROM long_sequence(40_000)
+                            ) TIMESTAMP(ts) PARTITION BY HOUR
+                            """,
                     context
             );
 
@@ -374,13 +374,13 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
                     compiler,
                     context,
                     """
-                    SELECT h.offset, count() c, sum(r1.r1v) s1, sum(r2.r2v) s2
-                    FROM (SELECT * FROM tj_left LIMIT 500) l
-                    HORIZON JOIN tj_r1 r1 ON (k)
-                    HORIZON JOIN tj_r2 r2 ON (k)
-                    RANGE FROM -1s TO 1s STEP 1s AS h
-                    ORDER BY h.offset
-                    """
+                            SELECT h.offset, count() c, sum(r1.r1v) s1, sum(r2.r2v) s2
+                            FROM (SELECT * FROM tj_left LIMIT 500) l
+                            HORIZON JOIN tj_r1 r1 ON (k)
+                            HORIZON JOIN tj_r2 r2 ON (k)
+                            RANGE FROM -1s TO 1s STEP 1s AS h
+                            ORDER BY h.offset
+                            """
             );
             // F4: ASOF JOIN with a large per-query memory limit (64 MiB).
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L << 20);
@@ -404,10 +404,10 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
         assertMemoryLeak(() -> {
             execute(
                     """
-                    CREATE TABLE mode_cancel AS (
-                        SELECT (x % 2)::INT g, x v FROM long_sequence(200_000)
-                    )
-                    """
+                            CREATE TABLE mode_cancel AS (
+                                SELECT (x % 2)::INT g, x v FROM long_sequence(200_000)
+                            )
+                            """
             );
             final AtomicBooleanCircuitBreaker cb = new AtomicBooleanCircuitBreaker(engine, 0);
             final QueryEngine prev = sqlExecutionContext.getQueryEngine();
@@ -462,34 +462,34 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
         assertMemoryLeak(() -> {
             execute(
                     """
-                    CREATE TABLE ex_p3 AS (
-                        SELECT
-                            (1_700_000_000_000_000L + x * 1_000_000L)::TIMESTAMP ts,
-                            x::INT i,
-                            (x % 10)::INT j,
-                            (x * 3)::LONG l2,
-                            (x * 0.5)::DOUBLE d,
-                            CASE WHEN x % 7 = 0 THEN NULL ELSE (1_700_000_000_000L + x * 1_000L)::DATE END dt,
-                            CASE
-                                WHEN x % 6 = 0 THEN 'https://www.example.com/item/1234567/final'
-                                WHEN x % 6 = 1 THEN 'http://www.example.com/123456/end'
-                                WHEN x % 6 = 2 THEN 'https://api.example.com/final'
-                                WHEN x % 6 = 3 THEN 'KİLO'
-                                WHEN x % 6 = 4 THEN 'İD'
-                                ELSE 'other_abc_value'
-                            END::VARCHAR v,
-                            CASE
-                                WHEN x % 6 = 0 THEN 'https://www.example.com/item/1234567/final'
-                                WHEN x % 6 = 1 THEN 'http://www.example.com/123456/end'
-                                WHEN x % 6 = 2 THEN 'https://api.example.com/final'
-                                WHEN x % 6 = 3 THEN 'KİLO'
-                                WHEN x % 6 = 4 THEN 'İD'
-                                ELSE 'other_abc_value'
-                            END::STRING s,
-                            CASE WHEN x % 3 = 0 THEN 99::SHORT WHEN x % 3 = 1 THEN 0::SHORT ELSE 97::SHORT END sh
-                        FROM long_sequence(4_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY
-                    """
+                            CREATE TABLE ex_p3 AS (
+                                SELECT
+                                    (1_700_000_000_000_000L + x * 1_000_000L)::TIMESTAMP ts,
+                                    x::INT i,
+                                    (x % 10)::INT j,
+                                    (x * 3)::LONG l2,
+                                    (x * 0.5)::DOUBLE d,
+                                    CASE WHEN x % 7 = 0 THEN NULL ELSE (1_700_000_000_000L + x * 1_000L)::DATE END dt,
+                                    CASE
+                                        WHEN x % 6 = 0 THEN 'https://www.example.com/item/1234567/final'
+                                        WHEN x % 6 = 1 THEN 'http://www.example.com/123456/end'
+                                        WHEN x % 6 = 2 THEN 'https://api.example.com/final'
+                                        WHEN x % 6 = 3 THEN 'KİLO'
+                                        WHEN x % 6 = 4 THEN 'İD'
+                                        ELSE 'other_abc_value'
+                                    END::VARCHAR v,
+                                    CASE
+                                        WHEN x % 6 = 0 THEN 'https://www.example.com/item/1234567/final'
+                                        WHEN x % 6 = 1 THEN 'http://www.example.com/123456/end'
+                                        WHEN x % 6 = 2 THEN 'https://api.example.com/final'
+                                        WHEN x % 6 = 3 THEN 'KİLO'
+                                        WHEN x % 6 = 4 THEN 'İD'
+                                        ELSE 'other_abc_value'
+                                    END::STRING s,
+                                    CASE WHEN x % 3 = 0 THEN 99::SHORT WHEN x % 3 = 1 THEN 0::SHORT ELSE 97::SHORT END sh
+                                FROM long_sequence(4_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """
             );
             // Convert partition to Parquet to also exercise Parquet VARCHAR_SLICE regex/LIKE paths (M2).
             execute("ALTER TABLE ex_p3 CONVERT PARTITION TO PARQUET WHERE ts >= 0");
@@ -556,13 +556,13 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
             execute("CREATE TABLE v2_l3 (g INT, d DOUBLE, l LONG)");
             execute(
                     """
-                    INSERT INTO v2_l3
-                    SELECT
-                        (x % 2)::INT,
-                        CASE WHEN x % 2 = 0 THEN 1e308 ELSE -1e308 END,
-                        CASE WHEN x % 2 = 0 THEN 9007199254740993L ELSE 9007199254740995L END
-                    FROM long_sequence(128)
-                    """
+                            INSERT INTO v2_l3
+                            SELECT
+                                (x % 2)::INT,
+                                CASE WHEN x % 2 = 0 THEN 1e308 ELSE -1e308 END,
+                                CASE WHEN x % 2 = 0 THEN 9007199254740993L ELSE 9007199254740995L END
+                            FROM long_sequence(128)
+                            """
             );
             assertBatchAndLegacy(
                     "SELECT sum(d) sd, avg(d) ad, ksum(d) kd, nsum(d) nd FROM v2_l3",
@@ -572,10 +572,10 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
             execute("CREATE TABLE l3_exact (l LONG)");
             execute(
                     """
-                    INSERT INTO l3_exact
-                    SELECT CASE WHEN x = 1 THEN 9007199254741121L ELSE 9007199254740993L END
-                    FROM long_sequence(128)
-                    """
+                            INSERT INTO l3_exact
+                            SELECT CASE WHEN x = 1 THEN 9007199254741121L ELSE 9007199254740993L END
+                            FROM long_sequence(128)
+                            """
             );
             final QueryEngine prevL3 = sqlExecutionContext.getQueryEngine();
             try {
@@ -594,24 +594,24 @@ public class Round2RustCoreFixesTest extends AbstractBatchEngineTest {
             // plus cancellation mid-WINDOW JOIN to confirm `-ea` never trips on `hasPendingFrameBatch`.
             execute(
                     """
-                    CREATE TABLE wj_l AS (
-                        SELECT (1_700_000_000_000_000L + x * 10_000L)::TIMESTAMP ts, (x % 4)::SYMBOL sym
-                        FROM long_sequence(200)
-                    ) TIMESTAMP(ts) PARTITION BY DAY
-                    """
+                            CREATE TABLE wj_l AS (
+                                SELECT (1_700_000_000_000_000L + x * 10_000L)::TIMESTAMP ts, (x % 4)::SYMBOL sym
+                                FROM long_sequence(200)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """
             );
             execute(
                     """
-                    CREATE TABLE wj_r AS (
-                        SELECT
-                            (1_700_000_000_000_000L + x * 1_000L)::TIMESTAMP ts,
-                            (x % 4)::SYMBOL sym,
-                            CASE WHEN x % 5 = 0 THEN NULL ELSE ('txt_' || (x % 23))::VARCHAR END v,
-                            CASE WHEN x % 5 = 0 THEN NULL ELSE ('str_' || (x % 19))::STRING END s,
-                            x::INT flag
-                        FROM long_sequence(2_500)
-                    ) TIMESTAMP(ts) PARTITION BY DAY
-                    """
+                            CREATE TABLE wj_r AS (
+                                SELECT
+                                    (1_700_000_000_000_000L + x * 1_000L)::TIMESTAMP ts,
+                                    (x % 4)::SYMBOL sym,
+                                    CASE WHEN x % 5 = 0 THEN NULL ELSE ('txt_' || (x % 23))::VARCHAR END v,
+                                    CASE WHEN x % 5 = 0 THEN NULL ELSE ('str_' || (x % 19))::STRING END s,
+                                    x::INT flag
+                                FROM long_sequence(2_500)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """
             );
             execute("ALTER TABLE wj_r CONVERT PARTITION TO PARQUET WHERE ts >= 0");
 

@@ -234,17 +234,23 @@ public final class NativeExpression implements QuietCloseable {
         return canDeferOpen;
     }
 
-    /** Whether evaluating a row can fail on data or trigger volatile/server-side effects (excluding pure symbol interning). */
+    /**
+     * Whether evaluating a row can fail on data or trigger volatile/server-side effects (excluding pure symbol interning).
+     */
     boolean canFailRows() {
         return canFailRows;
     }
 
-    /** Whether the program can evaluate a row before its consumer reads it: no row fails or shows that it ran. */
+    /**
+     * Whether the program can evaluate a row before its consumer reads it: no row fails or shows that it ran.
+     */
     public boolean canReadAhead() {
         return evaluation == BatchTraits.Evaluation.AHEAD;
     }
 
-    /** Whether a second evaluation of a row gives the values of the first. */
+    /**
+     * Whether a second evaluation of a row gives the values of the first.
+     */
     boolean canReplay() {
         return canReplay;
     }
@@ -280,7 +286,9 @@ public final class NativeExpression implements QuietCloseable {
         return true;
     }
 
-    /** Which rows the program may evaluate before others. */
+    /**
+     * Which rows the program may evaluate before others.
+     */
     BatchTraits.Evaluation evaluation() {
         return evaluation;
     }
@@ -328,12 +336,16 @@ public final class NativeExpression implements QuietCloseable {
         return hasCostlyRows;
     }
 
-    /** Whether the values of every expression take the same bytes each. */
+    /**
+     * Whether the values of every expression take the same bytes each.
+     */
     boolean hasFixedSizeOutputs() {
         return hasFixedSizeOutputs;
     }
 
-    /** Whether opening this expression reads runtime slots or server columns that can fail at open time. */
+    /**
+     * Whether opening this expression reads runtime slots or server columns that can fail at open time.
+     */
     boolean hasOpenTimeInputs() {
         return bindings.getSlots().size() > 0 || bindings.hasServerColumns();
     }
@@ -346,11 +358,13 @@ public final class NativeExpression implements QuietCloseable {
      * that of the state, which stays for the next execution then, or null.
      */
     public static NativeExpressionState newState(ObjList<BoundExpression> expressions, @Nullable IntList types, OutputSchema input,
-                                          FunctionInstantiator instantiator, SqlExecutionContext context, @Nullable ExecutionMemory memory) throws SqlException {
+                                                 FunctionInstantiator instantiator, SqlExecutionContext context, @Nullable ExecutionMemory memory) throws SqlException {
         return newState(expressions, types, null, input, instantiator, context, memory);
     }
 
-    /** Whether any expression calls a volatile clock function under a non-system execution clock. */
+    /**
+     * Whether any expression calls a volatile clock function under a non-system execution clock.
+     */
     static boolean hasCustomClock(ObjList<BoundExpression> expressions, @Nullable SqlExecutionContext context) {
         if (context == null) {
             return false;
@@ -363,19 +377,21 @@ public final class NativeExpression implements QuietCloseable {
         return false;
     }
 
-    /** Whether deferring a filter's slot evaluation and state creation avoids eager variable-size allocations. */
+    /**
+     * Whether deferring a filter's slot evaluation and state creation avoids eager variable-size allocations.
+     */
     boolean shouldDeferFilterOpen() {
         return hasVarSizeValueSlot;
     }
 
     public static NativeExpressionState newState(ObjList<BoundExpression> expressions, @Nullable IntList types, @Nullable BitSet compactRoots, OutputSchema input,
-                                          FunctionInstantiator instantiator, SqlExecutionContext context, @Nullable ExecutionMemory memory) throws SqlException {
+                                                 FunctionInstantiator instantiator, SqlExecutionContext context, @Nullable ExecutionMemory memory) throws SqlException {
         return newState(expressions, types, compactRoots, input, instantiator, context, memory, true);
     }
 
     public static NativeExpressionState newState(ObjList<BoundExpression> expressions, @Nullable IntList types, @Nullable BitSet compactRoots, OutputSchema input,
-                                          FunctionInstantiator instantiator, SqlExecutionContext context, @Nullable ExecutionMemory memory,
-                                          boolean isCustomClockPerRow) throws SqlException {
+                                                 FunctionInstantiator instantiator, SqlExecutionContext context, @Nullable ExecutionMemory memory,
+                                                 boolean isCustomClockPerRow) throws SqlException {
         final ExpressionPlanData planData = instantiator.getBatchPlanData();
         if (planData != null) {
             return planData.program(expressions, types, compactRoots, input, instantiator, context, isCustomClockPerRow)
@@ -394,7 +410,9 @@ public final class NativeExpression implements QuietCloseable {
         return !bindings.hasServerColumns() && bindings.getFieldCount() == 0 && !bindings.isRandom();
     }
 
-    /** Whether the program, or a server function whose values it reads, draws random numbers. */
+    /**
+     * Whether the program, or a server function whose values it reads, draws random numbers.
+     */
     boolean isVolatile() {
         return isVolatile;
     }
@@ -491,7 +509,9 @@ public final class NativeExpression implements QuietCloseable {
         return copy;
     }
 
-    /** Writes the read of the column {@code index} that Java computes for {@code expression}. */
+    /**
+     * Writes the read of the column {@code index} that Java computes for {@code expression}.
+     */
     private static int serverColumn(BoundExpression expression, int index, NativeProgramWriter writer) {
         final int type = expression.getDataType();
         final int previous = writer.at(expression.getPosition());
@@ -505,7 +525,9 @@ public final class NativeExpression implements QuietCloseable {
         return types != null ? types.getQuick(index) : expressions.getQuick(index).getDataType();
     }
 
-    /** Whether none of {@code operands} can fail when evaluated at open time. */
+    /**
+     * Whether none of {@code operands} can fail when evaluated at open time.
+     */
     private static boolean areOperandsInfallible(ObjList<BoundExpression> operands) {
         for (int i = 0, n = operands.size(); i < n; i++) {
             if (!operands.getQuick(i).walk(NativeExpression::visitInfallible)) {
@@ -549,13 +571,16 @@ public final class NativeExpression implements QuietCloseable {
         return TreeWalk.CONTINUE;
     }
 
-    /** Stops at a call that makes the rows of a program costly, see {@link #hasCostlyRows}. */
+    /**
+     * Stops at a call that makes the rows of a program costly, see {@link #hasCostlyRows}.
+     */
     private static TreeWalk visitCheap(BoundExpression expression) {
         final ScalarLowering.Operation operation = expression instanceof FunctionExpression call ? call.getOverload().getScalarLowering() : null;
         return switch (operation) {
             case JSON_EXTRACT, REGEXP_REPLACE -> TreeWalk.STOP;
             // the program matches the texts of a dictionary once
-            case MATCH, NOT_MATCH -> ColumnType.isSymbol(((FunctionExpression) expression).argumentAt(0).getDataType()) ? TreeWalk.CONTINUE : TreeWalk.STOP;
+            case MATCH, NOT_MATCH ->
+                    ColumnType.isSymbol(((FunctionExpression) expression).argumentAt(0).getDataType()) ? TreeWalk.CONTINUE : TreeWalk.STOP;
             case null, default -> TreeWalk.CONTINUE;
         };
     }

@@ -2979,7 +2979,7 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Group By     |            |       1 |
                             |* 1 | └─Index Scan | ci_indexed |       1 |
                             --------------------------------------------
-
+                            
                               0 - values: [count(), sum(v)]
                               1 - keys: s = 'kz'
                             """)
@@ -3009,7 +3009,7 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Group By     |            |       1 |
                             |* 1 | └─Index Scan | ci_indexed |       1 |
                             --------------------------------------------
-
+                            
                               0 - values: [count(), sum(v)]
                               1 - keys: s = 'kz'
                             """)
@@ -3129,7 +3129,7 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Frame Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count(), sum(v)]
                               1 - filter: s = 'a'
                                   selectivity: at least 3 of 3 sampled rows, threshold 1/4
@@ -3258,7 +3258,7 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Index Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count(), sum(v)]
                               1 - keys: s = 'kz'
                             """)
@@ -3343,10 +3343,10 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Index Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [v, ts]
                               1 - keys: q = 'k'
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3493,7 +3493,7 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Index Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [v]
                               1 - keys: q = 'k'
                                   covering index: q
@@ -3518,7 +3518,7 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Index Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [v]
                               1 - keys: q = 'k'
                                   covering index: q
@@ -3583,10 +3583,10 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Index Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [v, ts]
                               1 - keys: q = 'k'
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3639,10 +3639,10 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Index Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [v, ts]
                               1 - keys: q = 'k'
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3734,7 +3734,7 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Frame Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count(), sum(v)]
                               1 - filter: s = 'a'
                                   selectivity: at least 200 of 400 sampled rows, threshold 1/4
@@ -3851,7 +3851,7 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Group By     |            |       1 |
                             |* 1 | └─Index Scan | ci_indexed |       1 |
                             --------------------------------------------
-
+                            
                               0 - values: [count(), sum(v)]
                               1 - keys: s = 'kz'
                             """)
@@ -3995,7 +3995,7 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Projection   |             |       1 |
                             |* 1 | └─Frame Scan | cotações_日本 |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [v]
                               1 - filter: prix_unité = 'a'
                                   selectivity: at least 1 of 2 sampled rows, threshold 1/4
@@ -4015,7 +4015,7 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Projection   |             |       1 |
                             |* 1 | └─Frame Scan | cotações_日本 |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [v]
                               1 - filter: код = 'y'
                                   selectivity: at least 1 of 2 sampled rows, threshold 1/4
@@ -4037,7 +4037,7 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Projection   |             |       1 |
                             |* 1 | └─Index Scan | cotações_日本 |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [v]
                               1 - keys: 符号😀 = 'p'
                                   covering index: 符号😀
@@ -4486,12 +4486,12 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Projection   |                  |       1 |
                             |* 1 | └─Index Scan | t_pi_parquet_cov |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [ts, price]
                               1 - keys: sym = 'A'
                                   covering index: sym
                                   intervals: ts in [2024-01-01, 2024-01-02)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4519,12 +4519,12 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Projection   |                  |       1 |
                             |* 1 | └─Index Scan | t_pi_parquet_cov |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [ts, price]
                               1 - keys: sym = 'A'
                                   covering index: sym
                                   intervals: ts in [2024-01-01, 2024-01-02)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -5154,7 +5154,7 @@ public class CheckpointTest extends AbstractCairoTest {
                                 |  0 | Projection   |       |       1 |
                                 |* 1 | └─Frame Scan | x     |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - columns: [v]
                                   1 - filter: prix_unité = 'a'
                                       selectivity: at least 1 of 2 sampled rows, threshold 1/4
@@ -5176,7 +5176,7 @@ public class CheckpointTest extends AbstractCairoTest {
                                 |  0 | Projection   |       |       1 |
                                 |* 1 | └─Index Scan | x     |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - columns: [v]
                                   1 - keys: 符号😀 = 'p'
                                       covering index: 符号😀
@@ -7969,7 +7969,7 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Index Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count(), sum(v)]
                               1 - keys: s = 'a'
                                   covering index: s
@@ -8627,7 +8627,7 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Index Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count(), sum(v)]
                               1 - keys: s = 'a'
                                   covering index: s
@@ -8713,11 +8713,11 @@ public class CheckpointTest extends AbstractCairoTest {
                         |  0 | Projection   |       |       1 |
                         |* 1 | └─Frame Scan | t     |       1 |
                         ---------------------------------------
-
+                        
                           0 - columns: [v, ts]
                           1 - filter: q = 'k'
                               selectivity: at least 1 of 3 sampled rows, threshold 1/4
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -8840,10 +8840,10 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Index Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [v, ts]
                               1 - keys: q = 'k'
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -8859,10 +8859,10 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Index Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [v, ts]
                               1 - keys: q = 'j'
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -8883,7 +8883,7 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Frame Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count(), sum(v)]
                               1 - filter: q = null
                                   selectivity: at least 261 of 264 sampled rows, threshold 1/4
@@ -8945,10 +8945,10 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Index Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [v, ts]
                               1 - keys: q = 'k'
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -9069,7 +9069,7 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Index Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count(), sum(v)]
                               1 - keys: s = 'a'
                                   covering index: s
@@ -9161,7 +9161,7 @@ public class CheckpointTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Index Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count(), sum(v)]
                               1 - keys: s = 'a'
                                   covering index: s

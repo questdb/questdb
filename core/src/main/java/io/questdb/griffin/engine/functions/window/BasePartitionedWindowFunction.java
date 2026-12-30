@@ -724,7 +724,9 @@ public abstract class BasePartitionedWindowFunction extends BaseWindowFunction
         }
     }
 
-    /** Frees the partition keys, maps and compaction scratch. The primary argument has its own ownership. */
+    /**
+     * Frees the partition keys, maps and compaction scratch. The primary argument has its own ownership.
+     */
     protected final void closePartitions() {
         Misc.free(map);
         Misc.free(compactionScratch);

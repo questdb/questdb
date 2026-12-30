@@ -188,35 +188,35 @@ public class NestedLoopLeftJoinMemoTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withBatchPlanContaining("Outer Left Join", "Hash Join", "Nested Loop Right Join")
                     .assertsPlan("""
-                    SelectedRecord
-                        Nested Loop Left Join
-                          filter: (test_latched_counter() and c.v<a.x)
-                          memoKeys: [a.x]
-                          outerJoinCheck: true
-                            Hash Join Light
-                              condition: e.k=d.k
-                                Nested Loop Right Join
-                                  filter: d.k<b.k
+                            SelectedRecord
+                                Nested Loop Left Join
+                                  filter: (test_latched_counter() and c.v<a.x)
+                                  memoKeys: [a.x]
+                                  outerJoinCheck: true
                                     Hash Join Light
-                                      condition: b.k=a.k
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: bdup
+                                      condition: e.k=d.k
+                                        Nested Loop Right Join
+                                          filter: d.k<b.k
+                                            Hash Join Light
+                                              condition: b.k=a.k
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: bdup
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: a
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: d
                                         Hash
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: a
+                                                Frame forward scan on: e
                                     PageFrame
                                         Row forward scan
-                                        Frame forward scan on: d
-                                Hash
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: e
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: c
-                    """);
+                                        Frame forward scan on: c
+                            """);
             // d row 1000 matches no row of bdup, and the LEFT JOIN returns it once without evaluating its ON clause; the
             // other rows of d keep the 99 values 2..100 of a.x
             final long rows = leftJoinRows(2) + leftJoinRows(3) + leftJoinRows(4) + 1;
@@ -285,19 +285,19 @@ public class NestedLoopLeftJoinMemoTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withBatchPlanContaining("Nested Loop Left Join", "Unnest")
                     .assertsPlan("""
-                    SelectedRecord
-                        Nested Loop Left Join
-                          filter: (test_latched_counter() and c.v<a.x)
-                          memoKeys: [a.x]
-                            Unnest
-                              columns: [i]
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: a
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: c
-                    """);
+                            SelectedRecord
+                                Nested Loop Left Join
+                                  filter: (test_latched_counter() and c.v<a.x)
+                                  memoKeys: [a.x]
+                                    Unnest
+                                      columns: [i]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: c
+                            """);
             // a.x = k matches the min(k - 1, 50) rows of c below it: the memo stores the keys 1 to 13, whose 78 row ids
             // fit the chain, and k = 14 fills it, so each later key scans c for each of its 3 rows of r
             final IntHashSet stored = new IntHashSet();

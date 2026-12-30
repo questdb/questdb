@@ -59,7 +59,9 @@ public final class ExpressionShares {
         this.hasSharedValues = hasSharedValues;
     }
 
-    /** The dictionaries of {@code expression}, those the build of an earlier driver took, or new ones. */
+    /**
+     * The dictionaries of {@code expression}, those the build of an earlier driver took, or new ones.
+     */
     SharedDictionaries getDictionaries(NativeExpression expression) {
         SharedDictionaries shared = dictionaries.get(expression);
         if (shared == null) {
@@ -117,7 +119,9 @@ public final class ExpressionShares {
         return value.retain();
     }
 
-    /** Ends the execution, once all its stages released what they use. */
+    /**
+     * Ends the execution, once all its stages released what they use.
+     */
     public @Nullable Throwable release(@Nullable Throwable failure) {
         for (int i = 0, n = values.size(); i < n; i++) {
             failure = values.getQuick(i).end(failure);

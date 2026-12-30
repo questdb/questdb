@@ -58,7 +58,9 @@ import io.questdb.std.ObjList;
  * It also reports what the batch kernels of these operations reject as they compile, with the same errors.
  */
 final class NativeArrayLowering {
-    /** The functions of ARRAY_ELEMENTWISE, as the program names them. */
+    /**
+     * The functions of ARRAY_ELEMENTWISE, as the program names them.
+     */
     private static final int ELEMENTWISE_AVG = 1;
     private static final int ELEMENTWISE_MAX = 3;
     private static final int ELEMENTWISE_MIN = 2;
@@ -132,7 +134,9 @@ final class NativeArrayLowering {
         };
     }
 
-    /** Writes the arguments of {@code call} in the order of its operation and returns their number. */
+    /**
+     * Writes the arguments of {@code call} in the order of its operation and returns their number.
+     */
     private static int arguments(FunctionExpression call, NativeLoweringScope scope) throws SqlException {
         final FunctionFactoryDescriptor overload = call.getOverload();
         final int n = call.getArgumentCount();
@@ -146,7 +150,9 @@ final class NativeArrayLowering {
         return n;
     }
 
-    /** The bound of a range as Java shows it: an INT NULL as a LONG NULL. */
+    /**
+     * The bound of a range as Java shows it: an INT NULL as a LONG NULL.
+     */
     private static long bound(long value) {
         return value == Numbers.INT_NULL ? Numbers.LONG_NULL : value;
     }
@@ -192,7 +198,9 @@ final class NativeArrayLowering {
         }
     }
 
-    /** Writes the elements of the nested literals of numbers in row-major order, and adds the length of each dimension to {@code shape}. */
+    /**
+     * Writes the elements of the nested literals of numbers in row-major order, and adds the length of each dimension to {@code shape}.
+     */
     private static int collect(FunctionExpression call, IntList shape, int depth, NativeLoweringScope scope) throws SqlException {
         final int n = call.getArgumentCount();
         if (shape.size() == depth) {
@@ -218,7 +226,9 @@ final class NativeArrayLowering {
         return count;
     }
 
-    /** The most elements of an array {@code call} computes. */
+    /**
+     * The most elements of an array {@code call} computes.
+     */
     private static int elementLimit(FunctionExpression call, NativeLoweringScope scope) throws SqlException {
         return scope.requireConfiguration(call).maxArrayElementCount();
     }
@@ -241,12 +251,16 @@ final class NativeArrayLowering {
         return limited(call, n, scope);
     }
 
-    /** Adds the limit as an argument of the next call. */
+    /**
+     * Adds the limit as an argument of the next call.
+     */
     private static void limit(FunctionExpression call, NativeLoweringScope scope) throws SqlException {
         scope.argument(ColumnType.LONG, elementLimit(call, scope));
     }
 
-    /** Writes {@code call} with the limit as its last immediate. */
+    /**
+     * Writes {@code call} with the limit as its last immediate.
+     */
     private static int limited(FunctionExpression call, int argCount, NativeLoweringScope scope) throws SqlException {
         final NativeProgramWriter writer = scope.writer();
         writer.immediate(elementLimit(call, scope));
@@ -302,7 +316,9 @@ final class NativeArrayLowering {
         return call(call, count, writer);
     }
 
-    /** An array of arrays that are no literals of numbers. */
+    /**
+     * An array of arrays that are no literals of numbers.
+     */
     private static int stack(FunctionExpression call, NativeLoweringScope scope) throws SqlException {
         final NativeProgramWriter writer = scope.writer();
         limit(call, scope);
@@ -401,7 +417,9 @@ final class NativeArrayLowering {
         return isSameShape || !isConstantNested;
     }
 
-    /** Whether the literal is a constant or has one nested in it. */
+    /**
+     * Whether the literal is a constant or has one nested in it.
+     */
     private static boolean hasConstant(FunctionExpression literal) {
         if (literal.isConstant()) {
             return true;
@@ -414,7 +432,9 @@ final class NativeArrayLowering {
         return false;
     }
 
-    /** Whether two literals, in each of which every sub-array has one shape, have the same shape. */
+    /**
+     * Whether two literals, in each of which every sub-array has one shape, have the same shape.
+     */
     private static boolean hasSameShape(BoundExpression literal, BoundExpression other) {
         while (literal instanceof FunctionExpression left && ColumnType.isArray(left.getDataType())
                 && other instanceof FunctionExpression right && ColumnType.isArray(right.getDataType())) {
@@ -430,7 +450,9 @@ final class NativeArrayLowering {
         return true;
     }
 
-    /** Checks that {@code argument} is an array of one dimension fewer than {@code type}, that of the literal. */
+    /**
+     * Checks that {@code argument} is an array of one dimension fewer than {@code type}, that of the literal.
+     */
     static void validateSubArray(BoundExpression argument, int type) throws SqlException {
         final int argType = argument.getDataType();
         final int position = argument.getPosition();

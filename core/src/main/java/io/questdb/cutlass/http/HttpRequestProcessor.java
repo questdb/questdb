@@ -160,7 +160,9 @@ public interface HttpRequestProcessor {
     ) throws PeerDisconnectedException, PeerIsSlowToReadException, ServerDisconnectException {
     }
 
-    /** Requests a read or write wakeup while a committed response is waiting for socket space. */
+    /**
+     * Requests a read or write wakeup while a committed response is waiting for socket space.
+     */
     default boolean readsControlDuringWrite(HttpConnectionContext context) {
         return false;
     }

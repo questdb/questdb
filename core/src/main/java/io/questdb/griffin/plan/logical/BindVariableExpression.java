@@ -44,6 +44,7 @@ public final class BindVariableExpression extends BoundExpression {
     void ownNames() {
         name = Chars.toString(name);
     }
+
     @Override
     public void clear() {
         super.clear();

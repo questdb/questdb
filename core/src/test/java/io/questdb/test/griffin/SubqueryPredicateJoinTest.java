@@ -344,10 +344,10 @@ public class SubqueryPredicateJoinTest extends AbstractCairoTest {
                     |  3 |   └─Hash Build   |       |       1 |
                     |  4 |     └─Table Scan | u     |       1 |
                     -------------------------------------------
-
+                    
                       0 - columns: [t.id]
                       1 - condition: t.a = _xQdbA1.a
-
+                    
                     Note
                       - operation 3 keeps the keys of its rows
                     """);
@@ -363,12 +363,12 @@ public class SubqueryPredicateJoinTest extends AbstractCairoTest {
                     |  4 |     └─Projection   |       |       1 |
                     |  5 |       └─Table Scan | u     |       1 |
                     ---------------------------------------------
-
+                    
                       0 - columns: [t.id]
                       1 - condition: t.a = _xQdbA1.__qdb_outer_ref__0_a
                           filter: _xQdbA1.b > t.id
                       4 - columns: [b, a AS __qdb_outer_ref__0_a]
-
+                    
                     Note
                       - operation 1 decides the filter from the maximum of _xQdbA1.b per key
                       - operation 3 keeps a summary of its rows per key
@@ -386,7 +386,7 @@ public class SubqueryPredicateJoinTest extends AbstractCairoTest {
                     |  4 |     └─Projection   |       |       1 |
                     |  5 |       └─Table Scan | u     |       1 |
                     ---------------------------------------------
-
+                    
                       0 - columns: [t.id]
                       1 - condition: t.a = _xQdbA1.__qdb_outer_ref__0_a
                           filter: _xQdbA1.b + 1 > t.id
@@ -404,7 +404,7 @@ public class SubqueryPredicateJoinTest extends AbstractCairoTest {
                     |  4 |     └─Projection        |       |       1 |
                     |* 5 |       └─Table Scan      | u     |       1 |
                     --------------------------------------------------
-
+                    
                       0 - columns: [t.id]
                       4 - columns: []
                       5 - filter: b > 50

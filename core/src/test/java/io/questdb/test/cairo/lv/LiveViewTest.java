@@ -4621,18 +4621,18 @@ public class LiveViewTest extends AbstractLiveViewTest {
                             -------------------------------------
                             |  0 | Table Scan | lv    |       1 |
                             -------------------------------------
-
+                            
                               0 - in memory: true
-
+                            
                             Note
                               - output ordered by ts
                             """)
                     .assertsPlan("LiveView\n" +
-                    "  view: lv\n" +
-                    "  inMemory: true\n" +
-                    "    PageFrame\n" +
-                    "        Row forward scan\n" +
-                    "        Frame forward scan on: lv\n");
+                            "  view: lv\n" +
+                            "  inMemory: true\n" +
+                            "    PageFrame\n" +
+                            "        Row forward scan\n" +
+                            "        Frame forward scan on: lv\n");
             // A fixed-width, timestamp-bearing view on a forward scan also
             // permits lead routing: inMemory is true.
             execute("CREATE LIVE VIEW lv_fixed FLUSH EVERY 1s START FROM NOW AS " +
@@ -4645,18 +4645,18 @@ public class LiveViewTest extends AbstractLiveViewTest {
                             ----------------------------------------
                             |  0 | Table Scan | lv_fixed |       1 |
                             ----------------------------------------
-
+                            
                               0 - in memory: true
-
+                            
                             Note
                               - output ordered by ts
                             """)
                     .assertsPlan("LiveView\n" +
-                    "  view: lv_fixed\n" +
-                    "  inMemory: true\n" +
-                    "    PageFrame\n" +
-                    "        Row forward scan\n" +
-                    "        Frame forward scan on: lv_fixed\n");
+                            "  view: lv_fixed\n" +
+                            "  inMemory: true\n" +
+                            "    PageFrame\n" +
+                            "        Row forward scan\n" +
+                            "        Frame forward scan on: lv_fixed\n");
             // A timestamp-pruned projection cannot seam (the base scan drops the
             // designated timestamp, leaving timestampColumnIndex < 0), but it routes
             // lead-only, which needs no timestamp to cut on - so inMemory is true here too.
@@ -4667,15 +4667,15 @@ public class LiveViewTest extends AbstractLiveViewTest {
                             ----------------------------------------
                             |  0 | Table Scan | lv_fixed |       1 |
                             ----------------------------------------
-
+                            
                               0 - in memory: true
                             """)
                     .assertsPlan("LiveView\n" +
-                    "  view: lv_fixed\n" +
-                    "  inMemory: true\n" +
-                    "    PageFrame\n" +
-                    "        Row forward scan\n" +
-                    "        Frame forward scan on: lv_fixed\n");
+                            "  view: lv_fixed\n" +
+                            "  inMemory: true\n" +
+                            "    PageFrame\n" +
+                            "        Row forward scan\n" +
+                            "        Frame forward scan on: lv_fixed\n");
             execute("DROP LIVE VIEW lv");
             execute("DROP LIVE VIEW lv_fixed");
         });
@@ -4704,19 +4704,19 @@ public class LiveViewTest extends AbstractLiveViewTest {
                             -------------------------------------
                             |  0 | Table Scan | lv    |       1 |
                             -------------------------------------
-
+                            
                               0 - in memory: true
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
                     .assertsPlan("LiveView\n" +
-                    "  view: lv\n" +
-                    "  inMemory: true\n" +
-                    "    PageFrame\n" +
-                    "        Row backward scan\n" +
-                    "        Frame backward scan on: lv\n");
+                            "  view: lv\n" +
+                            "  inMemory: true\n" +
+                            "    PageFrame\n" +
+                            "        Row backward scan\n" +
+                            "        Frame backward scan on: lv\n");
             execute("DROP LIVE VIEW lv");
         });
     }

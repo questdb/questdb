@@ -75,7 +75,8 @@ public sealed interface WindowSide extends QuietCloseable {
      * The rows of {@code table} that go through {@code stages}, the filter and the projections of the slave, as
      * {@code right} describes them. {@code layout}: what the step reads. The side owns the table and the stages.
      */
-    record Slices(TimeSide.Table table, ObjList<PhysicalOperator<?>> stages, TimeRight right, WindowJoinLayout layout) implements WindowSide {
+    record Slices(TimeSide.Table table, ObjList<PhysicalOperator<?>> stages, TimeRight right,
+                  WindowJoinLayout layout) implements WindowSide {
 
         @Override
         public void close() {

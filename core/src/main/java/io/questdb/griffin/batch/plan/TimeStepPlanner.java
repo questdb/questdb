@@ -480,7 +480,8 @@ final class TimeStepPlanner {
                     || canExpressionFail(scan, scan.getFrameResidual())
                     || canUnnestFail(scan, scan.getCountedUnnest());
             case FunctionSourcePlan _ -> false;
-            case FilterPlan filter -> BatchFallibility.canFail(filter.getChild(), filter.getPredicate()) || canPlanFail(filter.getChild());
+            case FilterPlan filter ->
+                    BatchFallibility.canFail(filter.getChild(), filter.getPredicate()) || canPlanFail(filter.getChild());
             case ProjectPlan project -> {
                 final ObjList<BoundExpression> expressions = project.getExpressions();
                 for (int i = 0, n = expressions.size(); i < n; i++) {
@@ -689,7 +690,7 @@ final class TimeStepPlanner {
             if (slaveScan != null) {
                 slaveTable = isBothTables
                         ? table(slaveScan, slavePlan, noColumns, true,
-                                (frames, places) -> JoinKeyColumns.ofTime(keys, masterOutput, left, slaveOutput, frames, places))
+                        (frames, places) -> JoinKeyColumns.ofTime(keys, masterOutput, left, slaveOutput, frames, places))
                         : table(slaveScan, slavePlan, noColumns, true, (_, _) -> JoinKeyColumns.NONE);
                 slaveMetadata = slaveTable.getMetadata();
             } else {
@@ -853,7 +854,7 @@ final class TimeStepPlanner {
                 final SweepSide rightSide = new SweepSide(slaveMetadata, slaveMetadata.getTimestampIndex(), slaveColumns);
                 source = step.getJoinType() == JoinKind.SPLICE ? new PhysicalSpliceJoin(masterInput, slaveInput, leftSide, rightSide, keys)
                         : new PhysicalAsofSweep(masterInput, slaveInput, leftSide, rightSide, keys, asof(step, left, checkColumn),
-                                JoinStepRules.hasObservedDrivingPlan(step.getInput(), generator.state.observedDrivingPlans));
+                        JoinStepRules.hasObservedDrivingPlan(step.getInput(), generator.state.observedDrivingPlans));
                 masterInput = slaveInput = null;
                 owner = source;
             }

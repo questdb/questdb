@@ -583,9 +583,9 @@ mod tests {
         // Run workers with a tiny 4 KiB window cap to force dozens of cross-window carries!
         let mut assembled = Vec::new();
         let mut actual_start = 0u64;
-        for w in 0..workers {
+        for (w, &hi) in raw_his.iter().enumerate().take(workers) {
             let start = if w == 0 { 0 } else { actual_start };
-            let raw_hi = raw_his[w].max(start);
+            let raw_hi = hi.max(start);
             let mut rdr = CsvSliceReader::new(&src, start, raw_hi, 0, b',', 4096, tier).unwrap();
             let mut chunk_bytes = Vec::new();
             while let Some(win) = rdr.next_window().unwrap() {

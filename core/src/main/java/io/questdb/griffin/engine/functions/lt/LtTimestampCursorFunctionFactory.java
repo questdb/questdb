@@ -125,7 +125,8 @@ public class LtTimestampCursorFunctionFactory implements OrderingFunctionFactory
             }
             case ColumnType.STRING, ColumnType.VARCHAR ->
                     new TimestampCursorFunc(factory, arg0, cursor, ColumnType.getTimestampDriver(arg0Type), cursorPosition);
-            default -> throw SqlException.$(cursorPosition, "cannot compare TIMESTAMP and ").put(ColumnType.nameOf(metadataType));
+            default ->
+                    throw SqlException.$(cursorPosition, "cannot compare TIMESTAMP and ").put(ColumnType.nameOf(metadataType));
         };
     }
 

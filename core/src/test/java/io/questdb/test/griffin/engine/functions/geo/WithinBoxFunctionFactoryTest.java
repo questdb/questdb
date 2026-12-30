@@ -371,7 +371,7 @@ public class WithinBoxFunctionFactoryTest extends AbstractCairoTest {
                             --------------------------------------
                             |* 0 | Table Scan | points |       1 |
                             --------------------------------------
-
+                            
                               0 - filter: within_box(x, y, 0.0, 0.0, 10.0, 10.0)
                             """)
                     .assertsPlan("""
@@ -451,10 +451,10 @@ public class WithinBoxFunctionFactoryTest extends AbstractCairoTest {
                                         |  1 | S1  | └─Partial Group By |        |       4 |
                                         |* 2 | S1  |   └─Table Scan     | points |       4 |
                                         ----------------------------------------------------
-
+                                        
                                           0 - values: [count()]
                                           2 - filter: within_box(x, y, 0.0, 0.0, 50.0, 50.0)
-
+                                        
                                         Note
                                           - operation 0 merges partial groups
                                         """ : """
@@ -464,7 +464,7 @@ public class WithinBoxFunctionFactoryTest extends AbstractCairoTest {
                                         |  0 | Group By     |        |       1 |
                                         |* 1 | └─Table Scan | points |       1 |
                                         ----------------------------------------
-
+                                        
                                           0 - values: [count()]
                                           1 - filter: within_box(x, y, 0.0, 0.0, 50.0, 50.0)
                                         """)

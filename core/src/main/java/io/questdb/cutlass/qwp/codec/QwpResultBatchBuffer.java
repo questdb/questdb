@@ -176,9 +176,9 @@ public class QwpResultBatchBuffer implements QuietCloseable {
                 final ColumnView symView = batch.mappedColumn(symCol);
                 final int written = symView != null && !symView.hasRowErrors()
                         ? scratchesArr[symCol].appendColumnSymbolKeysWithBudget(
-                                symView, startOffset, rows, sts[symCol], connDict,
-                                batchDeltaStart, batchDeltaWireBytesAtStart, dictBudget
-                        )
+                        symView, startOffset, rows, sts[symCol], connDict,
+                        batchDeltaStart, batchDeltaWireBytesAtStart, dictBudget
+                )
                         : -1;
                 if (written >= 0) {
                     rows = written;
@@ -319,20 +319,17 @@ public class QwpResultBatchBuffer implements QuietCloseable {
             case QwpConstants.TYPE_DECIMAL64, QwpConstants.TYPE_LONG, QwpConstants.TYPE_DATE,
                  QwpConstants.TYPE_TIMESTAMP, QwpConstants.TYPE_TIMESTAMP_NANOS ->
                     scratch.appendColumnLong8WithSentinelSelected(dataAddr, idxAddr, startOffset, rows);
-            case QwpConstants.TYPE_DOUBLE ->
-                    scratch.appendColumnDouble8Selected(dataAddr, idxAddr, startOffset, rows);
+            case QwpConstants.TYPE_DOUBLE -> scratch.appendColumnDouble8Selected(dataAddr, idxAddr, startOffset, rows);
             case QwpConstants.TYPE_INT ->
                     scratch.appendColumnInt4WithSentinelSelected(dataAddr, idxAddr, startOffset, rows, Numbers.INT_NULL);
             case QwpConstants.TYPE_IPV4 ->
                     scratch.appendColumnInt4WithSentinelSelected(dataAddr, idxAddr, startOffset, rows, Numbers.IPv4_NULL);
-            case QwpConstants.TYPE_FLOAT ->
-                    scratch.appendColumnFloat4Selected(dataAddr, idxAddr, startOffset, rows);
+            case QwpConstants.TYPE_FLOAT -> scratch.appendColumnFloat4Selected(dataAddr, idxAddr, startOffset, rows);
             case QwpConstants.TYPE_SHORT, QwpConstants.TYPE_CHAR ->
                     scratch.appendColumnFixedNoNullSelected(dataAddr, idxAddr, startOffset, rows, Short.BYTES);
             case QwpConstants.TYPE_BYTE ->
                     scratch.appendColumnFixedNoNullSelected(dataAddr, idxAddr, startOffset, rows, Byte.BYTES);
-            case QwpConstants.TYPE_BOOLEAN ->
-                    scratch.appendColumnBooleanSelected(dataAddr, idxAddr, startOffset, rows);
+            case QwpConstants.TYPE_BOOLEAN -> scratch.appendColumnBooleanSelected(dataAddr, idxAddr, startOffset, rows);
             default -> {
                 return false;
             }
@@ -349,7 +346,8 @@ public class QwpResultBatchBuffer implements QuietCloseable {
             case QwpConstants.TYPE_INT -> scratch.appendColumnInt4WithSentinelBwd(address, rows, Numbers.INT_NULL);
             case QwpConstants.TYPE_IPV4 -> scratch.appendColumnInt4WithSentinelBwd(address, rows, Numbers.IPv4_NULL);
             case QwpConstants.TYPE_FLOAT -> scratch.appendColumnFloat4Bwd(address, rows);
-            case QwpConstants.TYPE_SHORT, QwpConstants.TYPE_CHAR -> scratch.appendColumnFixedNoNullBwd(address, rows, Short.BYTES);
+            case QwpConstants.TYPE_SHORT, QwpConstants.TYPE_CHAR ->
+                    scratch.appendColumnFixedNoNullBwd(address, rows, Short.BYTES);
             case QwpConstants.TYPE_BYTE -> scratch.appendColumnFixedNoNullBwd(address, rows, Byte.BYTES);
             case QwpConstants.TYPE_BOOLEAN -> scratch.appendColumnBooleanBwd(address, rows);
             default -> throw new AssertionError(type);
@@ -362,12 +360,15 @@ public class QwpResultBatchBuffer implements QuietCloseable {
                  QwpConstants.TYPE_TIMESTAMP, QwpConstants.TYPE_TIMESTAMP_NANOS ->
                     scratch.appendColumnLong8WithSentinelConst(Unsafe.getLong(valAddr), rows);
             case QwpConstants.TYPE_DOUBLE -> scratch.appendColumnDouble8Const(Unsafe.getDouble(valAddr), rows);
-            case QwpConstants.TYPE_INT -> scratch.appendColumnInt4WithSentinelConst(Unsafe.getInt(valAddr), rows, Numbers.INT_NULL);
-            case QwpConstants.TYPE_IPV4 -> scratch.appendColumnInt4WithSentinelConst(Unsafe.getInt(valAddr), rows, Numbers.IPv4_NULL);
+            case QwpConstants.TYPE_INT ->
+                    scratch.appendColumnInt4WithSentinelConst(Unsafe.getInt(valAddr), rows, Numbers.INT_NULL);
+            case QwpConstants.TYPE_IPV4 ->
+                    scratch.appendColumnInt4WithSentinelConst(Unsafe.getInt(valAddr), rows, Numbers.IPv4_NULL);
             case QwpConstants.TYPE_FLOAT -> scratch.appendColumnFloat4Const(Unsafe.getFloat(valAddr), rows);
             case QwpConstants.TYPE_SHORT, QwpConstants.TYPE_CHAR ->
                     scratch.appendColumnFixedNoNullConst(Unsafe.getShort(valAddr), rows, Short.BYTES);
-            case QwpConstants.TYPE_BYTE -> scratch.appendColumnFixedNoNullConst(Unsafe.getByte(valAddr), rows, Byte.BYTES);
+            case QwpConstants.TYPE_BYTE ->
+                    scratch.appendColumnFixedNoNullConst(Unsafe.getByte(valAddr), rows, Byte.BYTES);
             case QwpConstants.TYPE_BOOLEAN -> scratch.appendColumnBooleanConst(Unsafe.getByte(valAddr) != 0, rows);
             default -> throw new AssertionError(type);
         }
@@ -1027,7 +1028,8 @@ public class QwpResultBatchBuffer implements QuietCloseable {
     private static void appendFixedColumn(QwpColumnScratch scratch, byte type, long address, int rows) {
         if (address == 0) {
             switch (type) {
-                case QwpConstants.TYPE_SHORT, QwpConstants.TYPE_CHAR -> scratch.appendColumnFixedZero(rows, Short.BYTES);
+                case QwpConstants.TYPE_SHORT, QwpConstants.TYPE_CHAR ->
+                        scratch.appendColumnFixedZero(rows, Short.BYTES);
                 case QwpConstants.TYPE_BYTE -> scratch.appendColumnFixedZero(rows, Byte.BYTES);
                 case QwpConstants.TYPE_BOOLEAN -> scratch.appendColumnBooleanZero(rows);
                 default -> fillNulls(scratch, rows);
@@ -1036,12 +1038,14 @@ public class QwpResultBatchBuffer implements QuietCloseable {
         }
         switch (type) {
             case QwpConstants.TYPE_DECIMAL64, QwpConstants.TYPE_LONG, QwpConstants.TYPE_DATE,
-                 QwpConstants.TYPE_TIMESTAMP, QwpConstants.TYPE_TIMESTAMP_NANOS -> scratch.appendColumnLong8WithSentinel(address, rows);
+                 QwpConstants.TYPE_TIMESTAMP, QwpConstants.TYPE_TIMESTAMP_NANOS ->
+                    scratch.appendColumnLong8WithSentinel(address, rows);
             case QwpConstants.TYPE_DOUBLE -> scratch.appendColumnDouble8(address, rows);
             case QwpConstants.TYPE_INT -> scratch.appendColumnInt4WithSentinel(address, rows, Numbers.INT_NULL);
             case QwpConstants.TYPE_IPV4 -> scratch.appendColumnInt4WithSentinel(address, rows, Numbers.IPv4_NULL);
             case QwpConstants.TYPE_FLOAT -> scratch.appendColumnFloat4(address, rows);
-            case QwpConstants.TYPE_SHORT, QwpConstants.TYPE_CHAR -> scratch.appendColumnFixedNoNull(address, rows, Short.BYTES);
+            case QwpConstants.TYPE_SHORT, QwpConstants.TYPE_CHAR ->
+                    scratch.appendColumnFixedNoNull(address, rows, Short.BYTES);
             case QwpConstants.TYPE_BYTE -> scratch.appendColumnFixedNoNull(address, rows, Byte.BYTES);
             case QwpConstants.TYPE_BOOLEAN -> scratch.appendColumnBoolean(address, rows);
             default -> throw new AssertionError(type);

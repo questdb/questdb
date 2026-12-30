@@ -926,7 +926,9 @@ public final class FiberRuntime {
         return tryReserveFiber();
     }
 
-    /** Submits bounded connection readiness or cleanup. The callback must neither wait nor run query work. */
+    /**
+     * Submits bounded connection readiness or cleanup. The callback must neither wait nor run query work.
+     */
     public boolean submitControl(Runnable action) {
         if (controlCapacity(configuration.maxLiveFiberCount) == 0) {
             return false;

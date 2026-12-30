@@ -67,6 +67,7 @@ public class HorizonJoinCancellationTest extends AbstractCairoTest {
         super.setUp();
         Overrides.assumeLegacyEngine("Tests legacy HorizonJoin/AsyncHorizonJoin factory classes and PerWorkerLocks cancellation");
     }
+
     @Test
     public void testAllFactoriesAndLookupPaths() throws Exception {
         for (boolean isParallel : new boolean[]{false, true}) {

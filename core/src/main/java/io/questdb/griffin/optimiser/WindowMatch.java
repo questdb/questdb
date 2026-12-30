@@ -465,12 +465,12 @@ final class WindowMatch implements Mutable {
         }
         reason = !hasTableKeys() ? OTHER_CONDITION
                 : !findPartitionColumns() ? NOT_KEYED
-                : null;
+                  : null;
         if (reason == null) {
             findPartitionTables();
             reason = !hasConditions() ? OTHER_CONDITION
                     : !hasArguments() ? NOT_JOINED
-                    : null;
+                      : null;
         }
         if (reason != null) {
             // the columns are equal for this pairing alone

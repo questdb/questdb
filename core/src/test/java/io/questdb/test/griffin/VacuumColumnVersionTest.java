@@ -1199,10 +1199,10 @@ public class VacuumColumnVersionTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | pt    |       1 |
                             -------------------------------------
-
+                            
                               0 - keys: сим = 'y'
                                   covering index: сим
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1262,10 +1262,10 @@ public class VacuumColumnVersionTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | pt    |       1 |
                             -------------------------------------
-
+                            
                               0 - keys: s = 'y'
                                   covering index: s
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2241,10 +2241,10 @@ public class VacuumColumnVersionTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | pt    |       1 |
                             -------------------------------------
-
+                            
                               0 - keys: s = 'y'
                                   covering index: s
-
+                            
                             Note
                               - output ordered by ts
                             """);

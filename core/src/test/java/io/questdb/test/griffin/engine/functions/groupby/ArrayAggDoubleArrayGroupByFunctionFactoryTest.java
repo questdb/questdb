@@ -1120,7 +1120,7 @@ public class ArrayAggDoubleArrayGroupByFunctionFactoryTest extends AbstractCairo
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [array_agg(arr)]
                             """)
                     .assertsPlan("""

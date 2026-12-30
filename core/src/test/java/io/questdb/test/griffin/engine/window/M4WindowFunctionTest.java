@@ -375,12 +375,12 @@ public class M4WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, m4]
                               1 - functions: [m4(ts, v, 8)]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)

@@ -110,7 +110,9 @@ public class TestMatchFunctionFactory implements RecordFreeFunctionFactory {
         return new TestMatchFunction(sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? BATCH : LEGACY);
     }
 
-    /** What an engine did with the functions it created. */
+    /**
+     * What an engine did with the functions it created.
+     */
     private static class Counts {
         final AtomicInteger closed = new AtomicInteger();
         final AtomicInteger created = new AtomicInteger();

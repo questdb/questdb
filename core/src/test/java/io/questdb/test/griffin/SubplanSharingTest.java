@@ -360,7 +360,7 @@ public class SubplanSharingTest extends AbstractBatchPlanTest {
                     |  8 |         └─Group By         |       |       1 |
                     |  9 |           └─Shared Read #1 |       |       1 |
                     -----------------------------------------------------
-
+                    
                       0 - keys: [shop]
                       1 - columns: [shop, amount]
                       2 - filter: amount = scalar.max

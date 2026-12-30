@@ -2115,7 +2115,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  12 |   └─Build                     |       |       1 |
                             |  13 |     └─Table Scan              | c     |       1 |
                             ---------------------------------------------------------
-
+                            
                                0 - columns: [a.k, d.k AS dk, c.y, b.k AS bk, f.k AS fk]
                                2 - condition: b.k = f.k
                                3 - condition: a.k = b.k
@@ -2741,7 +2741,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  12 |   └─Hash Build               |       |       1 |
                             |  13 |     └─Table Scan             | e     |       1 |
                             --------------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, b.k AS bk, d.k AS dk, e.z AS ez]
                                1 - condition: a.k = e.k
                                3 - filter: a.x >= d.k
@@ -2831,7 +2831,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  12 |   └─Build                  |       |       1 |
                             |  13 |     └─Table Scan           | c     |       1 |
                             ------------------------------------------------------
-
+                            
                                0 - columns: [a.k, c1.y AS y1, c2.y AS y2, b.k AS bk, d.k AS dk]
                                2 - filter: a.x >= d.k
                                4 - condition: a.k = b.k
@@ -2911,7 +2911,7 @@ public class JoinTest extends AbstractCairoTest {
                             |   9 |   └─Hash Build       |       |       1 |
                             |  10 |     └─Table Scan     | f     |       1 |
                             ------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, b.k AS bk, f.k AS fk]
                                1 - condition: c.y = f.k
                                3 - condition: a.k = b.k
@@ -2966,7 +2966,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  10 |   └─Hash Build       |       |       1 |
                             |  11 |     └─Table Scan     | d     |       1 |
                             ------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, b.k AS bk, d.k AS dk]
                                1 - condition: c.y + 4 = d.k
                                3 - condition: a.k = b.k
@@ -3028,7 +3028,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  10 |         └─Build          |       |       1 |
                             |  11 |           └─Table Scan   | c     |       1 |
                             ----------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, b.k AS bk, d.k AS dk]
                                1 - filter: a.x >= d.k
                                4 - filter: b.k > c.y
@@ -3094,7 +3094,7 @@ public class JoinTest extends AbstractCairoTest {
                             |   9 |   └─Build                  |       |       1 |
                             |  10 |     └─Table Scan           | c     |       1 |
                             ------------------------------------------------------
-
+                            
                                0 - columns: [a.k, a.x, c.y, b.k AS bk, d.k AS dk]
                                2 - filter: a.x >= d.k
                                3 - condition: a.k = b.k
@@ -3150,7 +3150,7 @@ public class JoinTest extends AbstractCairoTest {
                             |   9 |   └─Build                 |       |       1 |
                             |  10 |     └─Table Scan          | c     |       1 |
                             -----------------------------------------------------
-
+                            
                                0 - columns: [a.k, a.x, c.y, b.k AS bk, d.k AS dk]
                                2 - filter: a.x >= d.k
                                3 - condition: a.k = b.k
@@ -3209,7 +3209,7 @@ public class JoinTest extends AbstractCairoTest {
                             |   9 |   └─Build            |       |       1 |
                             |  10 |     └─Table Scan     | c     |       1 |
                             ------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, b.k AS bk, d.k AS dk]
                                2 - condition: a.k = d.k
                                3 - condition: a.k = b.k
@@ -3273,7 +3273,7 @@ public class JoinTest extends AbstractCairoTest {
                                 |   9 |   └─Build                  |       |       1 |
                                 |  10 |     └─Table Scan           | c     |       1 |
                                 ------------------------------------------------------
-
+                                
                                    0 - columns: [a.k, a.x, c.y, b.k AS bk, d.k AS dk]
                                    2 - filter: a.x >= d.k
                                    3 - condition: a.k = b.k
@@ -3339,7 +3339,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  13 |   └─Build                     |       |       1 |
                             |* 14 |     └─Table Scan              | l     |       1 |
                             ---------------------------------------------------------
-
+                            
                                0 - columns: [t.k, t.y, t.dk, o.k AS ok]
                                2 - columns: [a.k, c.y, d.k AS dk]
                                4 - filter: a.x >= d.k
@@ -3419,7 +3419,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  12 |   └─Build                  |       |       1 |
                             |  13 |     └─Table Scan           | c     |       1 |
                             ------------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, e.z, b.k AS bk, d.k AS dk]
                                2 - filter: a.x >= d.k
                                3 - condition: a.k = b.k
@@ -3493,7 +3493,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  11 |   └─Build                    |       |       1 |
                             |  12 |     └─Table Scan             | c     |       1 |
                             --------------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, b.k AS bk, q.v, d.k AS dk]
                                2 - filter: a.x >= d.k
                                4 - condition: a.k = b.k
@@ -3555,7 +3555,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  11 |   └─Build                  |       |       1 |
                             |  12 |     └─Table Scan           | c     |       1 |
                             ------------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, b.k AS bk, q.v, d.k AS dk]
                                2 - filter: a.x >= d.k
                                4 - condition: a.k = b.k
@@ -3627,7 +3627,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  12 |   └─Hash Build               |       |       1 |
                             |  13 |     └─Table Scan             | b     |       1 |
                             --------------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, b.k AS bk, d.k AS dk, b2.k AS b2k]
                                1 - condition: a.k = b2.k
                                3 - filter: a.x >= d.k
@@ -3692,7 +3692,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  12 |   └─Hash Build               |       |       1 |
                             |  13 |     └─Table Scan             | b     |       1 |
                             --------------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, b.k AS bk, d.k AS dk, b2.k AS b2k]
                                1 - condition: d.k = b2.k
                                3 - filter: a.x >= d.k
@@ -3765,7 +3765,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  11 |       │   └─Table Scan       | c     |       1 |
                             |  12 |       └─Table Scan           | q     |       1 |
                             --------------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, b.k AS bk, q.v, d.k AS dk]
                                1 - filter: a.x >= d.k
                                4 - condition: c.y = q.k
@@ -3839,7 +3839,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  12 |       └─Hash Build       |       |       1 |
                             |  13 |         └─Table Scan     | b     |       1 |
                             ----------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, l.k AS lk, b.k AS bk, d.k AS dk]
                                1 - filter: a.x >= d.k
                                4 - condition: l.k = b.k
@@ -3911,7 +3911,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  15 |       └─Hash Build         |       |       1 |
                             |  16 |         └─Table Scan       | e     |       1 |
                             ------------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, b.k AS bk, e.k AS ek, e.z, f.k AS fk, d.k AS dk]
                                1 - filter: a.x >= d.k
                                4 - condition: a.k = e.k
@@ -3985,7 +3985,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  12 |       └─Hash Build       |       |       1 |
                             |  13 |         └─Table Scan     | e     |       1 |
                             ----------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, b.k AS bk, e.k AS ek, e.z, d.k AS dk]
                                1 - filter: a.x >= d.k
                                4 - condition: a.k = e.k
@@ -4189,7 +4189,7 @@ public class JoinTest extends AbstractCairoTest {
                             |   9 |       └─Build           |       |       1 |
                             |  10 |         └─Table Scan    | a     |       1 |
                             ---------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, b.k AS bk, d.k AS dk]
                                1 - filter: a.x >= d.k
                                5 - condition: c.y = b.k
@@ -4242,7 +4242,7 @@ public class JoinTest extends AbstractCairoTest {
                             |   9 |   └─Hash Build       |       |       1 |
                             |  10 |     └─Table Scan     | d     |       1 |
                             ------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, b.k AS bk, d.k AS dk]
                                1 - condition: a.x = d.k
                                3 - condition: c.y = b.k
@@ -4310,7 +4310,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  11 |       └─Hash Build               |       |       1 |
                             |  12 |         └─Table Scan             | b     |       1 |
                             ------------------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, b.k AS bk, q.v, d.k AS dk]
                                1 - filter: a.x >= d.k
                                4 - condition: c.y = b.k
@@ -4443,7 +4443,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  13 |     └─Hash Build         |       |       1 |
                             |  14 |       └─Table Scan       | x     |       1 |
                             ----------------------------------------------------
-
+                            
                                0 - columns: [a.id, a.x, b.id AS id1, b.z, e.id AS id2, e.y, e.z AS z1, f.id AS id3, x.id AS id4]
                                1 - filter: b.z = e.z
                                2 - condition: f.id = x.id
@@ -4609,7 +4609,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  12 |   └─Build                     |       |       1 |
                             |  13 |     └─Table Scan              | t4    |       1 |
                             ---------------------------------------------------------
-
+                            
                                0 - columns: [t0.k AS k0, t1.k AS k1, t2.k AS k2, t3.k AS k3, t4.k AS k4]
                                3 - condition: t0.k = t3.k
                                4 - filter: t1.k > t0.k
@@ -4708,7 +4708,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  18 |   └─Hash Build             |       |       1 |
                             |  19 |     └─Table Scan           | z     |       1 |
                             ------------------------------------------------------
-
+                            
                                0 - columns: [t0.k, t0.j, t1.k AS k1, t1.j AS j1, c.k AS k2, c.j AS j2, d.k AS k3, d.j AS j3, f1.k AS k4, f1.j AS j4, f2.k AS k5, f2.j AS j5, z.k AS k6, z.j AS j6]
                                1 - condition: t0.k = z.k AND t1.k = z.k
                                2 - condition: t0.k = f2.k
@@ -5135,7 +5135,7 @@ public class JoinTest extends AbstractCairoTest {
                             |   9 |   └─Hash Build              |       |       1 |
                             |  10 |     └─Table Scan            | t2    |       1 |
                             -------------------------------------------------------
-
+                            
                                0 - columns: [t0.k, t0.j, t1.k AS k1, t1.j AS j1, t2.k AS k2, t2.j AS j2, t3.k AS k3, t3.j AS j3]
                                1 - condition: t3.k = t2.k
                                2 - condition: t0.j = t3.j
@@ -6210,7 +6210,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  15 |   └─Build                |       |       1 |
                             |  16 |     └─Table Scan         | t3    |       1 |
                             ----------------------------------------------------
-
+                            
                                0 - columns: [t0.k AS k0, t1.k AS k1, t2.k AS k2, t3.k AS k3, t4.k AS k4, t5.k AS k5]
                                1 - filter: t3.k > t5.k
                                2 - condition: t4.k = t5.k
@@ -6286,7 +6286,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  6 |   └─Build               |       |       1 |
                             |  7 |     └─Table Scan        | t1    |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [t0.k, t0.j, t1.k AS k1, t1.j AS j1, t2.k AS k2, t2.j AS j2]
                               1 - filter: t1.k > t2.k
                               2 - condition: t0.k = t2.k
@@ -7096,7 +7096,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  27 |   └─Hash Build                        |       |       1 |
                             |  28 |     └─Table Scan                      | t9    |       1 |
                             -----------------------------------------------------------------
-
+                            
                                0 - columns: [t0.k AS k0, t1.k AS k1, t2.k AS k2, t3.k AS k3, t4.k AS k4, t5.k AS k5, t6.k AS k6, t7.k AS k7, t8.k AS k8, t9.k AS k9]
                                1 - condition: t7.k = t9.k
                                    filter: t9.x > 0
@@ -7717,7 +7717,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  18 |   └─Hash Build             |       |       1 |
                             |  19 |     └─Table Scan           | t6    |       1 |
                             ------------------------------------------------------
-
+                            
                                0 - columns: [t0.k AS k0, t1.k AS k1, t2.k AS k2, t3.k AS k3, t4.k AS k4, t5.k AS k5, t6.k AS k6]
                                1 - condition: t0.k = t6.k AND t1.k = t6.k
                                2 - condition: t0.k = t5.k
@@ -8847,7 +8847,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  6 |     └─Hash Build     |       |       1 |
                             |  7 |       └─Table Scan   | pc    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [id]
                               1 - columns: [pa.id, pc.w]
                               2 - condition: pa.y = pc.m
@@ -9210,7 +9210,7 @@ public class JoinTest extends AbstractCairoTest {
                             |   9 |     └─Hash Build       |       |       1 |
                             |  10 |       └─Table Scan     | pb    |       1 |
                             --------------------------------------------------
-
+                            
                                0 - keys: [v]
                                1 - columns: [pa.id, pb.v, pc.w]
                                2 - condition: pa.x = pb.k
@@ -10704,7 +10704,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  6 |   └─Build                 |       |       1 |
                             |  7 |     └─Table Scan          | a     |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - columns: [a.k, b.v, b2.v AS bv2, c.k AS ck, d.k AS dk]
                               1 - filter: a.v < d.k
                               2 - filter: a.k != c.x AND a.x > c.v
@@ -10795,7 +10795,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  0 | Projection   |       1 |
                             |  1 | └─Empty Scan |       1 |
                             -------------------------------
-
+                            
                               0 - columns: [a.k, b2.v AS bv2, c.k AS ck]
                             """)
                     .withPlan("""
@@ -10830,7 +10830,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build    |       |       1 |
                             |  4 |     └─Table Scan  | f     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [a.k, cn.id, l.k AS lk, b.k AS bk, f.k AS fk]
                               1 - condition: b.k = f.k
                             """)
@@ -11165,7 +11165,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  14 |     └─Hash Build            |       |       1 |
                             |  15 |       └─Table Scan          | f     |       1 |
                             -------------------------------------------------------
-
+                            
                                0 - keys: [fk]
                                1 - columns: [a.k, cn.id, l.k AS lk, b.k AS bk, f.k AS fk]
                                2 - condition: b.k = f.k
@@ -11295,7 +11295,7 @@ public class JoinTest extends AbstractCairoTest {
                     |  8 |     └─Hash Build       |       |       1 |
                     |  9 |       └─Table Scan     | c     |       1 |
                     -------------------------------------------------
-
+                    
                       0 - keys: [ck]
                       1 - columns: [a.k, b2.v AS bv2, c.k AS ck]
                       2 - condition: a.k = c.k
@@ -11352,7 +11352,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  7 |     └─Hash Build     |       |       1 |
                             |  8 |       └─Table Scan   | c     |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [ck]
                               1 - columns: [a.k, b2.v AS bv2, c.k AS ck]
                               2 - condition: a.k = c.k
@@ -11753,7 +11753,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  4 |     └─Build        |       |       1 |
                             |  5 |       └─Table Scan | t     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [T1.val, T2.val AS val1]
                               1 - filter: T1.ts < T2.ts AND now() = now()
                               3 - filter: T1.val > 0
@@ -12244,12 +12244,12 @@ public class JoinTest extends AbstractCairoTest {
                             |   9 |   └─Hash Build       |             |       1 |
                             |  10 |     └─Table Scan     | params      |       1 |
                             ------------------------------------------------------
-
+                            
                                0 - columns: [t.sym, t.ts, i.lot]
                                1 - condition: v.id = p.venue
                                2 - condition: i.venue = v.id
                                3 - condition: t.sym = i.sym
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -14043,7 +14043,7 @@ public class JoinTest extends AbstractCairoTest {
                             |* 4 |     └─Filter       |       |       1 |
                             |  5 |       └─Table Scan | b     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a.k, b.k AS bk]
                               1 - condition: a.k = b.k
                               4 - filter: test_latched_counter()
@@ -14077,7 +14077,7 @@ public class JoinTest extends AbstractCairoTest {
                             |* 4 |     └─Filter       |       |       1 |
                             |  5 |       └─Table Scan | b     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a.k, b.k AS bk]
                               1 - condition: a.k = b.k
                               4 - filter: test_latched_counter()
@@ -14114,7 +14114,7 @@ public class JoinTest extends AbstractCairoTest {
                             |* 7 |     └─Filter       |       |       1 |
                             |  8 |       └─Table Scan | b     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a.k, b.k AS bk]
                               1 - condition: a.k = b.k
                               2 - condition: a.k = c.y
@@ -14157,7 +14157,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  8 |         └─Hash Build   |       |       1 |
                             |  9 |           └─Table Scan | c     |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [b.k, j.k AS jk]
                               2 - filter: test_latched_counter()
                               5 - columns: [a.k]
@@ -14200,7 +14200,7 @@ public class JoinTest extends AbstractCairoTest {
                             |* 8 |     └─Filter         |       |       1 |
                             |  9 |       └─Table Scan   | b     |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [j.k, b.k AS bk]
                               1 - condition: j.k = b.k
                               2 - columns: [a.k]
@@ -14239,7 +14239,7 @@ public class JoinTest extends AbstractCairoTest {
                             |* 4 |     └─Filter       |       |       1 |
                             |  5 |       └─Table Scan | b     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - values: [count()]
                               4 - filter: test_latched_counter()
                             """)
@@ -14273,7 +14273,7 @@ public class JoinTest extends AbstractCairoTest {
                             |* 7 |     └─Filter       |       |       1 |
                             |  8 |       └─Table Scan | b     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a.k, b.k AS bk]
                               1 - condition: a.k = b.k
                               2 - condition: a.k = c.y
@@ -14352,7 +14352,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  10 |   └─Hash Build           |       |       1 |
                             |  11 |     └─Table Scan         | f     |       1 |
                             ----------------------------------------------------
-
+                            
                                0 - columns: [l.k, j.k AS jk, f.k AS fk]
                                1 - condition: l.k = f.k
                                2 - condition: l.k = j.k
@@ -14403,7 +14403,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  10 |   └─Hash Build           |       |       1 |
                             |  11 |     └─Table Scan         | f     |       1 |
                             ----------------------------------------------------
-
+                            
                                0 - columns: [l.k, j.k AS jk, f.k AS fk]
                                1 - condition: l.k = f.k
                                2 - condition: l.k = j.k
@@ -14620,7 +14620,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  12 |   └─Build                    |       |       1 |
                             |  13 |     └─Table Scan             | c     |       1 |
                             --------------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, b.k AS bk, d.k AS dk, b2.k AS b2k]
                                1 - filter: a.x > c.y * 4
                                2 - condition: a.k = b2.k
@@ -14778,7 +14778,7 @@ public class JoinTest extends AbstractCairoTest {
                             |   9 |   └─Build            |       |       1 |
                             |  10 |     └─Table Scan     | cn    |       1 |
                             ------------------------------------------------
-
+                            
                                0 - columns: [a.k, cn.id, cn.y, l.k AS lk]
                                1 - filter: a.x >= cn.y
                                2 - condition: b.k = l.k
@@ -15084,7 +15084,7 @@ public class JoinTest extends AbstractCairoTest {
                                     |  14 |     └─Hash Build                  |       |       1 |
                                     |  15 |       └─Table Scan                | c     |       1 |
                                     -------------------------------------------------------------
-
+                                    
                                        0 - keys: [c3k]
                                        1 - columns: [a.k, b.id, c.k AS ck, c2.k AS c2k, c3.k AS c3k]
                                        2 - condition: c2.k = c3.k
@@ -15156,7 +15156,7 @@ public class JoinTest extends AbstractCairoTest {
                                 |  14 |     └─Build                |       |       1 |
                                 |  15 |       └─Table Scan         | b     |       1 |
                                 ------------------------------------------------------
-
+                                
                                    0 - keys: [c3k]
                                    1 - columns: [a.k, b.id, c.k AS ck, c2.k AS c2k, c3.k AS c3k]
                                    2 - filter: a.x >= b.y
@@ -15295,7 +15295,7 @@ public class JoinTest extends AbstractCairoTest {
                                 |  7 |     └─Hash Build            |       |       1 |
                                 |  8 |       └─Table Scan          | c     |       1 |
                                 ------------------------------------------------------
-
+                                
                                   0 - columns: [a.k, a.x, b.id, c.k AS ck, c.v]
                                   1 - filter: now() < '2000-01-01'::TIMESTAMP
                                   2 - condition: a.k = c.k
@@ -15342,7 +15342,7 @@ public class JoinTest extends AbstractCairoTest {
                                 |  7 |     └─Build           |       |       1 |
                                 |  8 |       └─Table Scan    | b     |       1 |
                                 ------------------------------------------------
-
+                                
                                   0 - columns: [a.k, a.x, b.id, c.k AS ck, c.v]
                                   1 - filter: now() < '2000-01-01'::TIMESTAMP
                                   2 - filter: a.x >= b.y
@@ -15401,7 +15401,7 @@ public class JoinTest extends AbstractCairoTest {
                                 |  0 | Projection   |       1 |
                                 |  1 | └─Empty Scan |       1 |
                                 -------------------------------
-
+                                
                                   0 - columns: [a.k, a.x, b.id, c.k AS ck, c.v]
                                 """)
                         .withPlan("""
@@ -15536,7 +15536,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  10 |     └─Build            |       |       1 |
                             |  11 |       └─Table Scan     | cn    |       1 |
                             --------------------------------------------------
-
+                            
                                0 - columns: [a.k, cn.id, l.k AS lk]
                                1 - filter: now() < '2000-01-01'::TIMESTAMP
                                2 - filter: a.x >= cn.y
@@ -15560,7 +15560,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  10 |     └─Hash Build            |       |       1 |
                             |  11 |       └─Table Scan          | l     |       1 |
                             -------------------------------------------------------
-
+                            
                                0 - columns: [a.k, cn.id, l.k AS lk]
                                1 - filter: now() < '2000-01-01'::TIMESTAMP
                                2 - condition: b.k = l.k
@@ -15608,7 +15608,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build    |       |       1 |
                             |  4 |     └─Table Scan  | f     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [a.k, cn.id, cn.y, l.k AS lk, f.k AS fk]
                               1 - condition: l.k = f.k
                                   filter: false
@@ -15735,7 +15735,7 @@ public class JoinTest extends AbstractCairoTest {
                             |   9 |   └─Build            |       |       1 |
                             |  10 |     └─Table Scan     | c     |       1 |
                             ------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, b.k AS bk, l.k AS lk]
                                1 - filter: a.x > c.y * 4
                                2 - condition: b.k = l.k
@@ -15786,7 +15786,7 @@ public class JoinTest extends AbstractCairoTest {
                             |   9 |   └─Hash Build            |       |       1 |
                             |  10 |     └─Table Scan          | l     |       1 |
                             -----------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, b.k AS bk, l.k AS lk]
                                1 - condition: b.k = l.k
                                2 - filter: a.x > c.y * 4
@@ -15846,7 +15846,7 @@ public class JoinTest extends AbstractCairoTest {
                             |   9 |   └─Build            |       |       1 |
                             |  10 |     └─Table Scan     | c     |       1 |
                             ------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, b.k AS bk, l.k AS lk]
                                1 - filter: a.x IS NULL OR a.x > c.y * 4
                                2 - condition: b.k = l.k
@@ -15897,7 +15897,7 @@ public class JoinTest extends AbstractCairoTest {
                             |   9 |   └─Build            |       |       1 |
                             |  10 |     └─Table Scan     | c     |       1 |
                             ------------------------------------------------
-
+                            
                                0 - columns: [a.k, c.y, b.k AS bk, l.k AS lk]
                                1 - filter: a.x >= c.y * 4
                                2 - condition: b.k = l.k
@@ -15956,7 +15956,7 @@ public class JoinTest extends AbstractCairoTest {
                             |   9 |   └─Build            |       |       1 |
                             |  10 |     └─Table Scan     | c     |       1 |
                             ------------------------------------------------
-
+                            
                                0 - columns: [ab.k, c.y, b.k AS bk, l.k AS lk]
                                1 - filter: ab.x > c.y * 4
                                2 - condition: b.k = l.k
@@ -17779,7 +17779,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  12 |   └─Hash Build         |       |       1 |
                             |  13 |     └─Table Scan       | t4    |       1 |
                             --------------------------------------------------
-
+                            
                                0 - columns: [t0.k, t0.j, t1.k AS k1, t1.j AS j1, t2.k AS k2, t2.j AS j2, t3.k AS k3, t3.j AS j3, t4.k AS k4, t4.j AS j4]
                                1 - condition: t3.k = t4.k
                                2 - condition: t2.k = t3.k
@@ -17854,7 +17854,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  12 |   └─Hash Build         |       |       1 |
                             |  13 |     └─Table Scan       | t3    |       1 |
                             --------------------------------------------------
-
+                            
                                0 - columns: [t0.k, t0.j, t5.k AS k1, t5.j AS j1, t1.k AS k2, t1.j AS j2, t2.k AS k3, t2.j AS j3, t3.k AS k4, t3.j AS j4]
                                1 - condition: t2.k = t3.k
                                2 - condition: t2.k = t1.k
@@ -17995,7 +17995,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |* 4 |     └─Table Scan | tj    |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [ti.v, tj.v AS v1]
                               1 - condition: ti.k = tj.a
                               4 - filter: tj.b = tj.a
@@ -18033,7 +18033,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | tj    |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [ti.v, tj.v AS v1]
                               1 - condition: ti.k = tj.a
                             """)
@@ -18059,10 +18059,10 @@ public class JoinTest extends AbstractCairoTest {
                             |  2 |   ├─Table Scan   | ti    |       1 |
                             |  3 |   └─Table Scan   | tj    |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [ti.v, tj.v AS v1]
                               1 - condition: ti.k = tj.a AND ti.k = tj.b
-
+                            
                             Note
                               - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -18136,7 +18136,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |* 4 |     └─Table Scan | c     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.x, c.x AS x1, c.l]
                               1 - condition: a.x = c.x
                               4 - filter: c.l = c.x
@@ -18167,7 +18167,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |* 4 |     └─Table Scan | c     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.x, c.x AS x1, c.l]
                               1 - condition: a.x = c.x
                               4 - filter: c.x = c.l
@@ -18199,7 +18199,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build    |       |       1 |
                             |  5 |     └─Table Scan  | c     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [a.x, c.x AS x1, c.l]
                               1 - condition: a.x = c.x AND a.x::LONG = c.l
                               2 - columns: [a.x, a.x::LONG AS key]
@@ -18414,7 +18414,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |                   |       1 |
                             |  5 |       └─Table Scan | dim_apTemperature |       1 |
                             ---------------------------------------------------------
-
+                            
                               0 - limit: 3
                               1 - columns: [dim_ap_temperature.category AS dim_ap_temperature__category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC')) AS fact_table__date_time_day]
                               2 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
@@ -18464,7 +18464,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build    |                   |       1 |
                             |  5 |       └─Table Scan  | dim_apTemperature |       1 |
                             ----------------------------------------------------------
-
+                            
                               0 - limit: 3
                               1 - columns: [dim_ap_temperature.category AS dim_ap_temperature__category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC')) AS fact_table__date_time_day]
                               2 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
@@ -18513,11 +18513,11 @@ public class JoinTest extends AbstractCairoTest {
                             |  3 |     ├─Table Scan   | fact_table        |       1 |
                             |  4 |     └─Table Scan   | dim_apTemperature |       1 |
                             ---------------------------------------------------------
-
+                            
                               0 - limit: 3
                               1 - columns: [dim_ap_temperature.category AS dim_ap_temperature__category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC')) AS fact_table__date_time_day]
                               2 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
-
+                            
                             Note
                               - operation 2 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -18563,7 +18563,7 @@ public class JoinTest extends AbstractCairoTest {
                             |   9 |   └─Build                  |       |       1 |
                             |  10 |     └─Table Scan           | e     |       1 |
                             ------------------------------------------------------
-
+                            
                                0 - columns: [a.k, b.k AS bk, e.k AS ek, d.k AS dk]
                                1 - filter: e.k > a.k
                                2 - filter: a.x >= d.k
@@ -18913,14 +18913,14 @@ public class JoinTest extends AbstractCairoTest {
                             |  10 |         └─Build             |               |       1 |
                             |  11 |           └─Table Scan      | orders        |       1 |
                             ---------------------------------------------------------------
-
+                            
                                0 - keys: [ts]
                                1 - columns: [orders.id, orders.order_ts + offsets.usec_offs AS ts, dd.k]
                                2 - filter: orders.k >= dd.k
                                6 - condition: offsets.usec_offs = bb.k
                                7 - columns: [1000000 * (x - 1) AS usec_offs]
                                8 - count: 3
-
+                            
                             Note
                               - operation 6 builds the input that reports fewer rows when it executes and probes the other
                               - output ordered by ts
@@ -19373,7 +19373,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  12 |   └─Hash Build              |       |       1 |
                             |  13 |     └─Table Scan            | z     |       1 |
                             -------------------------------------------------------
-
+                            
                                0 - columns: [t0.k AS k0, u.k AS ku, r.k AS kr, c.k AS kc, z.k AS kz]
                                1 - condition: t0.k = z.k AND u.k = z.k
                                2 - condition: t0.k = c.k
@@ -22034,7 +22034,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  6 |   └─Hash Build     |       |       1 |
                             |  7 |     └─Table Scan   | p3    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [p1.id, p1.a, p2.id AS id1, p3.x]
                               1 - condition: p1.a = p3.x
                               2 - condition: p1.id = p2.id
@@ -23214,7 +23214,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  12 |   └─Build                     |       |       1 |
                             |  13 |     └─Table Scan              | t4    |       1 |
                             ---------------------------------------------------------
-
+                            
                                0 - columns: [t0.k AS k0, t1.k AS k1, t2.k AS k2, t3.k AS k3, t4.k AS k4]
                                1 - filter: t4.k > t0.k
                                2 - condition: t2.j = t3.j AND t0.j = t3.j
@@ -23298,7 +23298,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  12 |   └─Hash Build            |       |       1 |
                             |  13 |     └─Table Scan          | t4    |       1 |
                             -----------------------------------------------------
-
+                            
                                0 - columns: [t0.k AS k0, t1.k AS k1, t2.k AS k2, t3.k AS k3, t4.k AS k4]
                                1 - condition: t0.k = t4.k
                                2 - filter: t3.k > t0.k
@@ -23377,7 +23377,7 @@ public class JoinTest extends AbstractCairoTest {
                             |   9 |   └─Hash Build              |       |       1 |
                             |  10 |     └─Table Scan            | t3    |       1 |
                             -------------------------------------------------------
-
+                            
                                0 - columns: [t0.a AS a0, t1.k AS k1, t2.k AS k2, t3.k AS k3]
                                1 - condition: t2.a = t3.a AND t0.a = t3.a
                                2 - filter: t2.k > t0.k
@@ -26231,7 +26231,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  6 |     └─Hash Build     |       |       1 |
                             |  7 |       └─Table Scan   | pb    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [v]
                               1 - columns: [pa.id, pb.v]
                               2 - condition: pa.x = pb.k
@@ -26330,7 +26330,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  7 |     └─Hash Build     |       |       1 |
                             |  8 |       └─Table Scan   | pb    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [v]
                               1 - columns: [pa.id, pb.v]
                               2 - condition: pa.x = pb.k
@@ -26397,7 +26397,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build    |       |       1 |
                             |  5 |       └─Table Scan  | pb    |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [v]
                               1 - columns: [pa.id, pb.v]
                               2 - condition: pa.x = pb.k
@@ -26440,7 +26440,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  7 |     └─Hash Build     |       |       1 |
                             |  8 |       └─Table Scan   | pb    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [v, id]
                               1 - columns: [z.id, pa.id AS id1, pb.v]
                               2 - condition: pa.x = pb.k AND pa.y = pb.k
@@ -26496,7 +26496,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  10 |     └─Hash Build       |       |       1 |
                             |  11 |       └─Table Scan     | pb    |       1 |
                             --------------------------------------------------
-
+                            
                                0 - keys: [v, id1]
                                1 - columns: [pa.id, q.id AS id1, pb.v]
                                2 - condition: pa.x = pb.k AND pa.y = pb.k
@@ -27685,14 +27685,14 @@ public class JoinTest extends AbstractCairoTest {
                                 |* 4 |   │   └─Index Scan | ci     |       1 |
                                 |  5 |   └─Table Scan     | quotes |       1 |
                                 ----------------------------------------------
-
+                                
                                   0 - columns: [w.ts, w.sym, w.price, q.ts AS ts1, q.sym AS sym1, q.bid]
                                   1 - condition: w.sym = q.sym
                                   2 - columns: [ts, sym, price]
                                   3 - filter: rnd_double() < 2
                                   4 - keys: sym = 'A'
                                       covering index: sym
-
+                                
                                 Note
                                   - operation 3 computes each value when an operation above it first reads it
                                 """)
@@ -29768,7 +29768,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  20 |   │   └─Table Scan           | books     |       1 |
                             |  21 |   └─Table Scan               | quotes    |       1 |
                             ------------------------------------------------------------
-
+                            
                                0 - columns: [t.sym, t.ts, pos.qty, q.bid]
                                1 - condition: t.sym = q.sym
                                2 - condition: d.book = b.id
@@ -29777,7 +29777,7 @@ public class JoinTest extends AbstractCairoTest {
                                5 - condition: a.trader = tr.id
                                6 - condition: pos.account = a.id
                                7 - condition: t.sym = pos.sym
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -30304,7 +30304,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  17 |   └─Hash Build             |        |       1 |
                             |  18 |     └─Table Scan           | r      |       1 |
                             -------------------------------------------------------
-
+                            
                                0 - columns: [a0.k, a1.l, q.bid, r.k AS rk]
                                1 - condition: a0.k = r.k
                                3 - condition: a3.v = a2.s
@@ -30417,7 +30417,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  18 |     └─Hash Build               |        |       1 |
                             |  19 |       └─Table Scan             | z1     |       1 |
                             -----------------------------------------------------------
-
+                            
                                0 - columns: [c0.id AS i0, c1.id AS i1, c2.id AS i2, q.bid, r.id AS ri, z1.id AS zi]
                                1 - filter: c1.sym = c0.sym
                                2 - condition: r.id = z1.id
@@ -30525,13 +30525,13 @@ public class JoinTest extends AbstractCairoTest {
                             |  11 |   │   └─Table Scan       | params      |       1 |
                             |  12 |   └─Table Scan           | quotes      |       1 |
                             ----------------------------------------------------------
-
+                            
                                0 - columns: [t.sym, t.ts, q.bid]
                                1 - condition: t.sym = q.sym
                                2 - condition: v.id = p.venue
                                3 - condition: i.venue = v.id
                                4 - condition: t.sym = i.sym
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -30609,13 +30609,13 @@ public class JoinTest extends AbstractCairoTest {
                             |  11 |   │   └─Table Scan       | params      |       1 |
                             |  12 |   └─Table Scan           | quotes      |       1 |
                             ----------------------------------------------------------
-
+                            
                                0 - columns: [t.sym, t.ts, q.bid]
                                1 - condition: t.sym = q.sym
                                2 - condition: v.id = p.venue
                                3 - condition: i.venue = v.id
                                4 - condition: t.sym = i.sym
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -30696,7 +30696,7 @@ public class JoinTest extends AbstractCairoTest {
                             |  5 |   └─Build                  |        |       1 |
                             |  6 |     └─Table Scan           | f      |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - columns: [t.sym, t.k AS tk, f.k AS fk, q.bid]
                               1 - filter: f.k > t.k
                               2 - condition: t.sym = q.sym

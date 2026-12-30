@@ -268,7 +268,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                                     |  10 |     └─Build            |          |       1 |
                                     |  11 |       └─Table Scan     | %s |       1 |
                                     -----------------------------------------------------
-
+                                    
                                        0 - keys: [dk, ak, y]
                                        1 - columns: [a.k AS ak, c.y, b.k AS bk, d.k AS dk]
                                        3 - condition: a.x = d.k
@@ -362,7 +362,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  10 |   └─Build              |          |       1 |
                             |  11 |     └─Table Scan       | lp_ocj_c |       1 |
                             -----------------------------------------------------
-
+                            
                                0 - columns: [a.k AS ak, c.y, d.k AS dk]
                                2 - filter: coalesce(a.x, 0) < d.k
                                3 - condition: a.x = d.k
@@ -417,7 +417,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  11 |       └─Build            |          |       1 |
                             |  12 |         └─Table Scan     | lp_ocj_c |       1 |
                             -------------------------------------------------------
-
+                            
                                0 - keys: [dk]
                                1 - columns: [a.k AS ak, c.y, d.k AS dk]
                                2 - filter: d.k > 2 OR c.y > 10
@@ -492,7 +492,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                                 |   9 |   └─Build                  |            |       1 |
                                 |  10 |     └─Table Scan           | lp_cross_c |       1 |
                                 -----------------------------------------------------------
-
+                                
                                    0 - columns: [a.k, c.y, d.k AS dk]
                                    2 - filter: a.x >= d.k
                                    3 - condition: a.k = b.k
@@ -513,7 +513,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                                 |   9 |   └─Build                 |            |       1 |
                                 |  10 |     └─Table Scan          | lp_cross_c |       1 |
                                 ----------------------------------------------------------
-
+                                
                                    0 - columns: [a.k, c.y, d.k AS dk]
                                    2 - filter: a.x >= d.k
                                    3 - condition: a.k = b.k
@@ -577,7 +577,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                                 |  12 |   └─Hash Build               |            |       1 |
                                 |  13 |     └─Table Scan             | lp_cross_b |       1 |
                                 -------------------------------------------------------------
-
+                                
                                    0 - columns: [a.k, c.y, d.k AS dk, b2.k AS bk]
                                    1 - condition: d.k = b2.k
                                    3 - filter: a.x >= d.k
@@ -602,7 +602,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                                 |  12 |   └─Hash Build              |            |       1 |
                                 |  13 |     └─Table Scan            | lp_cross_b |       1 |
                                 ------------------------------------------------------------
-
+                                
                                    0 - columns: [a.k, c.y, d.k AS dk, b2.k AS bk]
                                    1 - condition: d.k = b2.k
                                    3 - filter: a.x >= d.k
@@ -677,7 +677,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                                 |  10 |     └─Build            |          |       1 |
                                 |  11 |       └─Table Scan     | lp_ocy_c |       1 |
                                 -----------------------------------------------------
-
+                                
                                    0 - keys: [dk, v, s]
                                    1 - columns: [x.v, c.s, y.k AS yk, d.k AS dk]
                                    3 - condition: y.k = d.k
@@ -776,7 +776,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  11 |     └─Hash Build         |          |       1 |
                             |  12 |       └─Table Scan       | lp_ocr_d |       1 |
                             -------------------------------------------------------
-
+                            
                                0 - keys: [dk]
                                1 - columns: [a.k AS ak, c.y, d.k AS dk]
                                2 - condition: a.x = d.k
@@ -833,7 +833,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  10 |     └─Hash Build       |          |       1 |
                             |  11 |       └─Table Scan     | lp_ocr_d |       1 |
                             -----------------------------------------------------
-
+                            
                                0 - keys: [dk]
                                1 - columns: [a.k AS ak, c.y, d.k AS dk]
                                2 - condition: a.x = d.k
@@ -1028,34 +1028,34 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |   9 |   └─Hash Build       |           |       1 |
                             |  10 |     └─Table Scan     | lp_comp_c |       1 |
                             ----------------------------------------------------
-
+                            
                                0 - values: [count(), sum(a.id), sum(c.k) AS sum1]
                                1 - condition: b.k = c.k
                                3 - condition: a.id = d.id
                             """)
                     .withPlan("""
-                    GroupBy vectorized: false
-                      values: [count(*),sum(a.id),sum(c.k)]
-                        Hash Join Light
-                          condition: c.k=b.k
-                            Cross Join
+                            GroupBy vectorized: false
+                              values: [count(*),sum(a.id),sum(c.k)]
                                 Hash Join Light
-                                  condition: d.id=a.id
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: lp_comp_a
+                                  condition: c.k=b.k
+                                    Cross Join
+                                        Hash Join Light
+                                          condition: d.id=a.id
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_comp_a
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: lp_comp_d
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: lp_comp_b
                                     Hash
                                         PageFrame
                                             Row forward scan
-                                            Frame forward scan on: lp_comp_d
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: lp_comp_b
-                            Hash
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: lp_comp_c
-                    """).returns("count\tsum\tsum1\n150\t3825\t3000\n");
+                                            Frame forward scan on: lp_comp_c
+                            """).returns("count\tsum\tsum1\n150\t3825\t3000\n");
             assertQuery(sql).noLeakCheck().fullFatJoins().noRandomAccess().expectSize().returns("count\tsum\tsum1\n150\t3825\t3000\n");
         });
     }
@@ -1177,14 +1177,14 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  6 |   └─Build          |            |       1 |
                             |  7 |     └─Table Scan   | lp_cross_a |       1 |
                             --------------------------------------------------
-
+                            
                               0 - values: [sum(a.id)]
                               2 - condition: b.k = c.k
                             """)
                     .withPlan("""
-                    GroupBy vectorized: false
-                      values: [sum(a.id)]
-                    """ + TRAILING_CROSS_PLAN.indent(4)).returns("sum\n500500\n");
+                            GroupBy vectorized: false
+                              values: [sum(a.id)]
+                            """ + TRAILING_CROSS_PLAN.indent(4)).returns("sum\n500500\n");
             assertQuery(sql).noLeakCheck().fullFatJoins().noRandomAccess().expectSize().returns("sum\n500500\n");
         });
     }
@@ -1205,12 +1205,12 @@ public class JoinPlanningTest extends AbstractCairoTest {
                     + "JOIN lp_cross_c c ON b.k=c.k WHERE b.rn > 0").noLeakCheck().noRandomAccess().expectSize()
                     .withBatchPlanContaining("└─Cross Join", "├─Hash Join", "condition: b.k = c.k", "└─Build")
                     .withPlanContaining("""
-                    GroupBy vectorized: false
-                      values: [sum(a.id)]
-                        Cross Join
-                            Hash Join Light
-                              condition: c.k=b.k
-                    """).returns("sum\n6\n");
+                            GroupBy vectorized: false
+                              values: [sum(a.id)]
+                                Cross Join
+                                    Hash Join Light
+                                      condition: c.k=b.k
+                            """).returns("sum\n6\n");
         });
     }
 
@@ -1235,14 +1235,14 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  6 |   └─Build          |            |       1 |
                             |  7 |     └─Table Scan   | lp_cross_a |       1 |
                             --------------------------------------------------
-
+                            
                               0 - values: [sum(a.id)]
                               2 - condition: b.k = c.k
                             """)
                     .withPlan("""
-                    GroupBy vectorized: false
-                      values: [sum(a.id)]
-                    """ + TRAILING_CROSS_PLAN.indent(4)).returns("sum\n500500\n");
+                            GroupBy vectorized: false
+                              values: [sum(a.id)]
+                            """ + TRAILING_CROSS_PLAN.indent(4)).returns("sum\n500500\n");
             assertQuery("SELECT sum(a.id), sum(b.rn) FROM " + join).noLeakCheck().noRandomAccess().expectSize()
                     .withBatchPlan("""
                             ----------------------------------------------------
@@ -1259,7 +1259,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  8 |   └─Build            |            |       1 |
                             |  9 |     └─Table Scan     | lp_cross_a |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - values: [sum(a.id), sum(b.rn) AS sum1]
                               2 - condition: b.k = c.k
                               3 - columns: [k, rn]
@@ -1267,24 +1267,24 @@ public class JoinPlanningTest extends AbstractCairoTest {
                                   frame: range between unbounded preceding and current row
                             """)
                     .withPlan("""
-                    GroupBy vectorized: false
-                      values: [sum(a.id),sum(b.rn)]
-                        Cross Join
-                            Hash Join Light
-                              condition: c.k=b.k
-                                Window
-                                  functions: [row_number()]
+                            GroupBy vectorized: false
+                              values: [sum(a.id),sum(b.rn)]
+                                Cross Join
+                                    Hash Join Light
+                                      condition: c.k=b.k
+                                        Window
+                                          functions: [row_number()]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_cross_b
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_cross_c
                                     PageFrame
                                         Row forward scan
-                                        Frame forward scan on: lp_cross_b
-                                Hash
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: lp_cross_c
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: lp_cross_a
-                    """).returns("sum\tsum1\n500500\t10000000\n");
+                                        Frame forward scan on: lp_cross_a
+                            """).returns("sum\tsum1\n500500\t10000000\n");
         });
     }
 
@@ -1314,32 +1314,32 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  7 |   └─Build          |            |       1 |
                             |  8 |     └─Table Scan   | lp_cross_a |       1 |
                             --------------------------------------------------
-
+                            
                               0 - values: [sum(a.id)]
                               2 - condition: b.k = c.k
                               3 - keys: [k]
                                   values: []
                             """)
                     .withPlan("""
-                    GroupBy vectorized: false
-                      values: [sum(a.id)]
-                        Cross Join
-                            Hash Join Light
-                              condition: c.k=b.k
-                                GroupBy vectorized: true workers: 1
-                                  keys: [k]
-                                  values: [count(*)]
+                            GroupBy vectorized: false
+                              values: [sum(a.id)]
+                                Cross Join
+                                    Hash Join Light
+                                      condition: c.k=b.k
+                                        GroupBy vectorized: true workers: 1
+                                          keys: [k]
+                                          values: [count(*)]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_cross_b
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_cross_c
                                     PageFrame
                                         Row forward scan
-                                        Frame forward scan on: lp_cross_b
-                                Hash
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: lp_cross_c
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: lp_cross_a
-                    """).returns("sum\n6\n");
+                                        Frame forward scan on: lp_cross_a
+                            """).returns("sum\n6\n");
             assertQuery("SELECT sum(a.id) FROM " + join + " WHERE b.rn > 0").noLeakCheck().noRandomAccess().expectSize()
                     .withBatchPlan("""
                             ---------------------------------------------------------
@@ -1357,7 +1357,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |   9 |   └─Hash Build           |            |       1 |
                             |  10 |     └─Table Scan         | lp_cross_c |       1 |
                             ---------------------------------------------------------
-
+                            
                                0 - values: [sum(a.id)]
                                1 - condition: b.k = c.k
                                4 - columns: [k]
@@ -1366,34 +1366,34 @@ public class JoinPlanningTest extends AbstractCairoTest {
                                    frame: range between unbounded preceding and current row
                                7 - keys: [k]
                                    values: []
-
+                            
                             Note
                               - operation 2 builds the input that reports fewer rows when it executes and probes the other
                             """)
                     .withPlan("""
-                    GroupBy vectorized: false
-                      values: [sum(a.id)]
-                        Hash Join Light
-                          condition: c.k=b.k
-                            Cross Join
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: lp_cross_a
-                                SelectedRecord
-                                    Filter filter: 0<rn
-                                        Window
-                                          functions: [row_number()]
-                                            GroupBy vectorized: true workers: 1
-                                              keys: [k]
-                                              values: [count(*)]
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: lp_cross_b
-                            Hash
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: lp_cross_c
-                    """).returns("sum\n6\n");
+                            GroupBy vectorized: false
+                              values: [sum(a.id)]
+                                Hash Join Light
+                                  condition: c.k=b.k
+                                    Cross Join
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: lp_cross_a
+                                        SelectedRecord
+                                            Filter filter: 0<rn
+                                                Window
+                                                  functions: [row_number()]
+                                                    GroupBy vectorized: true workers: 1
+                                                      keys: [k]
+                                                      values: [count(*)]
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: lp_cross_b
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: lp_cross_c
+                            """).returns("sum\n6\n");
         });
     }
 
@@ -1444,42 +1444,42 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |   9 |   └─Build            |            |       1 |
                             |  10 |     └─Table Scan     | lp_outer_a |       1 |
                             -----------------------------------------------------
-
+                            
                                0 - values: [count()]
                                2 - condition: c.id = d.id
                                3 - condition: b.id = c.id
                             """)
                     .withPlan("""
-                    Count
-                        Cross Join
-                            Hash Left Outer Join Light
-                              condition: d.id=c.id
-                    """ + keyed.indent(12) + "            Hash\n" + scanD.indent(16) + scanA.indent(8)).returns("count\n2000\n");
+                            Count
+                                Cross Join
+                                    Hash Left Outer Join Light
+                                      condition: d.id=c.id
+                            """ + keyed.indent(12) + "            Hash\n" + scanD.indent(16) + scanA.indent(8)).returns("count\n2000\n");
             assertQuery(leftSql).noLeakCheck().fullFatJoins().noRandomAccess().expectSize().returns("count\n2000\n");
             assertQuery("SELECT count(), sum(a.id), sum(d.id) FROM " + join + "LEFT JOIN lp_outer_d d ON c.id > d.id")
                     .noLeakCheck().noRandomAccess().expectSize()
-                            .withBatchPlan("""
-                                    ----------------------------------------------------------
-                                    |  Id | Operation                 | Table      | Workers |
-                                    ----------------------------------------------------------
-                                    |   0 | Group By                  |            |       1 |
-                                    |   1 | └─Cross Join              |            |       1 |
-                                    |*  2 |   ├─Nested Loop Left Join |            |       1 |
-                                    |*  3 |   │ ├─Hash Join           |            |       1 |
-                                    |   4 |   │ │ ├─Table Scan        | lp_outer_b |       1 |
-                                    |   5 |   │ │ └─Hash Build        |            |       1 |
-                                    |   6 |   │ │   └─Table Scan      | lp_outer_c |       1 |
-                                    |   7 |   │ └─Build               |            |       1 |
-                                    |   8 |   │   └─Table Scan        | lp_outer_d |       1 |
-                                    |   9 |   └─Build                 |            |       1 |
-                                    |  10 |     └─Table Scan          | lp_outer_a |       1 |
-                                    ----------------------------------------------------------
-
-                                       0 - values: [count(), sum(a.id), sum(d.id) AS sum1]
-                                       2 - filter: c.id > d.id
-                                       3 - condition: b.id = c.id
-                                    """)
-                            .withPlan("""
+                    .withBatchPlan("""
+                            ----------------------------------------------------------
+                            |  Id | Operation                 | Table      | Workers |
+                            ----------------------------------------------------------
+                            |   0 | Group By                  |            |       1 |
+                            |   1 | └─Cross Join              |            |       1 |
+                            |*  2 |   ├─Nested Loop Left Join |            |       1 |
+                            |*  3 |   │ ├─Hash Join           |            |       1 |
+                            |   4 |   │ │ ├─Table Scan        | lp_outer_b |       1 |
+                            |   5 |   │ │ └─Hash Build        |            |       1 |
+                            |   6 |   │ │   └─Table Scan      | lp_outer_c |       1 |
+                            |   7 |   │ └─Build               |            |       1 |
+                            |   8 |   │   └─Table Scan        | lp_outer_d |       1 |
+                            |   9 |   └─Build                 |            |       1 |
+                            |  10 |     └─Table Scan          | lp_outer_a |       1 |
+                            ----------------------------------------------------------
+                            
+                               0 - values: [count(), sum(a.id), sum(d.id) AS sum1]
+                               2 - filter: c.id > d.id
+                               3 - condition: b.id = c.id
+                            """)
+                    .withPlan("""
                             GroupBy vectorized: false
                               values: [count(*),sum(a.id),sum(d.id)]
                                 Cross Join
@@ -1490,28 +1490,28 @@ public class JoinPlanningTest extends AbstractCairoTest {
                     .returns("count\tsum\tsum1\n2000\t1001000\t1000\n");
             assertQuery("SELECT count(), sum(a.id), sum(c.id), sum(d.id) FROM " + join + "RIGHT JOIN lp_outer_d d ON c.id = d.id")
                     .noLeakCheck().noRandomAccess().expectSize()
-                            .withBatchPlan("""
-                                    -----------------------------------------------------
-                                    |  Id | Operation            | Table      | Workers |
-                                    -----------------------------------------------------
-                                    |   0 | Group By             |            |       1 |
-                                    |   1 | └─Outer Cross Join   |            |       1 |
-                                    |*  2 |   ├─Hash Right Join  |            |       1 |
-                                    |*  3 |   │ ├─Hash Join      |            |       1 |
-                                    |   4 |   │ │ ├─Table Scan   | lp_outer_b |       1 |
-                                    |   5 |   │ │ └─Hash Build   |            |       1 |
-                                    |   6 |   │ │   └─Table Scan | lp_outer_c |       1 |
-                                    |   7 |   │ └─Hash Build     |            |       1 |
-                                    |   8 |   │   └─Table Scan   | lp_outer_d |       1 |
-                                    |   9 |   └─Build            |            |       1 |
-                                    |  10 |     └─Table Scan     | lp_outer_a |       1 |
-                                    -----------------------------------------------------
-
-                                       0 - values: [count(), sum(a.id), sum(c.id) AS sum1, sum(d.id) AS sum2]
-                                       2 - condition: c.id = d.id
-                                       3 - condition: b.id = c.id
-                                    """)
-                            .withPlan("""
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            |  Id | Operation            | Table      | Workers |
+                            -----------------------------------------------------
+                            |   0 | Group By             |            |       1 |
+                            |   1 | └─Outer Cross Join   |            |       1 |
+                            |*  2 |   ├─Hash Right Join  |            |       1 |
+                            |*  3 |   │ ├─Hash Join      |            |       1 |
+                            |   4 |   │ │ ├─Table Scan   | lp_outer_b |       1 |
+                            |   5 |   │ │ └─Hash Build   |            |       1 |
+                            |   6 |   │ │   └─Table Scan | lp_outer_c |       1 |
+                            |   7 |   │ └─Hash Build     |            |       1 |
+                            |   8 |   │   └─Table Scan   | lp_outer_d |       1 |
+                            |   9 |   └─Build            |            |       1 |
+                            |  10 |     └─Table Scan     | lp_outer_a |       1 |
+                            -----------------------------------------------------
+                            
+                               0 - values: [count(), sum(a.id), sum(c.id) AS sum1, sum(d.id) AS sum2]
+                               2 - condition: c.id = d.id
+                               3 - condition: b.id = c.id
+                            """)
+                    .withPlan("""
                             GroupBy vectorized: false
                               values: [count(*),sum(a.id),sum(c.id),sum(d.id)]
                                 Outer Cross Join
@@ -1553,40 +1553,40 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  12 |   └─Build                   |              |       1 |
                             |  13 |     └─Table Scan            | lp_keyless_a |       1 |
                             --------------------------------------------------------------
-
+                            
                                0 - values: [count(), sum(a.id), sum(c.id) AS sum1, sum(e.id) AS sum2]
                                2 - condition: d.id = e.id
                                3 - filter: true
                                4 - condition: b.id = c.id
                             """)
                     .withPlan("""
-                    GroupBy vectorized: false
-                      values: [count(*),sum(a.id),sum(c.id),sum(e.id)]
-                        Cross Join
-                            Hash Join Light
-                              condition: e.id=d.id
-                                Nested Loop Left Join
-                                  filter: true
+                            GroupBy vectorized: false
+                              values: [count(*),sum(a.id),sum(c.id),sum(e.id)]
+                                Cross Join
                                     Hash Join Light
-                                      condition: c.id=b.id
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: lp_keyless_b
+                                      condition: e.id=d.id
+                                        Nested Loop Left Join
+                                          filter: true
+                                            Hash Join Light
+                                              condition: c.id=b.id
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: lp_keyless_b
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: lp_keyless_c
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_keyless_d
                                         Hash
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: lp_keyless_c
+                                                Frame forward scan on: lp_keyless_e
                                     PageFrame
                                         Row forward scan
-                                        Frame forward scan on: lp_keyless_d
-                                Hash
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: lp_keyless_e
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: lp_keyless_a
-                    """).returns("count\tsum\tsum1\tsum2\n2000\t1001000\t3000\t2000\n");
+                                        Frame forward scan on: lp_keyless_a
+                            """).returns("count\tsum\tsum1\tsum2\n2000\t1001000\t3000\t2000\n");
             assertQuery(sql).noLeakCheck().fullFatJoins().noRandomAccess().expectSize()
                     .returns("count\tsum\tsum1\tsum2\n2000\t1001000\t3000\t2000\n");
             assertQuery("SELECT count(), sum(a.id), sum(e.id) FROM " + join + "LEFT JOIN lp_keyless_d d2 ON true JOIN lp_keyless_e e ON e.id = d2.id")
@@ -1658,43 +1658,43 @@ public class JoinPlanningTest extends AbstractCairoTest {
             execute("INSERT INTO lp_cross_c VALUES (1)");
             assertQuery("SELECT twap(a.id, a.ts) FROM lp_cross_a a CROSS JOIN (SELECT rnd_int(1, 2, 0) * 0 + 1 k FROM long_sequence(2)) b "
                     + "JOIN lp_cross_c c ON b.k = c.k").noLeakCheck().inferRandomAccess().sizeMayVary()
-                            .withBatchPlan("""
-                                    ----------------------------------------------------------
-                                    | Id | Operation               | Table         | Workers |
-                                    ----------------------------------------------------------
-                                    |  0 | Group By                |               |       1 |
-                                    |* 1 | └─Hash Join             |               |       1 |
-                                    |  2 |   ├─Cross Join          |               |       1 |
-                                    |  3 |   │ ├─Table Scan        | lp_cross_a    |       1 |
-                                    |  4 |   │ └─Build             |               |       1 |
-                                    |  5 |   │   └─Projection      |               |       1 |
-                                    |  6 |   │     └─Function Scan | long_sequence |       1 |
-                                    |  7 |   └─Hash Build          |               |       1 |
-                                    |  8 |     └─Table Scan        | lp_cross_c    |       1 |
-                                    ----------------------------------------------------------
-
-                                      0 - values: [twap(a.id, a.ts)]
-                                      1 - condition: b.k = c.k
-                                      5 - columns: [rnd_int(1, 2, 0) * 0 + 1 AS k]
-                                      6 - count: 2
-                                    """)
-                            .withPlan("""
-                    GroupBy vectorized: false
-                      values: [twap(a.id,a.ts)]
-                        Hash Join Light
-                          condition: c.k=b.k
-                            Cross Join
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: lp_cross_a
-                                VirtualRecord
-                                  functions: [rnd_int(1,2,0)*0+1]
-                                    long_sequence count: 2
-                            Hash
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: lp_cross_c
-                    """).returns("twap\n1.5\n");
+                    .withBatchPlan("""
+                            ----------------------------------------------------------
+                            | Id | Operation               | Table         | Workers |
+                            ----------------------------------------------------------
+                            |  0 | Group By                |               |       1 |
+                            |* 1 | └─Hash Join             |               |       1 |
+                            |  2 |   ├─Cross Join          |               |       1 |
+                            |  3 |   │ ├─Table Scan        | lp_cross_a    |       1 |
+                            |  4 |   │ └─Build             |               |       1 |
+                            |  5 |   │   └─Projection      |               |       1 |
+                            |  6 |   │     └─Function Scan | long_sequence |       1 |
+                            |  7 |   └─Hash Build          |               |       1 |
+                            |  8 |     └─Table Scan        | lp_cross_c    |       1 |
+                            ----------------------------------------------------------
+                            
+                              0 - values: [twap(a.id, a.ts)]
+                              1 - condition: b.k = c.k
+                              5 - columns: [rnd_int(1, 2, 0) * 0 + 1 AS k]
+                              6 - count: 2
+                            """)
+                    .withPlan("""
+                            GroupBy vectorized: false
+                              values: [twap(a.id,a.ts)]
+                                Hash Join Light
+                                  condition: c.k=b.k
+                                    Cross Join
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: lp_cross_a
+                                        VirtualRecord
+                                          functions: [rnd_int(1,2,0)*0+1]
+                                            long_sequence count: 2
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: lp_cross_c
+                            """).returns("twap\n1.5\n");
         });
     }
 
@@ -1710,12 +1710,12 @@ public class JoinPlanningTest extends AbstractCairoTest {
             assertQuery(sql).noLeakCheck().noRandomAccess().expectSize()
                     .withBatchPlanContaining("└─Cross Join", "├─Table Scan       | lp_large_a", "└─Build", "└─Hash Join")
                     .withPlanContaining("""
-                        Cross Join
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: lp_large_a
-                            Materialize
-                    """).returns(result);
+                                Cross Join
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: lp_large_a
+                                    Materialize
+                            """).returns(result);
             assertQuery(sql).noLeakCheck().fullFatJoins().noRandomAccess().expectSize().returns(result);
         });
     }
@@ -1744,14 +1744,14 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  6 |   └─Build          |            |       1 |
                             |  7 |     └─Table Scan   | lp_cross_a |       1 |
                             --------------------------------------------------
-
+                            
                               0 - values: [first(a.id), last(a.id), count()]
                               2 - condition: b.k = c.k
                             """)
                     .withPlan("""
-                    GroupBy vectorized: false
-                      values: [first(a.id),last(a.id),count(*)]
-                    """ + TRAILING_CROSS_PLAN.indent(4)).returns("first\tlast\tcount\n1\t3\t6\n");
+                            GroupBy vectorized: false
+                              values: [first(a.id),last(a.id),count(*)]
+                            """ + TRAILING_CROSS_PLAN.indent(4)).returns("first\tlast\tcount\n1\t3\t6\n");
             assertQuery("SELECT string_agg(a.id::VARCHAR, ',') s FROM " + join).noLeakCheck().inferRandomAccess().sizeMayVary()
                     .withBatchPlan("""
                             --------------------------------------------------
@@ -1766,14 +1766,14 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  6 |   └─Build          |            |       1 |
                             |  7 |     └─Table Scan   | lp_cross_a |       1 |
                             --------------------------------------------------
-
+                            
                               0 - values: [string_agg(a.id::VARCHAR, ',') AS s]
                               2 - condition: b.k = c.k
                             """)
                     .withPlan("""
-                    GroupBy vectorized: false
-                      values: [string_agg(a.id::varchar,,)]
-                    """ + TRAILING_CROSS_PLAN.indent(4)).returns("s\n1,2,3,1,2,3\n");
+                            GroupBy vectorized: false
+                              values: [string_agg(a.id::varchar,,)]
+                            """ + TRAILING_CROSS_PLAN.indent(4)).returns("s\n1,2,3,1,2,3\n");
             assertQuery("SELECT a.id, row_number() OVER () rn FROM " + join).noLeakCheck().inferRandomAccess().sizeMayVary()
                     .withBatchPlan("""
                             ------------------------------------------------------
@@ -1790,7 +1790,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  8 |       └─Build          |            |       1 |
                             |  9 |         └─Table Scan   | lp_cross_a |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - columns: [a.id, rn]
                               1 - functions: [row_number() AS rn]
                                   frame: range between unbounded preceding and current row
@@ -1798,44 +1798,44 @@ public class JoinPlanningTest extends AbstractCairoTest {
                               4 - condition: b.k = c.k
                             """)
                     .withPlan("""
-                    Window
-                      functions: [row_number()]
-                        SelectedRecord
-                    """ + TRAILING_CROSS_PLAN.indent(8)).returns("""
-                    id\trn
-                    1\t1
-                    2\t2
-                    3\t3
-                    1\t4
-                    2\t5
-                    3\t6
-                    """);
+                            Window
+                              functions: [row_number()]
+                                SelectedRecord
+                            """ + TRAILING_CROSS_PLAN.indent(8)).returns("""
+                            id\trn
+                            1\t1
+                            2\t2
+                            3\t3
+                            1\t4
+                            2\t5
+                            3\t6
+                            """);
             assertQuery("SELECT sum(rn) FROM (SELECT a.id, row_number() OVER (ORDER BY a.id) rn FROM " + join + ")")
                     .noLeakCheck().inferRandomAccess().sizeMayVary()
-                            .withBatchPlan("""
-                                    ------------------------------------------------------
-                                    | Id | Operation              | Table      | Workers |
-                                    ------------------------------------------------------
-                                    |  0 | Group By               |            |       1 |
-                                    |  1 | └─Cached Window        |            |       1 |
-                                    |  2 |   └─Projection         |            |       1 |
-                                    |  3 |     └─Cross Join       |            |       1 |
-                                    |* 4 |       ├─Hash Join      |            |       1 |
-                                    |  5 |       │ ├─Table Scan   | lp_cross_b |       1 |
-                                    |  6 |       │ └─Hash Build   |            |       1 |
-                                    |  7 |       │   └─Table Scan | lp_cross_c |       1 |
-                                    |  8 |       └─Build          |            |       1 |
-                                    |  9 |         └─Table Scan   | lp_cross_a |       1 |
-                                    ------------------------------------------------------
-
-                                      0 - values: [sum(rn)]
-                                      1 - functions: [row_number() AS rn]
-                                          order by: [a.id]
-                                          frame: range between unbounded preceding and current row
-                                      2 - columns: [a.id]
-                                      4 - condition: b.k = c.k
-                                    """)
-                            .withPlan("""
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation              | Table      | Workers |
+                            ------------------------------------------------------
+                            |  0 | Group By               |            |       1 |
+                            |  1 | └─Cached Window        |            |       1 |
+                            |  2 |   └─Projection         |            |       1 |
+                            |  3 |     └─Cross Join       |            |       1 |
+                            |* 4 |       ├─Hash Join      |            |       1 |
+                            |  5 |       │ ├─Table Scan   | lp_cross_b |       1 |
+                            |  6 |       │ └─Hash Build   |            |       1 |
+                            |  7 |       │   └─Table Scan | lp_cross_c |       1 |
+                            |  8 |       └─Build          |            |       1 |
+                            |  9 |         └─Table Scan   | lp_cross_a |       1 |
+                            ------------------------------------------------------
+                            
+                              0 - values: [sum(rn)]
+                              1 - functions: [row_number() AS rn]
+                                  order by: [a.id]
+                                  frame: range between unbounded preceding and current row
+                              2 - columns: [a.id]
+                              4 - condition: b.k = c.k
+                            """)
+                    .withPlan("""
                             GroupBy vectorized: false
                               values: [sum(rn)]
                                 CachedWindow
@@ -1844,30 +1844,30 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             """ + TRAILING_CROSS_PLAN.indent(12)).returns("sum\n21\n");
             assertQuery("SELECT a.id, b.k, avg(a.id, 'alpha', 0.5) OVER (ORDER BY a.ts, b.k) e FROM " + join)
                     .noLeakCheck().inferRandomAccess().sizeMayVary()
-                            .withBatchPlan("""
-                                    ------------------------------------------------------
-                                    | Id | Operation              | Table      | Workers |
-                                    ------------------------------------------------------
-                                    |  0 | Projection             |            |       1 |
-                                    |  1 | └─Cached Window        |            |       1 |
-                                    |  2 |   └─Projection         |            |       1 |
-                                    |  3 |     └─Cross Join       |            |       1 |
-                                    |* 4 |       ├─Hash Join      |            |       1 |
-                                    |  5 |       │ ├─Table Scan   | lp_cross_b |       1 |
-                                    |  6 |       │ └─Hash Build   |            |       1 |
-                                    |  7 |       │   └─Table Scan | lp_cross_c |       1 |
-                                    |  8 |       └─Build          |            |       1 |
-                                    |  9 |         └─Table Scan   | lp_cross_a |       1 |
-                                    ------------------------------------------------------
-
-                                      0 - columns: [a.id, b.k, e]
-                                      1 - functions: [avg(a.id, 'alpha', 0.5) AS e]
-                                          order by: [a.ts, b.k]
-                                          frame: range between unbounded preceding and current row
-                                      2 - columns: [a.id, a.ts, b.k]
-                                      4 - condition: b.k = c.k
-                                    """)
-                            .withPlan("""
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation              | Table      | Workers |
+                            ------------------------------------------------------
+                            |  0 | Projection             |            |       1 |
+                            |  1 | └─Cached Window        |            |       1 |
+                            |  2 |   └─Projection         |            |       1 |
+                            |  3 |     └─Cross Join       |            |       1 |
+                            |* 4 |       ├─Hash Join      |            |       1 |
+                            |  5 |       │ ├─Table Scan   | lp_cross_b |       1 |
+                            |  6 |       │ └─Hash Build   |            |       1 |
+                            |  7 |       │   └─Table Scan | lp_cross_c |       1 |
+                            |  8 |       └─Build          |            |       1 |
+                            |  9 |         └─Table Scan   | lp_cross_a |       1 |
+                            ------------------------------------------------------
+                            
+                              0 - columns: [a.id, b.k, e]
+                              1 - functions: [avg(a.id, 'alpha', 0.5) AS e]
+                                  order by: [a.ts, b.k]
+                                  frame: range between unbounded preceding and current row
+                              2 - columns: [a.id, a.ts, b.k]
+                              4 - condition: b.k = c.k
+                            """)
+                    .withPlan("""
                             CachedWindow
                               orderedFunctions: [[ts, k] => [avg(id, 'alpha', 0.5) over (rows between unbounded preceding and current row)]]
                                 SelectedRecord
@@ -1882,30 +1882,30 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT a.id, b.k, avg(a.id, 'alpha', 0.5, a.id) OVER (ORDER BY a.ts, b.k) e FROM " + join)
                     .noLeakCheck().inferRandomAccess().sizeMayVary()
-                            .withBatchPlan("""
-                                    ------------------------------------------------------
-                                    | Id | Operation              | Table      | Workers |
-                                    ------------------------------------------------------
-                                    |  0 | Projection             |            |       1 |
-                                    |  1 | └─Cached Window        |            |       1 |
-                                    |  2 |   └─Projection         |            |       1 |
-                                    |  3 |     └─Cross Join       |            |       1 |
-                                    |* 4 |       ├─Hash Join      |            |       1 |
-                                    |  5 |       │ ├─Table Scan   | lp_cross_b |       1 |
-                                    |  6 |       │ └─Hash Build   |            |       1 |
-                                    |  7 |       │   └─Table Scan | lp_cross_c |       1 |
-                                    |  8 |       └─Build          |            |       1 |
-                                    |  9 |         └─Table Scan   | lp_cross_a |       1 |
-                                    ------------------------------------------------------
-
-                                      0 - columns: [a.id, b.k, e]
-                                      1 - functions: [avg(a.id, 'alpha', 0.5, a.id) AS e]
-                                          order by: [a.ts, b.k]
-                                          frame: range between unbounded preceding and current row
-                                      2 - columns: [a.id, a.ts, b.k]
-                                      4 - condition: b.k = c.k
-                                    """)
-                            .withPlan("""
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation              | Table      | Workers |
+                            ------------------------------------------------------
+                            |  0 | Projection             |            |       1 |
+                            |  1 | └─Cached Window        |            |       1 |
+                            |  2 |   └─Projection         |            |       1 |
+                            |  3 |     └─Cross Join       |            |       1 |
+                            |* 4 |       ├─Hash Join      |            |       1 |
+                            |  5 |       │ ├─Table Scan   | lp_cross_b |       1 |
+                            |  6 |       │ └─Hash Build   |            |       1 |
+                            |  7 |       │   └─Table Scan | lp_cross_c |       1 |
+                            |  8 |       └─Build          |            |       1 |
+                            |  9 |         └─Table Scan   | lp_cross_a |       1 |
+                            ------------------------------------------------------
+                            
+                              0 - columns: [a.id, b.k, e]
+                              1 - functions: [avg(a.id, 'alpha', 0.5, a.id) AS e]
+                                  order by: [a.ts, b.k]
+                                  frame: range between unbounded preceding and current row
+                              2 - columns: [a.id, a.ts, b.k]
+                              4 - condition: b.k = c.k
+                            """)
+                    .withPlan("""
                             CachedWindow
                               orderedFunctions: [[ts, k] => [avg(id, 'alpha', 0.5, id) over (rows between unbounded preceding and current row)]]
                                 SelectedRecord
@@ -1920,30 +1920,30 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT a.id, b.k, sum(a.id) OVER (ORDER BY a.ts, b.k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) s FROM " + join)
                     .noLeakCheck().inferRandomAccess().sizeMayVary()
-                            .withBatchPlan("""
-                                    ------------------------------------------------------
-                                    | Id | Operation              | Table      | Workers |
-                                    ------------------------------------------------------
-                                    |  0 | Projection             |            |       1 |
-                                    |  1 | └─Cached Window        |            |       1 |
-                                    |  2 |   └─Projection         |            |       1 |
-                                    |  3 |     └─Cross Join       |            |       1 |
-                                    |* 4 |       ├─Hash Join      |            |       1 |
-                                    |  5 |       │ ├─Table Scan   | lp_cross_b |       1 |
-                                    |  6 |       │ └─Hash Build   |            |       1 |
-                                    |  7 |       │   └─Table Scan | lp_cross_c |       1 |
-                                    |  8 |       └─Build          |            |       1 |
-                                    |  9 |         └─Table Scan   | lp_cross_a |       1 |
-                                    ------------------------------------------------------
-
-                                      0 - columns: [a.id, b.k, s]
-                                      1 - functions: [sum(a.id) AS s]
-                                          order by: [a.ts, b.k]
-                                          frame: rows between 1 preceding and current row
-                                      2 - columns: [a.id, a.ts, b.k]
-                                      4 - condition: b.k = c.k
-                                    """)
-                            .withPlan("""
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation              | Table      | Workers |
+                            ------------------------------------------------------
+                            |  0 | Projection             |            |       1 |
+                            |  1 | └─Cached Window        |            |       1 |
+                            |  2 |   └─Projection         |            |       1 |
+                            |  3 |     └─Cross Join       |            |       1 |
+                            |* 4 |       ├─Hash Join      |            |       1 |
+                            |  5 |       │ ├─Table Scan   | lp_cross_b |       1 |
+                            |  6 |       │ └─Hash Build   |            |       1 |
+                            |  7 |       │   └─Table Scan | lp_cross_c |       1 |
+                            |  8 |       └─Build          |            |       1 |
+                            |  9 |         └─Table Scan   | lp_cross_a |       1 |
+                            ------------------------------------------------------
+                            
+                              0 - columns: [a.id, b.k, s]
+                              1 - functions: [sum(a.id) AS s]
+                                  order by: [a.ts, b.k]
+                                  frame: rows between 1 preceding and current row
+                              2 - columns: [a.id, a.ts, b.k]
+                              4 - condition: b.k = c.k
+                            """)
+                    .withPlan("""
                             CachedWindow
                               orderedFunctions: [[ts, k] => [sum(id) over ( rows between 1 preceding and current row)]]
                                 SelectedRecord
@@ -1958,30 +1958,30 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT a.id, b.k, lag(a.id) OVER (ORDER BY a.ts, b.k) p FROM " + join)
                     .noLeakCheck().inferRandomAccess().sizeMayVary()
-                            .withBatchPlan("""
-                                    ------------------------------------------------------
-                                    | Id | Operation              | Table      | Workers |
-                                    ------------------------------------------------------
-                                    |  0 | Projection             |            |       1 |
-                                    |  1 | └─Cached Window        |            |       1 |
-                                    |  2 |   └─Projection         |            |       1 |
-                                    |  3 |     └─Cross Join       |            |       1 |
-                                    |* 4 |       ├─Hash Join      |            |       1 |
-                                    |  5 |       │ ├─Table Scan   | lp_cross_b |       1 |
-                                    |  6 |       │ └─Hash Build   |            |       1 |
-                                    |  7 |       │   └─Table Scan | lp_cross_c |       1 |
-                                    |  8 |       └─Build          |            |       1 |
-                                    |  9 |         └─Table Scan   | lp_cross_a |       1 |
-                                    ------------------------------------------------------
-
-                                      0 - columns: [a.id, b.k, p]
-                                      1 - functions: [lag(a.id) AS p]
-                                          order by: [a.ts, b.k]
-                                          frame: range between unbounded preceding and current row
-                                      2 - columns: [a.id, a.ts, b.k]
-                                      4 - condition: b.k = c.k
-                                    """)
-                            .withPlan("""
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation              | Table      | Workers |
+                            ------------------------------------------------------
+                            |  0 | Projection             |            |       1 |
+                            |  1 | └─Cached Window        |            |       1 |
+                            |  2 |   └─Projection         |            |       1 |
+                            |  3 |     └─Cross Join       |            |       1 |
+                            |* 4 |       ├─Hash Join      |            |       1 |
+                            |  5 |       │ ├─Table Scan   | lp_cross_b |       1 |
+                            |  6 |       │ └─Hash Build   |            |       1 |
+                            |  7 |       │   └─Table Scan | lp_cross_c |       1 |
+                            |  8 |       └─Build          |            |       1 |
+                            |  9 |         └─Table Scan   | lp_cross_a |       1 |
+                            ------------------------------------------------------
+                            
+                              0 - columns: [a.id, b.k, p]
+                              1 - functions: [lag(a.id) AS p]
+                                  order by: [a.ts, b.k]
+                                  frame: range between unbounded preceding and current row
+                              2 - columns: [a.id, a.ts, b.k]
+                              4 - condition: b.k = c.k
+                            """)
+                    .withPlan("""
                             CachedWindow
                               orderedFunctions: [[ts, k] => [lag(id, 1, NULL) over ()]]
                                 SelectedRecord
@@ -2009,123 +2009,123 @@ public class JoinPlanningTest extends AbstractCairoTest {
             final String join = "lp_cross_a a CROSS JOIN lp_cross_b b JOIN lp_cross_c c ON b.k=c.k";
             assertQuery("SELECT count() FROM (SELECT a.id, row_number() OVER (ORDER BY a.id) rn FROM " + join + ")")
                     .noLeakCheck().noRandomAccess().expectSize()
-                            .withBatchPlan("""
-                                    --------------------------------------------------
-                                    | Id | Operation          | Table      | Workers |
-                                    --------------------------------------------------
-                                    |  0 | Group By           |            |       1 |
-                                    |  1 | └─Cross Join       |            |       1 |
-                                    |* 2 |   ├─Hash Join      |            |       1 |
-                                    |  3 |   │ ├─Table Scan   | lp_cross_b |       1 |
-                                    |  4 |   │ └─Hash Build   |            |       1 |
-                                    |  5 |   │   └─Table Scan | lp_cross_c |       1 |
-                                    |  6 |   └─Build          |            |       1 |
-                                    |  7 |     └─Table Scan   | lp_cross_a |       1 |
-                                    --------------------------------------------------
-
-                                      0 - values: [count()]
-                                      2 - condition: b.k = c.k
-                                    """)
-                            .withPlan("""
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation          | Table      | Workers |
+                            --------------------------------------------------
+                            |  0 | Group By           |            |       1 |
+                            |  1 | └─Cross Join       |            |       1 |
+                            |* 2 |   ├─Hash Join      |            |       1 |
+                            |  3 |   │ ├─Table Scan   | lp_cross_b |       1 |
+                            |  4 |   │ └─Hash Build   |            |       1 |
+                            |  5 |   │   └─Table Scan | lp_cross_c |       1 |
+                            |  6 |   └─Build          |            |       1 |
+                            |  7 |     └─Table Scan   | lp_cross_a |       1 |
+                            --------------------------------------------------
+                            
+                              0 - values: [count()]
+                              2 - condition: b.k = c.k
+                            """)
+                    .withPlan("""
                             Count
                             """ + TRAILING_CROSS_PLAN.indent(4)).returns("count\n3\n");
             assertQuery("SELECT count() FROM (SELECT a.id + 1 x, sum(a.id) OVER (ORDER BY a.ts RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW) s FROM " + join + ")")
                     .noLeakCheck().noRandomAccess().expectSize()
-                            .withBatchPlan("""
-                                    --------------------------------------------------
-                                    | Id | Operation          | Table      | Workers |
-                                    --------------------------------------------------
-                                    |  0 | Group By           |            |       1 |
-                                    |  1 | └─Cross Join       |            |       1 |
-                                    |* 2 |   ├─Hash Join      |            |       1 |
-                                    |  3 |   │ ├─Table Scan   | lp_cross_b |       1 |
-                                    |  4 |   │ └─Hash Build   |            |       1 |
-                                    |  5 |   │   └─Table Scan | lp_cross_c |       1 |
-                                    |  6 |   └─Build          |            |       1 |
-                                    |  7 |     └─Table Scan   | lp_cross_a |       1 |
-                                    --------------------------------------------------
-
-                                      0 - values: [count()]
-                                      2 - condition: b.k = c.k
-                                    """)
-                            .withPlan("""
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation          | Table      | Workers |
+                            --------------------------------------------------
+                            |  0 | Group By           |            |       1 |
+                            |  1 | └─Cross Join       |            |       1 |
+                            |* 2 |   ├─Hash Join      |            |       1 |
+                            |  3 |   │ ├─Table Scan   | lp_cross_b |       1 |
+                            |  4 |   │ └─Hash Build   |            |       1 |
+                            |  5 |   │   └─Table Scan | lp_cross_c |       1 |
+                            |  6 |   └─Build          |            |       1 |
+                            |  7 |     └─Table Scan   | lp_cross_a |       1 |
+                            --------------------------------------------------
+                            
+                              0 - values: [count()]
+                              2 - condition: b.k = c.k
+                            """)
+                    .withPlan("""
                             Count
                             """ + TRAILING_CROSS_PLAN.indent(4)).returns("count\n3\n");
             assertQuery("SELECT count() FROM (SELECT b.k, first(a.id) f FROM " + join + ")")
                     .noLeakCheck().noRandomAccess().expectSize()
-                            .withBatchPlan("""
-                                    --------------------------------------------------
-                                    | Id | Operation          | Table      | Workers |
-                                    --------------------------------------------------
-                                    |  0 | Group By           |            |       1 |
-                                    |  1 | └─Cross Join       |            |       1 |
-                                    |* 2 |   ├─Hash Join      |            |       1 |
-                                    |  3 |   │ ├─Table Scan   | lp_cross_b |       1 |
-                                    |  4 |   │ └─Hash Build   |            |       1 |
-                                    |  5 |   │   └─Table Scan | lp_cross_c |       1 |
-                                    |  6 |   └─Build          |            |       1 |
-                                    |  7 |     └─Table Scan   | lp_cross_a |       1 |
-                                    --------------------------------------------------
-
-                                      0 - values: [count()]
-                                          keys: [b.k]
-                                      2 - condition: b.k = c.k
-                                    """)
-                            .withPlan("""
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation          | Table      | Workers |
+                            --------------------------------------------------
+                            |  0 | Group By           |            |       1 |
+                            |  1 | └─Cross Join       |            |       1 |
+                            |* 2 |   ├─Hash Join      |            |       1 |
+                            |  3 |   │ ├─Table Scan   | lp_cross_b |       1 |
+                            |  4 |   │ └─Hash Build   |            |       1 |
+                            |  5 |   │   └─Table Scan | lp_cross_c |       1 |
+                            |  6 |   └─Build          |            |       1 |
+                            |  7 |     └─Table Scan   | lp_cross_a |       1 |
+                            --------------------------------------------------
+                            
+                              0 - values: [count()]
+                                  keys: [b.k]
+                              2 - condition: b.k = c.k
+                            """)
+                    .withPlan("""
                             Count
                                 GroupBy vectorized: false
                                   keys: [k]
                             """ + TRAILING_CROSS_PLAN.indent(8)).returns("count\n1\n");
             assertQuery("SELECT sum(id) FROM (SELECT a.id, rn FROM (SELECT a.id, row_number() OVER (ORDER BY a.ts) rn FROM " + join + ") a)")
                     .noLeakCheck().noRandomAccess().expectSize()
-                            .withBatchPlan("""
-                                    --------------------------------------------------
-                                    | Id | Operation          | Table      | Workers |
-                                    --------------------------------------------------
-                                    |  0 | Group By           |            |       1 |
-                                    |  1 | └─Cross Join       |            |       1 |
-                                    |* 2 |   ├─Hash Join      |            |       1 |
-                                    |  3 |   │ ├─Table Scan   | lp_cross_b |       1 |
-                                    |  4 |   │ └─Hash Build   |            |       1 |
-                                    |  5 |   │   └─Table Scan | lp_cross_c |       1 |
-                                    |  6 |   └─Build          |            |       1 |
-                                    |  7 |     └─Table Scan   | lp_cross_a |       1 |
-                                    --------------------------------------------------
-
-                                      0 - values: [sum(a.id)]
-                                      2 - condition: b.k = c.k
-                                    """)
-                            .withPlan("""
+                    .withBatchPlan("""
+                            --------------------------------------------------
+                            | Id | Operation          | Table      | Workers |
+                            --------------------------------------------------
+                            |  0 | Group By           |            |       1 |
+                            |  1 | └─Cross Join       |            |       1 |
+                            |* 2 |   ├─Hash Join      |            |       1 |
+                            |  3 |   │ ├─Table Scan   | lp_cross_b |       1 |
+                            |  4 |   │ └─Hash Build   |            |       1 |
+                            |  5 |   │   └─Table Scan | lp_cross_c |       1 |
+                            |  6 |   └─Build          |            |       1 |
+                            |  7 |     └─Table Scan   | lp_cross_a |       1 |
+                            --------------------------------------------------
+                            
+                              0 - values: [sum(a.id)]
+                              2 - condition: b.k = c.k
+                            """)
+                    .withPlan("""
                             GroupBy vectorized: false
                               values: [sum(id)]
                                 SelectedRecord
                             """ + TRAILING_CROSS_PLAN.indent(8)).returns("sum\n6\n");
             assertQuery("SELECT sum(s) FROM (SELECT a.id, sum(a.id) OVER (ORDER BY a.ts RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW) s FROM " + join + ")")
                     .noLeakCheck().noRandomAccess().expectSize()
-                            .withBatchPlan("""
-                                    --------------------------------------------------------
-                                    | Id | Operation                | Table      | Workers |
-                                    --------------------------------------------------------
-                                    |  0 | Group By                 |            |       1 |
-                                    |  1 | └─Window                 |            |       1 |
-                                    |  2 |   └─Projection           |            |       1 |
-                                    |  3 |     └─Cross Join         |            |       1 |
-                                    |  4 |       ├─Table Scan       | lp_cross_a |       1 |
-                                    |  5 |       └─Build            |            |       1 |
-                                    |* 6 |         └─Hash Join      |            |       1 |
-                                    |  7 |           ├─Table Scan   | lp_cross_b |       1 |
-                                    |  8 |           └─Hash Build   |            |       1 |
-                                    |  9 |             └─Table Scan | lp_cross_c |       1 |
-                                    --------------------------------------------------------
-
-                                      0 - values: [sum(s)]
-                                      1 - functions: [sum(a.id) AS s]
-                                          order by: [a.ts]
-                                          frame: range between 1s preceding and current row
-                                      2 - columns: [a.id, a.ts]
-                                      6 - condition: b.k = c.k
-                                    """)
-                            .withPlan("""
+                    .withBatchPlan("""
+                            --------------------------------------------------------
+                            | Id | Operation                | Table      | Workers |
+                            --------------------------------------------------------
+                            |  0 | Group By                 |            |       1 |
+                            |  1 | └─Window                 |            |       1 |
+                            |  2 |   └─Projection           |            |       1 |
+                            |  3 |     └─Cross Join         |            |       1 |
+                            |  4 |       ├─Table Scan       | lp_cross_a |       1 |
+                            |  5 |       └─Build            |            |       1 |
+                            |* 6 |         └─Hash Join      |            |       1 |
+                            |  7 |           ├─Table Scan   | lp_cross_b |       1 |
+                            |  8 |           └─Hash Build   |            |       1 |
+                            |  9 |             └─Table Scan | lp_cross_c |       1 |
+                            --------------------------------------------------------
+                            
+                              0 - values: [sum(s)]
+                              1 - functions: [sum(a.id) AS s]
+                                  order by: [a.ts]
+                                  frame: range between 1s preceding and current row
+                              2 - columns: [a.id, a.ts]
+                              6 - condition: b.k = c.k
+                            """)
+                    .withPlan("""
                             GroupBy vectorized: false
                               values: [sum(s)]
                                 Window
@@ -2167,44 +2167,44 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  6 |   └─Build          |            |       1 |
                             |  7 |     └─Table Scan   | lp_cross_a |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [a.id, a.ts, b.k, c.k AS k1]
                               2 - condition: b.k = c.k
                             """)
                     .withPlan("""
-                    SelectedRecord
-                    """ + TRAILING_CROSS_PLAN.indent(4)).returns("""
-                    id\tts\tk\tk1
-                    1\t2020-01-01T00:00:00.000000Z\t2\t2
-                    2\t2020-01-01T00:00:01.000000Z\t2\t2
-                    3\t2020-01-01T00:00:02.000000Z\t2\t2
-                    """);
+                            SelectedRecord
+                            """ + TRAILING_CROSS_PLAN.indent(4)).returns("""
+                            id\tts\tk\tk1
+                            1\t2020-01-01T00:00:00.000000Z\t2\t2
+                            2\t2020-01-01T00:00:01.000000Z\t2\t2
+                            3\t2020-01-01T00:00:02.000000Z\t2\t2
+                            """);
             assertQuery("SELECT a.ts, a.id FROM " + join + " ORDER BY a.ts LIMIT 1")
                     .noLeakCheck().inferRandomAccess().sizeMayVary().timestamp("ts")
-                            .withBatchPlan("""
-                                    ----------------------------------------------------
-                                    | Id | Operation            | Table      | Workers |
-                                    ----------------------------------------------------
-                                    |  0 | Top K                |            |       1 |
-                                    |  1 | └─Projection         |            |       1 |
-                                    |  2 |   └─Cross Join       |            |       1 |
-                                    |* 3 |     ├─Hash Join      |            |       1 |
-                                    |  4 |     │ ├─Table Scan   | lp_cross_b |       1 |
-                                    |  5 |     │ └─Hash Build   |            |       1 |
-                                    |  6 |     │   └─Table Scan | lp_cross_c |       1 |
-                                    |  7 |     └─Build          |            |       1 |
-                                    |  8 |       └─Table Scan   | lp_cross_a |       1 |
-                                    ----------------------------------------------------
-
-                                      0 - keys: [ts]
-                                          limit: 1
-                                      1 - columns: [a.ts, a.id]
-                                      3 - condition: b.k = c.k
-
-                                    Note
-                                      - output ordered by ts
-                                    """)
-                            .withPlan("""
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation            | Table      | Workers |
+                            ----------------------------------------------------
+                            |  0 | Top K                |            |       1 |
+                            |  1 | └─Projection         |            |       1 |
+                            |  2 |   └─Cross Join       |            |       1 |
+                            |* 3 |     ├─Hash Join      |            |       1 |
+                            |  4 |     │ ├─Table Scan   | lp_cross_b |       1 |
+                            |  5 |     │ └─Hash Build   |            |       1 |
+                            |  6 |     │   └─Table Scan | lp_cross_c |       1 |
+                            |  7 |     └─Build          |            |       1 |
+                            |  8 |       └─Table Scan   | lp_cross_a |       1 |
+                            ----------------------------------------------------
+                            
+                              0 - keys: [ts]
+                                  limit: 1
+                              1 - columns: [a.ts, a.id]
+                              3 - condition: b.k = c.k
+                            
+                            Note
+                              - output ordered by ts
+                            """)
+                    .withPlan("""
                             Encode sort lo: 1
                               keys: [ts]
                                 SelectedRecord
@@ -2223,39 +2223,39 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  6 |   └─Build          |            |       1 |
                             |  7 |     └─Table Scan   | lp_cross_a |       1 |
                             --------------------------------------------------
-
+                            
                               0 - keys: [a.id]
                                   values: []
                               2 - condition: b.k = c.k
                             """)
                     .assertsPlan("""
-                    GroupBy vectorized: false
-                      keys: [id]
-                    """ + TRAILING_CROSS_PLAN.indent(4));
+                            GroupBy vectorized: false
+                              keys: [id]
+                            """ + TRAILING_CROSS_PLAN.indent(4));
             assertQuery("SELECT x.id, q.v FROM (SELECT a.id, a.ts FROM " + join + ") x ASOF JOIN lp_cross_q q")
                     .noLeakCheck().inferRandomAccess().sizeMayVary()
-                            .withBatchPlan("""
-                                    ---------------------------------------------------------
-                                    |  Id | Operation                | Table      | Workers |
-                                    ---------------------------------------------------------
-                                    |   0 | Projection               |            |       1 |
-                                    |   1 | └─Asof Join Frame Lookup |            |       1 |
-                                    |   2 |   ├─Projection           |            |       1 |
-                                    |   3 |   │ └─Cross Join         |            |       1 |
-                                    |   4 |   │   ├─Table Scan       | lp_cross_a |       1 |
-                                    |   5 |   │   └─Build            |            |       1 |
-                                    |*  6 |   │     └─Hash Join      |            |       1 |
-                                    |   7 |   │       ├─Table Scan   | lp_cross_b |       1 |
-                                    |   8 |   │       └─Hash Build   |            |       1 |
-                                    |   9 |   │         └─Table Scan | lp_cross_c |       1 |
-                                    |  10 |   └─Table Scan           | lp_cross_q |       1 |
-                                    ---------------------------------------------------------
-
-                                       0 - columns: [x.id, q.v]
-                                       2 - columns: [a.id, a.ts]
-                                       6 - condition: b.k = c.k
-                                    """)
-                            .withPlan("""
+                    .withBatchPlan("""
+                            ---------------------------------------------------------
+                            |  Id | Operation                | Table      | Workers |
+                            ---------------------------------------------------------
+                            |   0 | Projection               |            |       1 |
+                            |   1 | └─Asof Join Frame Lookup |            |       1 |
+                            |   2 |   ├─Projection           |            |       1 |
+                            |   3 |   │ └─Cross Join         |            |       1 |
+                            |   4 |   │   ├─Table Scan       | lp_cross_a |       1 |
+                            |   5 |   │   └─Build            |            |       1 |
+                            |*  6 |   │     └─Hash Join      |            |       1 |
+                            |   7 |   │       ├─Table Scan   | lp_cross_b |       1 |
+                            |   8 |   │       └─Hash Build   |            |       1 |
+                            |   9 |   │         └─Table Scan | lp_cross_c |       1 |
+                            |  10 |   └─Table Scan           | lp_cross_q |       1 |
+                            ---------------------------------------------------------
+                            
+                               0 - columns: [x.id, q.v]
+                               2 - columns: [a.id, a.ts]
+                               6 - condition: b.k = c.k
+                            """)
+                    .withPlan("""
                             SelectedRecord
                                 AsOf Join Fast
                                     SelectedRecord
@@ -2266,32 +2266,32 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             """).returns("id\tv\n1\t10\n2\t10\n3\t20\n");
             assertQuery("SELECT a.ts, count() FROM " + join + " SAMPLE BY 1s ALIGN TO FIRST OBSERVATION")
                     .noLeakCheck().inferRandomAccess().sizeMayVary().timestamp("ts")
-                            .withBatchPlan("""
-                                    ------------------------------------------------------
-                                    | Id | Operation              | Table      | Workers |
-                                    ------------------------------------------------------
-                                    |  0 | Sample By              |            |       1 |
-                                    |  1 | └─Projection           |            |       1 |
-                                    |  2 |   └─Cross Join         |            |       1 |
-                                    |  3 |     ├─Table Scan       | lp_cross_a |       1 |
-                                    |  4 |     └─Build            |            |       1 |
-                                    |* 5 |       └─Hash Join      |            |       1 |
-                                    |  6 |         ├─Table Scan   | lp_cross_b |       1 |
-                                    |  7 |         └─Hash Build   |            |       1 |
-                                    |  8 |           └─Table Scan | lp_cross_c |       1 |
-                                    ------------------------------------------------------
-
-                                      0 - stride: 1s
-                                          keys: [a.ts]
-                                          values: [count()]
-                                          align: first observation
-                                      1 - columns: [a.ts]
-                                      5 - condition: b.k = c.k
-
-                                    Note
-                                      - output ordered by ts
-                                    """)
-                            .withPlan("""
+                    .withBatchPlan("""
+                            ------------------------------------------------------
+                            | Id | Operation              | Table      | Workers |
+                            ------------------------------------------------------
+                            |  0 | Sample By              |            |       1 |
+                            |  1 | └─Projection           |            |       1 |
+                            |  2 |   └─Cross Join         |            |       1 |
+                            |  3 |     ├─Table Scan       | lp_cross_a |       1 |
+                            |  4 |     └─Build            |            |       1 |
+                            |* 5 |       └─Hash Join      |            |       1 |
+                            |  6 |         ├─Table Scan   | lp_cross_b |       1 |
+                            |  7 |         └─Hash Build   |            |       1 |
+                            |  8 |           └─Table Scan | lp_cross_c |       1 |
+                            ------------------------------------------------------
+                            
+                              0 - stride: 1s
+                                  keys: [a.ts]
+                                  values: [count()]
+                                  align: first observation
+                              1 - columns: [a.ts]
+                              5 - condition: b.k = c.k
+                            
+                            Note
+                              - output ordered by ts
+                            """)
+                    .withPlan("""
                             Sample By
                               fill: none
                               values: [count(*)]
@@ -2316,162 +2316,162 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  6 |       └─Hash Build   |            |       1 |
                             |  7 |         └─Table Scan | lp_cross_c |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - values: [twap(a.id, a.ts)]
                               4 - condition: b.k = c.k
                             """)
                     .withPlan("""
-                    GroupBy vectorized: false
-                      values: [twap(a.id,a.ts)]
-                    """ + LEADING_CROSS_PLAN.indent(4)).returns("twap\n1.5\n");
+                            GroupBy vectorized: false
+                              values: [twap(a.id,a.ts)]
+                            """ + LEADING_CROSS_PLAN.indent(4)).returns("twap\n1.5\n");
             assertQuery("SELECT id, ts FROM (SELECT a.id, a.ts, b.k FROM " + join + ") LATEST ON ts PARTITION BY k")
                     .noLeakCheck().inferRandomAccess().sizeMayVary().timestamp("ts")
-                            .withBatchPlan("""
-                                    --------------------------------------------------------
-                                    | Id | Operation                | Table      | Workers |
-                                    --------------------------------------------------------
-                                    |  0 | Projection               |            |       1 |
-                                    |  1 | └─Latest By              |            |       1 |
-                                    |  2 |   └─Projection           |            |       1 |
-                                    |  3 |     └─Cross Join         |            |       1 |
-                                    |  4 |       ├─Table Scan       | lp_cross_a |       1 |
-                                    |  5 |       └─Build            |            |       1 |
-                                    |* 6 |         └─Hash Join      |            |       1 |
-                                    |  7 |           ├─Table Scan   | lp_cross_b |       1 |
-                                    |  8 |           └─Hash Build   |            |       1 |
-                                    |  9 |             └─Table Scan | lp_cross_c |       1 |
-                                    --------------------------------------------------------
-
-                                      0 - columns: [id, ts]
-                                      1 - keys: [k]
-                                          timestamp: ts
-                                      2 - columns: [a.id, a.ts, b.k]
-                                      6 - condition: b.k = c.k
-
-                                    Note
-                                      - output ordered by ts
-                                    """)
-                            .withPlan("""
+                    .withBatchPlan("""
+                            --------------------------------------------------------
+                            | Id | Operation                | Table      | Workers |
+                            --------------------------------------------------------
+                            |  0 | Projection               |            |       1 |
+                            |  1 | └─Latest By              |            |       1 |
+                            |  2 |   └─Projection           |            |       1 |
+                            |  3 |     └─Cross Join         |            |       1 |
+                            |  4 |       ├─Table Scan       | lp_cross_a |       1 |
+                            |  5 |       └─Build            |            |       1 |
+                            |* 6 |         └─Hash Join      |            |       1 |
+                            |  7 |           ├─Table Scan   | lp_cross_b |       1 |
+                            |  8 |           └─Hash Build   |            |       1 |
+                            |  9 |             └─Table Scan | lp_cross_c |       1 |
+                            --------------------------------------------------------
+                            
+                              0 - columns: [id, ts]
+                              1 - keys: [k]
+                                  timestamp: ts
+                              2 - columns: [a.id, a.ts, b.k]
+                              6 - condition: b.k = c.k
+                            
+                            Note
+                              - output ordered by ts
+                            """)
+                    .withPlan("""
                             SelectedRecord
                                 LatestBy
                                     SelectedRecord
                             """ + LEADING_CROSS_PLAN.indent(12)).returns("id\tts\n3\t2020-01-01T00:00:02.000000Z\n");
             assertQuery("SELECT id, sum(id) OVER (ORDER BY ts RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW) s FROM (SELECT a.id, a.ts FROM " + join + ")")
                     .noLeakCheck().inferRandomAccess().sizeMayVary()
-                            .withBatchPlan("""
-                                    --------------------------------------------------------
-                                    | Id | Operation                | Table      | Workers |
-                                    --------------------------------------------------------
-                                    |  0 | Projection               |            |       1 |
-                                    |  1 | └─Window                 |            |       1 |
-                                    |  2 |   └─Projection           |            |       1 |
-                                    |  3 |     └─Cross Join         |            |       1 |
-                                    |  4 |       ├─Table Scan       | lp_cross_a |       1 |
-                                    |  5 |       └─Build            |            |       1 |
-                                    |* 6 |         └─Hash Join      |            |       1 |
-                                    |  7 |           ├─Table Scan   | lp_cross_b |       1 |
-                                    |  8 |           └─Hash Build   |            |       1 |
-                                    |  9 |             └─Table Scan | lp_cross_c |       1 |
-                                    --------------------------------------------------------
-
-                                      0 - columns: [id, s]
-                                      1 - functions: [sum(id) AS s]
-                                          order by: [ts]
-                                          frame: range between 1s preceding and current row
-                                      2 - columns: [a.id, a.ts]
-                                      6 - condition: b.k = c.k
-                                    """)
-                            .withPlan("""
+                    .withBatchPlan("""
+                            --------------------------------------------------------
+                            | Id | Operation                | Table      | Workers |
+                            --------------------------------------------------------
+                            |  0 | Projection               |            |       1 |
+                            |  1 | └─Window                 |            |       1 |
+                            |  2 |   └─Projection           |            |       1 |
+                            |  3 |     └─Cross Join         |            |       1 |
+                            |  4 |       ├─Table Scan       | lp_cross_a |       1 |
+                            |  5 |       └─Build            |            |       1 |
+                            |* 6 |         └─Hash Join      |            |       1 |
+                            |  7 |           ├─Table Scan   | lp_cross_b |       1 |
+                            |  8 |           └─Hash Build   |            |       1 |
+                            |  9 |             └─Table Scan | lp_cross_c |       1 |
+                            --------------------------------------------------------
+                            
+                              0 - columns: [id, s]
+                              1 - functions: [sum(id) AS s]
+                                  order by: [ts]
+                                  frame: range between 1s preceding and current row
+                              2 - columns: [a.id, a.ts]
+                              6 - condition: b.k = c.k
+                            """)
+                    .withPlan("""
                             Window
                               functions: [sum(id) over (range between 1000000 preceding and current row)]
                                 SelectedRecord
                             """ + LEADING_CROSS_PLAN.indent(8)).returns("id\ts\n1\t1.0\n2\t3.0\n3\t5.0\n");
             assertQuery("SELECT avg(a.id, 'second', 1) OVER (ORDER BY a.ts) e FROM " + join)
                     .noLeakCheck().inferRandomAccess().sizeMayVary()
-                            .withBatchPlan("""
-                                    --------------------------------------------------------
-                                    | Id | Operation                | Table      | Workers |
-                                    --------------------------------------------------------
-                                    |  0 | Projection               |            |       1 |
-                                    |  1 | └─Window                 |            |       1 |
-                                    |  2 |   └─Projection           |            |       1 |
-                                    |  3 |     └─Cross Join         |            |       1 |
-                                    |  4 |       ├─Table Scan       | lp_cross_a |       1 |
-                                    |  5 |       └─Build            |            |       1 |
-                                    |* 6 |         └─Hash Join      |            |       1 |
-                                    |  7 |           ├─Table Scan   | lp_cross_b |       1 |
-                                    |  8 |           └─Hash Build   |            |       1 |
-                                    |  9 |             └─Table Scan | lp_cross_c |       1 |
-                                    --------------------------------------------------------
-
-                                      0 - columns: [e]
-                                      1 - functions: [avg(a.id, 'second', 1) AS e]
-                                          order by: [a.ts]
-                                          frame: range between unbounded preceding and current row
-                                      2 - columns: [a.id, a.ts]
-                                      6 - condition: b.k = c.k
-                                    """)
-                            .withPlan("""
+                    .withBatchPlan("""
+                            --------------------------------------------------------
+                            | Id | Operation                | Table      | Workers |
+                            --------------------------------------------------------
+                            |  0 | Projection               |            |       1 |
+                            |  1 | └─Window                 |            |       1 |
+                            |  2 |   └─Projection           |            |       1 |
+                            |  3 |     └─Cross Join         |            |       1 |
+                            |  4 |       ├─Table Scan       | lp_cross_a |       1 |
+                            |  5 |       └─Build            |            |       1 |
+                            |* 6 |         └─Hash Join      |            |       1 |
+                            |  7 |           ├─Table Scan   | lp_cross_b |       1 |
+                            |  8 |           └─Hash Build   |            |       1 |
+                            |  9 |             └─Table Scan | lp_cross_c |       1 |
+                            --------------------------------------------------------
+                            
+                              0 - columns: [e]
+                              1 - functions: [avg(a.id, 'second', 1) AS e]
+                                  order by: [a.ts]
+                                  frame: range between unbounded preceding and current row
+                              2 - columns: [a.id, a.ts]
+                              6 - condition: b.k = c.k
+                            """)
+                    .withPlan("""
                             Window
                               functions: [avg(id, 'second', 1.0) over (rows between unbounded preceding and current row)]
                                 SelectedRecord
                             """ + LEADING_CROSS_PLAN.indent(8)).returns("e\n1.0\n1.6321205588285577\n2.496785275591945\n");
             assertQuery("SELECT avg(a.id, 'second', 1, a.id) OVER (ORDER BY a.ts) e FROM " + join)
                     .noLeakCheck().inferRandomAccess().sizeMayVary()
-                            .withBatchPlan("""
-                                    --------------------------------------------------------
-                                    | Id | Operation                | Table      | Workers |
-                                    --------------------------------------------------------
-                                    |  0 | Projection               |            |       1 |
-                                    |  1 | └─Window                 |            |       1 |
-                                    |  2 |   └─Projection           |            |       1 |
-                                    |  3 |     └─Cross Join         |            |       1 |
-                                    |  4 |       ├─Table Scan       | lp_cross_a |       1 |
-                                    |  5 |       └─Build            |            |       1 |
-                                    |* 6 |         └─Hash Join      |            |       1 |
-                                    |  7 |           ├─Table Scan   | lp_cross_b |       1 |
-                                    |  8 |           └─Hash Build   |            |       1 |
-                                    |  9 |             └─Table Scan | lp_cross_c |       1 |
-                                    --------------------------------------------------------
-
-                                      0 - columns: [e]
-                                      1 - functions: [avg(a.id, 'second', 1, a.id) AS e]
-                                          order by: [a.ts]
-                                          frame: range between unbounded preceding and current row
-                                      2 - columns: [a.id, a.ts]
-                                      6 - condition: b.k = c.k
-                                    """)
-                            .withPlan("""
+                    .withBatchPlan("""
+                            --------------------------------------------------------
+                            | Id | Operation                | Table      | Workers |
+                            --------------------------------------------------------
+                            |  0 | Projection               |            |       1 |
+                            |  1 | └─Window                 |            |       1 |
+                            |  2 |   └─Projection           |            |       1 |
+                            |  3 |     └─Cross Join         |            |       1 |
+                            |  4 |       ├─Table Scan       | lp_cross_a |       1 |
+                            |  5 |       └─Build            |            |       1 |
+                            |* 6 |         └─Hash Join      |            |       1 |
+                            |  7 |           ├─Table Scan   | lp_cross_b |       1 |
+                            |  8 |           └─Hash Build   |            |       1 |
+                            |  9 |             └─Table Scan | lp_cross_c |       1 |
+                            --------------------------------------------------------
+                            
+                              0 - columns: [e]
+                              1 - functions: [avg(a.id, 'second', 1, a.id) AS e]
+                                  order by: [a.ts]
+                                  frame: range between unbounded preceding and current row
+                              2 - columns: [a.id, a.ts]
+                              6 - condition: b.k = c.k
+                            """)
+                    .withPlan("""
                             Window
                               functions: [avg(id, 'second', 1.0, id) over (rows between unbounded preceding and current row)]
                                 SelectedRecord
                             """ + LEADING_CROSS_PLAN.indent(8)).returns("e\n1.0\n1.7746003264394359\n2.7053175178756814\n");
             assertQuery("SELECT sum(a.id) OVER (ORDER BY a.ts RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) s FROM " + join)
                     .noLeakCheck().inferRandomAccess().sizeMayVary()
-                            .withBatchPlan("""
-                                    --------------------------------------------------------
-                                    | Id | Operation                | Table      | Workers |
-                                    --------------------------------------------------------
-                                    |  0 | Projection               |            |       1 |
-                                    |  1 | └─Window                 |            |       1 |
-                                    |  2 |   └─Projection           |            |       1 |
-                                    |  3 |     └─Cross Join         |            |       1 |
-                                    |  4 |       ├─Table Scan       | lp_cross_a |       1 |
-                                    |  5 |       └─Build            |            |       1 |
-                                    |* 6 |         └─Hash Join      |            |       1 |
-                                    |  7 |           ├─Table Scan   | lp_cross_b |       1 |
-                                    |  8 |           └─Hash Build   |            |       1 |
-                                    |  9 |             └─Table Scan | lp_cross_c |       1 |
-                                    --------------------------------------------------------
-
-                                      0 - columns: [s]
-                                      1 - functions: [sum(a.id) AS s]
-                                          order by: [a.ts]
-                                          frame: range between unbounded preceding and current row exclude current row
-                                      2 - columns: [a.id, a.ts]
-                                      6 - condition: b.k = c.k
-                                    """)
-                            .withPlan("""
+                    .withBatchPlan("""
+                            --------------------------------------------------------
+                            | Id | Operation                | Table      | Workers |
+                            --------------------------------------------------------
+                            |  0 | Projection               |            |       1 |
+                            |  1 | └─Window                 |            |       1 |
+                            |  2 |   └─Projection           |            |       1 |
+                            |  3 |     └─Cross Join         |            |       1 |
+                            |  4 |       ├─Table Scan       | lp_cross_a |       1 |
+                            |  5 |       └─Build            |            |       1 |
+                            |* 6 |         └─Hash Join      |            |       1 |
+                            |  7 |           ├─Table Scan   | lp_cross_b |       1 |
+                            |  8 |           └─Hash Build   |            |       1 |
+                            |  9 |             └─Table Scan | lp_cross_c |       1 |
+                            --------------------------------------------------------
+                            
+                              0 - columns: [s]
+                              1 - functions: [sum(a.id) AS s]
+                                  order by: [a.ts]
+                                  frame: range between unbounded preceding and current row exclude current row
+                              2 - columns: [a.id, a.ts]
+                              6 - condition: b.k = c.k
+                            """)
+                    .withPlan("""
                             Window
                               functions: [sum(id) over (range between unbounded preceding and 1 preceding)]
                                 SelectedRecord
@@ -2493,7 +2493,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |   9 |             └─Hash Build   |            |       1 |
                             |  10 |               └─Table Scan | lp_cross_c |       1 |
                             -----------------------------------------------------------
-
+                            
                                0 - columns: [id, ts]
                                1 - filter: __keep_subsample
                                2 - functions: [uniform(2) AS __keep_subsample]
@@ -2501,44 +2501,44 @@ public class JoinPlanningTest extends AbstractCairoTest {
                                    frame: range between unbounded preceding and current row
                                3 - columns: [a.id, a.ts]
                                7 - condition: b.k = c.k
-
+                            
                             Note
                               - output ordered by ts
                             """)
                     .withPlan("""
-                    SelectedRecord
-                        Filter filter: __keep_subsample
-                            CachedWindow
-                              unorderedFunctions: [uniform(2) over (order by [ts])]
-                                SelectedRecord
-                    """ + LEADING_CROSS_PLAN.indent(16)).returns("""
-                    id\tts
-                    1\t2020-01-01T00:00:00.000000Z
-                    3\t2020-01-01T00:00:02.000000Z
-                    """);
+                            SelectedRecord
+                                Filter filter: __keep_subsample
+                                    CachedWindow
+                                      unorderedFunctions: [uniform(2) over (order by [ts])]
+                                        SelectedRecord
+                            """ + LEADING_CROSS_PLAN.indent(16)).returns("""
+                            id\tts
+                            1\t2020-01-01T00:00:00.000000Z
+                            3\t2020-01-01T00:00:02.000000Z
+                            """);
             assertQuery("SELECT * FROM (SELECT a.id, a.ts FROM " + join + ") TIMESTAMP(ts)")
                     .noLeakCheck().inferRandomAccess().sizeMayVary().timestamp("ts")
-                            .withBatchPlan("""
-                                    ----------------------------------------------------
-                                    | Id | Operation            | Table      | Workers |
-                                    ----------------------------------------------------
-                                    |  0 | Projection           |            |       1 |
-                                    |  1 | └─Cross Join         |            |       1 |
-                                    |  2 |   ├─Table Scan       | lp_cross_a |       1 |
-                                    |  3 |   └─Build            |            |       1 |
-                                    |* 4 |     └─Hash Join      |            |       1 |
-                                    |  5 |       ├─Table Scan   | lp_cross_b |       1 |
-                                    |  6 |       └─Hash Build   |            |       1 |
-                                    |  7 |         └─Table Scan | lp_cross_c |       1 |
-                                    ----------------------------------------------------
-
-                                      0 - columns: [a.id, a.ts]
-                                      4 - condition: b.k = c.k
-
-                                    Note
-                                      - output ordered by ts
-                                    """)
-                            .withPlan("""
+                    .withBatchPlan("""
+                            ----------------------------------------------------
+                            | Id | Operation            | Table      | Workers |
+                            ----------------------------------------------------
+                            |  0 | Projection           |            |       1 |
+                            |  1 | └─Cross Join         |            |       1 |
+                            |  2 |   ├─Table Scan       | lp_cross_a |       1 |
+                            |  3 |   └─Build            |            |       1 |
+                            |* 4 |     └─Hash Join      |            |       1 |
+                            |  5 |       ├─Table Scan   | lp_cross_b |       1 |
+                            |  6 |       └─Hash Build   |            |       1 |
+                            |  7 |         └─Table Scan | lp_cross_c |       1 |
+                            ----------------------------------------------------
+                            
+                              0 - columns: [a.id, a.ts]
+                              4 - condition: b.k = c.k
+                            
+                            Note
+                              - output ordered by ts
+                            """)
+                    .withPlan("""
                             SelectedRecord
                             """ + LEADING_CROSS_PLAN.indent(4)).returns(rows);
             execute("CREATE TABLE lp_cross_copy AS (SELECT a.id, a.ts FROM " + join + ")");
@@ -2659,7 +2659,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  7 |     └─Projection   |       |       1 |
                             |* 8 |       └─Table Scan | pb    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [pa.w, pb.k, pc.k AS k1]
                               1 - condition: pc.k = pb.k + 0
                                   filter: true
@@ -2668,28 +2668,28 @@ public class JoinPlanningTest extends AbstractCairoTest {
                               8 - filter: pb.x > 1
                             """)
                     .withPlan("""
-                    SelectedRecord
-                        Filter filter: pb.k+0=pc.k
-                            Nested Loop Left Join
-                              filter: 1<pb.x
-                                Hash Join Light
-                                  condition: pc.k=pa.w
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: pa
-                                    Hash
+                            SelectedRecord
+                                Filter filter: pb.k+0=pc.k
+                                    Nested Loop Left Join
+                                      filter: 1<pb.x
+                                        Hash Join Light
+                                          condition: pc.k=pa.w
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: pa
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: pc
                                         PageFrame
                                             Row forward scan
-                                            Frame forward scan on: pc
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: pb
-                    """).returns("""
-                    w\tk\tk1
-                    1\t1\t1
-                    3\t3\t3
-                    null\tnull\tnull
-                    """);
+                                            Frame forward scan on: pb
+                            """).returns("""
+                            w\tk\tk1
+                            1\t1\t1
+                            3\t3\t3
+                            null\tnull\tnull
+                            """);
             assertSqlCursors(
                     "SELECT pa.w, pb.k, pc.k FROM pa LEFT JOIN pb ON pb.x > 1 JOIN pc ON pa.w = pc.k WHERE pb.k + 0 = pc.k",
                     sql
@@ -2714,7 +2714,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  7 |     └─Projection   |       |       1 |
                             |  8 |       └─Table Scan | pb    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [pa.w, pb.k, pc.k AS k1]
                               1 - condition: pc.k = pb.k + 0
                                   filter: pb.x > pa.w
@@ -2722,29 +2722,29 @@ public class JoinPlanningTest extends AbstractCairoTest {
                               7 - columns: [pb.x, pb.k, pb.k + 0 AS key]
                             """)
                     .withPlan("""
-                    SelectedRecord
-                        Filter filter: pb.k+0=pc.k
-                            Nested Loop Left Join
-                              filter: pa.w<pb.x
-                              memoKeys: [pa.w]
-                                Hash Join Light
-                                  condition: pc.k=pa.w
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: pa
-                                    Hash
+                            SelectedRecord
+                                Filter filter: pb.k+0=pc.k
+                                    Nested Loop Left Join
+                                      filter: pa.w<pb.x
+                                      memoKeys: [pa.w]
+                                        Hash Join Light
+                                          condition: pc.k=pa.w
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: pa
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: pc
                                         PageFrame
                                             Row forward scan
-                                            Frame forward scan on: pc
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: pb
-                    """).returns("""
-                    w\tk\tk1
-                    1\t1\t1
-                    3\t3\t3
-                    null\tnull\tnull
-                    """);
+                                            Frame forward scan on: pb
+                            """).returns("""
+                            w\tk\tk1
+                            1\t1\t1
+                            3\t3\t3
+                            null\tnull\tnull
+                            """);
             assertQuery(nullExtended + " ORDER BY pa.w")
                     .noLeakCheck().returns("""
                             w\tk\tk1
@@ -2785,7 +2785,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  10 |   └─Hash Build       |       |       1 |
                             |  11 |     └─Table Scan     | pd    |       1 |
                             ------------------------------------------------
-
+                            
                                0 - columns: [pa.w, pb.k, pc.k AS k1, pd.v]
                                1 - condition: pc.k = pd.v
                                2 - condition: pc.k = pb.k + 0
@@ -2795,29 +2795,29 @@ public class JoinPlanningTest extends AbstractCairoTest {
                                9 - filter: pb.x > 1
                             """)
                     .assertsPlan("""
-                    SelectedRecord
-                        Hash Full Outer Join Light
-                          condition: pd.v=pc.k
-                            Filter filter: pb.k+0=pc.k
-                                Nested Loop Left Join
-                                  filter: 1<pb.x
-                                    Hash Join Light
-                                      condition: pc.k=pa.w
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: pa
-                                        Hash
+                            SelectedRecord
+                                Hash Full Outer Join Light
+                                  condition: pd.v=pc.k
+                                    Filter filter: pb.k+0=pc.k
+                                        Nested Loop Left Join
+                                          filter: 1<pb.x
+                                            Hash Join Light
+                                              condition: pc.k=pa.w
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: pa
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: pc
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: pc
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: pb
-                            Hash
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: pd
-                    """);
+                                                Frame forward scan on: pb
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: pd
+                            """);
             assertQuery(sql + " ORDER BY pd.v, pa.w").noLeakCheck().returns("""
                     w\tk\tk1\tv
                     null\tnull\tnull\tnull
@@ -2860,7 +2860,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  10 |   └─Hash Build       |       |       1 |
                             |  11 |     └─Table Scan     | pd    |       1 |
                             ------------------------------------------------
-
+                            
                                0 - columns: [pa.w, pb.k, pc.k AS k1, pd.v]
                                1 - condition: pc.k = pd.v
                                2 - condition: pc.k = pb.k + 0
@@ -2870,29 +2870,29 @@ public class JoinPlanningTest extends AbstractCairoTest {
                                9 - filter: pb.x > 1
                             """)
                     .assertsPlan("""
-                    SelectedRecord
-                        Hash Right Outer Join Light
-                          condition: pd.v=pc.k
-                            Filter filter: pb.k+0=pc.k
-                                Nested Loop Left Join
-                                  filter: 1<pb.x
-                                    Hash Join Light
-                                      condition: pc.k=pa.w
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: pa
-                                        Hash
+                            SelectedRecord
+                                Hash Right Outer Join Light
+                                  condition: pd.v=pc.k
+                                    Filter filter: pb.k+0=pc.k
+                                        Nested Loop Left Join
+                                          filter: 1<pb.x
+                                            Hash Join Light
+                                              condition: pc.k=pa.w
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: pa
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: pc
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: pc
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: pb
-                            Hash
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: pd
-                    """);
+                                                Frame forward scan on: pb
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: pd
+                            """);
             assertQuery(sql + " ORDER BY pd.v").noLeakCheck().returns("""
                     w\tk\tk1\tv
                     1\t1\t1\t1
@@ -2982,32 +2982,32 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  6 |   └─Hash Build               |       |       1 |
                             |  7 |     └─Table Scan             | pc    |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - columns: [ta.w, tb.k, pc.k AS k1]
                               1 - condition: ta.w = pc.k AND tb.k + 0 = pc.k
                               2 - columns: [ta.w, tb.k, tb.k + 0 AS key]
                             """)
                     .withPlan("""
-                    SelectedRecord
-                        Filter filter: tb.k+0=pc.k
-                            Hash Join Light
-                              condition: pc.k=ta.w
-                                AsOf Join Fast
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: ta
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: tb
-                                Hash
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: pc
-                    """).returns("""
-                    w\tk\tk1
-                    1\t1\t1
-                    3\t3\t3
-                    """);
+                            SelectedRecord
+                                Filter filter: tb.k+0=pc.k
+                                    Hash Join Light
+                                      condition: pc.k=ta.w
+                                        AsOf Join Fast
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: ta
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tb
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: pc
+                            """).returns("""
+                            w\tk\tk1
+                            1\t1\t1
+                            3\t3\t3
+                            """);
             assertSqlCursors(
                     "SELECT ta.w, tb.k, pc.k FROM ta ASOF JOIN tb JOIN pc ON ta.w = pc.k WHERE tb.k + 0 = pc.k",
                     sql
@@ -3503,7 +3503,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  11 |       └─Build            |         |       1 |
                             |* 12 |         └─Table Scan     | lp_kl_c |       1 |
                             ------------------------------------------------------
-
+                            
                                0 - keys: [k, id, dk]
                                1 - columns: [a.k, c.id, d.k AS dk]
                                2 - filter: a.x >= c.y
@@ -3603,27 +3603,27 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             |  6 |   └─Build          |             |       1 |
                             |  7 |     └─Table Scan   | lp_anchor_c |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - values: [count(), sum(c.k), sum(b.w) AS sum1]
                               2 - condition: a.id = b.id
                             """)
                     .withPlan("""
-                    GroupBy vectorized: false
-                      values: [count(*),sum(c.k),sum(b.w)]
-                        Cross Join
-                            Hash Left Outer Join Light
-                              condition: b.id=a.id
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: lp_anchor_a
-                                Hash
+                            GroupBy vectorized: false
+                              values: [count(*),sum(c.k),sum(b.w)]
+                                Cross Join
+                                    Hash Left Outer Join Light
+                                      condition: b.id=a.id
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: lp_anchor_a
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_anchor_b
                                     PageFrame
                                         Row forward scan
-                                        Frame forward scan on: lp_anchor_b
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: lp_anchor_c
-                    """).returns("count\tsum\tsum1\n8\t120\t1002\n");
+                                        Frame forward scan on: lp_anchor_c
+                            """).returns("count\tsum\tsum1\n8\t120\t1002\n");
             assertQuery(sql).noLeakCheck().fullFatJoins().noRandomAccess().expectSize().returns("count\tsum\tsum1\n8\t120\t1002\n");
             assertQuery("SELECT a.id, c.k, b.w FROM " + join + " ORDER BY a.id, c.k, b.w").noLeakCheck().returns("""
                     id\tk\tw
@@ -3647,52 +3647,52 @@ public class JoinPlanningTest extends AbstractCairoTest {
                     SELECT count(), sum(c.k), sum(b.w)
                     FROM lp_anchor_a a CROSS JOIN lp_anchor_c c JOIN lp_anchor_c c2 ON c2.k = c.k LEFT JOIN lp_anchor_b b ON b.id = a.id
                     """).noLeakCheck().noRandomAccess().expectSize()
-                            .withBatchPlan("""
-                                    ---------------------------------------------------
-                                    | Id | Operation          | Table       | Workers |
-                                    ---------------------------------------------------
-                                    |  0 | Group By           |             |       1 |
-                                    |* 1 | └─Hash Left Join   |             |       1 |
-                                    |* 2 |   ├─Hash Join      |             |       1 |
-                                    |  3 |   │ ├─Cross Join   |             |       1 |
-                                    |  4 |   │ │ ├─Table Scan | lp_anchor_a |       1 |
-                                    |  5 |   │ │ └─Table Scan | lp_anchor_c |       1 |
-                                    |  6 |   │ └─Hash Build   |             |       1 |
-                                    |  7 |   │   └─Table Scan | lp_anchor_c |       1 |
-                                    |  8 |   └─Hash Build     |             |       1 |
-                                    |  9 |     └─Table Scan   | lp_anchor_b |       1 |
-                                    ---------------------------------------------------
-
-                                      0 - values: [count(), sum(c.k), sum(b.w) AS sum1]
-                                      1 - condition: a.id = b.id
-                                      2 - condition: c.k = c2.k
-
-                                    Note
-                                      - operation 3 builds the input that reports fewer rows when it executes and probes the other
-                                    """)
-                            .withPlan("""
-                    GroupBy vectorized: false
-                      values: [count(*),sum(c.k),sum(b.w)]
-                        Hash Left Outer Join Light
-                          condition: b.id=a.id
-                            Hash Join Light
-                              condition: c2.k=c.k
-                                Cross Join
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: lp_anchor_a
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: lp_anchor_c
-                                Hash
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: lp_anchor_c
-                            Hash
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: lp_anchor_b
-                    """).returns("count\tsum\tsum1\n8\t120\t1002\n");
+                    .withBatchPlan("""
+                            ---------------------------------------------------
+                            | Id | Operation          | Table       | Workers |
+                            ---------------------------------------------------
+                            |  0 | Group By           |             |       1 |
+                            |* 1 | └─Hash Left Join   |             |       1 |
+                            |* 2 |   ├─Hash Join      |             |       1 |
+                            |  3 |   │ ├─Cross Join   |             |       1 |
+                            |  4 |   │ │ ├─Table Scan | lp_anchor_a |       1 |
+                            |  5 |   │ │ └─Table Scan | lp_anchor_c |       1 |
+                            |  6 |   │ └─Hash Build   |             |       1 |
+                            |  7 |   │   └─Table Scan | lp_anchor_c |       1 |
+                            |  8 |   └─Hash Build     |             |       1 |
+                            |  9 |     └─Table Scan   | lp_anchor_b |       1 |
+                            ---------------------------------------------------
+                            
+                              0 - values: [count(), sum(c.k), sum(b.w) AS sum1]
+                              1 - condition: a.id = b.id
+                              2 - condition: c.k = c2.k
+                            
+                            Note
+                              - operation 3 builds the input that reports fewer rows when it executes and probes the other
+                            """)
+                    .withPlan("""
+                            GroupBy vectorized: false
+                              values: [count(*),sum(c.k),sum(b.w)]
+                                Hash Left Outer Join Light
+                                  condition: b.id=a.id
+                                    Hash Join Light
+                                      condition: c2.k=c.k
+                                        Cross Join
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_anchor_a
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_anchor_c
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_anchor_c
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: lp_anchor_b
+                            """).returns("count\tsum\tsum1\n8\t120\t1002\n");
         });
     }
 
@@ -3705,53 +3705,53 @@ public class JoinPlanningTest extends AbstractCairoTest {
                     FROM lp_anchor_a a CROSS JOIN lp_anchor_c c LEFT JOIN lp_anchor_b b ON b.id = a.id AND b.w > c.k * 10
                     ORDER BY a.id, c.k, b.w
                     """).noLeakCheck()
-                            .withBatchPlan("""
-                                    -----------------------------------------------------
-                                    | Id | Operation            | Table       | Workers |
-                                    -----------------------------------------------------
-                                    |  0 | Sort                 |             |       1 |
-                                    |  1 | └─Projection         |             |       1 |
-                                    |* 2 |   └─Hash Left Join   |             |       1 |
-                                    |  3 |     ├─Cross Join     |             |       1 |
-                                    |  4 |     │ ├─Table Scan   | lp_anchor_a |       1 |
-                                    |  5 |     │ └─Build        |             |       1 |
-                                    |  6 |     │   └─Table Scan | lp_anchor_c |       1 |
-                                    |  7 |     └─Hash Build     |             |       1 |
-                                    |  8 |       └─Table Scan   | lp_anchor_b |       1 |
-                                    -----------------------------------------------------
-
-                                      0 - keys: [id, k, w]
-                                      1 - columns: [a.id, c.k, b.w]
-                                      2 - condition: a.id = b.id
-                                          filter: b.w > c.k * 10
-                                    """)
-                            .withPlan("""
-                    Encode sort
-                      keys: [id, k, w]
-                        SelectedRecord
-                            Hash Left Outer Join Light
-                              condition: b.id=a.id
-                              filter: c.k*10<b.w
-                                Cross Join
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: lp_anchor_a
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: lp_anchor_c
-                                Hash
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: lp_anchor_b
-                    """).returns("""
-                    id\tk\tw
-                    1\t10\t101
-                    1\t20\tnull
-                    2\t10\tnull
-                    2\t20\tnull
-                    3\t10\t300
-                    3\t20\t300
-                    """);
+                    .withBatchPlan("""
+                            -----------------------------------------------------
+                            | Id | Operation            | Table       | Workers |
+                            -----------------------------------------------------
+                            |  0 | Sort                 |             |       1 |
+                            |  1 | └─Projection         |             |       1 |
+                            |* 2 |   └─Hash Left Join   |             |       1 |
+                            |  3 |     ├─Cross Join     |             |       1 |
+                            |  4 |     │ ├─Table Scan   | lp_anchor_a |       1 |
+                            |  5 |     │ └─Build        |             |       1 |
+                            |  6 |     │   └─Table Scan | lp_anchor_c |       1 |
+                            |  7 |     └─Hash Build     |             |       1 |
+                            |  8 |       └─Table Scan   | lp_anchor_b |       1 |
+                            -----------------------------------------------------
+                            
+                              0 - keys: [id, k, w]
+                              1 - columns: [a.id, c.k, b.w]
+                              2 - condition: a.id = b.id
+                                  filter: b.w > c.k * 10
+                            """)
+                    .withPlan("""
+                            Encode sort
+                              keys: [id, k, w]
+                                SelectedRecord
+                                    Hash Left Outer Join Light
+                                      condition: b.id=a.id
+                                      filter: c.k*10<b.w
+                                        Cross Join
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_anchor_a
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_anchor_c
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_anchor_b
+                            """).returns("""
+                            id\tk\tw
+                            1\t10\t101
+                            1\t20\tnull
+                            2\t10\tnull
+                            2\t20\tnull
+                            3\t10\t300
+                            3\t20\t300
+                            """);
             assertQuery("""
                     SELECT a.id, c.k, b.w
                     FROM lp_anchor_a a CROSS JOIN lp_anchor_c c LEFT JOIN lp_anchor_b b ON b.id = a.id
@@ -3794,49 +3794,49 @@ public class JoinPlanningTest extends AbstractCairoTest {
                     FROM lp_anchor_t t ASOF JOIN lp_anchor_q q CROSS JOIN lp_anchor_c c LEFT JOIN lp_anchor_b b ON b.id = t.id
                     ORDER BY t.id, c.k, b.w
                     """).noLeakCheck()
-                            .withBatchPlan("""
-                                    ----------------------------------------------------------------
-                                    |  Id | Operation                      | Table       | Workers |
-                                    ----------------------------------------------------------------
-                                    |   0 | Sort                           |             |       1 |
-                                    |   1 | └─Projection                   |             |       1 |
-                                    |   2 |   └─Cross Join                 |             |       1 |
-                                    |*  3 |     ├─Hash Left Join           |             |       1 |
-                                    |   4 |     │ ├─Asof Join Frame Lookup |             |       1 |
-                                    |   5 |     │ │ ├─Table Scan           | lp_anchor_t |       1 |
-                                    |   6 |     │ │ └─Table Scan           | lp_anchor_q |       1 |
-                                    |   7 |     │ └─Hash Build             |             |       1 |
-                                    |   8 |     │   └─Table Scan           | lp_anchor_b |       1 |
-                                    |   9 |     └─Build                    |             |       1 |
-                                    |  10 |       └─Table Scan             | lp_anchor_c |       1 |
-                                    ----------------------------------------------------------------
-
-                                       0 - keys: [id, k, w]
-                                       1 - columns: [t.id, q.v, c.k, b.w]
-                                       3 - condition: t.id = b.id
-                                    """)
-                            .withPlan("""
-                    Encode sort
-                      keys: [id, k, w]
-                        SelectedRecord
-                            Cross Join
-                                Hash Left Outer Join Light
-                                  condition: b.id=t.id
-                                    AsOf Join Fast
+                    .withBatchPlan("""
+                            ----------------------------------------------------------------
+                            |  Id | Operation                      | Table       | Workers |
+                            ----------------------------------------------------------------
+                            |   0 | Sort                           |             |       1 |
+                            |   1 | └─Projection                   |             |       1 |
+                            |   2 |   └─Cross Join                 |             |       1 |
+                            |*  3 |     ├─Hash Left Join           |             |       1 |
+                            |   4 |     │ ├─Asof Join Frame Lookup |             |       1 |
+                            |   5 |     │ │ ├─Table Scan           | lp_anchor_t |       1 |
+                            |   6 |     │ │ └─Table Scan           | lp_anchor_q |       1 |
+                            |   7 |     │ └─Hash Build             |             |       1 |
+                            |   8 |     │   └─Table Scan           | lp_anchor_b |       1 |
+                            |   9 |     └─Build                    |             |       1 |
+                            |  10 |       └─Table Scan             | lp_anchor_c |       1 |
+                            ----------------------------------------------------------------
+                            
+                               0 - keys: [id, k, w]
+                               1 - columns: [t.id, q.v, c.k, b.w]
+                               3 - condition: t.id = b.id
+                            """)
+                    .withPlan("""
+                            Encode sort
+                              keys: [id, k, w]
+                                SelectedRecord
+                                    Cross Join
+                                        Hash Left Outer Join Light
+                                          condition: b.id=t.id
+                                            AsOf Join Fast
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: lp_anchor_t
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: lp_anchor_q
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: lp_anchor_b
                                         PageFrame
                                             Row forward scan
-                                            Frame forward scan on: lp_anchor_t
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: lp_anchor_q
-                                    Hash
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: lp_anchor_b
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: lp_anchor_c
-                    """).returns(asOfRows);
+                                            Frame forward scan on: lp_anchor_c
+                            """).returns(asOfRows);
             assertQuery("""
                     SELECT t.id, q.v, c.k, b.w
                     FROM lp_anchor_t t CROSS JOIN lp_anchor_c c LEFT JOIN lp_anchor_b b ON b.id = t.id ASOF JOIN lp_anchor_q q

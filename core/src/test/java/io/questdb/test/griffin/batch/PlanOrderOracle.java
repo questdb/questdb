@@ -436,7 +436,8 @@ public final class PlanOrderOracle {
     private static boolean isSlidingWindowMoment(FunctionExpression call, WindowSpec spec) {
         final String name = call.getName();
         final boolean isMoment = switch (name) {
-            case "covar_pop", "covar_samp", "var_pop", "var_samp", "variance", "stddev", "stddev_pop", "stddev_samp" -> true;
+            case "covar_pop", "covar_samp", "var_pop", "var_samp", "variance", "stddev", "stddev_pop", "stddev_samp" ->
+                    true;
             default -> false;
         };
         if (!isMoment) {
@@ -975,7 +976,9 @@ public final class PlanOrderOracle {
         return ORDER_BY.matcher(outside).find();
     }
 
-    /** The rows of {@code factory} as a test prints them. */
+    /**
+     * The rows of {@code factory} as a test prints them.
+     */
     private static List<List<String>> print(RecordCursorFactory factory, SqlExecutionContext context) throws SqlException {
         final StringSink printed = new StringSink();
         try (RecordCursor cursor = factory.getCursor(context)) {
@@ -1716,7 +1719,9 @@ public final class PlanOrderOracle {
         }
     }
 
-    /** Owns immutable cell strings while each decoded row remains independently mutable. */
+    /**
+     * Owns immutable cell strings while each decoded row remains independently mutable.
+     */
     private static final class RowDecoder {
         private static final int MAX_CACHED_CELLS = 8192;
         private final CharSequenceObjHashMap<String> cells = new CharSequenceObjHashMap<>();

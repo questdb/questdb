@@ -314,6 +314,7 @@ public interface FunctionFactory {
     default EndpointRow getEndpointRow() {
         return EndpointRow.NONE;
     }
+
     default int getExecutionRequirements() {
         return SqlExecutionRequirements.NONE;
     }

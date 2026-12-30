@@ -517,7 +517,7 @@ public class ParquetTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | x     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [count]
                               1 - keys: [3 AS column]
                                   values: [count()]
@@ -1429,10 +1429,10 @@ public class ParquetTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Frame Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: id = null
                                   selectivity: at least 3 of 3 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1500,10 +1500,10 @@ public class ParquetTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Frame Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: id = null
                                   selectivity: at least 3 of 3 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by ts
                             """)

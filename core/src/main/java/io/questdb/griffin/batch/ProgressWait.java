@@ -79,7 +79,7 @@ public final class ProgressWait implements HeldWork.Held, QuietCloseable {
      * resumes from as from any other wait at that point.
      */
     public static void injectPending(@Nullable BatchTestHooks.PendingInjection injection, @Nullable StageChain pipeline, @Nullable TaskWait.Sink sink,
-                              int stage) {
+                                     int stage) {
         if (injection != null && sink != null) {
             injection.beforeStep(pipeline, sink, stage);
         }

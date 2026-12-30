@@ -37,7 +37,9 @@ public class TestCountWindowFunctionFactory extends CountDoubleWindowFunctionFac
         return "test_count(D)";
     }
 
-    /** A name of its own declares nothing the binder knows of count(). */
+    /**
+     * A name of its own declares nothing the binder knows of count().
+     */
     @Override
     public boolean isNonNullRowCount() {
         return false;

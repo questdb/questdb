@@ -277,7 +277,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |* 4 |     └─Table Scan | r     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [l.k, r.k AS k1]
                               1 - condition: l.k = r.k
                               2 - filter: l.k = 1
@@ -315,12 +315,12 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                             |* 2 |   ├─Interval Scan | l     |       1 |
                             |* 3 |   └─Interval Scan | r     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [l.ts, r.ts AS ts1]
                               1 - condition: l.ts = r.ts
                               2 - intervals: ts in 2024-01-01T00:00:00Z
                               3 - intervals: ts in 2024-01-01T00:00:00Z
-
+                            
                             Note
                               - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -390,7 +390,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                             |  5 |     └─Projection   |       |       1 |
                             |* 6 |       └─Table Scan | r     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a.vk, b.vk AS vk1]
                               1 - condition: a.vk = b.vk
                               2 - columns: [concat(vk, '') AS vk]
@@ -455,7 +455,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build   |       |       1 |
                             |* 5 |     └─Table Scan | r     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.k, b.k AS k1]
                               1 - condition: a.k = b.k
                               2 - columns: [k + 0 AS k]
@@ -497,7 +497,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                             |  4 |     └─Projection   |       |       1 |
                             |* 5 |       └─Table Scan | r     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a.k, b.k AS k1]
                               1 - condition: a.k = b.k
                               2 - filter: a.k = 1
@@ -544,7 +544,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                             |  5 |     └─Projection   |       |       1 |
                             |* 6 |       └─Table Scan | r     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a.k, b.k AS k1]
                               1 - condition: a.k = b.k
                               2 - columns: [k + 0 AS k]
@@ -591,7 +591,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                             |  5 |     └─Projection   |       |       1 |
                             |* 6 |       └─Table Scan | r     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a.k, b.k AS k1]
                               1 - condition: a.k = b.k
                               2 - columns: [k + $1 AS k]
@@ -671,13 +671,13 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                             |  3 |   └─Projection      |       |       1 |
                             |* 4 |     └─Interval Scan | r     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [a.ts, b.ts AS ts1]
                               1 - condition: a.ts = b.ts
                               2 - intervals: ts in 2024-01-01T00:00:00Z
                               3 - columns: [dateadd('h', 0, ts) AS ts]
                               4 - intervals: ts in 2024-01-01T00:00:00Z
-
+                            
                             Note
                               - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -1148,7 +1148,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                             |  11 |         └─Hash Build   |       |       1 |
                             |* 12 |           └─Table Scan | y     |       1 |
                             --------------------------------------------------
-
+                            
                                0 - columns: [a.k, b.k AS k1]
                                1 - condition: a.k = b.k
                                2 - columns: [y.k]
@@ -1462,7 +1462,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build      |       |       1 |
                             |* 4 |     └─Interval Scan | l     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [l.ts, r.ts AS ts1]
                               1 - condition: l.ts = r.ts
                               4 - intervals: ts in 1970-01-01T00:00:00.001Z
@@ -1590,7 +1590,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |* 4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.k, b.k AS k1]
                               1 - condition: a.k = b.k
                               2 - filter: a.k = 1
@@ -1627,7 +1627,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build    |       |       1 |
                             |  5 |       └─Table Scan  | b     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [a.flag, b.flag AS flag1]
                               1 - filter: a.flag = false
                               2 - condition: a.flag = b.flag
@@ -2258,7 +2258,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |* 4 |     └─Table Scan | l     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [l.sym, r.sym AS sym1]
                               1 - condition: l.sym = r.sym
                               4 - filter: l.sym = 1704067200000000::TIMESTAMP

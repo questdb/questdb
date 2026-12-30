@@ -175,7 +175,9 @@ public class TableColumnMetadata implements Plannable {
         return copyOf(metadata, index, name, metadata.isSymbolTableStatic(index), metadata.getMetadata(index));
     }
 
-    /** Copies a projected column with the nested fields and symbol-table capability its reader supplies. */
+    /**
+     * Copies a projected column with the nested fields and symbol-table capability its reader supplies.
+     */
     public static TableColumnMetadata copyOf(RecordMetadata metadata, int index, String name, boolean symbolTableStatic, @Nullable RecordMetadata fields) {
         final TableColumnMetadata source = metadata.getColumnMetadata(index);
         final TableColumnMetadata copy = new TableColumnMetadata(

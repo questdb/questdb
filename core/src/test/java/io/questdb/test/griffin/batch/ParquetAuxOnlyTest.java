@@ -102,42 +102,42 @@ public class ParquetAuxOnlyTest extends AbstractCairoTest {
             try {
                 engine.execute(
                         """
-                        CREATE TABLE pq_aux_tbl (
-                            ts TIMESTAMP,
-                            counter_id INT,
-                            url VARCHAR,
-                            utf8_col VARCHAR
-                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                        """,
+                                CREATE TABLE pq_aux_tbl (
+                                    ts TIMESTAMP,
+                                    counter_id INT,
+                                    url VARCHAR,
+                                    utf8_col VARCHAR
+                                ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                                """,
                         context
                 );
                 // Mix NULL, empty '', short (<=9B), long (>200B), and multi-byte UTF-8 (2B/3B/4B) values.
                 engine.execute(
                         """
-                        INSERT INTO pq_aux_tbl
-                        SELECT
-                            ('2024-01-01'::TIMESTAMP + ((x - 1) / 4_000) * 86_400_000_000L + ((x - 1) % 4_000) * 1_000_000L)::TIMESTAMP,
-                            (x % 50)::INT,
-                            CASE (x % 12)::INT
-                                WHEN 0 THEN NULL
-                                WHEN 1 THEN ''
-                                WHEN 2 THEN 'abc'
-                                WHEN 3 THEN '123456789'
-                                WHEN 4 THEN '1234567890'
-                                WHEN 5 THEN 'ééé'
-                                WHEN 6 THEN '😀😀'
-                                ELSE concat('https://example.org/item/', x::VARCHAR, '/', lpad(x::VARCHAR, 300, 'x'))
-                            END,
-                            CASE (x % 6)::INT
-                                WHEN 0 THEN NULL
-                                WHEN 1 THEN ''
-                                WHEN 2 THEN 'ascii_only_text'
-                                WHEN 3 THEN 'café_naïve'
-                                WHEN 4 THEN '日本語テスト'
-                                ELSE concat('🚀🎉_', lpad(x::VARCHAR, 128, 'u'))
-                            END
-                        FROM long_sequence(12_000)
-                        """,
+                                INSERT INTO pq_aux_tbl
+                                SELECT
+                                    ('2024-01-01'::TIMESTAMP + ((x - 1) / 4_000) * 86_400_000_000L + ((x - 1) % 4_000) * 1_000_000L)::TIMESTAMP,
+                                    (x % 50)::INT,
+                                    CASE (x % 12)::INT
+                                        WHEN 0 THEN NULL
+                                        WHEN 1 THEN ''
+                                        WHEN 2 THEN 'abc'
+                                        WHEN 3 THEN '123456789'
+                                        WHEN 4 THEN '1234567890'
+                                        WHEN 5 THEN 'ééé'
+                                        WHEN 6 THEN '😀😀'
+                                        ELSE concat('https://example.org/item/', x::VARCHAR, '/', lpad(x::VARCHAR, 300, 'x'))
+                                    END,
+                                    CASE (x % 6)::INT
+                                        WHEN 0 THEN NULL
+                                        WHEN 1 THEN ''
+                                        WHEN 2 THEN 'ascii_only_text'
+                                        WHEN 3 THEN 'café_naïve'
+                                        WHEN 4 THEN '日本語テスト'
+                                        ELSE concat('🚀🎉_', lpad(x::VARCHAR, 128, 'u'))
+                                    END
+                                FROM long_sequence(12_000)
+                                """,
                         context
                 );
                 // Convert first two partitions to Parquet, leave third native (tests mixed Native+Parquet),
@@ -146,15 +146,15 @@ public class ParquetAuxOnlyTest extends AbstractCairoTest {
                 engine.execute("ALTER TABLE pq_aux_tbl ADD COLUMN extra VARCHAR", context);
                 engine.execute(
                         """
-                        INSERT INTO pq_aux_tbl
-                        SELECT
-                            ('2024-01-04'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
-                            (x % 50)::INT,
-                            CASE WHEN x % 7 = 0 THEN '' WHEN x % 11 = 0 THEN NULL ELSE lpad(x::VARCHAR, 400, 'p') END,
-                            CASE WHEN x % 5 = 0 THEN 'héllo🌍' ELSE lpad(x::VARCHAR, 64, 'a') END,
-                            CASE WHEN x % 9 = 0 THEN NULL WHEN x % 9 = 1 THEN '' ELSE lpad(x::VARCHAR, 256, 'e') END
-                        FROM long_sequence(4_000)
-                        """,
+                                INSERT INTO pq_aux_tbl
+                                SELECT
+                                    ('2024-01-04'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
+                                    (x % 50)::INT,
+                                    CASE WHEN x % 7 = 0 THEN '' WHEN x % 11 = 0 THEN NULL ELSE lpad(x::VARCHAR, 400, 'p') END,
+                                    CASE WHEN x % 5 = 0 THEN 'héllo🌍' ELSE lpad(x::VARCHAR, 64, 'a') END,
+                                    CASE WHEN x % 9 = 0 THEN NULL WHEN x % 9 = 1 THEN '' ELSE lpad(x::VARCHAR, 256, 'e') END
+                                FROM long_sequence(4_000)
+                                """,
                         context
                 );
                 engine.execute("ALTER TABLE pq_aux_tbl CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-04'", context);
@@ -222,18 +222,18 @@ public class ParquetAuxOnlyTest extends AbstractCairoTest {
                 // High-cardinality ~512B strings -> DELTA_LENGTH_BYTE_ARRAY pages of ~1 MiB uncompressed each!
                 engine.execute(
                         """
-                        CREATE TABLE pq_big_strings AS (
-                            SELECT
-                                (x % 32)::INT counter_id,
-                                CASE WHEN x % 50 = 0 THEN NULL
-                                     WHEN x % 50 = 1 THEN ''
-                                     WHEN x % 50 = 2 THEN 'ééé_🚀'
-                                     ELSE concat('https://big-payload.example.com/row/', x::VARCHAR, '/', lpad((x * 131)::VARCHAR, 480, 'a'))
-                                END::VARCHAR url,
-                                ('2024-01-01'::TIMESTAMP + (x - 1) * 1_000L)::TIMESTAMP ts
-                            FROM long_sequence(8_000)
-                        )
-                        """,
+                                CREATE TABLE pq_big_strings AS (
+                                    SELECT
+                                        (x % 32)::INT counter_id,
+                                        CASE WHEN x % 50 = 0 THEN NULL
+                                             WHEN x % 50 = 1 THEN ''
+                                             WHEN x % 50 = 2 THEN 'ééé_🚀'
+                                             ELSE concat('https://big-payload.example.com/row/', x::VARCHAR, '/', lpad((x * 131)::VARCHAR, 480, 'a'))
+                                        END::VARCHAR url,
+                                        ('2024-01-01'::TIMESTAMP + (x - 1) * 1_000L)::TIMESTAMP ts
+                                    FROM long_sequence(8_000)
+                                )
+                                """,
                         context
                 );
 
@@ -305,14 +305,14 @@ public class ParquetAuxOnlyTest extends AbstractCairoTest {
             try {
                 engine.execute(
                         """
-                        CREATE TABLE pq_aux_oom AS (
-                            SELECT
-                                (x % 16)::INT k,
-                                CASE WHEN x % 20 = 0 THEN NULL WHEN x % 20 = 1 THEN '' ELSE lpad(x::VARCHAR, 512, 'z') END::VARCHAR url,
-                                ('2024-01-01'::TIMESTAMP + (x - 1) * 1_000L)::TIMESTAMP ts
-                            FROM long_sequence(8_000)
-                        )
-                        """,
+                                CREATE TABLE pq_aux_oom AS (
+                                    SELECT
+                                        (x % 16)::INT k,
+                                        CASE WHEN x % 20 = 0 THEN NULL WHEN x % 20 = 1 THEN '' ELSE lpad(x::VARCHAR, 512, 'z') END::VARCHAR url,
+                                        ('2024-01-01'::TIMESTAMP + (x - 1) * 1_000L)::TIMESTAMP ts
+                                    FROM long_sequence(8_000)
+                                )
+                                """,
                         context
                 );
                 final String file = "aux_only_oom.parquet";
@@ -359,14 +359,14 @@ public class ParquetAuxOnlyTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute(
                     """
-                    CREATE TABLE pq_alias_src AS (
-                        SELECT
-                            x::INT id,
-                            concat('alias_payload_', x::VARCHAR, '_', lpad(x::VARCHAR, 400, 'a'))::VARCHAR url,
-                            ('2024-01-01'::TIMESTAMP + (x - 1) * 1_000L)::TIMESTAMP ts
-                        FROM long_sequence(2_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                    """
+                            CREATE TABLE pq_alias_src AS (
+                                SELECT
+                                    x::INT id,
+                                    concat('alias_payload_', x::VARCHAR, '_', lpad(x::VARCHAR, 400, 'a'))::VARCHAR url,
+                                    ('2024-01-01'::TIMESTAMP + (x - 1) * 1_000L)::TIMESTAMP ts
+                                FROM long_sequence(2_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                            """
             );
             // Insert a newer partition so 2024-01-01 is inactive and converts to Parquet.
             execute("INSERT INTO pq_alias_src VALUES (9999, 'tail', '2024-01-02T00:00:00.000000Z')");

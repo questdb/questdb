@@ -6321,10 +6321,10 @@ public class MatViewTest extends AbstractCairoTest {
                     ----------------------------------------
                     |* 0 | Frame Scan | price_1h |       1 |
                     ----------------------------------------
-
+                    
                       0 - filter: sym = 'eurusd'
                           selectivity: at least 1 of 3 sampled rows, threshold 1/4
-
+                    
                     Note
                       - output ordered by ts
                     """;
@@ -6357,9 +6357,9 @@ public class MatViewTest extends AbstractCairoTest {
                     ----------------------------------------
                     |* 0 | Table Scan | price_1h |       1 |
                     ----------------------------------------
-
+                    
                       0 - filter: sym = 'eurusd'
-
+                    
                     Note
                       - output ordered by ts
                     """;
@@ -6458,10 +6458,10 @@ public class MatViewTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Frame Scan | price_1h |       1 |
                             ----------------------------------------
-
+                            
                               0 - filter: sym = 'eurusd'
                                   selectivity: at least 1 of 3 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by ts
                             """)

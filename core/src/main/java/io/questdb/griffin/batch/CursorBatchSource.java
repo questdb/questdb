@@ -124,7 +124,9 @@ public final class CursorBatchSource implements BatchSource {
         return new ExplainNode("Function Scan").table(plan.getLine(1));
     }
 
-    /** The field metadata exposed by this engine. Only the cursor adapter interns nested SYMBOLs. */
+    /**
+     * The field metadata exposed by this engine. Only the cursor adapter interns nested SYMBOLs.
+     */
     public static RecordMetadata metadataOf(RecordCursorFactory factory, SqlExecutionContext context) {
         final RecordMetadata metadata = factory.getMetadata();
         return context.getQueryEngine() != QueryEngine.BATCH || factory instanceof BatchScanProvider || factory instanceof BatchSourceProvider

@@ -693,7 +693,7 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [k, v, p]
                               1 - functions: [percentile_cont(v, array(0.5, 0.75)) AS p]
                                   partition by: [k]
@@ -756,7 +756,7 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [v, p]
                               1 - functions: [percentile_cont(v, array(0.5, 0.75)) AS p]
                                   frame: range between unbounded preceding and current row
@@ -1163,7 +1163,7 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [k, v, p]
                               1 - functions: [percentile_disc(v, array(0.5, 0.75)) AS p]
                                   partition by: [k]
@@ -1226,7 +1226,7 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [v, p]
                               1 - functions: [percentile_disc(v, array(0.5, 0.75)) AS p]
                                   frame: range between unbounded preceding and current row
@@ -1574,7 +1574,7 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [k, v, p]
                               1 - functions: [percentile_cont(v, 0.75) AS p]
                                   partition by: [k]
@@ -1893,7 +1893,7 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [l, null AS p, null AS qk]
                             """)
                     .returns("""
@@ -2284,7 +2284,7 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [k, v, p]
                               1 - functions: [percentile_disc(v, 0.75) AS p]
                                   partition by: [k]
@@ -2631,7 +2631,7 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [k, v, qd, qc, qda, qca]
                               1 - functions: [quantile_disc(v, 0.5) AS qd]
                                   partition by: [k]
@@ -2666,7 +2666,7 @@ public class PercentileWindowFunctionTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [v, NaN AS qd]
                             """)
                     .returns("""

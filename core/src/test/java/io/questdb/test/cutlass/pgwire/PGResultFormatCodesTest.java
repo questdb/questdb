@@ -460,11 +460,11 @@ public class PGResultFormatCodesTest extends BasePGTest {
                         assertSingleValue(null, client.queryNullParam(sql, PG_OID_VARCHAR_ARRAY, format));
                     }
                     TestUtils.assertContains(Assert.assertThrows(AssertionError.class,
-                            () -> client.queryParam(sql, PG_OID_VARCHAR_ARRAY, "{hello,world}", FORMAT_BINARY)).getMessage(),
+                                    () -> client.queryParam(sql, PG_OID_VARCHAR_ARRAY, "{hello,world}", FORMAT_BINARY)).getMessage(),
                             "binary result format is not supported for arrays with element type VARCHAR");
                     assertClientCanQueryAfterError(client);
                     TestUtils.assertContains(Assert.assertThrows(AssertionError.class,
-                            () -> client.queryBinaryVarcharArrayParam(sql, new String[]{"hello"}, FORMAT_BINARY)).getMessage(),
+                                    () -> client.queryBinaryVarcharArrayParam(sql, new String[]{"hello"}, FORMAT_BINARY)).getMessage(),
                             "binary result format is not supported for arrays with element type VARCHAR");
                     assertClientCanQueryAfterError(client);
                     // an array bind of another element type holds a NULL, or a value its text parses into
@@ -980,6 +980,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
         Assert.assertEquals(1, rows.getQuick(0).size());
         Assert.assertEquals("1", rows.getQuick(0).getQuick(0));
     }
+
     private static void assertLongArrayResultRejected(RawPGClient client, short resultFormat) throws IOException {
         try {
             client.query("SELECT * FROM test_long_array_result()", formats(1, resultFormat));

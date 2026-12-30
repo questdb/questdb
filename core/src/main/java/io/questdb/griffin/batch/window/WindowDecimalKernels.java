@@ -200,7 +200,9 @@ final class WindowDecimalKernels {
             };
         }
 
-        /** Width of the accumulated sum in the bound legacy function, before division or rescaling. */
+        /**
+         * Width of the accumulated sum in the bound legacy function, before division or rescaling.
+         */
         int sumBytes() {
             return switch (digits) {
                 case 0 -> Long.BYTES;
@@ -227,8 +229,9 @@ final class WindowDecimalKernels {
                     final long sign = high >> 63;
                     DecimalLimbs.add256(state, sign, sign, high, Unsafe.getLong(value + 8), 0);
                 }
-                default -> DecimalLimbs.add256(state, Unsafe.getLong(value), Unsafe.getLong(value + 8), Unsafe.getLong(value + 16),
-                        Unsafe.getLong(value + 24), 0);
+                default ->
+                        DecimalLimbs.add256(state, Unsafe.getLong(value), Unsafe.getLong(value + 8), Unsafe.getLong(value + 16),
+                                Unsafe.getLong(value + 24), 0);
             }
             Unsafe.putLong(state + COUNT, Unsafe.getLong(state + COUNT) + 1);
             return digits == 0 || !isOverflow(state, digits) || fail(op == SUM ? SUM_FAILURE : AVG_FAILURE, OVERFLOW);
@@ -258,7 +261,8 @@ final class WindowDecimalKernels {
                     final long sign = high >> 63;
                     sink.ofRaw(sign, sign, high, Unsafe.getLong(value + 8));
                 }
-                default -> sink.ofRaw(Unsafe.getLong(value), Unsafe.getLong(value + 8), Unsafe.getLong(value + 16), Unsafe.getLong(value + 24));
+                default ->
+                        sink.ofRaw(Unsafe.getLong(value), Unsafe.getLong(value + 8), Unsafe.getLong(value + 16), Unsafe.getLong(value + 24));
             }
         }
 
@@ -443,8 +447,9 @@ final class WindowDecimalKernels {
                     final long sign = ~(high >> 63);
                     DecimalLimbs.add256(state, sign, sign, ~high, ~Unsafe.getLong(value + 8), 1);
                 }
-                default -> DecimalLimbs.add256(state, ~Unsafe.getLong(value), ~Unsafe.getLong(value + 8), ~Unsafe.getLong(value + 16),
-                        ~Unsafe.getLong(value + 24), 1);
+                default ->
+                        DecimalLimbs.add256(state, ~Unsafe.getLong(value), ~Unsafe.getLong(value + 8), ~Unsafe.getLong(value + 16),
+                                ~Unsafe.getLong(value + 24), 1);
             }
             Unsafe.putLong(state + COUNT, Unsafe.getLong(state + COUNT) - 1);
         }

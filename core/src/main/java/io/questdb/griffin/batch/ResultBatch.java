@@ -125,7 +125,9 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
         clearActiveEncodedSlice();
     }
 
-    /** Moves to the next row for a consumer that reads row by row and may stop at any of them, see {@link Source#pollResult}. */
+    /**
+     * Moves to the next row for a consumer that reads row by row and may stop at any of them, see {@link Source#pollResult}.
+     */
     public boolean advanceRow() {
         if (hasRows(poll(1))) {
             nextRow();
@@ -142,12 +144,16 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
         return address == 0 ? 0 : address + ((long) nextRow << shift);
     }
 
-    /** Current row offset within the active {@link BatchView}. */
+    /**
+     * Current row offset within the active {@link BatchView}.
+     */
     public int getNextRow() {
         return nextRow;
     }
 
-    /** Appends a range of the current SELECT batch without advancing its consumption position. */
+    /**
+     * Appends a range of the current SELECT batch without advancing its consumption position.
+     */
     public void copyTo(BatchCopier copier, int lo, int hi, BatchView target) {
         final BatchView source = selectBatch();
         Objects.checkFromToIndex(lo, hi, rowCount);
@@ -162,12 +168,16 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
         return column.isIdentity() && column.getIdentityStep() == 1 && !column.hasRowErrors() ? column : null;
     }
 
-    /** The column {@code index} of the batch with the mapping of its rows, or null where the batch is no set of columns. */
+    /**
+     * The column {@code index} of the batch with the mapping of its rows, or null where the batch is no set of columns.
+     */
     public @Nullable ColumnView mappedColumn(int index) {
         return output.hasDirectColumns && batch.getEncodedBlock() == null && batch.deferredProjection == null ? batch.getColumn(index) : null;
     }
 
-    /** Whether the current output can be read by column without changing the order of evaluation or row errors. */
+    /**
+     * Whether the current output can be read by column without changing the order of evaluation or row errors.
+     */
     public boolean canReadByColumn() {
         return output.hasDirectColumns && batch.getEncodedBlock() == null && batch.deferredProjection == null && !batch.hasRowErrors();
     }
@@ -333,12 +343,16 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
         attachParallelPg(metadata, columnCount, formatCodeCount, formatCodes);
     }
 
-    /** Whether the current batch carries driver-encoded wire bytes with remaining unconsumed rows. */
+    /**
+     * Whether the current batch carries driver-encoded wire bytes with remaining unconsumed rows.
+     */
     public boolean hasEncodedBlock() {
         return batch != null && batch.getEncodedBlock() != null && remaining() > 0;
     }
 
-    /** Whether the active pre-encoded slice has finished copying all its bytes into the output buffer. */
+    /**
+     * Whether the active pre-encoded slice has finished copying all its bytes into the output buffer.
+     */
     public boolean isEncodedSliceComplete() {
         return activeEncodedBlock != null && encodedSliceBytePos >= encodedSliceByteEnd;
     }
@@ -347,7 +361,9 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
         return source.getMemoryTracker();
     }
 
-    /** Returns whether parallel driver-side block encoding is active for this execution. */
+    /**
+     * Returns whether parallel driver-side block encoding is active for this execution.
+     */
     public boolean isParallelEncodeEnabled() {
         return attachedParallelEncode != null && attachedParallelEncode.isActive();
     }
@@ -602,7 +618,9 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
         return nextRow;
     }
 
-    /** Keeps evaluated result columns across retries until their consumer commits the range. */
+    /**
+     * Keeps evaluated result columns across retries until their consumer commits the range.
+     */
     public final class StagedRows implements QuietCloseable {
         private final BatchCopier copier;
         // the buffers of the staged rows, which a pin of a dense column of theirs holds
@@ -725,7 +743,9 @@ public final class ResultBatch extends SubqueryRows implements Consumer<BatchVie
             return result;
         }
 
-        /** Moves the record of the rows to {@code row}, when a consumer reads through it. */
+        /**
+         * Moves the record of the rows to {@code row}, when a consumer reads through it.
+         */
         final void moveTo(int row) {
             if (record != null) {
                 if (deferred != null) {

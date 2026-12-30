@@ -3774,6 +3774,7 @@ public final class TestUtils {
         z = (z ^ (z >>> 27)) * 0x94d049bb133111ebL;
         return z ^ (z >>> 31);
     }
+
     public interface CheckedIntFunction {
         int get() throws Throwable;
     }

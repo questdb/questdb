@@ -167,6 +167,7 @@ public interface TimeFrameCursor extends SymbolTableSource, QuietCloseable {
         }
         return false;
     }
+
     boolean prev();
 
     /**

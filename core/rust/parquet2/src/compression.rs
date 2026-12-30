@@ -412,12 +412,9 @@ mod zstd_pages {
         if input.is_empty() && size == 0 {
             return Ok(());
         }
-        let written = context.decompress(output, input).map_err(|code| {
-            Error::oos(format!(
-                "could not decompress ZSTD page: {}",
-                get_error_name(code)
-            ))
-        })?;
+        let written = context
+            .decompress(output, input)
+            .map_err(|code| Error::oos(format!("zstd: {}", get_error_name(code))))?;
         check_size("zstd", written, size)
     }
 

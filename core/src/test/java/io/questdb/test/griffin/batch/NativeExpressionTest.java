@@ -73,7 +73,9 @@ import java.util.TreeSet;
  * as columns of one batch. A row the scalar function rejects must fail in Rust with the same message, and leave NULL.
  */
 public class NativeExpressionTest extends AbstractCairoTest {
-    /** The operations of the generated kernels the engine must implement for every overload of fixed-width types. */
+    /**
+     * The operations of the generated kernels the engine must implement for every overload of fixed-width types.
+     */
     private static final Set<String> REQUIRED = Set.of(
             "ABS_INT", "ABS_LONG", "ABS_SHORT", "ABS_DOUBLE", "ADD_DOUBLE", "ADD_FLOAT", "ADD_INT", "ADD_LONG", "AND",
             "BITWISE_AND_INT", "BITWISE_AND_IPV4", "BITWISE_AND_LONG", "BITWISE_NOT_INT", "BITWISE_NOT_IPV4", "BITWISE_NOT_LONG",
@@ -91,11 +93,17 @@ public class NativeExpressionTest extends AbstractCairoTest {
             "IS_LEAP_YEAR", "MICROS", "MILLIS", "MINUTE", "MONTH", "NANOS", "SECOND", "WEEK_OF_YEAR", "YEAR"
     );
 
-    /** The roundings of a DOUBLE to a scale of decimal places. */
+    /**
+     * The roundings of a DOUBLE to a scale of decimal places.
+     */
     private static final Set<String> ROUNDING = Set.of("ROUND_DOUBLE", "ROUND_DOWN_DOUBLE", "ROUND_HALF_EVEN_DOUBLE", "ROUND_UP_DOUBLE");
-    /** Operations whose value depends on more than their arguments: execution values the engine sets, or effects. */
+    /**
+     * Operations whose value depends on more than their arguments: execution values the engine sets, or effects.
+     */
     private static final Set<String> IMPURE = Set.of("CANCEL_QUERY", "TIMESTAMP_SEQUENCE");
-    /** The column types an argument takes. */
+    /**
+     * The column types an argument takes.
+     */
     private static final int[] CANDIDATES = {
             ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT, ColumnType.LONG, ColumnType.DATE,
             ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.IPv4
@@ -360,7 +368,9 @@ public class NativeExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** Compares a rounding of a DOUBLE column to the constant scale {@code scale} with the scalar factory's function. */
+    /**
+     * Compares a rounding of a DOUBLE column to the constant scale {@code scale} with the scalar factory's function.
+     */
     private static void compareConstantScale(NativeProgramWriter writer, FunctionFactoryDescriptor overload, long[] values, Function scale,
                                              long[] counts) throws SqlException {
         final ObjList<Function> args = new ObjList<>();
@@ -437,7 +447,9 @@ public class NativeExpressionTest extends AbstractCairoTest {
         }
     }
 
-    /** {@code CASE WHEN flag THEN f(..) END} of the scalar functions, where the flag is the column after those of f. */
+    /**
+     * {@code CASE WHEN flag THEN f(..) END} of the scalar functions, where the flag is the column after those of f.
+     */
     private static Function choiceOf(FunctionFactoryDescriptor overload, int[] types) throws SqlException {
         final ObjList<Function> args = new ObjList<>();
         args.add(FunctionResolver.createColumn(0, types.length, ColumnType.BOOLEAN, false));
@@ -490,7 +502,9 @@ public class NativeExpressionTest extends AbstractCairoTest {
         return constantCount;
     }
 
-    /** The constant of {@code type} that a column of the type reads for {@code bits}, as {@link FunctionInstantiator} builds it. */
+    /**
+     * The constant of {@code type} that a column of the type reads for {@code bits}, as {@link FunctionInstantiator} builds it.
+     */
     private static Function constantOf(int type, long bits) {
         return switch (ColumnType.tagOf(type)) {
             case ColumnType.BOOLEAN -> BooleanConstant.of(bits == 1);
@@ -517,12 +531,16 @@ public class NativeExpressionTest extends AbstractCairoTest {
         return types;
     }
 
-    /** Whether the operation is GREATEST or LEAST. */
+    /**
+     * Whether the operation is GREATEST or LEAST.
+     */
     private static boolean isExtreme(ScalarLowering.Operation operation) {
         return operation == ScalarLowering.Operation.GREATEST || operation == ScalarLowering.Operation.LEAST;
     }
 
-    /** The registered overloads of an operation over fixed-width arguments. */
+    /**
+     * The registered overloads of an operation over fixed-width arguments.
+     */
     private static ObjList<FunctionFactoryDescriptor> fixedWidthOverloads() {
         final ObjList<FunctionFactoryDescriptor> all = new ObjList<>();
         engine.getFunctionFactoryCache().getFactories().forEach((name, list) -> all.addAll(list));
@@ -547,7 +565,9 @@ public class NativeExpressionTest extends AbstractCairoTest {
         return sink.append(')').toString();
     }
 
-    /** The call of the overload over the instructions {@code args}, which returns its own. */
+    /**
+     * The call of the overload over the instructions {@code args}, which returns its own.
+     */
     private static int call(NativeProgramWriter writer, FunctionFactoryDescriptor overload, int[] declared, int[] args, int resultType) {
         // the arguments in the order of the operation
         final boolean isSwapped = overload.isSwapped() && args.length == 2;
@@ -558,7 +578,9 @@ public class NativeExpressionTest extends AbstractCairoTest {
         return writer.call(overload.getScalarLowering().name(), overload.isNegated() ? NativeExpressions.FLAG_NEGATED : 0, resultType, args.length);
     }
 
-    /** Whether the binder passes arguments of {@code types} to an overload of {@code declared} types. */
+    /**
+     * Whether the binder passes arguments of {@code types} to an overload of {@code declared} types.
+     */
     private static boolean isBindable(int[] types, int[] declared) {
         for (int i = 0; i < types.length; i++) {
             if (ColumnType.overloadDistance((short) types[i], (short) declared[i]) == ColumnType.OVERLOAD_NONE) {
@@ -568,7 +590,9 @@ public class NativeExpressionTest extends AbstractCairoTest {
         return true;
     }
 
-    /** Whether the scalar function reads every value of its argument types, as the binder lets it. */
+    /**
+     * Whether the scalar function reads every value of its argument types, as the binder lets it.
+     */
     private static boolean readsEveryRow(Function scalar, int[] types) {
         final ScalarRow record = new ScalarRow();
         final long[][] values = new long[types.length][];
@@ -594,7 +618,9 @@ public class NativeExpressionTest extends AbstractCairoTest {
         }
     }
 
-    /** Whether the engine runs the overload over its declared types. */
+    /**
+     * Whether the engine runs the overload over its declared types.
+     */
     private static boolean supports(NativeProgramWriter writer, FunctionFactoryDescriptor overload, int[] declared) {
         writer.clear();
         final long program;
@@ -611,7 +637,9 @@ public class NativeExpressionTest extends AbstractCairoTest {
         return true;
     }
 
-    /** The engine's program of the overload over columns of {@code types}, or 0 when it rejects it. */
+    /**
+     * The engine's program of the overload over columns of {@code types}, or 0 when it rejects it.
+     */
     private static long program(NativeProgramWriter writer, FunctionFactoryDescriptor overload, int[] declared, int[] types, int resultType) {
         final int[] args = new int[declared.length];
         for (int i = 0; i < args.length; i++) {
@@ -829,7 +857,9 @@ public class NativeExpressionTest extends AbstractCairoTest {
         };
     }
 
-    /** The bits a column of {@code type} reads for {@code bits}, as {@link #readBits} returns them. */
+    /**
+     * The bits a column of {@code type} reads for {@code bits}, as {@link #readBits} returns them.
+     */
     private static long canonicalArgument(long bits, int type) {
         return switch (ColumnType.sizeOf(type)) {
             case 1 -> (byte) bits;
@@ -875,7 +905,9 @@ public class NativeExpressionTest extends AbstractCairoTest {
         return sink.append(']').toString();
     }
 
-    /** Whether every argument the overload evaluates and its result are fixed-width primitives. */
+    /**
+     * Whether every argument the overload evaluates and its result are fixed-width primitives.
+     */
     private static boolean isVariadic(FunctionFactoryDescriptor overload) {
         final int count = overload.getSigArgCount();
         return count > 0 && overload.getArgType(count - 1) == ColumnType.VAR_ARG;
@@ -898,7 +930,8 @@ public class NativeExpressionTest extends AbstractCairoTest {
 
     private static boolean isPrimitive(int type) {
         return switch (ColumnType.tagOf(type)) {
-            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT, ColumnType.LONG, ColumnType.DATE,
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
+                 ColumnType.LONG, ColumnType.DATE,
                  ColumnType.TIMESTAMP, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.IPv4 -> true;
             default -> false;
         };
@@ -922,7 +955,9 @@ public class NativeExpressionTest extends AbstractCairoTest {
         return scalarOf(overload, types, -1, 0);
     }
 
-    /** As {@link #scalarOf(FunctionFactoryDescriptor, int[])}, with argument {@code constantAt}, unless it is -1, the constant {@code bits}. */
+    /**
+     * As {@link #scalarOf(FunctionFactoryDescriptor, int[])}, with argument {@code constantAt}, unless it is -1, the constant {@code bits}.
+     */
     private static Function scalarOf(FunctionFactoryDescriptor overload, int[] types, int constantAt, long bits) {
         final ObjList<Function> args = new ObjList<>();
         final IntList positions = new IntList();
@@ -956,14 +991,17 @@ public class NativeExpressionTest extends AbstractCairoTest {
         };
     }
 
-    /** The special values of {@code type}, NULL included, as the bits a column of the type holds. */
+    /**
+     * The special values of {@code type}, NULL included, as the bits a column of the type holds.
+     */
     private static long[] values(int type) {
         return switch (ColumnType.tagOf(type)) {
             case ColumnType.BOOLEAN -> new long[]{0, 1};
             case ColumnType.CHAR -> new long[]{0, 1, '0', '1', '9', 'a', 'f', 'F', 't', 'T', 'x', Character.MAX_VALUE};
             case ColumnType.BYTE -> new long[]{0, 1, -1, Byte.MIN_VALUE, Byte.MIN_VALUE + 1, Byte.MAX_VALUE};
             case ColumnType.SHORT -> new long[]{0, 1, -1, Short.MIN_VALUE, Short.MIN_VALUE + 1, Short.MAX_VALUE, 'a'};
-            case ColumnType.INT, ColumnType.IPv4 -> new long[]{0, 1, -1, 7, -7, Integer.MIN_VALUE, Integer.MIN_VALUE + 1, Integer.MAX_VALUE};
+            case ColumnType.INT, ColumnType.IPv4 ->
+                    new long[]{0, 1, -1, 7, -7, Integer.MIN_VALUE, Integer.MIN_VALUE + 1, Integer.MAX_VALUE};
             case ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP -> new long[]{0, 1, -1, 7, -7, 1_000_000_007L,
                     Long.MIN_VALUE, Long.MIN_VALUE + 1, Long.MAX_VALUE, Long.MAX_VALUE / 1000 + 1, -(Long.MAX_VALUE / 1000) - 1,
                     Long.MAX_VALUE / 1_000_000 + 1, Integer.MAX_VALUE + 1L, Integer.MIN_VALUE};

@@ -171,7 +171,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                             |  0 | Limit        |       |       1 |
                             |* 1 | └─Index Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - limit: 1
                               1 - keys: sym LIKE 'a%'
                                   covering index: sym

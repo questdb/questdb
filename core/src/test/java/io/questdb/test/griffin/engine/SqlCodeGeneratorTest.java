@@ -652,7 +652,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Frame Scan | ti    |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: s = $1
                                   selectivity: at least 2 of 5 sampled rows, threshold 1/4
                             """)
@@ -665,7 +665,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Frame Scan | ti    |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: s != $1
                                   selectivity: at least 1 of 5 sampled rows, threshold 1/20
                             """)
@@ -1205,7 +1205,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             |  0 | Latest By    |       |       1 |
                             |* 1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [b]
                                   timestamp: k
                               1 - filter: b IN ('BB', 'CC') AND a > 0
@@ -1252,7 +1252,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                         |  0 | Latest By    |       |       1 |
                         |* 1 | └─Table Scan | x     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [b]
                               timestamp: k
                           1 - filter: b IN ('BB', 'CC') AND a > 0
@@ -2066,13 +2066,13 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             |* 5 |   │     └─Table Scan     | keys  |       1 |
                             |  6 |   └─Table Scan           | xi    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [l.ts, l.k, l.a, r.a AS ra]
                               1 - condition: l.k = r.k
                               2 - keys: k IN (subquery #1)
                               4 - columns: [k]
                               5 - filter: v > 0
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2098,7 +2098,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             |  3 |     └─Projection   |       |       1 |
                             |* 4 |       └─Table Scan | keys  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - stride: 1h
                                   keys: [ts]
                                   values: [count()]
@@ -2106,7 +2106,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                               1 - keys: k IN (subquery #1)
                               3 - columns: [k]
                               4 - filter: v > 0
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2136,7 +2136,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             |* 6 |   │       └─Table Scan   | keys  |       1 |
                             |  7 |   └─Table Scan           | xi    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [l.ts, l.k, l.a, r.a AS ra]
                               1 - condition: l.k = r.k
                               2 - keys: [k]
@@ -2145,7 +2145,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                                   order: ts desc
                               5 - columns: [k]
                               6 - filter: v > 0
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -5637,7 +5637,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             |  0 | Latest By    |       |       1 |
                             |* 1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [id]
                                   timestamp: ts
                               1 - filter: name IN ('c1')
@@ -5672,7 +5672,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             |  2 |   └─Projection   |       |       1 |
                             |* 3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [value, ts]
                               1 - keys: [id]
                                   timestamp: ts
@@ -5697,7 +5697,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             |  0 | Latest By    |       |       1 |
                             |* 1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [id, name]
                                   timestamp: ts
                               1 - filter: name IN ('c1', 'c2')
@@ -5745,7 +5745,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             |  0 | Latest By    |       |       1 |
                             |* 1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [id]
                                   timestamp: ts
                               1 - filter: name IN ('c3')
@@ -7885,7 +7885,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                         |  0 | Stream Group By |       |       1 |
                         |* 1 | └─Interval Scan | foo   |       1 |
                         ------------------------------------------
-
+                        
                           0 - keys: [b, c, d, e, f, g, h, a]
                               values: [max(i) AS j]
                           1 - intervals: a in [2023-10-23, +inf)
@@ -7952,7 +7952,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                         |  0 | Stream Group By |       |       1 |
                         |* 1 | └─Interval Scan | foo   |       1 |
                         ------------------------------------------
-
+                        
                           0 - keys: [b, c, d, e, f, g, h, a]
                               values: [max(i) AS j]
                           1 - intervals: a in [2023-10-23, +inf)
@@ -8207,7 +8207,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             |  2 |   └─Sample By    |       |       1 |
                             |  3 |     └─Table Scan | test1 |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [min]
                               1 - columns: [min, timestamp]
                               2 - stride: 15s
@@ -8238,7 +8238,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | test1 |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [min]
                               1 - columns: [min, timestamp]
                               2 - keys: [sym AS timestamp, timestamp_floor_utc('15s', timestamp, null, '00:00', null) AS timestamp1]
@@ -9444,7 +9444,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Frame Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count() AS c]
                               1 - filter: f = 'IDX_SYMBOL'
                                   selectivity: at least 3 of 5 sampled rows, threshold 1/4

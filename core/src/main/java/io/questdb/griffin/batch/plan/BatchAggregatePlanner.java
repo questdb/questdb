@@ -118,7 +118,7 @@ public final class BatchAggregatePlanner {
      * {@link BatchOpen#canSuspend}.
      */
     public static boolean isGridWaiting(@Nullable BoundExpression timezone, @Nullable BoundExpression offset, @Nullable BoundExpression from,
-                                 @Nullable BoundExpression to) {
+                                        @Nullable BoundExpression to) {
         return BatchOpen.canSuspend(timezone, offset) || BatchOpen.canSuspend(from, to);
     }
 
@@ -128,8 +128,8 @@ public final class BatchAggregatePlanner {
      * so its waits bind to the WAL targets of the execution, which the scan's intervals over the same clause share.
      */
     public static Function gridFunction(@Nullable BoundExpression expression, Function absent, int type, OutputSchema input, RecordMetadata metadata,
-                                 ObjList<Function> functions, boolean isWaiting, FunctionInstantiator instantiator,
-                                 SqlExecutionContext executionContext) throws SqlException {
+                                        ObjList<Function> functions, boolean isWaiting, FunctionInstantiator instantiator,
+                                        SqlExecutionContext executionContext) throws SqlException {
         if (expression == null) {
             return absent;
         }
@@ -150,8 +150,8 @@ public final class BatchAggregatePlanner {
      * constant, otherwise per execution. Replaces {@code from} in {@code functions}, which own it.
      */
     public static Function utcBound(SampleByPlan plan, Function from, Function timezone, TimestampDriver driver, int timestampType, OutputSchema input,
-                             RecordMetadata metadata, ObjList<Function> functions, boolean isWaiting, FunctionInstantiator instantiator,
-                             SqlExecutionContext executionContext) throws SqlException {
+                                    RecordMetadata metadata, ObjList<Function> functions, boolean isWaiting, FunctionInstantiator instantiator,
+                                    SqlExecutionContext executionContext) throws SqlException {
         assert functions.getLast() == from;
         final Function bound;
         if (from.isConstant() && timezone.isConstant()) {

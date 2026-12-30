@@ -101,7 +101,9 @@ public class ScalarTimestampBoundHolder {
         return value;
     }
 
-    /** The function of a pruning bound, which publishes its value through a holder each time it initializes. */
+    /**
+     * The function of a pruning bound, which publishes its value through a holder each time it initializes.
+     */
     public interface Owner {
         int getType();
 

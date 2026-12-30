@@ -372,7 +372,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  1 | └─Group By     |        |       1 |
                         |* 2 |   └─Table Scan | cities |       1 |
                         ------------------------------------------
-
+                        
                           0 - keys: [country]
                               values: [first_not_null(switch(year, 2000, SUM(population), null)) AS 2000, first_not_null(switch(year, 2010, SUM(population), null)) AS 2010, first_not_null(switch(year, 2020, SUM(population), null)) AS 2020]
                           1 - keys: [country, year]
@@ -699,7 +699,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  2 |   └─Group By     |        |       1 |
                         |* 3 |     └─Table Scan | trades |       1 |
                         --------------------------------------------
-
+                        
                           0 - keys: [side]
                           1 - keys: [side]
                               values: [first_not_null(switch(symbol, 'BTC-USD', first(price), NaN)) AS BTC-USD_first(price), first_not_null(switch(symbol, 'BTC-USD', first(price), NaN)) AS BTC-USD_first(price)_2]
@@ -750,7 +750,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  2 |   └─Group By     |        |       1 |
                         |* 3 |     └─Table Scan | trades |       1 |
                         --------------------------------------------
-
+                        
                           0 - keys: [side]
                           1 - keys: [side]
                               values: [first_not_null(switch(symbol, 'BTC-USD', first(price), NaN)) AS BTC-USD_first(price), first_not_null(switch(symbol, 'BTC-USD', first(amount), NaN)) AS BTC-USD_first(amount)]
@@ -996,7 +996,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  1 | └─Group By     |        |       1 |
                         |* 2 |   └─Table Scan | cities |       1 |
                         ------------------------------------------
-
+                        
                           0 - values: [first_not_null(switch(year, 2000, SUM(population), null)) AS 2000, first_not_null(switch(year, 2010, SUM(population), null)) AS 2010, first_not_null(switch(year, 2020, SUM(population), null)) AS 2020]
                           1 - keys: [year]
                               values: [sum(population) AS SUM(population)]
@@ -1045,7 +1045,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  1 | └─Group By     |        |       1 |
                         |* 2 |   └─Table Scan | cities |       1 |
                         ------------------------------------------
-
+                        
                           0 - values: [first_not_null(switch(year, 2000, sum, null)) AS 2000_sum, first_not_null(switch(year, 2010, sum, null)) AS 2010_sum, first_not_null(switch(year, 2020, sum, null)) AS 2020_sum]
                           1 - keys: [year]
                               values: [sum(population)]
@@ -1094,7 +1094,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  1 | └─Group By     |        |       1 |
                         |* 2 |   └─Table Scan | cities |       1 |
                         ------------------------------------------
-
+                        
                           0 - values: [first_not_null(switch(year, 2000, sum, null)) AS 2000_sum, first_not_null(switch(year, 2010, sum, null)) AS 2010_sum, first_not_null(switch(year, 2020, sum, null)) AS 2020_sum]
                           1 - keys: [year]
                               values: [sum(population)]
@@ -1143,7 +1143,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  1 | └─Group By     |        |       1 |
                         |* 2 |   └─Table Scan | cities |       1 |
                         ------------------------------------------
-
+                        
                           0 - values: [first_not_null(switch(year, 2000, SUM(population), null)) AS 2000, first_not_null(switch(year, 2010, SUM(population), null)) AS 2010, first_not_null(switch(year, 2020, SUM(population), null)) AS 2020]
                           1 - keys: [year]
                               values: [sum(population) AS SUM(population)]
@@ -1664,7 +1664,7 @@ public class PivotTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |        |       1 |
                             |* 3 |     └─Table Scan | trades |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [side]
                               1 - keys: [side]
                                   values: [first_not_null(switch(symbol, 'BTC-USD', open, NaN)) AS BTC-USD_open, first_not_null(switch(symbol, 'BTC-USD', high, NaN)) AS BTC-USD_high, first_not_null(switch(symbol, 'BTC-USD', low, NaN)) AS BTC-USD_low, first_not_null(switch(symbol, 'BTC-USD', close, NaN)) AS BTC-USD_close]
@@ -2366,38 +2366,38 @@ public class PivotTest extends AbstractSqlParserTest {
         // EXPLAIN runs the PIVOT IN sub-query to learn the plan's columns.
         final String expectedPlan = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH
                 ? """
-                        QUERY PLAN
-                        -------------------------------------------
-                        | Id | Operation        | Table | Workers |
-                        -------------------------------------------
-                        |  0 | Sort             |       |       1 |
-                        |  1 | └─Group By       |       |       1 |
-                        |  2 |   └─Group By     |       |       1 |
-                        |* 3 |     └─Table Scan | data  |       1 |
-                        -------------------------------------------
-
-                          0 - keys: [grp]
-                          1 - keys: [grp]
-                              values: [first_not_null(switch(cat, 'X', SUM(val), null)) AS X, first_not_null(switch(cat, 'Y', SUM(val), null)) AS Y]
-                          2 - keys: [grp, cat]
-                              values: [sum(val) AS SUM(val)]
-                          3 - filter: cat IN ('X', 'Y')
-                        """
+                QUERY PLAN
+                -------------------------------------------
+                | Id | Operation        | Table | Workers |
+                -------------------------------------------
+                |  0 | Sort             |       |       1 |
+                |  1 | └─Group By       |       |       1 |
+                |  2 |   └─Group By     |       |       1 |
+                |* 3 |     └─Table Scan | data  |       1 |
+                -------------------------------------------
+                
+                  0 - keys: [grp]
+                  1 - keys: [grp]
+                      values: [first_not_null(switch(cat, 'X', SUM(val), null)) AS X, first_not_null(switch(cat, 'Y', SUM(val), null)) AS Y]
+                  2 - keys: [grp, cat]
+                      values: [sum(val) AS SUM(val)]
+                  3 - filter: cat IN ('X', 'Y')
+                """
                 : """
-                        QUERY PLAN
-                        Encode sort light
-                          keys: [grp]
-                            GroupBy vectorized: false
-                              keys: [grp]
-                              values: [first_not_null(case([SUM(val),nullL,cat,switch(cat,'X',SUM(val),nullL)])),first_not_null(case([SUM(val),nullL,cat,switch(cat,'Y',SUM(val),nullL)]))]
-                                Async JIT Group By workers: 1
-                                  keys: [grp,cat]
-                                  values: [sum(val)]
-                                  filter: cat in [X,Y]
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: data
-                        """;
+                QUERY PLAN
+                Encode sort light
+                  keys: [grp]
+                    GroupBy vectorized: false
+                      keys: [grp]
+                      values: [first_not_null(case([SUM(val),nullL,cat,switch(cat,'X',SUM(val),nullL)])),first_not_null(case([SUM(val),nullL,cat,switch(cat,'Y',SUM(val),nullL)]))]
+                        Async JIT Group By workers: 1
+                          keys: [grp,cat]
+                          values: [sum(val)]
+                          filter: cat in [X,Y]
+                            PageFrame
+                                Row forward scan
+                                Frame forward scan on: data
+                """;
         assertCompileRetriesPivotOutOfDate(
                 null,
                 SQL_HIJACK_SELECT,
@@ -5284,7 +5284,7 @@ public class PivotTest extends AbstractSqlParserTest {
                             |  5 |     └─Hash Build   |       |       1 |
                             |  6 |       └─Table Scan | q     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - values: [first_not_null(switch(s, 'a', sum(px), NaN)) AS a, first_not_null(switch(s, 'b', sum(px), NaN)) AS b]
                               1 - keys: [t.s]
                                   values: [sum(q.px) AS sum(px)]
@@ -5333,7 +5333,7 @@ public class PivotTest extends AbstractSqlParserTest {
                             |  5 |     └─Hash Build   |       |       1 |
                             |* 6 |       └─Table Scan | q     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - values: [first_not_null(switch(sym, 'a', sum(px), NaN)) AS a, first_not_null(switch(sym, 'b', sum(px), NaN)) AS b]
                               1 - keys: [q.sym]
                                   values: [sum(q.px) AS sum(px)]
@@ -5388,7 +5388,7 @@ public class PivotTest extends AbstractSqlParserTest {
                             |* 4 |     │ └─Table Scan | t     |       1 |
                             |  5 |     └─Table Scan   | q     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - values: [first_not_null(switch(s, 'a', sum(px), NaN)) AS a, first_not_null(switch(s, 'b', sum(px), NaN)) AS b]
                               1 - keys: [s]
                                   values: [sum(sum(px)) AS sum(px)]
@@ -5443,7 +5443,7 @@ public class PivotTest extends AbstractSqlParserTest {
                             |* 4 |     │ └─Table Scan        | t     |       1 |
                             |  5 |     └─Table Scan          | q     |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - values: [first_not_null(switch(s, 'a', sum(px), NaN)) AS a, first_not_null(switch(s, 'b', sum(px), NaN)) AS b]
                               1 - keys: [t.s]
                                   values: [sum(q.px) AS sum(px)]
@@ -5455,7 +5455,7 @@ public class PivotTest extends AbstractSqlParserTest {
                                   timestamp: ts
                               4 - filter: t.s IN ('a', 'b')
                                   order: ts desc
-
+                            
                             Note
                               - operation 2 fuses Horizon Join into Group By
                             """)
@@ -5503,7 +5503,7 @@ public class PivotTest extends AbstractSqlParserTest {
                             |  6 |     └─Hash Build     |       |       1 |
                             |  7 |       └─Table Scan   | q     |       1 |
                             -----------------------------------------------
-
+                            
                               0 - values: [first_not_null(switch(s, 'a', sum(px), NaN)) AS a, first_not_null(switch(s, 'b', sum(px), NaN)) AS b]
                               1 - keys: [t.s]
                                   values: [sum(q.px) AS sum(px)]
@@ -5550,7 +5550,7 @@ public class PivotTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       1 |
                             |  2 |   └─Empty Scan |       1 |
                             ---------------------------------
-
+                            
                               0 - values: [first_not_null(switch(s, 'a', sum(px), NaN)) AS a, first_not_null(switch(s, 'b', sum(px), NaN)) AS b]
                               1 - keys: [s]
                                   values: [sum(sum(px)) AS sum(px)]
@@ -6079,7 +6079,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  2 |   └─Group By     |        |       1 |
                         |* 3 |     └─Table Scan | cities |       1 |
                         --------------------------------------------
-
+                        
                           0 - keys: [country]
                           1 - keys: [country]
                               values: [first_not_null(switch(year, 2000, total, null)) AS 2000_total, first_not_null(switch(year, 2010, total, null)) AS 2010_total, first_not_null(switch(year, 2020, total, null)) AS 2020_total]
@@ -6206,7 +6206,7 @@ public class PivotTest extends AbstractSqlParserTest {
                             |   9 |         └─Stream Group By |         |       1 |
                             |* 10 |           └─Table Scan    | sensors |       1 |
                             -------------------------------------------------------
-
+                            
                                0 - limit: 10
                                1 - columns: [A.timestamp, A.vehicle_id, A.i000, A.i001, A.i002, A.i003, A.i004, A.i005, A.i006, A.i007, A.i008, A.i009, B.timestamp AS timestamp1, B.vehicle_id AS vehicle_id1, B.s000, B.s001, B.s002, B.s003, B.s004, B.s005, B.s006, B.s007, B.s008, B.s009]
                                2 - condition: A.vehicle_id = B.vehicle_id
@@ -6222,7 +6222,7 @@ public class PivotTest extends AbstractSqlParserTest {
                                9 - keys: [timestamp, vehicle_id, sensor_name]
                                    values: [last(str_value) AS last(str_value)]
                               10 - filter: sensor_name IN ('s000', 's001', 's002', 's003', 's004', 's005', 's006', 's007', 's008', 's009')
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -6317,7 +6317,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  18 |       └─Projection              |               |       1 |
                         |  19 |         └─Function Scan         | long_sequence |       1 |
                         -------------------------------------------------------------------
-
+                        
                            0 - keys: [CPDH]
                            1 - keys: [CPDH]
                                values: [first_not_null(switch(nf, 2010, sum(jg), null)) AS 2010, first_not_null(switch(nf, 2017, sum(jg), null)) AS 2017, first_not_null(switch(nf, 2018, sum(jg), null)) AS 2018, first_not_null(switch(nf, 2022, sum(jg), null)) AS 2022]
@@ -6402,7 +6402,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  2 |   └─Group By     |        |       1 |
                         |* 3 |     └─Table Scan | cities |       1 |
                         --------------------------------------------
-
+                        
                           0 - keys: [country]
                           1 - keys: [country]
                               values: [first_not_null(switch(year, 2000, SUM(population), null)) AS 2000, first_not_null(switch(year, 2010, SUM(population), null)) AS '2010'::int, first_not_null(switch(year, 2020, SUM(population), null)) AS '2020'::long]
@@ -6511,7 +6511,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  2 |   └─Group By     |        |       1 |
                         |* 3 |     └─Table Scan | cities |       1 |
                         --------------------------------------------
-
+                        
                           0 - keys: [country]
                           1 - keys: [country, name]
                               values: [first_not_null(switch(year, 2000, sum, null)) AS 2000_sum, first_not_null(switch(year, 2010, sum, null)) AS 2010_sum, first_not_null(switch(year, 2020, sum, null)) AS 2020_sum]
@@ -6655,7 +6655,7 @@ public class PivotTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |        |       1 |
                             |* 3 |     └─Table Scan | cities |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [country]
                               1 - keys: [country]
                                   values: [first_not_null(switch(year, 2000, SUM(population), null)) AS 2000, first_not_null(switch(year, 2010, SUM(population), null)) AS 2010, first_not_null(switch(year, 2020, SUM(population), null)) AS 2020]
@@ -6719,7 +6719,7 @@ public class PivotTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |        |       1 |
                             |* 3 |     └─Table Scan | cities |       1 |
                             --------------------------------------------
-
+                            
                               0 - values: [first_not_null(case(cse AND name = 'Amsterdam', SUM(population), null)) AS 2000_Amsterdam, first_not_null(case(cse AND name = 'New York City', SUM(population), null)) AS 2000_New York City, first_not_null(case(cse AND name = 'Seattle', SUM(population), null)) AS 2000_Seattle, first_not_null(case(cse1 AND name = 'Amsterdam', SUM(population), null)) AS 2010_Amsterdam, first_not_null(case(cse1 AND name = 'New York City', SUM(population), null)) AS 2010_New York City, first_not_null(case(cse1 AND name = 'Seattle', SUM(population), null)) AS 2010_Seattle, first_not_null(case(cse2 AND name = 'Amsterdam', SUM(population), null)) AS 2020_Amsterdam, first_not_null(case(cse2 AND name = 'New York City', SUM(population), null)) AS 2020_New York City, first_not_null(case(cse2 AND name = 'Seattle', SUM(population), null)) AS 2020_Seattle]
                               1 - columns: [name, SUM(population), year = 2000 AS cse, year = 2010 AS cse1, year = 2020 AS cse2]
                               2 - keys: [year, name]
@@ -6779,7 +6779,7 @@ public class PivotTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |        |       1 |
                             |* 3 |     └─Table Scan | cities |       1 |
                             --------------------------------------------
-
+                            
                               0 - values: [first_not_null(case(cse, SUM(population), null)) AS 2000_Amsterdam_SUM(population), first_not_null(case(cse, AVG(population), NaN)) AS 2000_Amsterdam_AVG(population), first_not_null(case(cse1, SUM(population), null)) AS 2000_New York City_SUM(population), first_not_null(case(cse1, AVG(population), NaN)) AS 2000_New York City_AVG(population), first_not_null(case(cse2, SUM(population), null)) AS 2000_Seattle_SUM(population), first_not_null(case(cse2, AVG(population), NaN)) AS 2000_Seattle_AVG(population), first_not_null(case(cse3, SUM(population), null)) AS 2010_Amsterdam_SUM(population), first_not_null(case(cse3, AVG(population), NaN)) AS 2010_Amsterdam_AVG(population), first_not_null(case(cse4, SUM(population), null)) AS 2010_New York City_SUM(population), first_not_null(case(cse4, AVG(population), NaN)) AS 2010_New York City_AVG(population), first_not_null(case(cse5, SUM(population), null)) AS 2010_Seattle_SUM(population), first_not_null(case(cse5, AVG(population), NaN)) AS 2010_Seattle_AVG(population), first_not_null(case(cse6, SUM(population), null)) AS 2020_Amsterdam_SUM(population), first_not_null(case(cse6, AVG(population), NaN)) AS 2020_Amsterdam_AVG(population), first_not_null(case(cse7, SUM(population), null)) AS 2020_New York City_SUM(population), first_not_null(case(cse7, AVG(population), NaN)) AS 2020_New York City_AVG(population), first_not_null(case(cse8, SUM(population), null)) AS 2020_Seattle_SUM(population), first_not_null(case(cse8, AVG(population), NaN)) AS 2020_Seattle_AVG(population)]
                               1 - columns: [SUM(population), AVG(population), year = 2000 AND name = 'Amsterdam' AS cse, year = 2000 AND name = 'New York City' AS cse1, year = 2000 AND name = 'Seattle' AS cse2, year = 2010 AND name = 'Amsterdam' AS cse3, year = 2010 AND name = 'New York City' AS cse4, year = 2010 AND name = 'Seattle' AS cse5, year = 2020 AND name = 'Amsterdam' AS cse6, year = 2020 AND name = 'New York City' AS cse7, year = 2020 AND name = 'Seattle' AS cse8]
                               2 - keys: [year, name]
@@ -6870,7 +6870,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  1 | └─Group By     |        |       1 |
                         |* 2 |   └─Table Scan | cities |       1 |
                         ------------------------------------------
-
+                        
                           0 - keys: [country]
                               values: [first_not_null(switch(year, 2000, SUM(population), null)) AS D1, first_not_null(switch(year, 2010, SUM(population), null)) AS D2, first_not_null(switch(year, 2020, SUM(population), null)) AS D3]
                           1 - keys: [country, year]
@@ -6918,7 +6918,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  2 |   └─Group By     |        |       1 |
                         |* 3 |     └─Table Scan | cities |       1 |
                         --------------------------------------------
-
+                        
                           0 - keys: [country, name]
                               limit: 1
                           1 - keys: [country, name]
@@ -6970,7 +6970,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  2 |   └─Group By     |        |       1 |
                         |* 3 |     └─Table Scan | cities |       1 |
                         --------------------------------------------
-
+                        
                           0 - keys: [2000_sum]
                           1 - keys: [country, name]
                               values: [first_not_null(switch(year, 2000, sum, null)) AS 2000_sum, first_not_null(switch(year, 2010, sum, null)) AS 2010_sum, first_not_null(switch(year, 2020, sum, null)) AS 2020_sum]
@@ -7023,7 +7023,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  2 |   └─Group By     |        |       1 |
                         |* 3 |     └─Table Scan | cities |       1 |
                         --------------------------------------------
-
+                        
                           0 - keys: [2000_sum]
                               limit: 1
                           1 - keys: [country, name]
@@ -7195,7 +7195,7 @@ public class PivotTest extends AbstractSqlParserTest {
                             |  4 |       └─Group By     |       |       1 |
                             |* 5 |         └─Table Scan | t     |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [g]
                               1 - columns: [g, case(pivot_cell_present, a_c1, 1) AS a_c1, case(pivot_cell_present, a_c2, 0) AS a_c2, case(pivot_cell_present, a_c3, 0) AS a_c3, case(pivot_cell_present, a_c4, true) AS a_c4, case(pivot_cell_present, a_c5, 0 + g) AS a_c5, case(pivot_cell_present1, b_c1, 1) AS b_c1, case(pivot_cell_present1, b_c2, 0) AS b_c2, case(pivot_cell_present1, b_c3, 0) AS b_c3, case(pivot_cell_present1, b_c4, true) AS b_c4, case(pivot_cell_present1, b_c5, 0 + g) AS b_c5]
                               2 - keys: [g]
@@ -7262,7 +7262,7 @@ public class PivotTest extends AbstractSqlParserTest {
                             |  3 |     └─Group By     |       |       1 |
                             |* 4 |       └─Table Scan | t     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [g]
                               1 - keys: [g]
                                   values: [first_not_null(switch(k, 'a', sum(x) + 1, null)) AS a, first_not_null(switch(k, 'b', sum(x) + 1, null)) AS b]
@@ -7456,7 +7456,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  3 |     └─Group By     |        |       1 |
                         |* 4 |       └─Table Scan | trades |       1 |
                         ----------------------------------------------
-
+                        
                           0 - keys: [side]
                           1 - keys: [side]
                               values: [first_not_null(switch(symbol, 'ETH-USDT', last(price), NaN)) AS ETH-USDT, first_not_null(switch(symbol, 'BTC-USDT', last(price), NaN)) AS BTC-USDT, first_not_null(switch(symbol, 'DOGE-USDT', last(price), NaN)) AS DOGE-USDT]
@@ -7538,7 +7538,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  2 |   └─Group By     |        |       1 |
                         |* 3 |     └─Table Scan | cities |       1 |
                         --------------------------------------------
-
+                        
                           0 - keys: [country]
                           1 - keys: [country]
                               values: [first_not_null(switch(year, 2000, SUM(population), null)) AS 2000_SUM(population), first_not_null(switch(year, 2000, AVG(population), NaN)) AS 2000_AVG(population), first_not_null(switch(year, 2010, SUM(population), null)) AS 2010_SUM(population), first_not_null(switch(year, 2010, AVG(population), NaN)) AS 2010_AVG(population), first_not_null(switch(year, 2020, SUM(population), null)) AS 2020_SUM(population), first_not_null(switch(year, 2020, AVG(population), NaN)) AS 2020_AVG(population)]
@@ -7594,7 +7594,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  3 |     └─Group By     |        |       1 |
                         |* 4 |       └─Table Scan | cities |       1 |
                         ----------------------------------------------
-
+                        
                           0 - keys: [name]
                           1 - keys: [name]
                               values: [first_not_null(case(cse, total, null)) AS 2000_NL_total, sum(case(cse, count, 0)) AS 2000_NL_count, sum(case(cse, count_dis, 0)) AS 2000_NL_count_dis, first_not_null(case(cse1, total, null)) AS 2000_US_total, sum(case(cse1, count, 0)) AS 2000_US_count, sum(case(cse1, count_dis, 0)) AS 2000_US_count_dis, first_not_null(case(cse2, total, null)) AS 2010_NL_total, sum(case(cse2, count, 0)) AS 2010_NL_count, sum(case(cse2, count_dis, 0)) AS 2010_NL_count_dis, first_not_null(case(cse3, total, null)) AS 2010_US_total, sum(case(cse3, count, 0)) AS 2010_US_count, sum(case(cse3, count_dis, 0)) AS 2010_US_count_dis]
@@ -7651,7 +7651,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  3 |     └─Group By     |        |       1 |
                         |* 4 |       └─Table Scan | cities |       1 |
                         ----------------------------------------------
-
+                        
                           0 - keys: [name]
                           1 - keys: [name]
                               values: [first_not_null(case(cse, total, null)) AS 2K00_Netherlands_total, sum(case(cse, count, 0)) AS 2K00_Netherlands_count, first_not_null(case(cse1, total, null)) AS 2K00_United States_total, sum(case(cse1, count, 0)) AS 2K00_United States_count, first_not_null(case(cse2, total, null)) AS 2K10_Netherlands_total, sum(case(cse2, count, 0)) AS 2K10_Netherlands_count, first_not_null(case(cse3, total, null)) AS 2K10_United States_total, sum(case(cse3, count, 0)) AS 2K10_United States_count]
@@ -7708,7 +7708,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  3 |     └─Group By     |        |       1 |
                         |* 4 |       └─Table Scan | cities |       1 |
                         ----------------------------------------------
-
+                        
                           0 - columns: [2000_NL_total, case(pivot_cell_present, 2000_NL_count, 0) AS 2000_NL_count, 2000_US_total, case(pivot_cell_present1, 2000_US_count, 0) AS 2000_US_count, 2010_NL_total, case(pivot_cell_present2, 2010_NL_count, 0) AS 2010_NL_count, 2010_US_total, case(pivot_cell_present3, 2010_US_count, 0) AS 2010_US_count]
                           1 - values: [first_not_null(case(cse, total, null)) AS 2000_NL_total, first_not_null(case(cse, count, null)) AS 2000_NL_count, first_not_null(case(cse1, total, null)) AS 2000_US_total, first_not_null(case(cse1, count, null)) AS 2000_US_count, first_not_null(case(cse2, total, null)) AS 2010_NL_total, first_not_null(case(cse2, count, null)) AS 2010_NL_count, first_not_null(case(cse3, total, null)) AS 2010_US_total, first_not_null(case(cse3, count, null)) AS 2010_US_count, bool_or(cse) AS pivot_cell_present, bool_or(cse1) AS pivot_cell_present1, bool_or(cse2) AS pivot_cell_present2, bool_or(cse3) AS pivot_cell_present3]
                           2 - columns: [total, count, year = 2000 AND country = 'NL' AS cse, year = 2000 AND country = 'US' AS cse1, year = 2010 AND country = 'NL' AS cse2, year = 2010 AND country = 'US' AS cse3]
@@ -7762,7 +7762,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  2 |   └─Group By     |        |       1 |
                         |* 3 |     └─Table Scan | cities |       1 |
                         --------------------------------------------
-
+                        
                           0 - keys: [country]
                           1 - keys: [country]
                               values: [first_not_null(case(year = 2000 AND country = 'NL', SUM(population), null)) AS 2000_NL]
@@ -7817,7 +7817,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  3 |     └─Group By     |        |       1 |
                         |* 4 |       └─Table Scan | cities |       1 |
                         ----------------------------------------------
-
+                        
                           0 - keys: [country desc]
                               limit: 1
                           1 - keys: [country]
@@ -7871,7 +7871,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  2 |   └─Group By     |        |       1 |
                         |* 3 |     └─Table Scan | cities |       1 |
                         --------------------------------------------
-
+                        
                           0 - keys: [name]
                               values: [first_not_null(case(cse AND country = 'NL', SUM(population), null)) AS 2000_NL, first_not_null(case(cse AND country = 'US', SUM(population), null)) AS 2000_US, first_not_null(case(cse1 AND country = 'NL', SUM(population), null)) AS 2010_NL, first_not_null(case(cse1 AND country = 'US', SUM(population), null)) AS 2010_US, first_not_null(case(cse2 AND country = 'NL', SUM(population), null)) AS 2020_NL, first_not_null(case(cse2 AND country = 'US', SUM(population), null)) AS 2020_US]
                           1 - columns: [name, country, SUM(population), year = 2000 AS cse, year = 2010 AS cse1, year = 2020 AS cse2]
@@ -7926,7 +7926,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  3 |     └─Group By     |        |       1 |
                         |* 4 |       └─Table Scan | cities |       1 |
                         ----------------------------------------------
-
+                        
                           0 - columns: [2000_Amsterdam_NL_SUM(population), case(pivot_cell_present, 2000_Amsterdam_NL_COUNT(population), 0) AS 2000_Amsterdam_NL_COUNT(population), 2000_Amsterdam_US_SUM(population), case(pivot_cell_present1, 2000_Amsterdam_US_COUNT(population), 0) AS 2000_Amsterdam_US_COUNT(population), 2000_Seattle_NL_SUM(population), case(pivot_cell_present2, 2000_Seattle_NL_COUNT(population), 0) AS 2000_Seattle_NL_COUNT(population), 2000_Seattle_US_SUM(population), case(pivot_cell_present3, 2000_Seattle_US_COUNT(population), 0) AS 2000_Seattle_US_COUNT(population), 2000_New York City_NL_SUM(population), case(pivot_cell_present4, 2000_New York City_NL_COUNT(population), 0) AS 2000_New York City_NL_COUNT(population), 2000_New York City_US_SUM(population), case(pivot_cell_present5, 2000_New York City_US_COUNT(population), 0) AS 2000_New York City_US_COUNT(population), 2010_Amsterdam_NL_SUM(population), case(pivot_cell_present6, 2010_Amsterdam_NL_COUNT(population), 0) AS 2010_Amsterdam_NL_COUNT(population), 2010_Amsterdam_US_SUM(population), case(pivot_cell_present7, 2010_Amsterdam_US_COUNT(population), 0) AS 2010_Amsterdam_US_COUNT(population), 2010_Seattle_NL_SUM(population), case(pivot_cell_present8, 2010_Seattle_NL_COUNT(population), 0) AS 2010_Seattle_NL_COUNT(population), 2010_Seattle_US_SUM(population), case(pivot_cell_present9, 2010_Seattle_US_COUNT(population), 0) AS 2010_Seattle_US_COUNT(population), 2010_New York City_NL_SUM(population), case(pivot_cell_present10, 2010_New York City_NL_COUNT(population), 0) AS 2010_New York City_NL_COUNT(population), 2010_New York City_US_SUM(population), case(pivot_cell_present11, 2010_New York City_US_COUNT(population), 0) AS 2010_New York City_US_COUNT(population), 2020_Amsterdam_NL_SUM(population), case(pivot_cell_present12, 2020_Amsterdam_NL_COUNT(population), 0) AS 2020_Amsterdam_NL_COUNT(population), 2020_Amsterdam_US_SUM(population), case(pivot_cell_present13, 2020_Amsterdam_US_COUNT(population), 0) AS 2020_Amsterdam_US_COUNT(population), 2020_Seattle_NL_SUM(population), case(pivot_cell_present14, 2020_Seattle_NL_COUNT(population), 0) AS 2020_Seattle_NL_COUNT(population), 2020_Seattle_US_SUM(population), case(pivot_cell_present15, 2020_Seattle_US_COUNT(population), 0) AS 2020_Seattle_US_COUNT(population), 2020_New York City_NL_SUM(population), case(pivot_cell_present16, 2020_New York City_NL_COUNT(population), 0) AS 2020_New York City_NL_COUNT(population), 2020_New York City_US_SUM(population), case(pivot_cell_present17, 2020_New York City_US_COUNT(population), 0) AS 2020_New York City_US_COUNT(population)]
                           1 - values: [first_not_null(case(cse, SUM(population), null)) AS 2000_Amsterdam_NL_SUM(population), first_not_null(case(cse, COUNT(population), null)) AS 2000_Amsterdam_NL_COUNT(population), first_not_null(case(cse1, SUM(population), null)) AS 2000_Amsterdam_US_SUM(population), first_not_null(case(cse1, COUNT(population), null)) AS 2000_Amsterdam_US_COUNT(population), first_not_null(case(cse2, SUM(population), null)) AS 2000_Seattle_NL_SUM(population), first_not_null(case(cse2, COUNT(population), null)) AS 2000_Seattle_NL_COUNT(population), first_not_null(case(cse3, SUM(population), null)) AS 2000_Seattle_US_SUM(population), first_not_null(case(cse3, COUNT(population), null)) AS 2000_Seattle_US_COUNT(population), first_not_null(case(cse4, SUM(population), null)) AS 2000_New York City_NL_SUM(population), first_not_null(case(cse4, COUNT(population), null)) AS 2000_New York City_NL_COUNT(population), first_not_null(case(cse5, SUM(population), null)) AS 2000_New York City_US_SUM(population), first_not_null(case(cse5, COUNT(population), null)) AS 2000_New York City_US_COUNT(population), first_not_null(case(cse6, SUM(population), null)) AS 2010_Amsterdam_NL_SUM(population), first_not_null(case(cse6, COUNT(population), null)) AS 2010_Amsterdam_NL_COUNT(population), first_not_null(case(cse7, SUM(population), null)) AS 2010_Amsterdam_US_SUM(population), first_not_null(case(cse7, COUNT(population), null)) AS 2010_Amsterdam_US_COUNT(population), first_not_null(case(cse8, SUM(population), null)) AS 2010_Seattle_NL_SUM(population), first_not_null(case(cse8, COUNT(population), null)) AS 2010_Seattle_NL_COUNT(population), first_not_null(case(cse9, SUM(population), null)) AS 2010_Seattle_US_SUM(population), first_not_null(case(cse9, COUNT(population), null)) AS 2010_Seattle_US_COUNT(population), first_not_null(case(cse10, SUM(population), null)) AS 2010_New York City_NL_SUM(population), first_not_null(case(cse10, COUNT(population), null)) AS 2010_New York City_NL_COUNT(population), first_not_null(case(cse11, SUM(population), null)) AS 2010_New York City_US_SUM(population), first_not_null(case(cse11, COUNT(population), null)) AS 2010_New York City_US_COUNT(population), first_not_null(case(cse12, SUM(population), null)) AS 2020_Amsterdam_NL_SUM(population), first_not_null(case(cse12, COUNT(population), null)) AS 2020_Amsterdam_NL_COUNT(population), first_not_null(case(cse13, SUM(population), null)) AS 2020_Amsterdam_US_SUM(population), first_not_null(case(cse13, COUNT(population), null)) AS 2020_Amsterdam_US_COUNT(population), first_not_null(case(cse14, SUM(population), null)) AS 2020_Seattle_NL_SUM(population), first_not_null(case(cse14, COUNT(population), null)) AS 2020_Seattle_NL_COUNT(population), first_not_null(case(cse15, SUM(population), null)) AS 2020_Seattle_US_SUM(population), first_not_null(case(cse15, COUNT(population), null)) AS 2020_Seattle_US_COUNT(population), first_not_null(case(cse16, SUM(population), null)) AS 2020_New York City_NL_SUM(population), first_not_null(case(cse16, COUNT(population), null)) AS 2020_New York City_NL_COUNT(population), first_not_null(case(cse17, SUM(population), null)) AS 2020_New York City_US_SUM(population), first_not_null(case(cse17, COUNT(population), null)) AS 2020_New York City_US_COUNT(population), bool_or(cse) AS pivot_cell_present, bool_or(cse1) AS pivot_cell_present1, bool_or(cse2) AS pivot_cell_present2, bool_or(cse3) AS pivot_cell_present3, bool_or(cse4) AS pivot_cell_present4, bool_or(cse5) AS pivot_cell_present5, bool_or(cse6) AS pivot_cell_present6, bool_or(cse7) AS pivot_cell_present7, bool_or(cse8) AS pivot_cell_present8, bool_or(cse9) AS pivot_cell_present9, bool_or(cse10) AS pivot_cell_present10, bool_or(cse11) AS pivot_cell_present11, bool_or(cse12) AS pivot_cell_present12, bool_or(cse13) AS pivot_cell_present13, bool_or(cse14) AS pivot_cell_present14, bool_or(cse15) AS pivot_cell_present15, bool_or(cse16) AS pivot_cell_present16, bool_or(cse17) AS pivot_cell_present17]
                           2 - columns: [SUM(population), COUNT(population), year = 2000 AND name = 'Amsterdam' AND country = 'NL' AS cse, year = 2000 AND name = 'Amsterdam' AND country = 'US' AS cse1, year = 2000 AND name = 'Seattle' AND country = 'NL' AS cse2, year = 2000 AND name = 'Seattle' AND country = 'US' AS cse3, year = 2000 AND name = 'New York City' AND country = 'NL' AS cse4, year = 2000 AND name = 'New York City' AND country = 'US' AS cse5, year = 2010 AND name = 'Amsterdam' AND country = 'NL' AS cse6, year = 2010 AND name = 'Amsterdam' AND country = 'US' AS cse7, year = 2010 AND name = 'Seattle' AND country = 'NL' AS cse8, year = 2010 AND name = 'Seattle' AND country = 'US' AS cse9, year = 2010 AND name = 'New York City' AND country = 'NL' AS cse10, year = 2010 AND name = 'New York City' AND country = 'US' AS cse11, year = 2020 AND name = 'Amsterdam' AND country = 'NL' AS cse12, year = 2020 AND name = 'Amsterdam' AND country = 'US' AS cse13, year = 2020 AND name = 'Seattle' AND country = 'NL' AS cse14, year = 2020 AND name = 'Seattle' AND country = 'US' AS cse15, year = 2020 AND name = 'New York City' AND country = 'NL' AS cse16, year = 2020 AND name = 'New York City' AND country = 'US' AS cse17]
@@ -7979,7 +7979,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  2 |   └─Group By     |        |       1 |
                         |* 3 |     └─Table Scan | cities |       1 |
                         --------------------------------------------
-
+                        
                           0 - keys: [country, name]
                           1 - keys: [country, name]
                               values: [first_not_null(switch(year, 2000, SUM(population), null)) AS 2000, first_not_null(switch(year, 2010, SUM(population), null)) AS 2010, first_not_null(switch(year, 2020, SUM(population), null)) AS 2020]
@@ -8075,7 +8075,7 @@ public class PivotTest extends AbstractSqlParserTest {
                             |  2 |   └─Stream Group By |        |       1 |
                             |* 3 |     └─Table Scan    | trades |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [timestamp]
                                   values: [first_not_null(case(symbol = 'ADA-USD' AND side = 'buy', sum(price), NaN)) AS ADA-USD_buy, first_not_null(case(symbol = 'ADA-USD' AND side = 'sell', sum(price), NaN)) AS ADA-USD_sell, first_not_null(case(symbol = 'ADA-USDT' AND side = 'buy', sum(price), NaN)) AS ADA-USDT_buy, first_not_null(case(symbol = 'ADA-USDT' AND side = 'sell', sum(price), NaN)) AS ADA-USDT_sell, first_not_null(case(symbol = 'BTC-USD' AND side = 'buy', sum(price), NaN)) AS BTC-USD_buy, first_not_null(case(symbol = 'BTC-USD' AND side = 'sell', sum(price), NaN)) AS BTC-USD_sell]
                               1 - keys: [timestamp, symbol, side]
@@ -8083,7 +8083,7 @@ public class PivotTest extends AbstractSqlParserTest {
                               2 - keys: [timestamp_floor_utc('100T', timestamp, null, '00:00', null) AS timestamp, symbol, side]
                                   values: [avg(price) AS price]
                               3 - filter: symbol IN ('ADA-USD', 'ADA-USDT', 'BTC-USD') AND side IN ('buy', 'sell')
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -8182,7 +8182,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  2 |   └─Group By     |        |       1 |
                         |* 3 |     └─Table Scan | cities |       1 |
                         --------------------------------------------
-
+                        
                           0 - keys: [2000]
                           1 - keys: [country]
                               values: [first_not_null(switch(year, 2000, SUM(population), null)) AS 2000, first_not_null(switch(year, 2010, SUM(population), null)) AS 2010, first_not_null(switch(year, 2020, SUM(population), null)) AS 2020]
@@ -8268,7 +8268,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  3 |     └─Stream Group By |        |       1 |
                         |* 4 |       └─Table Scan    | trades |       1 |
                         -------------------------------------------------
-
+                        
                           0 - keys: [symbol]
                           1 - keys: [symbol]
                               values: [first_not_null(switch(side, 'buy', price, NaN)) AS buy_price, first_not_null(switch(side, 'sell', price, NaN)) AS sell_price]
@@ -8423,7 +8423,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  1 | └─Group By     |        |       1 |
                         |* 2 |   └─Table Scan | cities |       1 |
                         ------------------------------------------
-
+                        
                           0 - values: [first_not_null(switch(year, 2000, SUM(population), null)) AS 2000, first_not_null(switch(year, 2010, SUM(population), null)) AS 2010, first_not_null(switch(year, 2020, SUM(population), null)) AS 2020]
                           1 - keys: [year]
                               values: [sum(population) AS SUM(population)]
@@ -8471,13 +8471,13 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  1 | └─Stream Group By |        |       1 |
                         |* 2 |   └─Table Scan    | trades |       1 |
                         ---------------------------------------------
-
+                        
                           0 - keys: [timestamp]
                               values: [first_not_null(case(symbol = 'ETH-USDT' AND side = 'buy', sum(price), NaN)) AS ETH-USDT_buy, first_not_null(case(symbol = 'ETH-USDT' AND side = 'sell', sum(price), NaN)) AS ETH-USDT_sell]
                           1 - keys: [timestamp, symbol, side]
                               values: [sum(price) AS sum(price)]
                           2 - filter: symbol IN ('ETH-USDT') AND symbol IN ('ETH-USDT') AND side IN ('buy', 'sell')
-
+                        
                         Note
                           - output ordered by timestamp
                         """)
@@ -8528,14 +8528,14 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  2 |   └─Stream Group By |        |       1 |
                         |* 3 |     └─Table Scan    | trades |       1 |
                         -----------------------------------------------
-
+                        
                           0 - limit: 3
                           1 - keys: [timestamp]
                               values: [first_not_null(case(symbol = 'ETH-USDT' AND side = 'buy', sum(price), NaN)) AS ETH-USDT_buy, first_not_null(case(symbol = 'ETH-USDT' AND side = 'sell', sum(price), NaN)) AS ETH-USDT_sell]
                           2 - keys: [timestamp, symbol, side]
                               values: [sum(price) AS sum(price)]
                           3 - filter: symbol IN ('ETH-USDT') AND side IN ('buy', 'sell')
-
+                        
                         Note
                           - output ordered by timestamp
                         """)
@@ -8583,13 +8583,13 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  1 | └─Stream Group By |        |       1 |
                         |* 2 |   └─Table Scan    | trades |       1 |
                         ---------------------------------------------
-
+                        
                           0 - keys: [timestamp]
                               values: [first_not_null(case(symbol = 'ETH-USDT' AND side = 'buy', sum(price), NaN)) AS ETH-USDT_buy, first_not_null(case(symbol = 'ETH-USDT' AND side = 'sell', sum(price), NaN)) AS ETH-USDT_sell]
                           1 - keys: [timestamp, symbol, side]
                               values: [sum(price) AS sum(price)]
                           2 - filter: symbol IN ('ETH-USDT') AND side IN ('buy', 'sell')
-
+                        
                         Note
                           - output ordered by timestamp
                         """)
@@ -8639,14 +8639,14 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  2 |   └─Stream Group By |        |       1 |
                         |* 3 |     └─Table Scan    | trades |       1 |
                         -----------------------------------------------
-
+                        
                           0 - keys: [timestamp desc]
                           1 - keys: [timestamp]
                               values: [first_not_null(case(symbol = 'ETH-USDT' AND side = 'buy', sum(price), NaN)) AS ETH-USDT_buy, first_not_null(case(symbol = 'ETH-USDT' AND side = 'sell', sum(price), NaN)) AS ETH-USDT_sell]
                           2 - keys: [timestamp, symbol, side]
                               values: [sum(price) AS sum(price)]
                           3 - filter: symbol IN ('ETH-USDT') AND side IN ('buy', 'sell')
-
+                        
                         Note
                           - output ordered by timestamp desc
                         """)
@@ -8738,7 +8738,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  2 |   └─Stream Group By |        |       1 |
                         |* 3 |     └─Table Scan    | trades |       1 |
                         -----------------------------------------------
-
+                        
                           0 - keys: [timestamp]
                               values: [first_not_null(case(symbol = 'BTC-USD' AND side = 'buy', sum(price), NaN)) AS BTC-USD_buy, first_not_null(case(symbol = 'BTC-USD' AND side = 'sell', sum(price), NaN)) AS BTC-USD_sell]
                           1 - keys: [timestamp, symbol, side]
@@ -8814,7 +8814,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  3 |     └─Stream Group By |        |       1 |
                         |* 4 |       └─Table Scan    | trades |       1 |
                         -------------------------------------------------
-
+                        
                           0 - filter: BTC-USD_buy > 25780 OR BTC-USD_sell > 25780
                           1 - keys: [timestamp]
                               values: [first_not_null(case(symbol = 'BTC-USD' AND side = 'buy', sum(price), NaN)) AS BTC-USD_buy, first_not_null(case(symbol = 'BTC-USD' AND side = 'sell', sum(price), NaN)) AS BTC-USD_sell]
@@ -8879,7 +8879,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  2 |   └─Stream Group By |        |       1 |
                         |* 3 |     └─Table Scan    | trades |       1 |
                         -----------------------------------------------
-
+                        
                           0 - keys: [timestamp]
                               values: [first_not_null(case(symbol = 'BTC-USD' AND side = 'buy', sum(price), NaN)) AS BTC-USD_buy, first_not_null(case(symbol = 'BTC-USD' AND side = 'sell', sum(price), NaN)) AS BTC-USD_sell]
                           1 - keys: [timestamp, symbol, side]
@@ -8934,7 +8934,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  1 | └─Group By     |        |       1 |
                         |* 2 |   └─Table Scan | trades |       1 |
                         ------------------------------------------
-
+                        
                           0 - keys: [side]
                               values: [first_not_null(switch(symbol, 'ETH-USD', open, NaN)) AS ETH-USD_open, first_not_null(switch(symbol, 'ETH-USD', high, NaN)) AS ETH-USD_high, first_not_null(switch(symbol, 'ETH-USD', low, NaN)) AS ETH-USD_low, first_not_null(switch(symbol, 'ETH-USD', close, NaN)) AS ETH-USD_close, first_not_null(switch(symbol, 'BTC-USD', open, NaN)) AS BTC-USD_open, first_not_null(switch(symbol, 'BTC-USD', high, NaN)) AS BTC-USD_high, first_not_null(switch(symbol, 'BTC-USD', low, NaN)) AS BTC-USD_low, first_not_null(switch(symbol, 'BTC-USD', close, NaN)) AS BTC-USD_close]
                           1 - keys: [side, symbol]
@@ -9008,7 +9008,7 @@ public class PivotTest extends AbstractSqlParserTest {
                             |   9 |     └─Top K                 |         |       1 |
                             |  10 |       └─Shared Read #1      |         |       1 |
                             ---------------------------------------------------------
-
+                            
                                0 - keys: [timestamp, vehicle_id, i000]
                                    values: []
                                2 - columns: [timestamp, vehicle_id::SYMBOL, i000]
@@ -9138,7 +9138,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         |  2 |   └─Group By     |        |       1 |
                         |* 3 |     └─Table Scan | cities |       1 |
                         --------------------------------------------
-
+                        
                           0 - keys: [country]
                           1 - keys: [country, name]
                               values: [first_not_null(switch(year, 2000, sum, null)) AS 2000_sum, first_not_null(switch(year, 2010, sum, null)) AS 2010_sum, first_not_null(switch(year, 2020, sum, null)) AS 2020_sum]

@@ -146,7 +146,9 @@ public final class BatchOpen implements TaskWait.Sink, QuietCloseable {
         return TaskWait.current() instanceof BatchOpen open ? open : null;
     }
 
-    /** Opens a source synchronously, including the steps it defers. */
+    /**
+     * Opens a source synchronously, including the steps it defers.
+     */
     public static void openInPlace(BatchSource source, SqlExecutionContext context) throws SqlException {
         try (BatchOpen open = new BatchOpen(context)) {
             source.beginOpen(open);
@@ -154,7 +156,9 @@ public final class BatchOpen implements TaskWait.Sink, QuietCloseable {
         }
     }
 
-    /** Opens an operator synchronously, including the steps it defers. */
+    /**
+     * Opens an operator synchronously, including the steps it defers.
+     */
     public static void openInPlace(BatchOperator operator, SymbolTableSource input, long inputSize, SqlExecutionContext context) throws SqlException {
         try (BatchOpen open = new BatchOpen(context)) {
             operator.beginOpen(input, inputSize, open);

@@ -931,7 +931,9 @@ public class ParquetDictionaryFilterTest extends AbstractCairoTest {
         execute("INSERT INTO " + table + " SELECT x, " + value + ", timestamp_sequence('1970-01-01', 1_000_000) FROM long_sequence(" + ROWS + ")");
     }
 
-    /** The smallest memory limit, to {@link #MEMORY_FLOOR_STEP}, under which {@code queryEngine} runs {@code sql} to its end. */
+    /**
+     * The smallest memory limit, to {@link #MEMORY_FLOOR_STEP}, under which {@code queryEngine} runs {@code sql} to its end.
+     */
     private static long memoryFloor(String sql, QueryEngine queryEngine) throws Exception {
         final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(queryEngine);

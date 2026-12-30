@@ -37,7 +37,8 @@ import io.questdb.std.Unsafe;
  * ({@code -1} when none), the columns that the join puts out in output order, and those that a WINDOW JOIN reads
  * for its aggregates.
  */
-public record TimeRight(RecordMetadata metadata, JoinKeyColumns keys, int checkColumn, IntList outputColumns, IntList denseColumns) {
+public record TimeRight(RecordMetadata metadata, JoinKeyColumns keys, int checkColumn, IntList outputColumns,
+                        IntList denseColumns) {
     private static final IntList NO_COLUMNS = new IntList(0);
 
     /**

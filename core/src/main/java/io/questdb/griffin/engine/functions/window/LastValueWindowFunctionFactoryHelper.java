@@ -2340,7 +2340,6 @@ public class LastValueWindowFunctionFactoryHelper {
         }
 
 
-
         /**
          * Reset state for a new top-level pass.
          * <p>

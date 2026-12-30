@@ -164,7 +164,7 @@ public class SymbolInIndexTest extends AbstractCairoTest {
                                 |* 2 |   └─Index Scan |\s""" + table + """
                                 \s|       1 |
                                 -----------------------------------------------
-
+                                
                                   0 - columns: [v, s]
                                   1 - keys: [ts, v]
                                       limit: $3
@@ -263,7 +263,7 @@ public class SymbolInIndexTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Frame Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count(), sum(v)]
                               1 - key filter: s IN ('k1', 'k3')

@@ -1260,6 +1260,7 @@ public class SqlParser {
                 && variables.length() > 0
                 && Chars.equalsNc(lexer.getContent(), executionContext.getQueryVariablesSqlText());
     }
+
     private static boolean isJsonUnnestSupportedType(int type) {
         int tag = ColumnType.tagOf(type);
         return tag == ColumnType.BOOLEAN

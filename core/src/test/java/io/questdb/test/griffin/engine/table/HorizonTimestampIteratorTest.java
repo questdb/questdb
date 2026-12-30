@@ -161,48 +161,48 @@ public class HorizonTimestampIteratorTest extends AbstractCairoTest {
                     RecordCursor cursor = factory.getCursor(sqlExecutionContext);
                     HorizonTimestampIterator iterator = new HorizonTimestampIterator(offsets)
             ) {
-            final int timestampIndex = factory.getMetadata().getTimestampIndex();
-            final LongList rowIdList = new LongList();
-            final LongList timestampList = new LongList();
-            final Record record = cursor.getRecord();
-            while (cursor.hasNext()) {
-                rowIdList.add(record.getRowId());
-                timestampList.add(record.getTimestamp(timestampIndex));
-            }
-            final int rowCount = rowIdList.size();
-            final long[] rowIds = new long[rowCount];
-            for (int i = 0; i < rowCount; i++) {
-                rowIds[i] = rowIdList.getQuick(i);
-                if (i > 0) {
-                    // the lookup below relies on ascending rowIds
-                    Assert.assertTrue(rowIds[i] > rowIds[i - 1]);
+                final int timestampIndex = factory.getMetadata().getTimestampIndex();
+                final LongList rowIdList = new LongList();
+                final LongList timestampList = new LongList();
+                final Record record = cursor.getRecord();
+                while (cursor.hasNext()) {
+                    rowIdList.add(record.getRowId());
+                    timestampList.add(record.getTimestamp(timestampIndex));
                 }
-            }
+                final int rowCount = rowIdList.size();
+                final long[] rowIds = new long[rowCount];
+                for (int i = 0; i < rowCount; i++) {
+                    rowIds[i] = rowIdList.getQuick(i);
+                    if (i > 0) {
+                        // the lookup below relies on ascending rowIds
+                        Assert.assertTrue(rowIds[i] > rowIds[i - 1]);
+                    }
+                }
 
-            for (int pass = 0; pass < 2; pass++) {
-                cursor.toTop();
-                iterator.of(cursor, cursor.getRecordB(), timestampIndex);
-                final int[] lastIndexByOffset = new int[offsets.length];
-                Arrays.fill(lastIndexByOffset, -1);
-                final int[] countByOffset = new int[offsets.length];
-                long prevHorizonTs = Long.MIN_VALUE;
-                while (iterator.next()) {
-                    final int offsetIndex = iterator.getOffsetIndex();
-                    final int index = Arrays.binarySearch(rowIds, iterator.getMasterRowId());
-                    Assert.assertTrue("unknown rowId: " + iterator.getMasterRowId(), index >= 0);
-                    // each offset stream visits every master row once, in master order
-                    Assert.assertEquals(lastIndexByOffset[offsetIndex] + 1, index);
-                    lastIndexByOffset[offsetIndex] = index;
-                    countByOffset[offsetIndex]++;
-                    final long horizonTs = iterator.getHorizonTimestamp();
-                    Assert.assertEquals(timestampList.getQuick(index) + offsets[offsetIndex], horizonTs);
-                    Assert.assertTrue("horizon timestamps must not decrease", horizonTs >= prevHorizonTs);
-                    prevHorizonTs = horizonTs;
+                for (int pass = 0; pass < 2; pass++) {
+                    cursor.toTop();
+                    iterator.of(cursor, cursor.getRecordB(), timestampIndex);
+                    final int[] lastIndexByOffset = new int[offsets.length];
+                    Arrays.fill(lastIndexByOffset, -1);
+                    final int[] countByOffset = new int[offsets.length];
+                    long prevHorizonTs = Long.MIN_VALUE;
+                    while (iterator.next()) {
+                        final int offsetIndex = iterator.getOffsetIndex();
+                        final int index = Arrays.binarySearch(rowIds, iterator.getMasterRowId());
+                        Assert.assertTrue("unknown rowId: " + iterator.getMasterRowId(), index >= 0);
+                        // each offset stream visits every master row once, in master order
+                        Assert.assertEquals(lastIndexByOffset[offsetIndex] + 1, index);
+                        lastIndexByOffset[offsetIndex] = index;
+                        countByOffset[offsetIndex]++;
+                        final long horizonTs = iterator.getHorizonTimestamp();
+                        Assert.assertEquals(timestampList.getQuick(index) + offsets[offsetIndex], horizonTs);
+                        Assert.assertTrue("horizon timestamps must not decrease", horizonTs >= prevHorizonTs);
+                        prevHorizonTs = horizonTs;
+                    }
+                    for (int k = 0; k < offsets.length; k++) {
+                        Assert.assertEquals("pass " + pass + ", offset index " + k, rowCount, countByOffset[k]);
+                    }
                 }
-                for (int k = 0; k < offsets.length; k++) {
-                    Assert.assertEquals("pass " + pass + ", offset index " + k, rowCount, countByOffset[k]);
-                }
-            }
             }
         });
     }

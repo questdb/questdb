@@ -376,7 +376,7 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                                 -----------------------------------------------
                                 |  0 | Function Scan | read_parquet |       1 |
                                 -----------------------------------------------
-
+                                
                                   0 - path: 'x.parquet'
                                 """)
                         .assertsPlan(expectedPlan);
@@ -422,7 +422,7 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                                 -----------------------------------------------
                                 |  0 | Function Scan | read_parquet |       1 |
                                 -----------------------------------------------
-
+                                
                                   0 - path: 'x.parquet'
                                 """)
                         .assertsPlan(expectedPlan);
@@ -580,7 +580,7 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                                 -----------------------------------------------
                                 |  0 | Function Scan | read_parquet |       1 |
                                 -----------------------------------------------
-
+                                
                                   0 - path: 'x.parquet'
                                 """)
                         .assertsPlan(expectedPlan);
@@ -628,7 +628,7 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                                 |  0 | Projection      |              |       1 |
                                 |  1 | └─Function Scan | read_parquet |       1 |
                                 -------------------------------------------------
-
+                                
                                   0 - columns: [a_long + 1 AS column]
                                   1 - path: 'x.parquet'
                                 """)
@@ -840,9 +840,9 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                                 -----------------------------------------------
                                 |  0 | Function Scan | read_parquet |       1 |
                                 -----------------------------------------------
-
+                                
                                   0 - path: 'x.parquet'
-
+                                
                                 Note
                                   - output ordered by ts
                                 """)
@@ -1393,9 +1393,9 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                                     -----------------------------------------------
                                     |  0 | Function Scan | read_parquet |       1 |
                                     -----------------------------------------------
-
+                                    
                                       0 - path: 'x.parquet'
-
+                                    
                                     Note
                                       - output ordered by designated_ts
                                     """)
@@ -1412,9 +1412,9 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                                     -----------------------------------------------
                                     |  0 | Function Scan | read_parquet |       1 |
                                     -----------------------------------------------
-
+                                    
                                       0 - path: 'x.parquet'
-
+                                    
                                     Note
                                       - output ordered by designated_ts
                                     """)
@@ -2232,7 +2232,7 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                                 -----------------------------------------------
                                 |  0 | Function Scan | read_parquet |       1 |
                                 -----------------------------------------------
-
+                                
                                   0 - path: '""" + fileName + "'\n")
                         .returns("""
                                 a\tb

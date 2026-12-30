@@ -47,7 +47,9 @@ final class WindowSymbols implements SymbolTableSource {
         this.tables = new ObjList<>(step.getMetadata().getColumnCount());
     }
 
-    /** Null for a column that is no SYMBOL. */
+    /**
+     * Null for a column that is no SYMBOL.
+     */
     @Override
     public @Nullable SymbolTable getSymbolTable(int columnIndex) {
         return tables.getQuick(columnIndex);

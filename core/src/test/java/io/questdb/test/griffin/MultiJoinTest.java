@@ -72,7 +72,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                     |  6 |   └─Build           |       |       1 |
                     |  7 |     └─Table Scan    | b     |       1 |
                     ----------------------------------------------
-
+                    
                       0 - columns: [a.x, b.x AS x1, c.x AS x2]
                       2 - condition: a.x = c.x
                     """;
@@ -445,7 +445,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                             |  6 |       └─Hash Build    |       |       1 |
                             |  7 |         └─Table Scan  | c     |       1 |
                             ------------------------------------------------
-
+                            
                               0 - columns: [a.x, b.x AS x1, c.x AS x2]
                               1 - condition: a.x = c.x
                               4 - condition: b.x = c.x
@@ -550,7 +550,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                             |  10 |     └─Record Projection |                                    |       1 |
                             |  11 |       └─Function Scan   | information_schema._pg_expandarray |       1 |
                             --------------------------------------------------------------------------------
-
+                            
                                0 - columns: [a.v, _xQdbA1.k]
                                3 - condition: b.id = c.id
                             """)
@@ -865,7 +865,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                             |  6 |   └─Build          |       |       1 |
                             |  7 |     └─Table Scan   | a     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a.v, b.w, c.u]
                               2 - condition: b.id = c.id
                             """)
@@ -1441,7 +1441,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                             |   9 |       └─Hash Build    |       |       1 |
                             |  10 |         └─Table Scan  | d     |       1 |
                             -------------------------------------------------
-
+                            
                                0 - columns: [a.k AS ak, b.k AS bk, c.k AS ck, d.k AS dk]
                                2 - condition: a.k = b.k
                                7 - condition: c.k = d.k
@@ -1522,12 +1522,12 @@ public class MultiJoinTest extends AbstractCairoTest {
                             |   9 |         ├─Table Scan   | c     |       1 |
                             |  10 |         └─Table Scan   | d     |       1 |
                             --------------------------------------------------
-
+                            
                                0 - keys: [ak, bk, ck, dk]
                                1 - columns: [a.k AS ak, b.k AS bk, c.k AS ck, d.k AS dk]
                                3 - condition: a.k = b.k
                                8 - condition: c.k = d.k
-
+                            
                             Note
                               - operation 8 builds the input that reports fewer rows when it executes and probes the other
                             """,
@@ -1588,7 +1588,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                             |  12 |           └─Hash Build    |       |       1 |
                             |  13 |             └─Table Scan  | d     |       1 |
                             -----------------------------------------------------
-
+                            
                                0 - keys: [ak, bk, ck, dk]
                                1 - columns: [a.k AS ak, b.k AS bk, c.k AS ck, d.k AS dk]
                                3 - filter: a.k IS NULL
@@ -1643,13 +1643,13 @@ public class MultiJoinTest extends AbstractCairoTest {
                             |   9 |         └─Hash Build    |       |       1 |
                             |  10 |           └─Table Scan  | d     |       1 |
                             ---------------------------------------------------
-
+                            
                                0 - keys: [ak, bk, ck, dk]
                                1 - columns: [a.k AS ak, b.k AS bk, c.k AS ck, d.k AS dk]
                                2 - condition: b.k = d.k
                                3 - condition: a.k = b.k
                                7 - condition: c.k = d.k
-
+                            
                             Note
                               - operation 3 builds the input that reports fewer rows when it executes and probes the other
                             """,
@@ -1701,13 +1701,13 @@ public class MultiJoinTest extends AbstractCairoTest {
                             |   9 |           ├─Table Scan   | c     |       1 |
                             |  10 |           └─Table Scan   | d     |       1 |
                             ----------------------------------------------------
-
+                            
                                0 - keys: [ak, bk, ck, dk]
                                1 - columns: [a.k AS ak, b.k AS bk, c.k AS ck, d.k AS dk]
                                2 - filter: d.k = 5 OR a.k = 2
                                4 - condition: a.k = b.k
                                8 - condition: c.k = d.k
-
+                            
                             Note
                               - operation 4 builds the input that reports fewer rows when it executes and probes the other
                               - operation 8 builds the input that reports fewer rows when it executes and probes the other
@@ -2279,7 +2279,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                             |  6 |         ├─Table Scan | b     |       1 |
                             |  7 |         └─Table Scan | c     |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [ak, bk, ck]
                               1 - columns: [a.k AS ak, b.k AS bk, c.k AS ck]
                             """)
@@ -2750,7 +2750,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                             |  16 |         └─Hash Build     |       |       1 |
                             |  17 |           └─Table Scan   | b     |       1 |
                             ----------------------------------------------------
-
+                            
                                0 - keys: [ak, bk, ck, dk, d2k]
                                1 - columns: [a.k AS ak, b.k AS bk, c.k AS ck, d.k AS dk, d2.k AS d2k, b2.k AS b2k]
                                3 - condition: c.k = d.k

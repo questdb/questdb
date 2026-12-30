@@ -52,14 +52,14 @@ import java.util.function.BiFunction;
 class BatchStageRule<P extends UnaryPlan> {
     private static final BatchStageRule<AggregatePlan> AGGREGATE = new BatchStageRule<>(
             AggregatePlan.class, (generator, plan, _, _, metadata, stages, _) ->
-                    generator.aggregates.aggregate(plan, metadata, stages),
+            generator.aggregates.aggregate(plan, metadata, stages),
             BatchPlanExplainer::describe, (planning, aggregate, _) -> planning.requireAggregate(aggregate)
     );
     private static final BatchStageRule<DistinctPlan> DISTINCT = new BatchStageRule<>(
             DistinctPlan.class, (generator, plan, _, _, metadata, stages, _) -> generator.aggregates.distinct(plan, metadata, stages),
             BatchPlanExplainer::describe, (planning, plan, delivery) -> plan.getAlgorithm() == DistinctPlan.Algorithm.HASH
-                    ? planning.requireInput(plan, delivery.under(null, delivery.isLimited()))
-                    : planning.requireOrdered(plan, "Distinct", null, delivery.isLimited())
+            ? planning.requireInput(plan, delivery.under(null, delivery.isLimited()))
+            : planning.requireOrdered(plan, "Distinct", null, delivery.isLimited())
     );
     private static final BatchStageRule<FillPlan> FILL = new BatchStageRule<>(
             FillPlan.class, (generator, plan, _, _, metadata, stages, _) -> generator.aggregates.fill(plan, metadata, stages),
@@ -67,11 +67,11 @@ class BatchStageRule<P extends UnaryPlan> {
     );
     private static final BatchStageRule<FilterPlan> FILTER = new BatchStageRule<>(
             FilterPlan.class, (generator, plan, scan, _, metadata, stages, _) -> {
-                if (!BatchOperatorLowering.isScanResidual(plan, scan)) {
-                    stages.add(generator.describeFilter(plan.getPredicate(), plan.getAlgorithm(), plan.getChild().getOutput(), metadata));
-                }
-                return metadata;
-            }, BatchPlanExplainer::describe, DeliveryPlanning::requireInput
+        if (!BatchOperatorLowering.isScanResidual(plan, scan)) {
+            stages.add(generator.describeFilter(plan.getPredicate(), plan.getAlgorithm(), plan.getChild().getOutput(), metadata));
+        }
+        return metadata;
+    }, BatchPlanExplainer::describe, DeliveryPlanning::requireInput
     ) {
         @Override
         boolean demandTransparent(FilterPlan filter) {
@@ -95,16 +95,16 @@ class BatchStageRule<P extends UnaryPlan> {
     };
     private static final BatchStageRule<LatestByPlan> LATEST_BY = new BatchStageRule<>(
             LatestByPlan.class, (_, _, _, _, _, _, _) -> {
-                throw new AssertionError("a LATEST ON runs in rounds, see BatchPlanGenerator");
-            }, BatchPlanExplainer::describe, (planning, plan, _) -> planning.requireOrdered(plan, "Latest By", null)
+        throw new AssertionError("a LATEST ON runs in rounds, see BatchPlanGenerator");
+    }, BatchPlanExplainer::describe, (planning, plan, _) -> planning.requireOrdered(plan, "Latest By", null)
     );
     private static final BatchStageRule<LimitPlan> LIMIT = new BatchStageRule<>(
             LimitPlan.class, (generator, plan, _, segment, metadata, stages, _) -> {
-                if (!BatchOperatorLowering.isSortLimit(plan)) {
-                    stages.add(generator.lowering.limit(plan, segment, metadata, stages));
-                }
-                return metadata;
-            }, BatchPlanExplainer::describe, DeliveryPlanning::requireLimit
+        if (!BatchOperatorLowering.isSortLimit(plan)) {
+            stages.add(generator.lowering.limit(plan, segment, metadata, stages));
+        }
+        return metadata;
+    }, BatchPlanExplainer::describe, DeliveryPlanning::requireLimit
     ) {
         @Override
         boolean demandTransparent(LimitPlan limit) {
@@ -118,8 +118,8 @@ class BatchStageRule<P extends UnaryPlan> {
     };
     private static final BatchStageRule<ProjectPlan> PROJECT = new BatchStageRule<>(
             ProjectPlan.class, (generator, plan, _, _, metadata, stages, _) ->
-                    BatchOperatorLowering.isElided(plan, metadata) || generator.lowering.isSortPayload(plan)
-                            ? metadata : generator.lowering.project(plan, metadata, stages),
+            BatchOperatorLowering.isElided(plan, metadata) || generator.lowering.isSortPayload(plan)
+                    ? metadata : generator.lowering.project(plan, metadata, stages),
             BatchPlanExplainer::describe, DeliveryPlanning::requireInput
     ) {
         @Override
@@ -144,12 +144,12 @@ class BatchStageRule<P extends UnaryPlan> {
     };
     private static final BatchStageRule<SampleByPlan> SAMPLE_BY = new BatchStageRule<>(
             SampleByPlan.class, (generator, plan, _, _, metadata, stages, _) ->
-                    generator.aggregates.sampleBy(plan, metadata, stages),
+            generator.aggregates.sampleBy(plan, metadata, stages),
             BatchPlanExplainer::describe, (planning, plan, delivery) -> planning.requireOrdered(plan, "Sample By", null, delivery.isLimited())
     );
     private static final BatchStageRule<SortPlan> SORT = new BatchStageRule<>(
             SortPlan.class, (generator, plan, _, segment, metadata, stages, _) ->
-                    generator.lowering.sort(plan, segment, metadata, stages),
+            generator.lowering.sort(plan, segment, metadata, stages),
             BatchPlanExplainer::describe, DeliveryPlanning::requireSort
     ) {
         @Override
@@ -164,11 +164,11 @@ class BatchStageRule<P extends UnaryPlan> {
     };
     private static final BatchStageRule<WindowPlan> WINDOW = new BatchStageRule<>(
             WindowPlan.class, (generator, plan, _, segment, metadata, stages, _) ->
-                    generator.lowering.window(plan, metadata, stages, segment),
+            generator.lowering.window(plan, metadata, stages, segment),
             BatchPlanExplainer::describe, (planning, plan, delivery) -> {
-                final boolean streamed = BatchOperatorLowering.isStreamed(plan);
-                return planning.requireOrdered(plan, "Window", streamed ? delivery.limit() : null, streamed && delivery.isLimited());
-            }
+        final boolean streamed = BatchOperatorLowering.isStreamed(plan);
+        return planning.requireOrdered(plan, "Window", streamed ? delivery.limit() : null, streamed && delivery.isLimited());
+    }
     ) {
         @Override
         boolean demandTransparent(WindowPlan window) {
@@ -206,7 +206,9 @@ class BatchStageRule<P extends UnaryPlan> {
         return driverStage(type.cast(stage));
     }
 
-    /** Whether lowering this stage preserves its consumer's row demand, including when it emits no operator. */
+    /**
+     * Whether lowering this stage preserves its consumer's row demand, including when it emits no operator.
+     */
     boolean demandTransparent(P stage) {
         return false;
     }

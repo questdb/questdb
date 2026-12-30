@@ -1104,7 +1104,7 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
                                 |  3 |   └─Group By      |               |       1 |
                                 |  4 |     └─Empty table |               |       1 |
                                 ----------------------------------------------------
-
+                                
                                   0 - columns: [x AS a, x = (subquery #1) AS c]
                                   1 - count: 2
                                   3 - values: [count()]

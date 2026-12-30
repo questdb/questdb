@@ -174,6 +174,7 @@ public abstract class IOContext<T extends IOContext<T>> implements Mutable, Quie
      */
     protected void doInit() throws TlsSessionInitFailedException {
     }
+
     public static final class ReadWakeup implements QuietCloseable {
         final IOContext<?> context;
         private AbstractIODispatcher<?> dispatcher;

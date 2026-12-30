@@ -208,7 +208,7 @@ public class PostingIndexDistinctSubqueryBoundTest extends AbstractCairoTest {
                             |* 3 |     └─Latest By     |               |       1 |
                             |  4 |       └─Table Scan  | latest_bounds |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - keys: [sym]
                                   intervals: ts >= (subquery #1)
                               2 - columns: [lo]
@@ -276,7 +276,7 @@ public class PostingIndexDistinctSubqueryBoundTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |           |       1 |
                             |* 3 |     └─Table Scan    | bounds2   |       1 |
                             --------------------------------------------------
-
+                            
                               0 - keys: [sym]
                                   intervals: ts >= (subquery #1)
                               2 - columns: [lo]

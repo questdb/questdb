@@ -36,13 +36,17 @@ import io.questdb.std.bytes.DirectByteSink;
  * exchange after the {@code #} of a tick expression by itself when the text of an IN changes from row to row.
  */
 public final class NativeTickCalendars {
-    /** The number that stands for no calendars. */
+    /**
+     * The number that stands for no calendars.
+     */
     public static final int NONE = -1;
 
     private NativeTickCalendars() {
     }
 
-    /** The number the programs of the Rust engine name the calendars of {@code service} by. */
+    /**
+     * The number the programs of the Rust engine name the calendars of {@code service} by.
+     */
     public static int idOf(TickCalendarService service) {
         final ObjList<String> exchanges = service.getExchanges();
         if (exchanges == null) {

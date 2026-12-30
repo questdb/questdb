@@ -68,7 +68,9 @@ final class NativeSlotValues implements QuietCloseable {
     // the drivers that share the object
     private int users;
 
-    /** With {@code shares}, equal slots of other programs share the values. */
+    /**
+     * With {@code shares}, equal slots of other programs share the values.
+     */
     NativeSlotValues(ObjList<NativeSlot> slots, @Nullable ExpressionShares shares, FunctionInstantiator instantiator, OutputSchema input,
                      SqlExecutionContext context) throws SqlException {
         values = new ObjList<>(slots.size());
@@ -85,7 +87,9 @@ final class NativeSlotValues implements QuietCloseable {
         }
     }
 
-    /** Ends the use of the object by a driver that called {@link #retain}. */
+    /**
+     * Ends the use of the object by a driver that called {@link #retain}.
+     */
     @Override
     public void close() {
         assert users > 0;
@@ -99,7 +103,9 @@ final class NativeSlotValues implements QuietCloseable {
         }
     }
 
-    /** Gives {@code state}, a state of the program, the values {@link #open} computed, which it reads until the release. */
+    /**
+     * Gives {@code state}, a state of the program, the values {@link #open} computed, which it reads until the release.
+     */
     void bindTo(long state) {
         assert openCount == values.size();
         if (openCount > 0) {
@@ -107,27 +113,37 @@ final class NativeSlotValues implements QuietCloseable {
         }
     }
 
-    /** The number of zero-copy chunks of {@code slot}, or 0 for an inline single-view slot. */
+    /**
+     * The number of zero-copy chunks of {@code slot}, or 0 for an inline single-view slot.
+     */
     int getChunkCount(int slot) {
         return values.getQuick(slot).getChunkCount();
     }
 
-    /** The number of values in chunk {@code chunkIndex} of multi-chunk {@code slot}. */
+    /**
+     * The number of values in chunk {@code chunkIndex} of multi-chunk {@code slot}.
+     */
     int getChunkRowCount(int slot, int chunkIndex) {
         return values.getQuick(slot).getChunkRowCount(chunkIndex);
     }
 
-    /** Has {@code values} read chunk {@code chunkIndex} of multi-chunk {@code slot}. */
+    /**
+     * Has {@code values} read chunk {@code chunkIndex} of multi-chunk {@code slot}.
+     */
     void getChunkValues(int slot, int chunkIndex, ColumnView values) {
         this.values.getQuick(slot).publishChunk(chunkIndex, values);
     }
 
-    /** The number of values of {@code slot} in the open execution. */
+    /**
+     * The number of values of {@code slot} in the open execution.
+     */
     int getValueCount(int slot) {
         return values.getQuick(slot).getCount();
     }
 
-    /** Has {@code values} read the values of {@code slot}, one a row, until the release. */
+    /**
+     * Has {@code values} read the values of {@code slot}, one a row, until the release.
+     */
     void getValues(int slot, ColumnView values) {
         this.values.getQuick(slot).publish(values);
     }
@@ -166,7 +182,9 @@ final class NativeSlotValues implements QuietCloseable {
         }
     }
 
-    /** Ends the execution for a driver that called {@link #start}, and that of the program with the last of them. */
+    /**
+     * Ends the execution for a driver that called {@link #start}, and that of the program with the last of them.
+     */
     synchronized @Nullable Throwable release(@Nullable Throwable failure) {
         assert openUsers > 0;
         if (--openUsers > 0) {
@@ -189,12 +207,16 @@ final class NativeSlotValues implements QuietCloseable {
         return failure;
     }
 
-    /** Adds a driver to those that share the object. */
+    /**
+     * Adds a driver to those that share the object.
+     */
     void retain() {
         users++;
     }
 
-    /** Begins the execution for a driver, before it calls {@link #open}. */
+    /**
+     * Begins the execution for a driver, before it calls {@link #open}.
+     */
     synchronized void start() {
         openUsers++;
     }

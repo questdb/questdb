@@ -38,21 +38,21 @@ import org.junit.Test;
 public class TpchPlanTest extends AbstractBatchPlanTest {
     // q11, whose groups and their threshold read the same join
     private static final String GERMAN_STOCK = """
-            SELECT ps_partkey, sum(ps_supplycost * ps_availqty) AS value
-        FROM partsupp, supplier, nation
-        WHERE ps_suppkey = s_suppkey AND s_nationkey = n_nationkey AND n_name = 'GERMANY'
-        GROUP BY ps_partkey
-        HAVING sum(ps_supplycost * ps_availqty) > (SELECT sum(ps_supplycost * ps_availqty) * 0.0001000000
-            FROM partsupp, supplier, nation WHERE ps_suppkey = s_suppkey AND s_nationkey = n_nationkey AND n_name = 'GERMANY')
-        ORDER BY value DESC""";
+                SELECT ps_partkey, sum(ps_supplycost * ps_availqty) AS value
+            FROM partsupp, supplier, nation
+            WHERE ps_suppkey = s_suppkey AND s_nationkey = n_nationkey AND n_name = 'GERMANY'
+            GROUP BY ps_partkey
+            HAVING sum(ps_supplycost * ps_availqty) > (SELECT sum(ps_supplycost * ps_availqty) * 0.0001000000
+                FROM partsupp, supplier, nation WHERE ps_suppkey = s_suppkey AND s_nationkey = n_nationkey AND n_name = 'GERMANY')
+            ORDER BY value DESC""";
     // q15, whose groups wait for their maximum
     private static final String TOP_SUPPLIERS = """
-            WITH revenue AS (SELECT l_suppkey AS supplier_no, sum(l_extendedprice * (1 - l_discount)) AS total_revenue
-            FROM lineitem WHERE l_shipdate >= '1996-01-01'::DATE AND l_shipdate < '1996-04-01'::DATE GROUP BY supplier_no)
-        SELECT s_suppkey, s_name, s_address, s_phone, total_revenue
-        FROM supplier, revenue
-        WHERE s_suppkey = supplier_no AND total_revenue = (SELECT max(total_revenue) FROM revenue)
-        ORDER BY s_suppkey""";
+                WITH revenue AS (SELECT l_suppkey AS supplier_no, sum(l_extendedprice * (1 - l_discount)) AS total_revenue
+                FROM lineitem WHERE l_shipdate >= '1996-01-01'::DATE AND l_shipdate < '1996-04-01'::DATE GROUP BY supplier_no)
+            SELECT s_suppkey, s_name, s_address, s_phone, total_revenue
+            FROM supplier, revenue
+            WHERE s_suppkey = supplier_no AND total_revenue = (SELECT max(total_revenue) FROM revenue)
+            ORDER BY s_suppkey""";
 
     @Test
     public void testDeliveryOfSharedPlans() throws Exception {
@@ -96,7 +96,7 @@ public class TpchPlanTest extends AbstractBatchPlanTest {
                         |  19 | S8  |                 └─Partial Group By |          |       4 |
                         |  20 | S8  |                   └─Shared Read #1 |          |       4 |
                         -----------------------------------------------------------------------
-
+                        
                            1 - keys: [value desc]
                            3 - columns: [ps_partkey, value]
                            4 - filter: value > scalar.column
@@ -108,7 +108,7 @@ public class TpchPlanTest extends AbstractBatchPlanTest {
                           15 - filter: nation.n_name = 'GERMANY'
                           17 - columns: [sum * DECIMAL(4,4) constant AS column]
                           18 - values: [sum(ps_supplycost * ps_availqty::DECIMAL(10,0))]
-
+                        
                         Note
                           - operation 0 restores sort order for the result
                           - operation 6 merges partial groups

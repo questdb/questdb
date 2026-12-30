@@ -554,6 +554,7 @@ final class JoinOrderSolver implements Mutable {
         }
         return count;
     }
+
     /**
      * Whether a hinted group holds some of the positions from {@code lo} to {@code hi}, exclusive, and others, and not
      * all of them.
@@ -593,6 +594,7 @@ final class JoinOrderSolver implements Mutable {
         }
         return null;
     }
+
     /**
      * Fills the hinted order with {@link #bestOrder}, but with the {@code named} inputs next to each other as its only
      * group, behind the inputs before {@code position}.
@@ -670,6 +672,7 @@ final class JoinOrderSolver implements Mutable {
         JoinGraph.sortTopologically(graph.getOrderingConstraints(), count, children, inCounts, ready, candidateOrder);
         JoinGraph.setReachableInputs(candidateOrder, children, count, laterInputs);
     }
+
     /**
      * Why the join semantics forbid the hinted order, null when they allow it. They do
      * <ul>

@@ -851,12 +851,12 @@ public class LttbWindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, lttb]
                               1 - functions: [lttb(ts, v, 8)]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -885,12 +885,12 @@ public class LttbWindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, lttb]
                               1 - functions: [lttb(ts, v, $1, '1h')]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -923,12 +923,12 @@ public class LttbWindowFunctionTest extends AbstractCairoTest {
                                 |  1 | └─Cached Window |       |       1 |
                                 |  2 |   └─Table Scan  | t     |       1 |
                                 ------------------------------------------
-
+                                
                                   0 - columns: [ts, lttb]
                                   1 - functions: [lttb(ts, v, 8, '%s')]
                                       order by: [ts]
                                       frame: range between unbounded preceding and current row
-
+                                
                                 Note
                                   - output ordered by ts
                                 """.formatted(gap))

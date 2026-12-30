@@ -78,7 +78,7 @@ public class ScalarSubqueryDeclinedPruningTest extends AbstractCairoTest {
                             |  4 |       └─Projection   |       |       1 |
                             |* 5 |         └─Frame Scan | bo    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [i, ts]
                               1 - filter: ts BETWEEN (subquery #1) AND dateadd('h', 1, ts2)
                               3 - keys: [lo desc]
@@ -86,7 +86,7 @@ public class ScalarSubqueryDeclinedPruningTest extends AbstractCairoTest {
                               4 - columns: [lo]
                               5 - filter: sym = 'X'
                                   selectivity: at least 2 of 3 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -203,7 +203,7 @@ public class ScalarSubqueryDeclinedPruningTest extends AbstractCairoTest {
                             |  4 |       └─Projection   |       |       1 |
                             |* 5 |         └─Frame Scan | bo    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [i, ts]
                               1 - filter: ts = (subquery #1) OR ts = dateadd('h', 1, ts2)
                               3 - keys: [lo desc]
@@ -211,7 +211,7 @@ public class ScalarSubqueryDeclinedPruningTest extends AbstractCairoTest {
                               4 - columns: [lo]
                               5 - filter: sym = 'X'
                                   selectivity: at least 2 of 3 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -322,7 +322,7 @@ public class ScalarSubqueryDeclinedPruningTest extends AbstractCairoTest {
                             |  3 |     └─Projection   |       |       1 |
                             |* 4 |       └─Frame Scan | bi    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
                               2 - keys: [lo desc]
@@ -330,7 +330,7 @@ public class ScalarSubqueryDeclinedPruningTest extends AbstractCairoTest {
                               3 - columns: [lo]
                               4 - filter: sym = 'X'
                                   selectivity: at least 2 of 3 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by ts
                             """)

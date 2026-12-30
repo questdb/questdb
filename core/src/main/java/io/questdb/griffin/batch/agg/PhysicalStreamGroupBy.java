@@ -62,7 +62,7 @@ public final class PhysicalStreamGroupBy extends PhysicalOperator<BatchOperator>
      * {@code isInDrivers}: each driver of a segment runs one.
      */
     public static GroupSpec addTo(ObjList<PhysicalOperator<?>> operators, AggregatePlan plan, RecordMetadata base, boolean isInDrivers,
-                           ExecutionScope scope) throws SqlException {
+                                  ExecutionScope scope) throws SqlException {
         final ExpressionPlanData planData = new ExpressionPlanData();
         try {
             final GroupSpec spec = GroupSpec.ofStream(plan, base, planData, scope);

@@ -156,7 +156,7 @@ public class SampleByFirstLastDecimalTest extends AbstractCairoTest {
                         |  0 | Sample By    |        |       1 |
                         |* 1 | └─Frame Scan | trades |       1 |
                         ----------------------------------------
-
+                        
                           0 - stride: 1h
                               keys: [sym]
                               values: [first(d8) AS f8, last(d8) AS l8, first(d32) AS f32]

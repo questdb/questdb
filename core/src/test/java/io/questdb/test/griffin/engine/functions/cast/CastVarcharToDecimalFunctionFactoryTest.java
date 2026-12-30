@@ -49,7 +49,7 @@ public class CastVarcharToDecimalFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::DECIMAL(5,2)]
                                       1 - columns: ['123.45' AS value]
                                       2 - count: 1
@@ -73,7 +73,7 @@ public class CastVarcharToDecimalFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::DECIMAL(5,0)]
                                       1 - columns: ['123' AS value]
                                       2 - count: 1
@@ -96,7 +96,7 @@ public class CastVarcharToDecimalFunctionFactoryTest extends AbstractCairoTest {
                                     |  0 | Projection      |               |       1 |
                                     |  1 | └─Function Scan | long_sequence |       1 |
                                     --------------------------------------------------
-
+                                    
                                       0 - columns: [DECIMAL(5,2) constant AS cast]
                                       1 - count: 1
                                     """)
@@ -124,7 +124,7 @@ public class CastVarcharToDecimalFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::DECIMAL(2,0)]
                                       1 - columns: ['99' AS value]
                                       2 - count: 1
@@ -148,7 +148,7 @@ public class CastVarcharToDecimalFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::DECIMAL(4,0)]
                                       1 - columns: ['9999' AS value]
                                       2 - count: 1
@@ -172,7 +172,7 @@ public class CastVarcharToDecimalFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::DECIMAL(9,0)]
                                       1 - columns: ['999999999' AS value]
                                       2 - count: 1
@@ -196,7 +196,7 @@ public class CastVarcharToDecimalFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::DECIMAL(18,0)]
                                       1 - columns: ['999999999999999999' AS value]
                                       2 - count: 1
@@ -220,7 +220,7 @@ public class CastVarcharToDecimalFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::DECIMAL(19,0)]
                                       1 - columns: ['9223372036854775807' AS value]
                                       2 - count: 1
@@ -244,7 +244,7 @@ public class CastVarcharToDecimalFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::DECIMAL(40,0)]
                                       1 - columns: ['9223372036854775807' AS value]
                                       2 - count: 1
@@ -268,7 +268,7 @@ public class CastVarcharToDecimalFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::DECIMAL(2,1)]
                                       1 - columns: ['9' AS value]
                                       2 - count: 1
@@ -291,7 +291,7 @@ public class CastVarcharToDecimalFunctionFactoryTest extends AbstractCairoTest {
                                     |  0 | Projection      |               |       1 |
                                     |  1 | └─Function Scan | long_sequence |       1 |
                                     --------------------------------------------------
-
+                                    
                                       0 - columns: [DECIMAL(2,0) constant AS cast]
                                       1 - count: 1
                                     """)
@@ -310,7 +310,7 @@ public class CastVarcharToDecimalFunctionFactoryTest extends AbstractCairoTest {
                                     |  0 | Projection      |               |       1 |
                                     |  1 | └─Function Scan | long_sequence |       1 |
                                     --------------------------------------------------
-
+                                    
                                       0 - columns: [DECIMAL(4,0) constant AS cast]
                                       1 - count: 1
                                     """)
@@ -330,7 +330,7 @@ public class CastVarcharToDecimalFunctionFactoryTest extends AbstractCairoTest {
                                     |  0 | Projection      |               |       1 |
                                     |  1 | └─Function Scan | long_sequence |       1 |
                                     --------------------------------------------------
-
+                                    
                                       0 - columns: [DECIMAL(2,1) constant AS cast]
                                       1 - count: 1
                                     """)
@@ -349,7 +349,7 @@ public class CastVarcharToDecimalFunctionFactoryTest extends AbstractCairoTest {
                                     |  0 | Projection      |               |       1 |
                                     |  1 | └─Function Scan | long_sequence |       1 |
                                     --------------------------------------------------
-
+                                    
                                       0 - columns: [DECIMAL(4,2) constant AS cast]
                                       1 - count: 1
                                     """)

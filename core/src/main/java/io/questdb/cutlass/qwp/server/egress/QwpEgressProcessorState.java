@@ -757,12 +757,16 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         sqlExecutionOwner.end();
     }
 
-    /** Ends a stream that composed RESULT_END: a cacheable plan returns to the select cache. */
+    /**
+     * Ends a stream that composed RESULT_END: a cacheable plan returns to the select cache.
+     */
     public void completeStreaming() {
         CairoException.rethrowCleanupFailure(releaseStreaming(true, selectCache, null));
     }
 
-    /** Ends a stream that did not complete: its plan does not return to the select cache. */
+    /**
+     * Ends a stream that did not complete: its plan does not return to the select cache.
+     */
     public void endStreaming() {
         CairoException.rethrowCleanupFailure(releaseStreaming(false, selectCache, null));
     }
@@ -1362,6 +1366,7 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     public void setRowWindowToSkip(long skipRows) {
         this.rowWindowToSkip = skipRows;
     }
+
     public void setRecvBufferLen(int recvBufferLen) {
         this.recvBufferLen = recvBufferLen;
     }
@@ -1435,6 +1440,7 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         }
         return zstdCompressScratchAddr;
     }
+
     void abortStreaming(Throwable failure) {
         try {
             batchBuffer.rollbackCurrentBatch();

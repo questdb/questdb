@@ -37,24 +37,36 @@ import static java.lang.foreign.ValueLayout.JAVA_LONG;
  */
 public final class NativeFills {
     public static final int COLUMN_FILL_OFFSET = 4;
-    /** What a specification has for each column. */
+    /**
+     * What a specification has for each column.
+     */
     public static final int COLUMN_SIZE = 12;
-    /** The column whose value a {@link #FILL_PREVIOUS} repeats. */
+    /**
+     * The column whose value a {@link #FILL_PREVIOUS} repeats.
+     */
     public static final int COLUMN_SOURCE_OFFSET = 8;
     public static final int COLUMN_TYPE_OFFSET = 0;
-    /** The bucket of the row. */
+    /**
+     * The bucket of the row.
+     */
     public static final int FILL_BUCKET = 0;
-    /** The value of the only row of the constants. */
+    /**
+     * The value of the only row of the constants.
+     */
     public static final int FILL_CONSTANT = 2;
     public static final int FILL_KEY = 1;
     public static final int FILL_LINEAR = 4;
     public static final int FILL_NULL = 6;
     public static final int FILL_PREVIOUS = 3;
-    /** The part of a way that falls into the bucket, a DOUBLE, from the 64-byte BINARY states of a haversine_dist_deg(). */
+    /**
+     * The part of a way that falls into the bucket, a DOUBLE, from the 64-byte BINARY states of a haversine_dist_deg().
+     */
     public static final int FILL_WAY = 5;
     public static final int INPUT_COLUMNS_OFFSET = 0;
     public static final int INPUT_COLUMN_COUNT_OFFSET = 8;
-    /** The order token of the first row, those of the others count up from it. */
+    /**
+     * The order token of the first row, those of the others count up from it.
+     */
     public static final int INPUT_FIRST_TOKEN_OFFSET = 24;
     public static final int INPUT_ROWS_OFFSET = 16;
     public static final int INPUT_SIZE = 32;

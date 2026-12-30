@@ -92,7 +92,7 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | tg    |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [sum(json_extract(d, '$.n', 6)) AS total]
                             """)
                     .withPlan("""
@@ -126,7 +126,7 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                                 |  0 | Group By     |       |       1 |
                                 |  1 | └─Table Scan | tg    |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - values: [sum(json_extract(d, '$.n', 6)) AS total]
                                 """)
                         .withPlan("""
@@ -151,7 +151,7 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                                 |  0 | Group By     |       |       1 |
                                 |  1 | └─Table Scan | tg    |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - keys: [json_extract(d, '$.k') AS k]
                                       values: [count() AS cnt]
                                 """)
@@ -752,7 +752,7 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                                 |  0 | Projection   |         |       1 |
                                 |* 1 | └─Table Scan | tw_json |       1 |
                                 -----------------------------------------
-
+                                
                                   0 - columns: [x]
                                   1 - filter: json_extract(d, '$.k') = 'hit'
                                 """)

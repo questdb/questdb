@@ -962,6 +962,7 @@ public class PartitionGeometry implements Closeable, Mutable {
         resolved.setQuick(slot + RES_SEQ_TXN, -1L);
         resolved.setQuick(slot + RES_GEOMETRY_VERSION, txReader.getGeometryVersion());
     }
+
     /**
      * Finds the resolved slot for {@code partitionIndex}, reading {@code _geometry} when it is not resident at the
      * record's current {@code geometryRef}.

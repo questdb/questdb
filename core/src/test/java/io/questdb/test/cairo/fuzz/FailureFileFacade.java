@@ -903,6 +903,7 @@ public class FailureFileFacade implements FilesFacade {
         }
         return checkForFailure0();
     }
+
     private boolean checkForFailure() {
         return !isAllocateOnly && checkForFailure0();
     }

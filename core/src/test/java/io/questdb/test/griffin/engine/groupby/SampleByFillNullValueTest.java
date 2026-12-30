@@ -54,11 +54,11 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | t     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [count, count AS count1, ts]
                               1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [count(x)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -100,13 +100,13 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | t     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [count, count1, ts]
                               1 - stride: 1h
                                   fill: [NULL, NULL]
                               2 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [count(x), count(x) AS count1]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -418,7 +418,7 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                             |  3 |     └─Stream Group By |       |       1 |
                             |  4 |       └─Table Scan    | t     |       1 |
                             ------------------------------------------------
-
+                            
                               0 - keys: [v, avg, avg1]
                               1 - columns: [avg2 * 2 AS v, avg, avg1]
                               2 - stride: 1h
@@ -778,7 +778,7 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                             |  3 |     └─Stream Group By |       |       1 |
                             |  4 |       └─Table Scan    | t     |       1 |
                             ------------------------------------------------
-
+                            
                               0 - keys: [ts]
                               1 - keys: [v]
                                   values: [max(ts) AS ts]
@@ -786,7 +786,7 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                                   fill: [NULL]
                               3 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [avg(val) AS v]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2561,7 +2561,7 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |* 3 |     └─Interval Scan | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [first, ts]
                               1 - stride: 1h
                                   fill: [NULL]
@@ -2569,7 +2569,7 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                               2 - keys: [timestamp_floor_utc('1h', ts, '2024-01-01'::TIMESTAMP, '00:00', null) AS ts]
                                   values: [first(val)]
                               3 - intervals: ts in [2024-01-01, +inf)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2640,13 +2640,13 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |* 2 |   └─Table Scan    | t     |       1 |
                             --------------------------------------------
-
+                            
                               0 - stride: 1m
                                   fill: [NULL]
                               1 - keys: [timestamp_floor_utc('1m', ts, null, '00:00', null) AS ts, s]
                                   values: [first(v) AS v]
                               2 - filter: s = 's2'
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3421,13 +3421,13 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [first, ts]
                               1 - stride: 1h
                                   fill: [0.0]
                               2 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [first(val)]
-
+                            
                             Note
                               - output ordered by ts
                             """)

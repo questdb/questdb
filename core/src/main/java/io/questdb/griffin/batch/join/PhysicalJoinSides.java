@@ -34,6 +34,7 @@ import io.questdb.griffin.batch.plan.ExplainNode;
 import io.questdb.griffin.batch.plan.PhysicalSegmentInput;
 import io.questdb.griffin.batch.plan.PhysicalSegmentRows;
 import io.questdb.griffin.batch.plan.PipelineGraph;
+
 /**
  * The description of the {@link JoinSides} of a join step of which each execution builds the smaller side: the input of the
  * segment that probes, which holds the rows of both, and the input of the segment that builds, see {@link #built()}. Both

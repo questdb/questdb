@@ -245,6 +245,7 @@ public class MultiApproxPercentileDoubleGroupByFunction extends ArrayFunction im
         BinaryFunction.super.toTop();
         reusePoolFrom(0);
     }
+
     @Override
     public void toTopShared() {
         percentileFunc.toTop();

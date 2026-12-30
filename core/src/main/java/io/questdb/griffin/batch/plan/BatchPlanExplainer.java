@@ -208,7 +208,8 @@ final class BatchPlanExplainer {
             switch (mode) {
                 case NULL -> generator.sink.put("NULL");
                 case PREV -> generator.sink.put("PREV");
-                case PREV_COLUMN -> generator.sink.put("PREV(").put(input.getColumnName(input.getColumnIndexById(fill.getSourceColumnIds().getQuick(i)))).put(')');
+                case PREV_COLUMN ->
+                        generator.sink.put("PREV(").put(input.getColumnName(input.getColumnIndexById(fill.getSourceColumnIds().getQuick(i)))).put(')');
                 default -> generator.sink.put(generator.printer.expressionText(fill.getValues().getQuick(i)));
             }
         }
@@ -371,7 +372,9 @@ final class BatchPlanExplainer {
         }
     }
 
-    /** The node of {@code window}, which drivers compute, {@code isStreamed} or after they have all its rows. */
+    /**
+     * The node of {@code window}, which drivers compute, {@code isStreamed} or after they have all its rows.
+     */
     ExplainNode explainWindow(WindowPlan window, boolean isStreamed) {
         return generator.subqueries.withSubqueries(describe(window, isStreamed).output(window.getOutput()), window);
     }
@@ -546,7 +549,9 @@ final class BatchPlanExplainer {
         return describe(window, isStreamed(window));
     }
 
-    /** {@code isCast}: whether the projection casts the column of an index to its type in {@code to}. */
+    /**
+     * {@code isCast}: whether the projection casts the column of an index to its type in {@code to}.
+     */
     ExplainNode explainCast(OutputSchema schema, RecordMetadata to, IntPredicate isCast) {
         return new ExplainNode("Projection").detail("columns", generator.printer.castText(schema, to, isCast)).output(to).keepRows();
     }

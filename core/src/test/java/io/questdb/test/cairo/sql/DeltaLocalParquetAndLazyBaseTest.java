@@ -304,13 +304,20 @@ public class DeltaLocalParquetAndLazyBaseTest extends AbstractCairoTest {
             Assert.assertTrue(workerCopy.isSamePageFrameBinding(expDec));
 
             // 1. Full row-group decode parity across all 7 columns and all 3 row groups.
-            cols.add(0); cols.add(ColumnType.LONG);
-            cols.add(1); cols.add(ColumnType.INT);
-            cols.add(2); cols.add(ColumnType.DOUBLE);
-            cols.add(3); cols.add(ColumnType.SYMBOL);
-            cols.add(4); cols.add(ColumnType.VARCHAR);
-            cols.add(5); cols.add(ColumnType.STRING);
-            cols.add(6); cols.add(ColumnType.TIMESTAMP);
+            cols.add(0);
+            cols.add(ColumnType.LONG);
+            cols.add(1);
+            cols.add(ColumnType.INT);
+            cols.add(2);
+            cols.add(ColumnType.DOUBLE);
+            cols.add(3);
+            cols.add(ColumnType.SYMBOL);
+            cols.add(4);
+            cols.add(ColumnType.VARCHAR);
+            cols.add(5);
+            cols.add(ColumnType.STRING);
+            cols.add(6);
+            cols.add(ColumnType.TIMESTAMP);
 
             final Utf8SplitString expVc = new Utf8SplitString();
             final Utf8SplitString refVc = new Utf8SplitString();

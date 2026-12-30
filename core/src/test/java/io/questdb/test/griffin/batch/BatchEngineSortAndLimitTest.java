@@ -570,34 +570,34 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, a INT) TIMESTAMP(ts) PARTITION BY DAY");
             assertExplain("SELECT a FROM t WHERE a > 0 LIMIT 3", """
-                            ---------------------------------------
-                            | Id | Operation    | Table | Workers |
-                            ---------------------------------------
-                            |  0 | Limit        |       |       1 |
-                            |* 1 | └─Table Scan | t     |       1 |
-                            ---------------------------------------
-
-                              0 - limit: 3
-                              1 - filter: a > 0
-                            """);
+                    ---------------------------------------
+                    | Id | Operation    | Table | Workers |
+                    ---------------------------------------
+                    |  0 | Limit        |       |       1 |
+                    |* 1 | └─Table Scan | t     |       1 |
+                    ---------------------------------------
+                    
+                      0 - limit: 3
+                      1 - filter: a > 0
+                    """);
             bindVariableService.clear();
             assertExplain("SELECT * FROM (SELECT a + 1 AS b, ts FROM t LIMIT -5, $1) LIMIT 2", """
-                            -------------------------------------------
-                            | Id | Operation        | Table | Workers |
-                            -------------------------------------------
-                            |  0 | Limit            |       |       1 |
-                            |  1 | └─Limit          |       |       1 |
-                            |  2 |   └─Projection   |       |       1 |
-                            |  3 |     └─Table Scan | t     |       1 |
-                            -------------------------------------------
-
-                              0 - limit: 2
-                              1 - limit: -5, $1
-                              2 - columns: [a + 1 AS b, ts]
-
-                            Note
-                              - output ordered by ts
-                            """);
+                    -------------------------------------------
+                    | Id | Operation        | Table | Workers |
+                    -------------------------------------------
+                    |  0 | Limit            |       |       1 |
+                    |  1 | └─Limit          |       |       1 |
+                    |  2 |   └─Projection   |       |       1 |
+                    |  3 |     └─Table Scan | t     |       1 |
+                    -------------------------------------------
+                    
+                      0 - limit: 2
+                      1 - limit: -5, $1
+                      2 - columns: [a + 1 AS b, ts]
+                    
+                    Note
+                      - output ordered by ts
+                    """);
         });
     }
 
@@ -1395,21 +1395,21 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
             assertBatchMatchesLegacy("SELECT x, ts FROM m1 WHERE x % 3 = 0 UNION ALL SELECT x, ts FROM m2 ORDER BY ts DESC LIMIT 2_000");
             assertBatchMatchesLegacy("SELECT x, ts FROM m1 UNION ALL SELECT x, ts FROM m2 WHERE ts > '2024-01-01T05:00' ORDER BY ts DESC");
             assertExplain("SELECT x, ts FROM m1 UNION ALL SELECT x, ts FROM m2 ORDER BY ts DESC", """
-                            ------------------------------------------
-                            | Id | Operation       | Table | Workers |
-                            ------------------------------------------
-                            |  0 | Merge Union All |       |       1 |
-                            |  1 | ├─Table Scan    | m1    |       1 |
-                            |  2 | └─Table Scan    | m2    |       1 |
-                            ------------------------------------------
-
-                              0 - order: ts desc
-                              1 - order: ts desc
-                              2 - order: ts desc
-
-                            Note
-                              - output ordered by ts desc
-                            """);
+                    ------------------------------------------
+                    | Id | Operation       | Table | Workers |
+                    ------------------------------------------
+                    |  0 | Merge Union All |       |       1 |
+                    |  1 | ├─Table Scan    | m1    |       1 |
+                    |  2 | └─Table Scan    | m2    |       1 |
+                    ------------------------------------------
+                    
+                      0 - order: ts desc
+                      1 - order: ts desc
+                      2 - order: ts desc
+                    
+                    Note
+                      - output ordered by ts desc
+                    """);
         });
     }
 
@@ -1498,9 +1498,9 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                     |  3 | ├─Table Scan    | mb3   |       1 |
                     |  4 | └─Table Scan    | mb4   |       1 |
                     ------------------------------------------
-
+                    
                       0 - order: ts
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -1673,13 +1673,13 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                     |  2 |   └─Projection      |               |       1 |
                     |  3 |     └─Function Scan | long_sequence |       1 |
                     ------------------------------------------------------
-
+                    
                       0 - columns: [b - a AS d]
                       1 - filter: a > 0
                       2 - columns: [rnd_int() AS a, rnd_int() AS b]
                       3 - count: 10
                           seed: 42, 7
-
+                    
                     Note
                       - operation 2 computes each value when an operation above it first reads it
                     """);
@@ -1691,7 +1691,7 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                     |  0 | Projection      |               |       1 |
                     |  1 | └─Function Scan | long_sequence |       1 |
                     --------------------------------------------------
-
+                    
                       0 - columns: [rnd_int() AS b, rnd_int() AS a]
                       1 - count: 10
                           seed: 42, 7
@@ -1705,7 +1705,7 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                     |  1 | └─Limit           |               |       1 |
                     |  2 |   └─Function Scan | long_sequence |       1 |
                     ----------------------------------------------------
-
+                    
                       0 - columns: [rnd_int() AS a, rnd_int() AS b]
                       1 - limit: 3, 6
                       2 - count: 10
@@ -1720,14 +1720,14 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                     |  2 |   └─Projection      |               |       1 |
                     |  3 |     └─Function Scan | long_sequence |       1 |
                     ------------------------------------------------------
-
+                    
                       0 - keys: [b]
                           values: [sum(a) AS s]
                       1 - filter: a > 0
                       2 - columns: [rnd_int() AS a, rnd_int(0, 3, 0) AS b]
                       3 - count: 10
                           seed: 42, 7
-
+                    
                     Note
                       - operation 2 computes each value when an operation above it first reads it
                     """);
@@ -1741,7 +1741,7 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                     |* 2 |   └─Filter          |               |       1 |
                     |  3 |     └─Function Scan | long_sequence |       1 |
                     ------------------------------------------------------
-
+                    
                       0 - columns: [b - a AS d]
                       1 - columns: [x AS a, x * 2 AS b]
                       2 - filter: x > 3
@@ -1754,7 +1754,7 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                     |  0 | Projection      |               |       1 |
                     |  1 | └─Function Scan | long_sequence |       1 |
                     --------------------------------------------------
-
+                    
                       0 - columns: [rnd_int() AS a, x]
                       1 - count: 10
                           seed: 42, 7
@@ -2360,7 +2360,7 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                     |  2 |   ├─Table Scan | l     |       1 |
                     |  3 |   └─Table Scan | r     |       1 |
                     -----------------------------------------
-
+                    
                       0 - keys: [k]
                           values: []
                     """);
@@ -2383,11 +2383,11 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                     |  3 |   └─Hash Build   |       |       1 |
                     |  4 |     └─Table Scan | r     |       1 |
                     -------------------------------------------
-
+                    
                       0 - keys: [k]
                           values: []
                       1 - condition: k = right.k
-
+                    
                     Note
                       - operation 3 keeps the keys of its rows
                     """);
@@ -2401,10 +2401,10 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                     |  3 | └─Hash Build   |       |       1 |
                     |  4 |   └─Table Scan | r     |       1 |
                     -----------------------------------------
-
+                    
                       0 - condition: k = right.g
                       1 - columns: [k::LONG AS k]
-
+                    
                     Note
                       - operation 3 keeps the keys of its rows
                     """);
@@ -2418,9 +2418,9 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                     |  3 |   └─Hash Build   |       |       1 |
                     |  4 |     └─Table Scan | r     |       1 |
                     -------------------------------------------
-
+                    
                       1 - condition: k = right.k AND ts = right.ts
-
+                    
                     Note
                       - operation 3 keeps the keys of its rows
                       - output ordered by ts
@@ -2434,10 +2434,10 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                     |  2 | └─Hash Build   |       |       1 |
                     |* 3 |   └─Table Scan | r     |       1 |
                     -----------------------------------------
-
+                    
                       0 - condition: k = right.k
                       3 - filter: k > 1
-
+                    
                     Note
                       - operation 2 keeps the keys of its rows
                     """);
@@ -2451,7 +2451,7 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                     |  3 | └─Projection   |       |       1 |
                     |  4 |   └─Table Scan | r     |       1 |
                     -----------------------------------------
-
+                    
                       1 - columns: [s::SYMBOL, k::LONG]
                       3 - columns: [s::SYMBOL, g]
                     """);
@@ -2463,9 +2463,9 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                     |  1 | ├─Table Scan    | l     |       1 |
                     |  2 | └─Table Scan    | r     |       1 |
                     ------------------------------------------
-
+                    
                       0 - order: ts
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -2481,7 +2481,7 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                     |  5 |       └─Projection      |               |       1 |
                     |  6 |         └─Function Scan | long_sequence |       1 |
                     ----------------------------------------------------------
-
+                    
                       0 - order: ts
                       2 - keys: [ts]
                       3 - keys: [ts desc]
@@ -2489,7 +2489,7 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                       4 - columns: [k, ts]
                       5 - columns: [x::INT AS k, (x * 600000000)::TIMESTAMP AS ts]
                       6 - count: 30
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -2503,7 +2503,7 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                     |  3 | └─Hash Build   |       |       1 |
                     |  4 |   └─Table Scan | r     |       1 |
                     -----------------------------------------
-
+                    
                       0 - condition: k = right.g
                           output: [k LONG]
                       1 - columns: [k::LONG AS k]
@@ -2511,7 +2511,7 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                       2 - output: [k INT]
                       3 - output: [g LONG]
                       4 - output: [g LONG]
-
+                    
                     Note
                       - operation 3 keeps the keys of its rows
                     """);
@@ -2665,15 +2665,15 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                     "ts"
             );
             assertExplain("SELECT * FROM t ORDER BY ts", """
-                            -------------------------------------
-                            | Id | Operation  | Table | Workers |
-                            -------------------------------------
-                            |  0 | Table Scan | t     |       1 |
-                            -------------------------------------
-
-                            Note
-                              - output ordered by ts
-                            """);
+                    -------------------------------------
+                    | Id | Operation  | Table | Workers |
+                    -------------------------------------
+                    |  0 | Table Scan | t     |       1 |
+                    -------------------------------------
+                    
+                    Note
+                      - output ordered by ts
+                    """);
         });
     }
 
@@ -2872,41 +2872,41 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, a INT, v VARCHAR) TIMESTAMP(ts) PARTITION BY DAY");
             assertExplain("SELECT a, v FROM t WHERE a > 0 ORDER BY v DESC, a", """
-                            ---------------------------------------
-                            | Id | Operation    | Table | Workers |
-                            ---------------------------------------
-                            |  0 | Sort         |       |       1 |
-                            |* 1 | └─Table Scan | t     |       1 |
-                            ---------------------------------------
-
-                              0 - keys: [v desc, a]
-                              1 - filter: a > 0
-                                  read after filter: v
-                            """);
+                    ---------------------------------------
+                    | Id | Operation    | Table | Workers |
+                    ---------------------------------------
+                    |  0 | Sort         |       |       1 |
+                    |* 1 | └─Table Scan | t     |       1 |
+                    ---------------------------------------
+                    
+                      0 - keys: [v desc, a]
+                      1 - filter: a > 0
+                          read after filter: v
+                    """);
             assertExplain("SELECT a + 1 AS b, v FROM t ORDER BY b LIMIT 3", """
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Top K          |       |       1 |
-                            |  1 | └─Projection   |       |       1 |
-                            |  2 |   └─Table Scan | t     |       1 |
-                            -----------------------------------------
-
-                              0 - keys: [b]
-                                  limit: 3
-                              1 - columns: [a + 1 AS b, v]
-                            """);
+                    -----------------------------------------
+                    | Id | Operation      | Table | Workers |
+                    -----------------------------------------
+                    |  0 | Top K          |       |       1 |
+                    |  1 | └─Projection   |       |       1 |
+                    |  2 |   └─Table Scan | t     |       1 |
+                    -----------------------------------------
+                    
+                      0 - keys: [b]
+                          limit: 3
+                      1 - columns: [a + 1 AS b, v]
+                    """);
             assertExplain("SELECT a, v FROM t ORDER BY a DESC LIMIT 2, 5", """
-                            ---------------------------------------
-                            | Id | Operation    | Table | Workers |
-                            ---------------------------------------
-                            |  0 | Top K        |       |       1 |
-                            |  1 | └─Table Scan | t     |       1 |
-                            ---------------------------------------
-
-                              0 - keys: [a desc]
-                                  limit: 2, 5
-                            """);
+                    ---------------------------------------
+                    | Id | Operation    | Table | Workers |
+                    ---------------------------------------
+                    |  0 | Top K        |       |       1 |
+                    |  1 | └─Table Scan | t     |       1 |
+                    ---------------------------------------
+                    
+                      0 - keys: [a desc]
+                          limit: 2, 5
+                    """);
         });
     }
 
@@ -3231,33 +3231,33 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
             assertBatch("SELECT * FROM (SELECT a FROM t UNION ALL SELECT a FROM u) LIMIT 4_999, 5_002", "a\n5000\n101\n102\n", null);
             assertBatch("SELECT * FROM (SELECT a FROM e UNION ALL SELECT a FROM e)", "a\n", null);
             assertExplain("SELECT a FROM t WHERE a > 3 UNION ALL SELECT a FROM u", """
-                            ---------------------------------------
-                            | Id | Operation    | Table | Workers |
-                            ---------------------------------------
-                            |  0 | Union All    |       |       1 |
-                            |* 1 | ├─Table Scan | t     |       1 |
-                            |  2 | └─Table Scan | u     |       1 |
-                            ---------------------------------------
-
-                              1 - filter: a > 3
-                            """);
+                    ---------------------------------------
+                    | Id | Operation    | Table | Workers |
+                    ---------------------------------------
+                    |  0 | Union All    |       |       1 |
+                    |* 1 | ├─Table Scan | t     |       1 |
+                    |  2 | └─Table Scan | u     |       1 |
+                    ---------------------------------------
+                    
+                      1 - filter: a > 3
+                    """);
             assertExplain("SELECT * FROM (SELECT a::long a, (-b)::int c, (a + 1)::double d FROM t UNION ALL SELECT x, x::int, x::double FROM long_sequence(3)) LIMIT 5", """
-                            ------------------------------------------------------
-                            | Id | Operation           | Table         | Workers |
-                            ------------------------------------------------------
-                            |  0 | Limit               |               |       1 |
-                            |  1 | └─Union All         |               |       1 |
-                            |  2 |   ├─Projection      |               |       1 |
-                            |  3 |   │ └─Table Scan    | t             |       1 |
-                            |  4 |   └─Projection      |               |       1 |
-                            |  5 |     └─Function Scan | long_sequence |       1 |
-                            ------------------------------------------------------
-
-                              0 - limit: 5
-                              2 - columns: [a::LONG AS a, (-b)::INT AS c, (a + 1)::DOUBLE AS d]
-                              4 - columns: [x, x::INT, x::DOUBLE AS cast1]
-                              5 - count: 3
-                            """);
+                    ------------------------------------------------------
+                    | Id | Operation           | Table         | Workers |
+                    ------------------------------------------------------
+                    |  0 | Limit               |               |       1 |
+                    |  1 | └─Union All         |               |       1 |
+                    |  2 |   ├─Projection      |               |       1 |
+                    |  3 |   │ └─Table Scan    | t             |       1 |
+                    |  4 |   └─Projection      |               |       1 |
+                    |  5 |     └─Function Scan | long_sequence |       1 |
+                    ------------------------------------------------------
+                    
+                      0 - limit: 5
+                      2 - columns: [a::LONG AS a, (-b)::INT AS c, (a + 1)::DOUBLE AS d]
+                      4 - columns: [x, x::INT, x::DOUBLE AS cast1]
+                      5 - count: 3
+                    """);
 
             assertSetRowsMatchLegacy("SELECT a FROM t UNION SELECT a FROM u");
             assertBatchMatchesLegacy("SELECT a FROM t UNION ALL SELECT b FROM u", null);

@@ -3916,13 +3916,13 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
                     |  2 |   └─Cached Window |       |       1 |
                     |  3 |     └─Table Scan  | mv    |       1 |
                     --------------------------------------------
-
+                    
                       0 - columns: [sym, k, v, secret, ts, ts2]
                       1 - filter: case(v < max, false, true)
                       2 - functions: [max(v)]
                           partition by: [k]
                           frame: range between unbounded preceding and current row
-
+                    
                     Note
                       - output ordered by ts
                     """;

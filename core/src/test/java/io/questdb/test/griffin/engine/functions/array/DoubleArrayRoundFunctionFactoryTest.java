@@ -237,12 +237,12 @@ public class DoubleArrayRoundFunctionFactoryTest extends AbstractCairoTest {
                                         |  5 | S3  |         └─Partial Group By |       |       4 |
                                         |  6 | S3  |           └─Table Scan     | tmp   |       4 |
                                         -----------------------------------------------------------
-
+                                        
                                           1 - keys: [sym]
                                           3 - columns: [sym, round(sum, 2)]
                                           4 - keys: [sym]
                                               values: [sum(array_sum(round(book, 2)))]
-
+                                        
                                         Note
                                           - operation 0 restores sort order for the result
                                           - operation 4 merges partial groups
@@ -255,7 +255,7 @@ public class DoubleArrayRoundFunctionFactoryTest extends AbstractCairoTest {
                                         |  2 |   └─Group By     |       |       1 |
                                         |  3 |     └─Table Scan | tmp   |       1 |
                                         -------------------------------------------
-
+                                        
                                           0 - keys: [sym]
                                           1 - columns: [sym, round(sum, 2)]
                                           2 - keys: [sym]

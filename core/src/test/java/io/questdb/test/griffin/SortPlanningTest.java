@@ -228,7 +228,7 @@ public class SortPlanningTest extends AbstractCairoTest {
                     |  3 |     └─Group By     |              |       1 |
                     |  4 |       └─Table Scan | lp_order_agg |       1 |
                     ----------------------------------------------------
-
+                    
                       0 - columns: [k, total]
                       1 - keys: [sum, k]
                           limit: 3
@@ -240,34 +240,34 @@ public class SortPlanningTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withBatchPlan(expectedBatchPlan)
                     .assertsPlan("""
-                    SelectedRecord
-                        Encode sort light lo: 3
-                          keys: [sum, k]
-                            VirtualRecord
-                              functions: [k,sum+COUNT*2,sum*2]
-                                GroupBy vectorized: true workers: 1
-                                  keys: [k]
-                                  values: [sum(i),count(i)]
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: lp_order_agg
-                    """);
+                            SelectedRecord
+                                Encode sort light lo: 3
+                                  keys: [sum, k]
+                                    VirtualRecord
+                                      functions: [k,sum+COUNT*2,sum*2]
+                                        GroupBy vectorized: true workers: 1
+                                          keys: [k]
+                                          values: [sum(i),count(i)]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_order_agg
+                            """);
             assertQuery("SELECT * FROM (" + ordered + ")")
                     .noLeakCheck()
                     .withBatchPlan(expectedBatchPlan)
                     .assertsPlan("""
-                    SelectedRecord
-                        Encode sort light lo: 3
-                          keys: [sum, k]
-                            VirtualRecord
-                              functions: [k,sum+COUNT*2,sum*2]
-                                GroupBy vectorized: true workers: 1
-                                  keys: [k]
-                                  values: [sum(i),count(i)]
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: lp_order_agg
-                    """);
+                            SelectedRecord
+                                Encode sort light lo: 3
+                                  keys: [sum, k]
+                                    VirtualRecord
+                                      functions: [k,sum+COUNT*2,sum*2]
+                                        GroupBy vectorized: true workers: 1
+                                          keys: [k]
+                                          values: [sum(i),count(i)]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_order_agg
+                            """);
         });
     }
 
@@ -305,7 +305,7 @@ public class SortPlanningTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | sk    |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [sv]
                               1 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
                                   values: [sum(v) AS sv]
@@ -339,7 +339,7 @@ public class SortPlanningTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | sk    |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [sv desc]
                               1 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts, s]
                                   values: [sum(v) AS sv]
@@ -373,7 +373,7 @@ public class SortPlanningTest extends AbstractCairoTest {
                             |  1 | └─Sample By    |       |       1 |
                             |  2 |   └─Table Scan | sk    |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [sv]
                               1 - stride: 1d
                                   keys: [ts]
@@ -408,7 +408,7 @@ public class SortPlanningTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | sk    |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [ts desc nulls first, sv]
                               1 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
                                   values: [sum(v) AS sv]

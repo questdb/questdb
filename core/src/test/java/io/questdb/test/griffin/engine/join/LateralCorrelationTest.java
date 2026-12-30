@@ -2039,7 +2039,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                             |  11 |           └─Projection   |       |       1 |
                             |  12 |             └─Table Scan | c     |       1 |
                             ----------------------------------------------------
-
+                            
                                0 - columns: [o.id, l.did, l.s1id, l.tid]
                                1 - condition: o.k2 = l.__qdb_outer_ref__0_k2
                                4 - columns: [d.id AS did, s1.id AS s1id, t.id AS tid, t.y AS __qdb_outer_ref__0_k2]
@@ -4343,7 +4343,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                             |  4 |     └─Projection   |       |       1 |
                             |  5 |       └─Table Scan | s     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [m.k, l.__qdb_lifted_0_v + m.n AS v]
                               1 - condition: m.k = l.__qdb_outer_ref__0_k
                                   filter: l.__qdb_lifted_0_v + m.n > 5
@@ -4381,7 +4381,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                             |  4 |     └─Projection   |       |       1 |
                             |  5 |       └─Table Scan | s     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [m.k, l.__qdb_lifted_0_v + m.n - 1 AS v]
                               1 - condition: m.k = l.__qdb_outer_ref__0_k
                                   filter: l.__qdb_lifted_0_v + m.n - 1 = m.n
@@ -7459,7 +7459,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                             |   9 |   └─Hash Build         |       |       1 |
                             |  10 |     └─Table Scan       | r     |       1 |
                             --------------------------------------------------
-
+                            
                                0 - columns: [o.id, case(o.__qdb_row_marker__0, coalesce(x.cnt, 0), null) AS cnt, r.id AS rid]
                                1 - condition: o.k = r.k
                                2 - condition: o.k = x.__qdb_outer_ref__0_k
@@ -7906,7 +7906,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                     |  8 |           └─Group By      |               |       1 |
                     |  9 |             └─Table Scan  | arrs          |       1 |
                     ------------------------------------------------------------
-
+                    
                       0 - columns: [o.id, d.v]
                       1 - condition: o.arr = d.__qdb_outer_ref__0_arr
                       4 - columns: [u.v, long_sequence.__qdb_outer_ref__0_arr]
@@ -7915,7 +7915,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                       7 - count: 1
                       8 - keys: [arr AS __qdb_outer_ref__0_arr]
                           values: []
-
+                    
                     Note
                       - operation 6 builds the input that reports fewer rows when it executes and probes the other
                     """;

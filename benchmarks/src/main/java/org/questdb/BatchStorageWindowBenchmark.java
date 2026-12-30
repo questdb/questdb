@@ -161,7 +161,8 @@ public class BatchStorageWindowBenchmark {
                 case "SPLICE" -> "SELECT m.id, s.id, s.q FROM m SPLICE JOIN s";
                 case "SPLICE_KEYED", "SPLICE_KEYED_PARQUET" -> "SELECT m.id, s.id, s.q FROM m SPLICE JOIN s ON (k)";
                 // a filter on the master keeps the HORIZON JOIN on one driver, and one on the joined rows the ASOF sweep
-                case "HORIZON_SWEEP", "HORIZON_SWEEP_PARQUET" -> "SELECT m.id, h.offset, s.q FROM (m WHERE id > 0) m HORIZON JOIN s ON (k) LIST (-1s, 0s, 1s) AS h";
+                case "HORIZON_SWEEP", "HORIZON_SWEEP_PARQUET" ->
+                        "SELECT m.id, h.offset, s.q FROM (m WHERE id > 0) m HORIZON JOIN s ON (k) LIST (-1s, 0s, 1s) AS h";
                 default -> "SELECT m.id, s.id, s.q FROM m ASOF JOIN s ON (k) WHERE s.id IS NULL OR s.id > 0";
             };
         } else {

@@ -117,7 +117,7 @@ public class ColumnPurgeLogUpgradeTest extends AbstractCairoTest {
                             |  0 | Group By     |           |       1 |
                             |* 1 | └─Frame Scan | t_same_us |       1 |
                             -------------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - filter: s = 'a'
                                   selectivity: at least 100 of 100 sampled rows, threshold 1/4

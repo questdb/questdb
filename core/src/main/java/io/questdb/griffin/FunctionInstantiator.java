@@ -874,7 +874,9 @@ public final class FunctionInstantiator implements Mutable {
         return sharesBatchScalars() ? batchScalarScopes.getLast().shareScalarResults(batchPlanData.getLast()) : null;
     }
 
-    /** What the programs of the execution whose build runs share, or null outside a build that {@link #enterBatchPlanData} began. */
+    /**
+     * What the programs of the execution whose build runs share, or null outside a build that {@link #enterBatchPlanData} began.
+     */
     public @Nullable ExpressionShares getBatchShares() {
         final int n = batchShares.size();
         return n > 0 ? batchShares.getQuick(n - 1) : null;
@@ -912,7 +914,9 @@ public final class FunctionInstantiator implements Mutable {
         return (flags & BoundExpression.CONSTANT) != 0 ? BoundExpression.CONSTANT : flags & BoundExpression.RUNTIME_CONSTANT;
     }
 
-    /** Whether {@code expression} is or directly reads a sub-query that can wait for WAL progress. */
+    /**
+     * Whether {@code expression} is or directly reads a sub-query that can wait for WAL progress.
+     */
     private static boolean readsWaitingSubquery(BoundExpression expression) {
         if (expression instanceof CursorExpression) {
             return SqlExecutionRequirements.requiresLiveWalProgress(expression);

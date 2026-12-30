@@ -287,7 +287,9 @@ public final class BatchLiveViewWindowFactory extends AbstractRecordCursorFactor
         }
     }
 
-    /** The bound function of the logical window call, independent of the output projection order. */
+    /**
+     * The bound function of the logical window call, independent of the output projection order.
+     */
     public WindowFunction getCallBinding(int call) {
         return (WindowFunction) columns.getQuick(callColumns.getQuick(call));
     }

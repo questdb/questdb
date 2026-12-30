@@ -55,17 +55,25 @@ import org.jetbrains.annotations.Nullable;
  */
 public final class NativeProgramWriter implements QuietCloseable, Mutable {
     private static final int HEADER_SIZE = 16;
-    /** The most instructions of a program, and immediates of an instruction: the format counts them in 16 bits. */
+    /**
+     * The most instructions of a program, and immediates of an instruction: the format counts them in 16 bits.
+     */
     private static final int MAX_COUNT = 0xFFFF;
-    /** The length of the constant NULL of a type whose values vary in size. */
+    /**
+     * The length of the constant NULL of a type whose values vary in size.
+     */
     private static final long NULL_LENGTH = -1;
-    /** The immediates of the next call after the declared types of its arguments. */
+    /**
+     * The immediates of the next call after the declared types of its arguments.
+     */
     private final LongList callImms = new LongList();
     private final IntList columns = new IntList();
     private final IntHashSet seenColumns = new IntHashSet();
     private final CharSequenceIntHashMap nameIndex = new CharSequenceIntHashMap();
     private final ObjList<CharSequence> names = new ObjList<>();
-    /** The arguments of the calls still open, and their declared types, in the order of the operations. */
+    /**
+     * The arguments of the calls still open, and their declared types, in the order of the operations.
+     */
     private final IntList pendingArgs = new IntList();
     private final IntList pendingTypes = new IntList();
     private final IntList offsets = new IntList();
@@ -73,7 +81,9 @@ public final class NativeProgramWriter implements QuietCloseable, Mutable {
     private final IntList types = new IntList();
     private DirectByteSink instructions;
     private DirectByteSink pool;
-    /** Where the query has the expression whose instructions follow, see {@link #at}. */
+    /**
+     * Where the query has the expression whose instructions follow, see {@link #at}.
+     */
     private int position;
     private DirectByteSink program;
 
@@ -88,7 +98,9 @@ public final class NativeProgramWriter implements QuietCloseable, Mutable {
         }
     }
 
-    /** The bytes of a fixed-width value of {@code type}, or of the one byte a bare NULL takes. */
+    /**
+     * The bytes of a fixed-width value of {@code type}, or of the one byte a bare NULL takes.
+     */
     public static int width(int type) {
         return ColumnType.tagOf(type) == ColumnType.NULL ? 1 : ColumnType.sizeOf(type);
     }
@@ -112,7 +124,9 @@ public final class NativeProgramWriter implements QuietCloseable, Mutable {
         return previous;
     }
 
-    /** A bind variable of {@code type} in {@code slot}, whose value the execution sets when it opens. */
+    /**
+     * A bind variable of {@code type} in {@code slot}, whose value the execution sets when it opens.
+     */
     public int bind(int slot, int type, int flags) {
         return leaf("BIND", flags, type, slot, 0, 1);
     }
@@ -193,7 +207,9 @@ public final class NativeProgramWriter implements QuietCloseable, Mutable {
         program = Misc.free(program);
     }
 
-    /** Input column {@code index} of the batch, a value of {@code type}. */
+    /**
+     * Input column {@code index} of the batch, a value of {@code type}.
+     */
     public int column(int index, int type) {
         if (seenColumns.add(index)) {
             columns.add(index);
@@ -201,7 +217,9 @@ public final class NativeProgramWriter implements QuietCloseable, Mutable {
         return leaf("COLUMN", 0, type, index, 0, 1);
     }
 
-    /** A constant of a fixed-width {@code type} up to 8 bytes wide, whose little-endian bits {@code bits} holds. */
+    /**
+     * A constant of a fixed-width {@code type} up to 8 bytes wide, whose little-endian bits {@code bits} holds.
+     */
     public int constant(int type, long bits, int flags) {
         final int width = width(type);
         assert width > 0 && width <= 8 : ColumnType.nameOf(type);
@@ -230,7 +248,9 @@ public final class NativeProgramWriter implements QuietCloseable, Mutable {
         return leaf("CONSTANT", flags, type, offset, width, 2);
     }
 
-    /** The input columns the program reads, each once, in the order of their first reads. */
+    /**
+     * The input columns the program reads, each once, in the order of their first reads.
+     */
     public IntList getColumns() {
         return columns;
     }
@@ -245,9 +265,11 @@ public final class NativeProgramWriter implements QuietCloseable, Mutable {
             case ColumnView.LAYOUT_ABSENT -> {
                 assert count == 0 : ColumnType.nameOf(type);
             }
-            case ColumnView.LAYOUT_FIXED -> pool.put(values.getDataAddress(), values.getDataAddress() + (long) count * ColumnType.sizeOf(type));
+            case ColumnView.LAYOUT_FIXED ->
+                    pool.put(values.getDataAddress(), values.getDataAddress() + (long) count * ColumnType.sizeOf(type));
             // the texts follow each other, each after its length
-            case ColumnView.LAYOUT_STRING -> pool.put(values.getDataAddress(), values.getDataAddress() + values.getDataSize());
+            case ColumnView.LAYOUT_STRING ->
+                    pool.put(values.getDataAddress(), values.getDataAddress() + values.getDataSize());
             case ColumnView.LAYOUT_VARCHAR -> {
                 final Utf8SplitString view = new Utf8SplitString();
                 for (int i = 0; i < count; i++) {
@@ -267,7 +289,9 @@ public final class NativeProgramWriter implements QuietCloseable, Mutable {
         return index;
     }
 
-    /** Adds an immediate of the next {@link #call}, after the declared types of its arguments. */
+    /**
+     * Adds an immediate of the next {@link #call}, after the declared types of its arguments.
+     */
     public void immediate(long value) {
         callImms.add(value);
     }
@@ -283,12 +307,16 @@ public final class NativeProgramWriter implements QuietCloseable, Mutable {
         return index;
     }
 
-    /** The constant NULL of {@code type}, a type whose values vary in size. */
+    /**
+     * The constant NULL of {@code type}, a type whose values vary in size.
+     */
     public int nullOf(int type, int flags) {
         return leaf("CONSTANT", flags, type, 0, NULL_LENGTH, 2);
     }
 
-    /** Finishes the program: its address, valid until the next {@link #clear}, of {@link #size()} bytes. */
+    /**
+     * Finishes the program: its address, valid until the next {@link #clear}, of {@link #size()} bytes.
+     */
     public long program() {
         assert pendingArgs.size() == 0 && callImms.size() == 0 : "a call is still open";
         program.clear();
@@ -314,7 +342,9 @@ public final class NativeProgramWriter implements QuietCloseable, Mutable {
         return program.ptr();
     }
 
-    /** The value of the instruction {@code value}, which a {@link #let} around this one evaluates once. */
+    /**
+     * The value of the instruction {@code value}, which a {@link #let} around this one evaluates once.
+     */
     public int ref(int value) {
         final int index = header("REF", 0, typeOf(value), 1, 0);
         instructions.putShort((short) value);
@@ -333,7 +363,9 @@ public final class NativeProgramWriter implements QuietCloseable, Mutable {
         return index;
     }
 
-    /** Makes {@code instruction} the next output of the program. */
+    /**
+     * Makes {@code instruction} the next output of the program.
+     */
     public void root(int instruction) {
         root(instruction, false);
     }
@@ -358,7 +390,9 @@ public final class NativeProgramWriter implements QuietCloseable, Mutable {
         return program.size();
     }
 
-    /** A constant STRING, or its NULL. */
+    /**
+     * A constant STRING, or its NULL.
+     */
     public int string(@Nullable CharSequence text, int flags) {
         if (text == null) {
             return nullOf(ColumnType.STRING, flags);
@@ -370,12 +404,16 @@ public final class NativeProgramWriter implements QuietCloseable, Mutable {
         return leaf("CONSTANT", flags, ColumnType.STRING, offset, pool.size() - offset, 2);
     }
 
-    /** The type of {@code instruction}. */
+    /**
+     * The type of {@code instruction}.
+     */
     public int typeOf(int instruction) {
         return types.getQuick(instruction);
     }
 
-    /** A constant VARCHAR, or its NULL. */
+    /**
+     * A constant VARCHAR, or its NULL.
+     */
     public int varchar(@Nullable Utf8Sequence text, int flags) {
         if (text == null) {
             return nullOf(ColumnType.VARCHAR, flags);
@@ -387,7 +425,9 @@ public final class NativeProgramWriter implements QuietCloseable, Mutable {
         return leaf("CONSTANT", flags, ColumnType.VARCHAR, offset, text.size(), 2);
     }
 
-    /** Writes the fields every instruction starts with and returns the instruction's index. */
+    /**
+     * Writes the fields every instruction starts with and returns the instruction's index.
+     */
     private int header(CharSequence name, int flags, int type, int argCount, int immCount) {
         final int index = types.size();
         if (index >= MAX_COUNT || argCount > MAX_COUNT || immCount > MAX_COUNT) {

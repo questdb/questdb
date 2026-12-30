@@ -185,7 +185,9 @@ public class NativeDecimalExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** The greatest and the least of a decimal and an instant, whose number counts milliseconds or less. */
+    /**
+     * The greatest and the least of a decimal and an instant, whose number counts milliseconds or less.
+     */
     @Test
     public void testExtremesWithInstants() throws Exception {
         assertDecimals((rnd, t) -> {
@@ -263,7 +265,9 @@ public class NativeDecimalExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** The key of a CASE is stored in the digits of its values, which the WHEN values may exceed. */
+    /**
+     * The key of a CASE is stored in the digits of its values, which the WHEN values may exceed.
+     */
     @Test
     public void testSwitchKeyWithFewerDigitsThanItsType() throws Exception {
         assertMemoryLeak(() -> {
@@ -362,13 +366,16 @@ public class NativeDecimalExpressionTest extends AbstractCairoTest {
         return value;
     }
 
-    /** Numbers with short and long decimals, some exactly half way between two shorter ones, and the special values. */
+    /**
+     * Numbers with short and long decimals, some exactly half way between two shorter ones, and the special values.
+     */
     private static double floating(Rnd rnd) {
         final double sign = rnd.nextBoolean() ? 1 : -1;
         return sign * switch (rnd.nextInt(12)) {
             case 0 -> Double.NaN;
-            case 1 -> new double[]{0, Double.MIN_VALUE, Double.MIN_NORMAL, Double.MAX_VALUE, Double.POSITIVE_INFINITY, 2e-3, 1e22, 1e23,
-                    9_007_199_254_740_993.0, 0.3}[rnd.nextInt(10)];
+            case 1 ->
+                    new double[]{0, Double.MIN_VALUE, Double.MIN_NORMAL, Double.MAX_VALUE, Double.POSITIVE_INFINITY, 2e-3, 1e22, 1e23,
+                            9_007_199_254_740_993.0, 0.3}[rnd.nextInt(10)];
             case 2, 3, 4 -> rnd.nextInt(10_000_000) / Math.pow(10, rnd.nextInt(7));
             // an exact binary fraction, whose decimal ends in 5
             case 5, 6, 7 -> (rnd.nextPositiveLong() >>> (10 + rnd.nextInt(53))) / Math.pow(2, rnd.nextInt(40));
@@ -379,7 +386,9 @@ public class NativeDecimalExpressionTest extends AbstractCairoTest {
         };
     }
 
-    /** A value of {@code bits} bits: NULL, an end of the range, one next to it, a small one or any. */
+    /**
+     * A value of {@code bits} bits: NULL, an end of the range, one next to it, a small one or any.
+     */
     private static long integer(Rnd rnd, int bits) {
         final long max = -1L >>> (65 - bits);
         return switch (rnd.nextInt(8)) {

@@ -47,7 +47,9 @@ final class SlotTimestampFunction extends TimestampFunction implements ScalarTim
     private @Nullable ScalarTimestampBoundHolder holder;
     private long timestamp = Numbers.LONG_NULL;
 
-    /** Takes a use of {@code value}, which holds one timestamp of {@code type}, see {@link SlotValue#retain}. */
+    /**
+     * Takes a use of {@code value}, which holds one timestamp of {@code type}, see {@link SlotValue#retain}.
+     */
     SlotTimestampFunction(SlotValue value, int type) {
         super(type);
         this.value = value;

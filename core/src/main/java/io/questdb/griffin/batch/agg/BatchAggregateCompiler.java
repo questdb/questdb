@@ -81,7 +81,7 @@ public final class BatchAggregateCompiler {
      * which the caller frees.
      */
     public static ObjList<AggregateCall> bind(ObjList<FunctionExpression> calls, @Nullable LogicalPlan rows, OutputSchema schema, RecordMetadata input,
-                                       ExecutionScope scope) throws SqlException {
+                                              ExecutionScope scope) throws SqlException {
         final int count = calls.size();
         final ObjList<AggregateCall> bound = new ObjList<>(count);
         try {
@@ -102,7 +102,7 @@ public final class BatchAggregateCompiler {
      * {@code rows}: the plan of the rows, see {@link #argumentTypes(FunctionExpression, LogicalPlan)}.
      */
     public static AggregateCall bind(FunctionExpression call, @Nullable LogicalPlan rows, OutputSchema schema, RecordMetadata input,
-                              FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
+                                     FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
         final AggregateLowering.Family family = call.getOverload().getAggregateLowering();
         assert family != null : call.getSignature();
         final int type = argumentType(call, 0);
@@ -111,20 +111,26 @@ public final class BatchAggregateCompiler {
         // query has the position 0
         return switch (family) {
             case APPROX_COUNT_DISTINCT -> shaped(call, 0, precision(call, schema, input, instantiator, context));
-            case APPROX_MEDIAN -> shaped(call, 0, histogramPrecision(call, schema, input, instantiator, context), call.getPosition(), 0,
-                    Double.doubleToRawLongBits(0.5));
+            case APPROX_MEDIAN ->
+                    shaped(call, 0, histogramPrecision(call, schema, input, instantiator, context), call.getPosition(), 0,
+                            Double.doubleToRawLongBits(0.5));
             case APPROX_PERCENTILE, PERCENTILE_CONT, PERCENTILE_DISC ->
                     new PercentileCall(family, type, instantiator.instantiateBatchExpression(call.argumentAt(1), schema, input, context, null),
                             call.argumentAt(1).getPosition(),
                             family == AggregateLowering.Family.APPROX_PERCENTILE ? histogramPrecision(call, schema, input, instantiator, context) : 0,
                             call.getPosition());
-            case ARG_MAX, ARG_MIN, AVG, AVG_RESCALE, BIT_AND, BIT_OR, BIT_XOR, BOOL_AND, BOOL_OR, CORR, COUNT, COUNT_DISTINCT, COUNT_STAR, COVAR_POP,
-                 COVAR_SAMP, FIRST, FIRST_NOT_NULL, HAVERSINE_DIST_DEG, IS_ORDERED, KSUM, KURTOSIS_POP, KURTOSIS_SAMP, LAST, LAST_NOT_NULL, MAX, MIN,
-                 NSUM, REGR_INTERCEPT, REGR_R2, REGR_SLOPE, SKEWNESS_POP, SKEWNESS_SAMP, STDDEV_POP, STDDEV_SAMP, SUM, TWAP, VAR_POP, VAR_SAMP,
+            case ARG_MAX, ARG_MIN, AVG, AVG_RESCALE, BIT_AND, BIT_OR, BIT_XOR, BOOL_AND, BOOL_OR, CORR, COUNT,
+                 COUNT_DISTINCT, COUNT_STAR, COVAR_POP,
+                 COVAR_SAMP, FIRST, FIRST_NOT_NULL, HAVERSINE_DIST_DEG, IS_ORDERED, KSUM, KURTOSIS_POP, KURTOSIS_SAMP,
+                 LAST, LAST_NOT_NULL, MAX, MIN,
+                 NSUM, REGR_INTERCEPT, REGR_R2, REGR_SLOPE, SKEWNESS_POP, SKEWNESS_SAMP, STDDEV_POP, STDDEV_SAMP, SUM,
+                 TWAP, VAR_POP, VAR_SAMP,
                  VWAP, WEIGHTED_AVG, WEIGHTED_STDDEV_FREQ, WEIGHTED_STDDEV_REL ->
                     unshaped(family, argumentTypes(call, rows), call.getDataType(), call.getPosition());
-            case ARRAY_AGG -> shaped(call, 0, Math.min(configuration.maxArrayElementCount(), Integer.MAX_VALUE / Double.BYTES));
-            case ARRAY_ELEM_AVG, ARRAY_ELEM_MAX, ARRAY_ELEM_MIN, ARRAY_ELEM_SUM -> shaped(call, 0, configuration.maxArrayElementCount());
+            case ARRAY_AGG ->
+                    shaped(call, 0, Math.min(configuration.maxArrayElementCount(), Integer.MAX_VALUE / Double.BYTES));
+            case ARRAY_ELEM_AVG, ARRAY_ELEM_MAX, ARRAY_ELEM_MIN, ARRAY_ELEM_SUM ->
+                    shaped(call, 0, configuration.maxArrayElementCount());
             case GEOMEAN -> {
                 final IntList types = argumentTypes(call, rows);
                 yield types.size() == 0 ? shaped(call, call.getPosition(), constant(call, 0, schema, input, instantiator, context))
@@ -301,9 +307,12 @@ public final class BatchAggregateCompiler {
         return switch (call.getOverload().getAggregateLowering()) {
             // those of decimals and integers are exact
             case AVG, AVG_RESCALE -> !ColumnType.isDecimal(argumentType(call, 0));
-            case SUM -> ColumnType.tagOf(argumentType(call, 0)) == ColumnType.DOUBLE || ColumnType.tagOf(argumentType(call, 0)) == ColumnType.FLOAT;
-            case ARRAY_ELEM_AVG, ARRAY_ELEM_SUM, CORR, COVAR_POP, COVAR_SAMP, GEOMEAN, HAVERSINE_DIST_DEG, KSUM, KURTOSIS_POP, KURTOSIS_SAMP, NSUM,
-                 REGR_INTERCEPT, REGR_R2, REGR_SLOPE, SKEWNESS_POP, SKEWNESS_SAMP, STDDEV_POP, STDDEV_SAMP, VAR_POP, VAR_SAMP, VWAP, WEIGHTED_AVG,
+            case SUM ->
+                    ColumnType.tagOf(argumentType(call, 0)) == ColumnType.DOUBLE || ColumnType.tagOf(argumentType(call, 0)) == ColumnType.FLOAT;
+            case ARRAY_ELEM_AVG, ARRAY_ELEM_SUM, CORR, COVAR_POP, COVAR_SAMP, GEOMEAN, HAVERSINE_DIST_DEG, KSUM,
+                 KURTOSIS_POP, KURTOSIS_SAMP, NSUM,
+                 REGR_INTERCEPT, REGR_R2, REGR_SLOPE, SKEWNESS_POP, SKEWNESS_SAMP, STDDEV_POP, STDDEV_SAMP, VAR_POP,
+                 VAR_SAMP, VWAP, WEIGHTED_AVG,
                  WEIGHTED_STDDEV_FREQ, WEIGHTED_STDDEV_REL -> true;
             case null, default -> false;
         };
@@ -340,13 +349,19 @@ public final class BatchAggregateCompiler {
         }
         return switch (family) {
             case AVG, AVG_RESCALE -> ColumnType.isDecimal(argumentType(call, 0)) && !isExactAverage(call, input);
-            case SUM -> ColumnType.tagOf(argumentType(call, 0)) == ColumnType.DECIMAL256 && !isExactWideSum(call, input);
+            case SUM ->
+                    ColumnType.tagOf(argumentType(call, 0)) == ColumnType.DECIMAL256 && !isExactWideSum(call, input);
             case APPROX_MEDIAN, APPROX_PERCENTILE, PERCENTILE_CONT, PERCENTILE_DISC, SPARKLINE -> true;
-            case APPROX_COUNT_DISTINCT, ARG_MAX, ARG_MIN, ARRAY_AGG, ARRAY_ELEM_AVG, ARRAY_ELEM_MAX, ARRAY_ELEM_MIN, ARRAY_ELEM_SUM,
-                 BIT_AND, BIT_OR, BIT_XOR, BOOL_AND, BOOL_OR, CORR, COUNT, COUNT_DISTINCT, COUNT_STAR, COVAR_POP, COVAR_SAMP, FIRST,
-                 FIRST_NOT_NULL, GEOMEAN, GROUPING, HAVERSINE_DIST_DEG, IS_ORDERED, KSUM, KURTOSIS_POP, KURTOSIS_SAMP, LAST,
-                 LAST_NOT_NULL, MAX, MIN, MODE, NSUM, REGR_INTERCEPT, REGR_R2, REGR_SLOPE, SKEWNESS_POP, SKEWNESS_SAMP, STDDEV_POP,
-                 STDDEV_SAMP, STRING_AGG, STRING_DISTINCT_AGG, TWAP, VAR_POP, VAR_SAMP, VWAP, WEIGHTED_AVG, WEIGHTED_STDDEV_FREQ,
+            case APPROX_COUNT_DISTINCT, ARG_MAX, ARG_MIN, ARRAY_AGG, ARRAY_ELEM_AVG, ARRAY_ELEM_MAX, ARRAY_ELEM_MIN,
+                 ARRAY_ELEM_SUM,
+                 BIT_AND, BIT_OR, BIT_XOR, BOOL_AND, BOOL_OR, CORR, COUNT, COUNT_DISTINCT, COUNT_STAR, COVAR_POP,
+                 COVAR_SAMP, FIRST,
+                 FIRST_NOT_NULL, GEOMEAN, GROUPING, HAVERSINE_DIST_DEG, IS_ORDERED, KSUM, KURTOSIS_POP, KURTOSIS_SAMP,
+                 LAST,
+                 LAST_NOT_NULL, MAX, MIN, MODE, NSUM, REGR_INTERCEPT, REGR_R2, REGR_SLOPE, SKEWNESS_POP, SKEWNESS_SAMP,
+                 STDDEV_POP,
+                 STDDEV_SAMP, STRING_AGG, STRING_DISTINCT_AGG, TWAP, VAR_POP, VAR_SAMP, VWAP, WEIGHTED_AVG,
+                 WEIGHTED_STDDEV_FREQ,
                  WEIGHTED_STDDEV_REL -> false;
         };
     }
@@ -417,7 +432,8 @@ public final class BatchAggregateCompiler {
         return switch (declared) {
             case ColumnType.GEOHASH -> ColumnType.tagOf(call.argumentAt(index).getDataType());
             case ColumnType.DECIMAL -> call.argumentAt(index).getDataType();
-            case ColumnType.INT -> hasNarrowValues(call) ? ColumnType.tagOf(call.argumentAt(index).getDataType()) : declared;
+            case ColumnType.INT ->
+                    hasNarrowValues(call) ? ColumnType.tagOf(call.argumentAt(index).getDataType()) : declared;
             default -> declared;
         };
     }
@@ -461,7 +477,8 @@ public final class BatchAggregateCompiler {
      */
     public static boolean readsAllValues(FunctionExpression call) {
         return switch (call.withoutAggregateFilters().getOverload().getAggregateLowering()) {
-            case APPROX_COUNT_DISTINCT, APPROX_MEDIAN, APPROX_PERCENTILE, MODE, PERCENTILE_CONT, PERCENTILE_DISC, SPARKLINE, STRING_AGG,
+            case APPROX_COUNT_DISTINCT, APPROX_MEDIAN, APPROX_PERCENTILE, MODE, PERCENTILE_CONT, PERCENTILE_DISC,
+                 SPARKLINE, STRING_AGG,
                  STRING_DISTINCT_AGG -> true;
             case null, default -> false;
         };
@@ -475,7 +492,8 @@ public final class BatchAggregateCompiler {
         for (int i = 0, n = calls.size(); i < n; i++) {
             final FunctionExpression call = calls.getQuick(i).withoutAggregateFilters();
             final boolean readsTokens = switch (call.getOverload().getAggregateLowering()) {
-                case ARG_MAX, ARG_MIN, ARRAY_AGG, ARRAY_ELEM_AVG, ARRAY_ELEM_MAX, ARRAY_ELEM_MIN, ARRAY_ELEM_SUM, FIRST, FIRST_NOT_NULL, LAST,
+                case ARG_MAX, ARG_MIN, ARRAY_AGG, ARRAY_ELEM_AVG, ARRAY_ELEM_MAX, ARRAY_ELEM_MIN, ARRAY_ELEM_SUM, FIRST,
+                     FIRST_NOT_NULL, LAST,
                      LAST_NOT_NULL, SPARKLINE, STRING_AGG, STRING_DISTINCT_AGG, TWAP -> true;
                 case MODE -> ColumnType.tagOf(argumentType(call, 0)) != ColumnType.BOOLEAN;
                 case null, default -> false;
@@ -509,7 +527,9 @@ public final class BatchAggregateCompiler {
                 call.getFunctionFlags(), call.getPosition());
     }
 
-    /** A call of {@code family} without constants that shape it. */
+    /**
+     * A call of {@code family} without constants that shape it.
+     */
     private static AggregateCall unshaped(AggregateLowering.Family family, IntList argumentTypes, int resultType, int position) {
         LongList params = null;
         if (argumentTypes.size() > 0 && ColumnType.isDecimal(argumentTypes.getQuick(0))) {
@@ -519,7 +539,9 @@ public final class BatchAggregateCompiler {
         return new AggregateCall(family, argumentTypes, resultType, params, position);
     }
 
-    /** The {@code call} that the constants {@code params} shape, whose failed update points at {@code position}. */
+    /**
+     * The {@code call} that the constants {@code params} shape, whose failed update points at {@code position}.
+     */
     private static AggregateCall shaped(FunctionExpression call, int position, long... params) {
         return new AggregateCall(call.getOverload().getAggregateLowering(), argumentTypes(call, null), call.getDataType(), new LongList(params), position);
     }
@@ -534,7 +556,8 @@ public final class BatchAggregateCompiler {
             case COUNT_STAR, GROUPING -> 0;
             // the geomean of a constant only counts the rows of its group
             case GEOMEAN -> (call.argumentAt(0).getFunctionFlags() & BoundExpression.CONSTANT) != 0 ? 0 : 1;
-            case ARG_MAX, ARG_MIN, CORR, COVAR_POP, COVAR_SAMP, REGR_INTERCEPT, REGR_R2, REGR_SLOPE, TWAP, VWAP, WEIGHTED_AVG, WEIGHTED_STDDEV_FREQ,
+            case ARG_MAX, ARG_MIN, CORR, COVAR_POP, COVAR_SAMP, REGR_INTERCEPT, REGR_R2, REGR_SLOPE, TWAP, VWAP,
+                 WEIGHTED_AVG, WEIGHTED_STDDEV_FREQ,
                  WEIGHTED_STDDEV_REL -> 2;
             case HAVERSINE_DIST_DEG -> 3;
             default -> 1;

@@ -2675,11 +2675,11 @@ public class StreamGroupByTest extends AbstractCairoTest {
                     |  0 | Stream Group By |        |       1 |
                     |  1 | └─Table Scan    | trades |       1 |
                     -------------------------------------------
-
+                    
                       0 - keys: [timestamp_floor_utc('1m', ts, null, '00:00', null) AS ts]
                           values: [sum(v), first(v)]
                       1 - order: ts desc
-
+                    
                     Note
                       - output ordered by ts desc
                     """);
@@ -3459,7 +3459,7 @@ public class StreamGroupByTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | src   |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [max, b, count]
                               1 - keys: [timestamp_floor('1h', ts) AS b]
                                   values: [max(ts), count()]
@@ -3500,10 +3500,10 @@ public class StreamGroupByTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |  1 | └─Table Scan    | src   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [sum(v) AS s]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3530,10 +3530,10 @@ public class StreamGroupByTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |  1 | └─Table Scan    | src   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor('1h', ts) AS b]
                                   values: [count() AS c]
-
+                            
                             Note
                               - output ordered by b
                             """)
@@ -3559,10 +3559,10 @@ public class StreamGroupByTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |  1 | └─Table Scan    | src   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [ts]
                                   values: [count() AS c]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3957,10 +3957,10 @@ public class StreamGroupByTest extends AbstractCairoTest {
                             |  0 | Stream Group By |        |       1 |
                             |  1 | └─Table Scan    | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('1m', ts, null, '00:00', null) AS ts]
                                   values: [sum(v)]
-
+                            
                             Note
                               - output ordered by ts
                             """)

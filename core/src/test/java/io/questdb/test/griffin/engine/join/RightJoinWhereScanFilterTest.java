@@ -637,7 +637,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                             |  0 | Group By     |       1 |
                             |  1 | └─Empty Scan |       1 |
                             -------------------------------
-
+                            
                               0 - values: [count()]
                             """)
                     .returns("count\n0\n");
@@ -1341,12 +1341,12 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                             |  6 |   └─Hash Build     |       |       1 |
                             |  7 |     └─Table Scan   | t2    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - condition: t1.k = t2.k
                               2 - condition: t0.k = t1.k
                               3 - filter: t0.c > 0
-
+                            
                             Note
                               - operation 6 counts matches per key
                             """)
@@ -1416,12 +1416,12 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                             |   9 |   └─Hash Build       |       |       1 |
                             |  10 |     └─Table Scan     | t3    |       1 |
                             ------------------------------------------------
-
+                            
                                0 - values: [count()]
                                1 - condition: t2.k = t3.k
                                3 - condition: t0.k = t1.k
                                4 - filter: t0.c > 0
-
+                            
                             Note
                               - operation 9 counts matches per key
                             """)
@@ -1475,13 +1475,13 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                             |   9 |   └─Hash Build        |       |       1 |
                             |  10 |     └─Table Scan      | t3    |       1 |
                             -------------------------------------------------
-
+                            
                                0 - values: [count()]
                                1 - condition: t0.c = t3.k
                                2 - condition: t1.k = t2.k
                                3 - condition: t0.k = t1.k
                                8 - filter: t2.k > 0
-
+                            
                             Note
                               - operation 9 counts matches per key
                             """)
@@ -1525,7 +1525,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                             |  7 |     └─Hash Build      |       |       1 |
                             |  8 |       └─Table Scan    | t3    |       1 |
                             ------------------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - filter: t0.c != 1
                               2 - condition: t0.c = t3.k
@@ -1583,12 +1583,12 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                             |  6 |   └─Hash Build     |       |       1 |
                             |  7 |     └─Table Scan   | t3    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - condition: t0.c = t3.k
                               2 - condition: t0.k = t1.k
                               3 - filter: t0.c > 0
-
+                            
                             Note
                               - operation 6 counts matches per key
                             """)
@@ -1671,13 +1671,13 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                             |   9 |   └─Hash Build       |       |       1 |
                             |  10 |     └─Table Scan     | t3    |       1 |
                             ------------------------------------------------
-
+                            
                                0 - values: [count()]
                                1 - condition: t0.c = t3.k
                                2 - condition: t1.k = t2.k
                                3 - condition: t0.k = t1.k
                                4 - filter: t0.c > 0
-
+                            
                             Note
                               - operation 9 counts matches per key
                             """)

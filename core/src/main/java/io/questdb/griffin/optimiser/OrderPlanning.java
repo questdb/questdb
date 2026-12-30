@@ -441,7 +441,8 @@ final class OrderPlanning implements OptimiserPass {
                     return inner;
                 }
             }
-            case FilterPlan filter -> filter.replaceInput(0, removeReorderedSorts0(filter.getChild(), reordering, isTimestampRead, resortedAggregate));
+            case FilterPlan filter ->
+                    filter.replaceInput(0, removeReorderedSorts0(filter.getChild(), reordering, isTimestampRead, resortedAggregate));
             case WindowPlan window -> window.replaceInput(0, removeReorderedSorts0(window.getChild(),
                     reordering.isReordered() && LogicalPlans.isInputOrderIgnored(window) ? Reordering.RESORTED : Reordering.NONE,
                     isTimestampRead || hasTimestampWindowFunction(window), resortedAggregate));

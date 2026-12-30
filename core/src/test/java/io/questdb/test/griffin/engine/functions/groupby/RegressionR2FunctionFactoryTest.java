@@ -126,7 +126,7 @@ public class RegressionR2FunctionFactoryTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | tbl1  |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [regr_r2(y, x)]
                             """)
                     .assertsPlan("""

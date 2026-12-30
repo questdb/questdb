@@ -120,19 +120,25 @@ public class NativePatternExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** Compares the engine with the batch engine's kernels on {@code SELECT <projection> FROM t}. */
+    /**
+     * Compares the engine with the batch engine's kernels on {@code SELECT <projection> FROM t}.
+     */
     private static void compare(String projection) throws Exception {
         new NativeExpressionComparison(sqlExecutionContext, COLUMNS, "t").compare(projection);
     }
 
-    /** As {@link #compare}, for a statement that fails as a whole, with the same error at the same position in both. */
+    /**
+     * As {@link #compare}, for a statement that fails as a whole, with the same error at the same position in both.
+     */
     private static void compareFailure(String projection) throws Exception {
         final NativeExpressionComparison comparison = new NativeExpressionComparison(sqlExecutionContext, COLUMNS, "t");
         comparison.compare(projection);
         Assert.assertEquals(projection, 1, comparison.failureCount());
     }
 
-    /** Creates {@code t} with random texts, among them NULL, the empty text and bytes that are no UTF-8. */
+    /**
+     * Creates {@code t} with random texts, among them NULL, the empty text and bytes that are no UTF-8.
+     */
     private static void createTable(Rnd rnd, int rows) throws Exception {
         execute("CREATE TABLE t (ts TIMESTAMP, v VARCHAR, s STRING, n INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
         try (TableWriter writer = getWriter("t")) {

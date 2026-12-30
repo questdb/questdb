@@ -42,7 +42,9 @@ interface LiveViewKernelCheckpoint {
      */
     int formatVersion();
 
-    /** Initializes new state, including any bytes that legacy can checkpoint before the first non-NULL value. */
+    /**
+     * Initializes new state, including any bytes that legacy can checkpoint before the first non-NULL value.
+     */
     default void initialize(WindowKernel kernel, long state) {
         kernel.initialize(state);
     }
@@ -60,7 +62,9 @@ interface LiveViewKernelCheckpoint {
      */
     void freeze(LiveViewStatePageWriter sink, long state);
 
-    /** Relocates any buffers referenced by a copy of the state record to the survivors' arena. */
+    /**
+     * Relocates any buffers referenced by a copy of the state record to the survivors' arena.
+     */
     default void relocate(long source, long target, GroupByAllocator heap) {
     }
 
@@ -76,7 +80,9 @@ interface LiveViewKernelCheckpoint {
      */
     long restore(LiveViewStatePageReader source, long offset, long state, GroupByAllocator heap);
 
-    /** The durable chunked encoding of a call that also has an in-memory whole-partition page for O3 repair. */
+    /**
+     * The durable chunked encoding of a call that also has an in-memory whole-partition page for O3 repair.
+     */
     interface Ring extends LiveViewKernelCheckpoint {
         void freezeRing(LiveViewCheckpointRingStateSink sink, long state);
 

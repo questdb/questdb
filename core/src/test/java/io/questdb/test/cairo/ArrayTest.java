@@ -143,7 +143,7 @@ public class ArrayTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tango |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [[](arr1, [](arr2, 2)::INT) AS x]
                             """)
                     .assertsPlan("""
@@ -194,7 +194,7 @@ public class ArrayTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tango |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [[]([]([](arr, 2), 2), 2) AS x]
                             """)
                     .assertsPlan("""
@@ -362,7 +362,7 @@ public class ArrayTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tango |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [[](arr, 1) AS x]
                             """)
                     .assertsPlan("""
@@ -399,7 +399,7 @@ public class ArrayTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tango |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [[]([](arr, 1), 1) AS x]
                             """)
                     .assertsPlan("""
@@ -1310,10 +1310,10 @@ public class ArrayTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |  1 | └─Table Scan    | test  |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('1s', ts, null, '00:00', null) AS ts, x]
                                   values: [first(v) AS v]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1360,10 +1360,10 @@ public class ArrayTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |  1 | └─Table Scan    | tango |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
                                   values: [max(array_position(arr, a)) AS v]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1392,10 +1392,10 @@ public class ArrayTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |  1 | └─Table Scan    | tango |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
                                   values: [min(insertion_point(arr, a)) AS v]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1424,10 +1424,10 @@ public class ArrayTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |  1 | └─Table Scan    | tango |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
                                   values: [sum(array_count(arr)) AS v]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1456,10 +1456,10 @@ public class ArrayTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |  1 | └─Table Scan    | tango |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
                                   values: [sum(array_avg(arr)) AS v]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1491,11 +1491,11 @@ public class ArrayTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | tango |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [ts, sum]
                               1 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts, array_sum(array_cum_sum(arr))]
                                   values: [sum(a)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1529,11 +1529,11 @@ public class ArrayTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | tango |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [ts, first]
                               1 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts, dot_product(arr, 2)]
                                   values: [first(a)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1564,10 +1564,10 @@ public class ArrayTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |  1 | └─Table Scan    | tango |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
                                   values: [sum(array_sum((arr * 5 + 3 - 1) / 2))]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4702,7 +4702,7 @@ public class ArrayTest extends AbstractCairoTest {
                             |  0 | Projection      |               |       1 |
                             |  1 | └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [rnd_double_array(2, 1, 0, 2, 2)]
                               1 - count: 1
                             """)
@@ -4721,7 +4721,7 @@ public class ArrayTest extends AbstractCairoTest {
                             |  0 | Projection      |               |       1 |
                             |  1 | └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [rnd_double_array(3, 1, 4)]
                               1 - count: 1
                             """)
@@ -5317,7 +5317,7 @@ public class ArrayTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tango |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [[](arr, 2, :(2), :(2)) AS x]
                             """)
                     .assertsPlan("""

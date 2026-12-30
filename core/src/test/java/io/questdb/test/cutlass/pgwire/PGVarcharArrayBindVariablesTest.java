@@ -183,9 +183,9 @@ public class PGVarcharArrayBindVariablesTest extends AbstractBootstrapTest {
                                             -----------------------------------------------
                                             |* 1 | S1  | └─Table Scan   | tab   |       2 |
                                             -----------------------------------------------
-
+                                            
                                               1 - filter: str_col IN ($1)
-
+                                            
                                             Note
                                               - operation 0 restores scan order for the result
                                               - output ordered by ts
@@ -304,9 +304,9 @@ public class PGVarcharArrayBindVariablesTest extends AbstractBootstrapTest {
                                             -----------------------------------------------
                                             |* 1 | S1  | └─Table Scan   | tab   |       2 |
                                             -----------------------------------------------
-
+                                            
                                               1 - filter: sym_col IN ($1)
-
+                                            
                                             Note
                                               - operation 0 restores scan order for the result
                                               - output ordered by ts
@@ -657,9 +657,9 @@ public class PGVarcharArrayBindVariablesTest extends AbstractBootstrapTest {
                                             -----------------------------------------------
                                             |* 1 | S1  | └─Table Scan   | tab   |       2 |
                                             -----------------------------------------------
-
+                                            
                                               1 - filter: varchar_col IN ($1)
-
+                                            
                                             Note
                                               - operation 0 restores scan order for the result
                                               - output ordered by ts

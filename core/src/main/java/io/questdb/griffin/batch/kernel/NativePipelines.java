@@ -33,17 +33,29 @@ import static java.lang.foreign.ValueLayout.JAVA_LONG;
  * {@code qdbr/src/kernel/pipeline.rs}. The caller describes the steps for each call: {@link #STEP_SIZE} bytes a step.
  */
 public final class NativePipelines {
-    /** Keeps the rows that pass a dynamic runtime filter on its key columns. */
+    /**
+     * Keeps the rows that pass a dynamic runtime filter on its key columns.
+     */
     public static final int KIND_DYNAMIC_FILTER = 3;
-    /** Keeps the rows for which the BOOLEAN of a program holds. */
+    /**
+     * Keeps the rows for which the BOOLEAN of a program holds.
+     */
     public static final int KIND_FILTER = 0;
-    /** Counts the rows for which the BOOLEAN of a program holds without materializing row indices. */
+    /**
+     * Counts the rows for which the BOOLEAN of a program holds without materializing row indices.
+     */
     public static final int KIND_FILTER_COUNT = 4;
-    /** Pushes each intermediate batch directly into a {@code GroupDriver} inside the same call. */
+    /**
+     * Pushes each intermediate batch directly into a {@code GroupDriver} inside the same call.
+     */
     public static final int KIND_GROUP_PUSH = 5;
-    /** Joins the rows with those of a build. */
+    /**
+     * Joins the rows with those of a build.
+     */
     public static final int KIND_PROBE = 2;
-    /** Returns columns of the input and values of a program. */
+    /**
+     * Returns columns of the input and values of a program.
+     */
     public static final int KIND_PROJECT = 1;
     public static final int STEP_SIZE = 56;
     private static final MethodHandle BEGIN = NativeCalls.bind("qdb_pipeline_begin", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG,

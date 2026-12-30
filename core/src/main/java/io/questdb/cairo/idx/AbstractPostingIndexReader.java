@@ -2183,7 +2183,9 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         return (long) (count + 1) * (longOffsets ? Long.BYTES : Integer.BYTES);
     }
 
-    /** Warms the mappings and sparse sidecar offsets for the selected keys without decoding their row IDs. */
+    /**
+     * Warms the mappings and sparse sidecar offsets for the selected keys without decoding their row IDs.
+     */
     public void prepareForDetachedReads(DirectIntList keys, int[] requiredCoverColumns) {
         warmMappings(requiredCoverColumns);
         if (coverCount > 0 && genLookup.anySparseGen()) {

@@ -116,7 +116,8 @@ public class FunctionFactoryDescriptorTest {
                 + "last(G), last(H), last(I), last(K), last(L), last(M), last(N), last(S), last(T), last(X), last(Z), last(Ø), "
                 + "last(Ξ)]", undeclared.toString());
         // a subclass may change how the aggregate reads its argument, so it does not inherit what its parent declares
-        Assert.assertFalse(new FunctionFactoryDescriptor(new SumIntGroupByFunctionFactory() { }).isArgumentReadForEveryRow());
+        Assert.assertFalse(new FunctionFactoryDescriptor(new SumIntGroupByFunctionFactory() {
+        }).isArgumentReadForEveryRow());
     }
 
     @Test
@@ -124,7 +125,8 @@ public class FunctionFactoryDescriptorTest {
         // a subclass may change what the aggregate computes, so it does not inherit what its parent declares
         Assert.assertEquals(FunctionFactory.EmptyInputResult.NULL, new FunctionFactoryDescriptor(new SumIntGroupByFunctionFactory()).getEmptyInputResult());
         Assert.assertEquals(FunctionFactory.EmptyInputResult.ZERO, new FunctionFactoryDescriptor(new CountGroupByFunctionFactory()).getEmptyInputResult());
-        Assert.assertEquals(FunctionFactory.EmptyInputResult.UNKNOWN, new FunctionFactoryDescriptor(new SumIntGroupByFunctionFactory() { }).getEmptyInputResult());
+        Assert.assertEquals(FunctionFactory.EmptyInputResult.UNKNOWN, new FunctionFactoryDescriptor(new SumIntGroupByFunctionFactory() {
+        }).getEmptyInputResult());
         Assert.assertEquals(FunctionFactory.EmptyInputResult.UNKNOWN, new FunctionFactoryDescriptor(new LengthStrFunctionFactory()).getEmptyInputResult());
     }
 
@@ -195,7 +197,8 @@ public class FunctionFactoryDescriptorTest {
         try (Function equal = original.getFactory().newInstance(0, args, positions, null, null)) {
             Assert.assertTrue(equal.getBool(null));
         }
-        final var custom = new NegatingFunctionFactory("!=", base) { };
+        final var custom = new NegatingFunctionFactory("!=", base) {
+        };
         final var customAlias = new FunctionFactoryDescriptor(new ArgSwappingFunctionFactory("!=", custom));
         Assert.assertSame(custom, customAlias.getImplementation());
         Assert.assertNull(customAlias.getScalarLowering());
@@ -209,13 +212,15 @@ public class FunctionFactoryDescriptorTest {
         final var builtin = new LengthStrFunctionFactory();
         Assert.assertEquals(ScalarLowering.Operation.LENGTH_STR, new FunctionFactoryDescriptor(builtin).getScalarLowering());
         Assert.assertNull(descriptorOf(builtin.getSignature()).getScalarLowering());
-        Assert.assertNull(new FunctionFactoryDescriptor(new LengthStrFunctionFactory() { }).getScalarLowering());
+        Assert.assertNull(new FunctionFactoryDescriptor(new LengthStrFunctionFactory() {
+        }).getScalarLowering());
 
         final var sumBuiltin = new SumIntGroupByFunctionFactory();
         final var sumDescriptor = new FunctionFactoryDescriptor(sumBuiltin);
         Assert.assertEquals(AggregateLowering.Family.SUM, sumDescriptor.getAggregateLowering());
         Assert.assertTrue(sumDescriptor.isIntrinsic());
-        final var sumSubDescriptor = new FunctionFactoryDescriptor(new SumIntGroupByFunctionFactory() { });
+        final var sumSubDescriptor = new FunctionFactoryDescriptor(new SumIntGroupByFunctionFactory() {
+        });
         Assert.assertNull(sumSubDescriptor.getAggregateLowering());
         Assert.assertFalse(sumSubDescriptor.isIntrinsic());
 
@@ -235,7 +240,8 @@ public class FunctionFactoryDescriptorTest {
 
         final var winBuiltin = new RowNumberFunctionFactory();
         Assert.assertEquals(WindowLowering.Family.ROW_NUMBER, new FunctionFactoryDescriptor(winBuiltin).getWindowLowering());
-        Assert.assertNull(new FunctionFactoryDescriptor(new RowNumberFunctionFactory() { }).getWindowLowering());
+        Assert.assertNull(new FunctionFactoryDescriptor(new RowNumberFunctionFactory() {
+        }).getWindowLowering());
         final var winCustomDescriptor = new FunctionFactoryDescriptor(new RowNumberFunctionFactory() {
             @Override
             public WindowLowering.Family getWindowLowering() {

@@ -123,7 +123,9 @@ final class PercentileCall extends AggregateCall {
         return types;
     }
 
-    /** Percentiles of the kinds of {@code percentiles}, before an execution reads them. */
+    /**
+     * Percentiles of the kinds of {@code percentiles}, before an execution reads them.
+     */
     private static LongList params(AggregateLowering.Family family, Function percentiles, int percentilePosition, int precision) {
         final LongList params = new LongList(4);
         if (family == AggregateLowering.Family.APPROX_PERCENTILE) {

@@ -1594,7 +1594,6 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
         }
 
 
-
         @Override
         public void toTop() {
             super.toTop();

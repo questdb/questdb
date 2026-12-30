@@ -110,7 +110,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [x AS x1]
                                   values: [sum(x)]
                             """)
@@ -154,7 +154,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [concat(lpad(x::STRING, 5)), x AS x1]
                                   values: [sum(x)]
                             """)
@@ -201,7 +201,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [concat(lpad(x1::STRING, 5)), x1]
                               1 - keys: [x AS x1]
                                   values: []
@@ -249,7 +249,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [x AS x1]
                                   values: [sum(x), max(x)]
                             """)
@@ -294,7 +294,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [sum(x)]
                             """)
                     .assertsPlan("""
@@ -333,7 +333,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [x AS x1]
                             """)
                     .assertsPlan("""
@@ -374,7 +374,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [first(ts) AS ts1]
                               1 - limit: 1
                             """)
@@ -420,7 +420,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [last(ts) AS ts1]
                               1 - limit: 1
                               2 - order: ts desc
@@ -467,7 +467,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [max(ts) AS ts1]
                               1 - limit: 1
                               2 - order: ts desc
@@ -512,7 +512,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [min(ts) AS ts1]
                               1 - limit: 1
                             """)
@@ -591,13 +591,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | hits  |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [1 AS 1, URL, c]
                               1 - keys: [c desc]
                                   limit: 10
                               2 - keys: [URL]
                                   values: [count() AS c]
-
+                            
                             Note
                               - operation 0 computes the rows the sort below it emits
                             """)
@@ -613,13 +613,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | hits  |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [1 AS 1, URL, c]
                               1 - keys: [c desc]
                                   limit: 10
                               2 - keys: [URL]
                                   values: [count() AS c]
-
+                            
                             Note
                               - operation 0 computes the rows the sort below it emits
                             """)
@@ -635,13 +635,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | hits  |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [1 AS 1, URL, c]
                               1 - keys: [c desc]
                                   limit: 10
                               2 - keys: [URL]
                                   values: [count() AS c]
-
+                            
                             Note
                               - operation 0 computes the rows the sort below it emits
                             """)
@@ -657,13 +657,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | hits  |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [1 AS 1, URL, c]
                               1 - keys: [c desc]
                                   limit: 10
                               2 - keys: [URL]
                                   values: [count() AS c]
-
+                            
                             Note
                               - operation 0 computes the rows the sort below it emits
                             """)
@@ -693,7 +693,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         |  6 |         └─Build        |        |       1 |
                         |  7 |           └─Table Scan | cpu_ts |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [rank, t1.usage_system, t1.usage_system AS usage_system1]
                           1 - functions: [rank()]
                               frame: range between unbounded preceding and current row
@@ -740,7 +740,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         |  6 |         └─Build        |        |       1 |
                         |  7 |           └─Table Scan | cpu_ts |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [rank, t2.usage_system, t2.usage_system AS usage_system1]
                           1 - functions: [rank()]
                               partition by: [t1.hostname]
@@ -790,7 +790,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         |  6 |         └─Build        |        |       1 |
                         |  7 |           └─Table Scan | cpu_ts |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [rank, t2.usage_system, t2.usage_system AS usage_system1, column]
                           1 - functions: [rank()]
                               partition by: [t1.hostname]
@@ -2260,7 +2260,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [first(ts) AS FIRST]
                               1 - limit: 1
                             """)
@@ -2303,7 +2303,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [first(x) AS FIRST]
                               1 - limit: 1
                             """)
@@ -2378,7 +2378,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                 |  2 |   └─Limit        |       |       1 |
                                 |  3 |     └─Table Scan | y     |       1 |
                                 -------------------------------------------
-
+                                
                                   0 - columns: [dateadd('m', -15, %1$s)]
                                   1 - values: [%1$s(ts)]
                                   2 - limit: 1%2$s
@@ -2427,7 +2427,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | x     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [c1]
                               1 - columns: [a, b, a + b AS c1]
                             """)
@@ -2462,7 +2462,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  3 |     └─Projection   |       |       1 |
                             |  4 |       └─Table Scan | x     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [column, column1]
                               1 - keys: [b1]
                               2 - columns: [a_alias + 1 AS column, a_alias + 2 AS column1, b1]
@@ -2500,7 +2500,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | x     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [sum(a_alias + 1), sum(a_alias + 2) AS sum1]
                               1 - columns: [a + 1 AS a_alias]
                             """)
@@ -2532,7 +2532,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [b AS b1, a + 1 AS a_alias]
                               1 - filter: a + 1 > 10
                             """)
@@ -2568,7 +2568,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  6 |     └─Projection   |       |       1 |
                             |  7 |       └─Table Scan | y     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [column, column1]
                                   values: []
                               2 - columns: [a1 + 1 AS column, a1 + 2 AS column1]
@@ -2626,10 +2626,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     |  2 |   ├─Table Scan           | left  |       1 |
                     |  3 |   └─Table Scan           | right |       1 |
                     ---------------------------------------------------
-
+                    
                       0 - columns: [left.sym, left.ts, right.sym AS sym1, right.ts AS ts1]
                       1 - condition: left.sym = right.sym
-
+                    
                     Note
                       - output ordered by ts
                     """;
@@ -2744,56 +2744,56 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                 // TODO: there's a forward scan on y2 whereas it should be a backward scan
                 final String batchPlan = "full".equals(joinType)
                         ? """
-                                -----------------------------------------------
-                                | Id | Operation            | Table | Workers |
-                                -----------------------------------------------
-                                |  0 | Projection           |       |       1 |
-                                |* 1 | └─Hash Join          |       |       1 |
-                                |* 2 |   ├─Hash Full Join   |       |       1 |
-                                |  3 |   │ ├─Table Scan     | y     |       1 |
-                                |  4 |   │ └─Table Scan     | y1    |       1 |
-                                |  5 |   └─Hash Build       |       |       1 |
-                                |  6 |     └─Group By       |       |       1 |
-                                |  7 |       └─Top K        |       |       1 |
-                                |  8 |         └─Table Scan | y2    |       1 |
-                                -----------------------------------------------
-
-                                  0 - columns: [y.x, y.ts, y1.x AS x1, y1.ts AS ts1, y2.LAST]
-                                  1 - condition: y1.ts = y2.LAST
-                                  2 - condition: y.x = y1.x
-                                  6 - values: [last(ts) AS LAST]
-                                  7 - keys: [ts desc]
-                                      limit: 1
-
-                                Note
-                                  - operation 2 builds the input that reports fewer rows when it executes and probes the other
-                                """
+                        -----------------------------------------------
+                        | Id | Operation            | Table | Workers |
+                        -----------------------------------------------
+                        |  0 | Projection           |       |       1 |
+                        |* 1 | └─Hash Join          |       |       1 |
+                        |* 2 |   ├─Hash Full Join   |       |       1 |
+                        |  3 |   │ ├─Table Scan     | y     |       1 |
+                        |  4 |   │ └─Table Scan     | y1    |       1 |
+                        |  5 |   └─Hash Build       |       |       1 |
+                        |  6 |     └─Group By       |       |       1 |
+                        |  7 |       └─Top K        |       |       1 |
+                        |  8 |         └─Table Scan | y2    |       1 |
+                        -----------------------------------------------
+                        
+                          0 - columns: [y.x, y.ts, y1.x AS x1, y1.ts AS ts1, y2.LAST]
+                          1 - condition: y1.ts = y2.LAST
+                          2 - condition: y.x = y1.x
+                          6 - values: [last(ts) AS LAST]
+                          7 - keys: [ts desc]
+                              limit: 1
+                        
+                        Note
+                          - operation 2 builds the input that reports fewer rows when it executes and probes the other
+                        """
                         : """
-                                -----------------------------------------------
-                                | Id | Operation            | Table | Workers |
-                                -----------------------------------------------
-                                |  0 | Projection           |       |       1 |
-                                |* 1 | └─Hash Join          |       |       1 |
-                                |* 2 |   ├─Hash %-10s  |       |       1 |
-                                |  3 |   │ ├─Table Scan     | y     |       1 |
-                                |  4 |   │ └─Hash Build     |       |       1 |
-                                |  5 |   │   └─Table Scan   | y1    |       1 |
-                                |  6 |   └─Hash Build       |       |       1 |
-                                |  7 |     └─Group By       |       |       1 |
-                                |  8 |       └─Top K        |       |       1 |
-                                |  9 |         └─Table Scan | y2    |       1 |
-                                -----------------------------------------------
-
-                                  0 - columns: [y.x, y.ts, y1.x AS x1, y1.ts AS ts1, y2.LAST]
-                                  1 - condition: y1.ts = y2.LAST
-                                  2 - condition: y.x = y1.x
-                                  7 - values: [last(ts) AS LAST]
-                                  8 - keys: [ts desc]
-                                      limit: 1%s
-                                """.formatted(
-                                "left".equals(joinType) ? "Left Join" : "Right Join",
-                                "left".equals(joinType) ? "\n\nNote\n  - output ordered by ts" : ""
-                        );
+                        -----------------------------------------------
+                        | Id | Operation            | Table | Workers |
+                        -----------------------------------------------
+                        |  0 | Projection           |       |       1 |
+                        |* 1 | └─Hash Join          |       |       1 |
+                        |* 2 |   ├─Hash %-10s  |       |       1 |
+                        |  3 |   │ ├─Table Scan     | y     |       1 |
+                        |  4 |   │ └─Hash Build     |       |       1 |
+                        |  5 |   │   └─Table Scan   | y1    |       1 |
+                        |  6 |   └─Hash Build       |       |       1 |
+                        |  7 |     └─Group By       |       |       1 |
+                        |  8 |       └─Top K        |       |       1 |
+                        |  9 |         └─Table Scan | y2    |       1 |
+                        -----------------------------------------------
+                        
+                          0 - columns: [y.x, y.ts, y1.x AS x1, y1.ts AS ts1, y2.LAST]
+                          1 - condition: y1.ts = y2.LAST
+                          2 - condition: y.x = y1.x
+                          7 - values: [last(ts) AS LAST]
+                          8 - keys: [ts desc]
+                              limit: 1%s
+                        """.formatted(
+                        "left".equals(joinType) ? "Left Join" : "Right Join",
+                        "left".equals(joinType) ? "\n\nNote\n  - output ordered by ts" : ""
+                );
                 assertQuery(query)
                         .noLeakCheck()
                         .withBatchPlan(batchPlan)
@@ -2918,13 +2918,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  4 |     └─Group By     |       |       1 |
                             |* 5 |       └─Table Scan | y1    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [y.x, y.ts, y1.c]
                               1 - condition: y.x = y1.c
                               4 - values: [count() AS c]
                                   keys: [x]
                               5 - filter: null != x
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2942,13 +2942,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  4 |     └─Group By     |       |       1 |
                             |* 5 |       └─Table Scan | y1    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [y.x, y.ts, y1.c]
                               1 - condition: y.x = y1.c
                               4 - values: [count() AS c]
                                   keys: [x]
                               5 - filter: null != x
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2987,7 +2987,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [last(ts) AS LAST]
                               1 - limit: 1
                               2 - order: ts desc
@@ -3031,7 +3031,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [last(x) AS LAST]
                               1 - limit: -1
                             """)
@@ -3078,7 +3078,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [max(ts)]
                               1 - limit: 1
                               2 - order: ts desc
@@ -3120,7 +3120,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [max(x) AS MAX]
                             """)
                     .assertsPlan("""
@@ -3164,7 +3164,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [min(ts)]
                               1 - limit: 1
                             """)
@@ -3205,7 +3205,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [min(x) AS MIN]
                             """)
                     .assertsPlan("""
@@ -3318,7 +3318,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [first(ts) AS FIRST]
                               1 - limit: 1
                             """)
@@ -3364,7 +3364,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [last(ts) AS LAST]
                               1 - limit: 1
                               2 - order: ts desc
@@ -3411,7 +3411,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [max(ts) AS MAX]
                               1 - limit: 1
                               2 - order: ts desc
@@ -3456,7 +3456,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [min(ts) AS MIN]
                               1 - limit: 1
                             """)
@@ -3554,7 +3554,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  14 |     └─Limit            |       |       1 |
                             |  15 |       └─Table Scan     | y     |       1 |
                             --------------------------------------------------
-
+                            
                                0 - keys: [FIRST]
                                    values: []
                                4 - values: [first(ts) AS FIRST]
@@ -3632,7 +3632,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | tab2  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [a, b]
                               1 - columns: [tab1.a, tab2.b]
                               2 - condition: tab1.id = tab2.id
@@ -3688,10 +3688,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | tab2  |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [tab1.id, tab1.ts AS b]
                               1 - condition: tab1.id = tab2.id
-
+                            
                             Note
                               - output ordered by b
                             """)
@@ -3744,10 +3744,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | tab2  |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [tab1.id, tab1.ts AS b]
                               1 - condition: tab1.id = tab2.id
-
+                            
                             Note
                               - output ordered by b
                             """)
@@ -3799,7 +3799,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | tab2  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [a desc]
                                   limit: 10
                               1 - columns: [tab1.a, tab2.b]
@@ -3857,7 +3857,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  5 |       └─Hash Build   |       |       1 |
                             |  6 |         └─Table Scan | tab2  |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [a, b]
                               1 - keys: [a desc, ts]
                                   limit: 10
@@ -3941,7 +3941,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  6 |   └─Hash Build        |                     |       1 |
                             |* 7 |     └─Interval Scan   | WorkflowEventAction |       1 |
                             --------------------------------------------------------------
-
+                            
                               0 - columns: [1 AS 1]
                               1 - condition: el.CreateDate = ep.CreateDate AND el.Id = ep.WorkflowEventId
                               2 - condition: el.CreateDate = ep0.CreateDate AND el.Id = ep0.WorkflowEventId
@@ -4011,7 +4011,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  6 |   └─Hash Build        |                     |       1 |
                             |* 7 |     └─Interval Scan   | WorkflowEventAction |       1 |
                             --------------------------------------------------------------
-
+                            
                               0 - columns: [1 AS 1]
                               1 - condition: el.CreateDate = ep.CreateDate AND el.Id = ep.WorkflowEventId
                               2 - condition: el.CreateDate = ep0.CreateDate AND el.Id = ep0.WorkflowEventId
@@ -4083,7 +4083,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  6 |   └─Hash Build        |                     |       1 |
                             |* 7 |     └─Interval Scan   | WorkflowEventAction |       1 |
                             --------------------------------------------------------------
-
+                            
                               0 - columns: [1 AS 1]
                               1 - condition: el.CreateDate = ep.CreateDate AND el.Id = ep.WorkflowEventId
                               2 - condition: el.CreateDate = ep0.CreateDate AND el.Id = ep0.WorkflowEventId
@@ -4356,7 +4356,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |* 3 |     ├─Interval Scan        | t1    |       1 |
                             |  4 |     └─Table Scan           | t2    |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - keys: [s, ts]
                                   limit: 1000000
                               1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
@@ -4438,13 +4438,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |* 3 |     ├─Interval Scan        | t1    |       1 |
                             |  4 |     └─Table Scan           | t2    |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - keys: [ts, s]
                                   limit: 1000000
                               1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
                               2 - condition: t1.s = t2.s
                               3 - intervals: ts in 2023-09-01T00:00:00Z
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4524,7 +4524,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |* 3 |     ├─Interval Scan        | t1    |       1 |
                             |  4 |     └─Table Scan           | t2    |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - keys: [s, ts1]
                                   limit: 1000000
                               1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
@@ -4606,7 +4606,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |* 3 |     ├─Interval Scan        | t1    |       1 |
                             |  4 |     └─Table Scan           | t2    |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - keys: [s1, ts1]
                                   limit: 1000000
                               1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
@@ -4688,7 +4688,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |* 3 |     ├─Interval Scan        | t1    |       1 |
                             |  4 |     └─Table Scan           | t2    |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - keys: [s, ts]
                                   limit: 1000000
                               1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
@@ -4777,7 +4777,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  4 |     └─Build        |       |       1 |
                             |  5 |       └─Table Scan | t2    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: 1000000
                               1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
                               3 - intervals: ts in 2023-09-01T00:00:00Z
@@ -4866,7 +4866,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  4 |     └─Build        |       |       1 |
                             |  5 |       └─Table Scan | t2    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: 1000000
                               1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
                               3 - intervals: ts in [2023-09-01, 2023-09-01T01:00:00.000001Z)
@@ -5006,7 +5006,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  4 |     └─Build         |       |       1 |
                             |  5 |       └─Table Scan  | t2    |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [s, ts, ts1, s1]
                                   limit: 1000000
                               1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
@@ -5149,7 +5149,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  4 |     └─Build        |       |       1 |
                             |  5 |       └─Table Scan | t2    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: 1000000
                               1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
                               3 - intervals: ts in [2023-09-01, 2023-09-01T01:00:00.000001Z)
@@ -5289,12 +5289,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  4 |     └─Build         |       |       1 |
                             |  5 |       └─Table Scan  | t2    |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [ts, s]
                                   limit: 1000000
                               1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
                               3 - intervals: ts in [2023-09-01, 2023-09-01T01:00:00.000001Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -5435,12 +5435,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  4 |     └─Build         |       |       1 |
                             |  5 |       └─Table Scan  | t2    |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [ts, s1, s, ts1]
                                   limit: 1000000
                               1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
                               3 - intervals: ts in [2023-09-01, 2023-09-01T01:00:00.000001Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -5581,7 +5581,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |* 3 |     ├─Interval Scan      | t1    |       1 |
                             |  4 |     └─Table Scan         | t2    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - keys: [s, ts1]
                                   limit: 1000000
                               1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
@@ -5670,7 +5670,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  4 |     └─Hash Build      |       |       1 |
                             |* 5 |       └─Interval Scan | t1    |       1 |
                             ------------------------------------------------
-
+                            
                               0 - keys: [s, ts, ts1]
                                   limit: 1000000
                               1 - columns: [t1.s, t1.ts, t2.s AS s1, t2.ts AS ts1]
@@ -5757,7 +5757,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Top K        |       |       1 |
                             |  1 | └─Table Scan | t1    |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s, ts]
                                   limit: 1000000
                             """)
@@ -5808,7 +5808,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Top K        |       |       1 |
                             |  1 | └─Table Scan | t1    |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s, ts]
                                   limit: -10
                             """)
@@ -5861,12 +5861,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Top K        |       |       1 |
                             |  2 |   └─Table Scan | t1    |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [ts, s]
                               1 - keys: [ts desc, s desc]
                                   limit: 10
                               2 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -5918,7 +5918,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [p1, f1, f2]
                               1 - columns: [f2 - f1 AS p1, f1, f2, ts]
                               2 - order: ts desc
@@ -5951,7 +5951,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [column, f1, f2]
                               1 - columns: [f2 - f1 AS column, f1, f2, ts]
                               2 - order: ts desc
@@ -6002,11 +6002,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  4 |     └─Build        |       |       1 |
                             |  5 |       └─Table Scan | a     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - columns: [_xQdbA3.i, _xQdbA3.ts, _xQdbA4.i AS i1, _xQdbA4.ts AS ts1]
                               3 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -6066,11 +6066,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Top K        |       |       1 |
                             |  1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [pickup_datetime desc, cab_type desc]
                                   limit: 100
                               1 - order: pickup_datetime desc
-
+                            
                             Note
                               - output ordered by pickup_datetime desc
                             """)
@@ -6099,11 +6099,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Top K        |       |       1 |
                             |  1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [pickup_datetime desc, cab_type desc]
                                   limit: 100, 110
                               1 - order: pickup_datetime desc
-
+                            
                             Note
                               - output ordered by pickup_datetime desc
                             """)
@@ -6146,7 +6146,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [first(ts) AS FIRST]
                               1 - limit: 1
                             """)
@@ -6189,7 +6189,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [first(x) AS FIRST]
                               1 - limit: 1
                             """)
@@ -6295,14 +6295,14 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  8 |       └─Top K        |       |       1 |
                             |  9 |         └─Table Scan | y2    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [y.x, y.ts, y1.x AS x1, y1.ts AS ts1, y2.LAST]
                               1 - condition: y1.ts = y2.LAST
                               2 - condition: y.x = y1.x
                               7 - values: [last(ts) AS LAST]
                               8 - keys: [ts desc]
                                   limit: 1
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -6364,7 +6364,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [last(ts) AS LAST]
                               1 - limit: 1
                               2 - order: ts desc
@@ -6408,7 +6408,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [last(x) AS LAST]
                               1 - limit: -1
                             """)
@@ -6456,7 +6456,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [max(ts)]
                               1 - limit: 1
                               2 - order: ts desc
@@ -6498,7 +6498,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [max(x) AS MAX]
                             """)
                     .assertsPlan("""
@@ -6543,7 +6543,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [min(ts)]
                               1 - limit: 1
                             """)
@@ -6584,7 +6584,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [min(x) AS MIN]
                             """)
                     .assertsPlan("""
@@ -6629,7 +6629,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [first(ts) AS FIRST]
                               1 - limit: 1
                             """)
@@ -6675,7 +6675,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [last(ts) AS LAST]
                               1 - limit: 1
                               2 - order: ts desc
@@ -6722,7 +6722,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [max(ts) AS MAX]
                               1 - limit: 1
                               2 - order: ts desc
@@ -6767,7 +6767,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [min(ts) AS MIN]
                               1 - limit: 1
                             """)
@@ -6865,7 +6865,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  14 |     └─Limit            |       |       1 |
                             |  15 |       └─Table Scan     | y     |       1 |
                             --------------------------------------------------
-
+                            
                                0 - keys: [FIRST]
                                    values: []
                                4 - values: [first(ts) AS FIRST]
@@ -6937,7 +6937,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [x]
                                   values: [first(ts) AS FIRST]
                             """)
@@ -6980,7 +6980,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [x]
                                   values: [last(ts) AS LAST]
                             """)
@@ -7023,7 +7023,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [x]
                                   values: [max(ts) AS MAX]
                             """)
@@ -7065,7 +7065,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [x]
                                   values: [min(ts) AS MIN]
                             """)
@@ -7161,7 +7161,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  14 |     └─Limit            |       |       1 |
                             |  15 |       └─Table Scan     | y     |       1 |
                             --------------------------------------------------
-
+                            
                                0 - keys: [FIRST]
                                    values: []
                                4 - values: [first(ts) AS FIRST]
@@ -7239,7 +7239,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |* 2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [first(ts) AS FIRST]
                               1 - limit: 1
                               2 - filter: x = 3
@@ -7290,7 +7290,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |* 2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [last(ts) AS LAST]
                               1 - limit: 1
                               2 - filter: x = 3
@@ -7342,7 +7342,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |* 2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [max(ts) AS MAX]
                               1 - limit: 1
                               2 - filter: x = 3
@@ -7392,7 +7392,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |* 2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [min(ts) AS MIN]
                               1 - limit: 1
                               2 - filter: x = 3
@@ -7441,7 +7441,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |* 2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [first(ts) AS FIRST]
                               1 - limit: 1
                               2 - filter: x = 3
@@ -7492,7 +7492,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |* 2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [last(ts) AS LAST]
                               1 - limit: 1
                               2 - filter: x = 3
@@ -7544,7 +7544,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |* 2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [max(ts) AS MAX]
                               1 - limit: 1
                               2 - filter: x = 3
@@ -7594,7 +7594,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |* 2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [min(ts) AS MIN]
                               1 - limit: 1
                               2 - filter: x = 3
@@ -7641,7 +7641,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [first(ts) AS ts1]
                               1 - limit: 1
                             """)
@@ -7687,7 +7687,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [last(ts) AS ts1]
                               1 - limit: 1
                               2 - order: ts desc
@@ -7734,7 +7734,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [max(ts) AS ts1]
                               1 - limit: 1
                               2 - order: ts desc
@@ -7779,7 +7779,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [min(ts) AS ts1]
                               1 - limit: 1
                             """)
@@ -7847,10 +7847,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  3 |     ├─Table Scan           | trades |       1 |
                             |  4 |     └─Table Scan           | trades |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - limit: -3, -10
                               1 - columns: [trades.timestamp, trades.symbol, trades.side, trades.price, trades.amount, trades.timestamp AS timestamp1, trades2.symbol AS symbol1, trades2.side AS side1, trades2.price AS price1, trades2.amount AS amount1, trades2.timestamp AS timestamp2]
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -7888,10 +7888,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  3 |     ├─Table Scan           | trades |       1 |
                             |  4 |     └─Table Scan           | trades |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - limit: -3
                               1 - columns: [trades.timestamp, trades.symbol, trades.side, trades.price, trades.amount, trades.timestamp AS timestamp1, trades2.symbol AS symbol1, trades2.side AS side1, trades2.price AS price1, trades2.amount AS amount1, trades2.timestamp AS timestamp2]
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -7924,10 +7924,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - limit: -3
                               1 - columns: [timestamp AS ts1, timestamp AS ts2]
-
+                            
                             Note
                               - output ordered by ts1
                             """)
@@ -7975,12 +7975,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Top K        |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp, side desc]
                               1 - keys: [timestamp desc, side]
                                   limit: 3
                               2 - order: timestamp desc
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -8034,12 +8034,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Top K        |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp, side]
                               1 - keys: [timestamp desc, side desc]
                                   limit: 3
                               2 - order: timestamp desc
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -8076,12 +8076,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Top K        |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp, side desc]
                               1 - keys: [timestamp desc, side]
                                   limit: 3
                               2 - order: timestamp desc
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -8158,12 +8158,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Top K        |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp, side desc, symbol]
                               1 - keys: [timestamp desc, side, symbol desc]
                                   limit: 3
                               2 - order: timestamp desc
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -8200,12 +8200,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Top K        |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp, side desc]
                               1 - keys: [timestamp desc, side]
                                   limit: 3, 1
                               2 - order: timestamp desc
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -8259,10 +8259,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - limit: -3
                               1 - columns: [timestamp, symbol, side, price, amount, timestamp AS timestamp1]
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -8291,10 +8291,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - limit: -3
                               1 - columns: [symbol, side, price, amount, timestamp, timestamp AS ts1, timestamp AS ts2]
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -8323,10 +8323,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - limit: -3
                               1 - columns: [symbol, side, price, amount, timestamp, timestamp AS timestamp1]
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -8355,10 +8355,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - limit: -3, -10
                               1 - columns: [timestamp AS ts1, timestamp AS ts2]
-
+                            
                             Note
                               - output ordered by ts1
                             """)
@@ -8387,10 +8387,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - limit: -3, -10
                               1 - columns: [symbol, side, price, amount, timestamp, timestamp AS ts1, timestamp AS ts2]
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -8419,10 +8419,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - limit: -3, -10
                               1 - columns: [symbol, side, price, amount, timestamp, timestamp AS timestamp1]
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -8471,7 +8471,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | x     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [c desc, id0 desc]
                               1 - columns: [id0, id1, 2 - id0 + 1 AS id0_1, 2 / (id1 * 2) AS id1_1, c]
                               2 - keys: [id0, id1, id0 / 42 AS column, 1 / (id1 * 42) AS column1]
@@ -8541,7 +8541,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  6 |         └─Group By     |       |       1 |
                             |  7 |           └─Table Scan | x     |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [x0.id, x0.ts, x1.id0, x1.id1, x1.c]
                               1 - condition: x0.id = x1.id0
                               4 - keys: [x1.c desc]
@@ -8620,7 +8620,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  7 |           └─Group By     |       |       1 |
                             |  8 |             └─Table Scan | x     |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [x0.id, x0.ts, x1.id0, x1.id1, x1.id2, x1.c]
                               1 - condition: x0.id = x1.id0
                               4 - keys: [x1.c desc]
@@ -8696,7 +8696,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  6 |     └─Group By      |               |       1 |
                             |  7 |       └─Table Scan  | x             |       1 |
                             ------------------------------------------------------
-
+                            
                               1 - columns: [id0::LONG, id1::LONG, c::LONG]
                               2 - columns: [1 AS id0, 2 AS id1, 1 AS c]
                               3 - count: 1
@@ -9138,14 +9138,14 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |* 2 |   └─Interval Scan | fromto |       1 |
                             ---------------------------------------------
-
+                            
                               0 - stride: 5d
                                   fill: [NULL, NULL]
                                   range: ['2017-12-20', '2018-01-31')
                               1 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
                                   values: [avg(x), sum(x)]
                               2 - intervals: ts in [2017-12-20, 2018-01-31)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -9207,13 +9207,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  2 |   └─Stream Group By |        |       1 |
                             |* 3 |     └─Interval Scan | fromto |       1 |
                             -----------------------------------------------
-
+                            
                               0 - limit: 6
                               1 - columns: [ts, count, s]
                               2 - keys: [timestamp_floor_utc('5d', ts, '2018-01-01'::TIMESTAMP, '00:00', null) AS ts, s]
                                   values: [count()]
                               3 - intervals: ts in [2018-01-01, 2019-01-01)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -9363,14 +9363,14 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |* 2 |   └─Interval Scan | fromto |       1 |
                             ---------------------------------------------
-
+                            
                               0 - stride: 5d
                                   fill: [NULL]
                                   range: ['2017-12-20', '2018-01-31')
                               1 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
                                   values: [avg(x)]
                               2 - intervals: ts in [2017-12-20, 2018-01-31)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -9424,14 +9424,14 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |* 2 |   └─Interval Scan | fromto |       1 |
                             ---------------------------------------------
-
+                            
                               0 - stride: 5d
                                   fill: [42, 41]
                                   range: ['2017-12-20', '2018-01-31')
                               1 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
                                   values: [avg(x), sum(x)]
                               2 - intervals: ts in [2017-12-20, 2018-01-31)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -9485,14 +9485,14 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |* 2 |   └─Interval Scan | fromto |       1 |
                             ---------------------------------------------
-
+                            
                               0 - stride: 5d
                                   fill: [NULL]
                                   range: [-inf, '2018-01-31')
                               1 - keys: [timestamp_floor_utc('5d', ts, null, '00:00', null) AS ts]
                                   values: [avg(x)]
                               2 - intervals: ts in [-inf, 2018-01-31)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -9544,14 +9544,14 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |* 2 |   └─Interval Scan | fromto |       1 |
                             ---------------------------------------------
-
+                            
                               0 - stride: 5d
                                   fill: [NULL]
                                   range: ['2017-12-20', +inf)
                               1 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
                                   values: [avg(x)]
                               2 - intervals: ts in [2017-12-20, +inf)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -9613,7 +9613,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  6 |     └─Stream Group By |         |       1 |
                             |* 7 |       └─Interval Scan | fromto2 |       1 |
                             --------------------------------------------------
-
+                            
                               0 - condition: ts = right.ts AND avg = right.avg AND sum = right.sum
                               1 - stride: 5d
                                   fill: [NULL, NULL]
@@ -9627,7 +9627,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                               6 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
                                   values: [avg(x), sum(x)]
                               7 - intervals: ts in [2017-12-20, 2018-01-31)
-
+                            
                             Note
                               - operation 4 keeps the keys of its rows
                               - output ordered by ts
@@ -9683,7 +9683,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  7 |       └─Stream Group By |         |       1 |
                             |* 8 |         └─Interval Scan | fromto2 |       1 |
                             ----------------------------------------------------
-
+                            
                               1 - condition: ts = right.ts AND avg = right.avg AND sum = right.sum
                               2 - stride: 5d
                                   fill: [NULL, NULL]
@@ -9697,7 +9697,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                               7 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
                                   values: [avg(x), sum(x)]
                               8 - intervals: ts in [2017-12-20, 2018-01-31)
-
+                            
                             Note
                               - operation 5 keeps the keys of its rows
                               - output ordered by ts
@@ -9768,7 +9768,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  6 |     └─Stream Group By |         |       1 |
                             |* 7 |       └─Interval Scan | fromto2 |       1 |
                             --------------------------------------------------
-
+                            
                               0 - condition: ts = right.ts AND avg = right.avg AND sum = right.sum
                               1 - stride: 5d
                                   fill: [NULL, NULL]
@@ -9782,7 +9782,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                               6 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
                                   values: [avg(x), sum(x)]
                               7 - intervals: ts in [2017-12-20, 2018-01-31)
-
+                            
                             Note
                               - operation 4 keeps the keys of its rows
                               - output ordered by ts
@@ -9849,7 +9849,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  7 |       └─Stream Group By |         |       1 |
                             |* 8 |         └─Interval Scan | fromto2 |       1 |
                             ----------------------------------------------------
-
+                            
                               1 - condition: ts = right.ts AND avg = right.avg AND sum = right.sum
                               2 - stride: 5d
                                   fill: [NULL, NULL]
@@ -9863,7 +9863,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                               7 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
                                   values: [avg(x), sum(x)]
                               8 - intervals: ts in [2017-12-20, 2018-01-31)
-
+                            
                             Note
                               - operation 5 keeps the keys of its rows
                               - output ordered by ts
@@ -9942,14 +9942,14 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |* 3 |     ├─Interval Scan        | fromto  |       1 |
                             |  4 |     └─Table Scan           | fromto2 |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - stride: 5d
                                   fill: [NULL]
                                   range: ['2017-12-20', '2018-01-31')
                               1 - keys: [timestamp_floor_utc('5d', fromto.ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
                                   values: [avg(fromto.x)]
                               3 - intervals: ts in [2017-12-20, 2018-01-31)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -10018,7 +10018,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  6 |     └─Stream Group By |         |       1 |
                             |* 7 |       └─Interval Scan | fromto2 |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [_xQdbA1.five_days, _xQdbA1.five_days_avg, _xQdbA2.ten_days, _xQdbA2.ten_days_avg]
                               2 - stride: 5d
                                   fill: [NULL]
@@ -10032,7 +10032,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                               6 - keys: [timestamp_floor_utc('10d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ten_days]
                                   values: [avg(x) AS ten_days_avg]
                               7 - intervals: ts in [2017-12-20, 2018-01-31)
-
+                            
                             Note
                               - output ordered by five_days
                             """)
@@ -10233,14 +10233,14 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |* 2 |   └─Interval Scan | fromto |       1 |
                             ---------------------------------------------
-
+                            
                               0 - stride: 5d
                                   fill: [NULL, NULL]
                                   range: ['2017-12-20', +inf)
                               1 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
                                   values: [avg(x), sum(x)]
                               2 - intervals: ts in [2017-12-20, +inf)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -10274,14 +10274,14 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |* 2 |   └─Interval Scan | fromto |       1 |
                             ---------------------------------------------
-
+                            
                               0 - stride: 5d
                                   fill: [NULL, NULL]
                                   range: ['2017-12-20', +inf)
                               1 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '10:00', null) AS ts]
                                   values: [avg(x), sum(x)]
                               2 - intervals: ts in [2017-12-20, +inf)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -10367,7 +10367,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  5 |   └─Stream Group By |         |       1 |
                             |* 6 |     └─Interval Scan | fromto2 |       1 |
                             ------------------------------------------------
-
+                            
                               0 - order: ts
                               1 - stride: 5d
                                   fill: [NULL, NULL]
@@ -10381,7 +10381,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                               5 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
                                   values: [avg(x), sum(x)]
                               6 - intervals: ts in [2017-12-20, 2018-01-31)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -10458,7 +10458,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  7 |       └─Stream Group By |         |       1 |
                             |* 8 |         └─Interval Scan | fromto2 |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - keys: [ts]
                               1 - keys: [ts, avg, sum]
                                   values: []
@@ -10475,7 +10475,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                               7 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS ts]
                                   values: [avg(x), sum(x)]
                               8 - intervals: ts in [2017-12-20, 2018-01-31)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -10546,11 +10546,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Interval Scan | tbl   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('5m', ts, '2018-01-01'::TIMESTAMP, '00:00', null) AS ts]
                                   values: [avg(price)]
                               1 - intervals: ts in [2018-01-01, 2019-01-01)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -10573,11 +10573,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Interval Scan | tbl   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('5m', ts, '2018-01-01'::TIMESTAMP, '00:00', null) AS ts]
                                   values: [avg(price)]
                               1 - intervals: ts in [2018-01-01, +inf)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -10600,11 +10600,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Interval Scan | tbl   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('5m', ts, null, '00:00', null) AS ts]
                                   values: [avg(price)]
                               1 - intervals: ts in [-inf, 2019-01-01)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -10627,10 +10627,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Stream Group By |       |       1 |
                             |  1 | └─Table Scan    | tbl   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('5m', ts, null, '00:00', null) AS ts]
                                   values: [avg(price)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -10664,14 +10664,14 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |* 2 |   └─Interval Scan | fromto |       1 |
                             ---------------------------------------------
-
+                            
                               0 - stride: 5d
                                   fill: [NULL]
                                   range: ['2017-12-20', '2018-01-31')
                               1 - keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '00:00', null) AS five_days]
                                   values: [avg(x) AS five_days_avg]
                               2 - intervals: ts in [2017-12-20, 2018-01-31)
-
+                            
                             Note
                               - output ordered by five_days
                             """)
@@ -10775,13 +10775,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |* 2 |   └─Interval Scan | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [value, symbol, timestamp]
                               1 - keys: [symbol, timestamp_floor_utc('1m', timestamp, null, '00:00', null) AS timestamp]
                                   values: [last(price) AS value]
                               2 - intervals: timestamp in [2024-08-11T10:13:00Z, 2024-08-11T10:16:00Z)
                                   filter: symbol LIKE 'BTC-USD'
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -10883,7 +10883,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Sample By    |        |       1 |
                             |* 2 |   └─Table Scan | fromto |       1 |
                             ------------------------------------------
-
+                            
                               0 - stride: 1d
                                   fill: [NULL]
                               1 - stride: 1d
@@ -10892,7 +10892,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                   align: calendar
                                   offset: '00:00'
                               2 - filter: x <= 4
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -10995,13 +10995,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  3 |     └─Limit        |        |       1 |
                             |  4 |       └─Table Scan | trades |       1 |
                             ----------------------------------------------
-
+                            
                               0 - intervals: timestamp = (subquery #1)
                                   order: timestamp desc
                               2 - values: [max(timestamp)]
                               3 - limit: 1
                               4 - order: timestamp desc
-
+                            
                             Note
                               - output ordered by timestamp desc
                             """)
@@ -11058,7 +11058,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [x]
                                   values: [last(ts) AS LAST]
                             """)
@@ -11100,7 +11100,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [x]
                                   values: [max(ts) AS MAX]
                             """)
@@ -11141,7 +11141,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [x]
                                   values: [min(ts) AS MIN]
                             """)
@@ -11182,7 +11182,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [x]
                                   values: [first(ts) AS FIRST]
                             """)
@@ -11255,7 +11255,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count() AS count_distinct]
                                   keys: [x]
                               1 - filter: null != x
@@ -11270,7 +11270,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count() AS count_distinct]
                                   keys: [x]
                               1 - filter: null != x
@@ -11389,10 +11389,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts, price, amount]
                               1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -11441,10 +11441,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('d', -3, timestamp) AS ts, price, amount]
                               1 - intervals: timestamp in [2022-01-04, 2023-01-03)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -11491,10 +11491,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [timestamp AS ts, price, amount]
                               1 - intervals: timestamp in [2022-01-01, 2023-01-01)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -11544,11 +11544,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |        |       1 |
                             |* 2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, price, amount]
                               1 - columns: [dateadd('h', offset_val, timestamp) AS ts, price, amount]
                               2 - filter: dateadd('h', offset_val, timestamp) IN ('2022')
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -11598,10 +11598,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', 1, timestamp) AS ts, price, amount]
                               1 - intervals: timestamp in [2021-12-31T23:00:00Z, +inf)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -11818,7 +11818,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                     |  0 | Group By     |        |       1 |
                                     |  1 | └─Table Scan | trades |       1 |
                                     ----------------------------------------
-
+                                    
                                       0 - keys: [symbol]
                                           values: [sum(-amount)]
                                     """)
@@ -11915,7 +11915,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  14 |     └─Limit            |       |       1 |
                             |  15 |       └─Table Scan     | y     |       1 |
                             --------------------------------------------------
-
+                            
                                0 - keys: [FIRST]
                                    values: []
                                4 - values: [first(ts) AS FIRST]
@@ -12061,7 +12061,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  4 |   └─Group By     |       |       1 |
                             |* 5 |     └─Table Scan | y     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [count_distinct]
                                   values: []
                               2 - values: [count() AS count_distinct]
@@ -12085,7 +12085,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  4 |   └─Group By     |       |       1 |
                             |* 5 |     └─Table Scan | y     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [count_distinct]
                                   values: []
                               2 - values: [count() AS count_distinct]
@@ -12214,7 +12214,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |* 2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [first(ts) AS FIRST]
                               1 - limit: 1
                               2 - filter: x = 3
@@ -12265,7 +12265,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |* 2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [last(ts) AS LAST]
                               1 - limit: 1
                               2 - filter: x = 3
@@ -12317,7 +12317,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |* 2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [max(ts) AS MAX]
                               1 - limit: 1
                               2 - filter: x = 3
@@ -12367,7 +12367,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |* 2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [min(ts) AS MIN]
                               1 - limit: 1
                               2 - filter: x = 3
@@ -12416,7 +12416,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |* 2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [first(ts) AS FIRST]
                               1 - limit: 1
                               2 - filter: x = 3
@@ -12467,7 +12467,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |* 2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [last(ts) AS LAST]
                               1 - limit: 1
                               2 - filter: x = 3
@@ -12519,7 +12519,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |* 2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [max(ts) AS MAX]
                               1 - limit: 1
                               2 - filter: x = 3
@@ -12569,7 +12569,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |* 2 |   └─Table Scan | y     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [min(ts) AS MIN]
                               1 - limit: 1
                               2 - filter: x = 3
@@ -12613,7 +12613,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [abs(row_number), row_number]
                               1 - functions: [row_number()]
                                   order by: [x]
@@ -12653,7 +12653,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [abs(row_number), row_number]
                               1 - functions: [row_number()]
                                   partition by: [x]
@@ -12684,7 +12684,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | t     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [cse + cse AS column, row_number]
                               1 - columns: [row_number, abs(row_number) AS cse]
                               2 - functions: [row_number()]
@@ -12748,7 +12748,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         |  3 |     └─Sort         |        |       1 |
                         |* 4 |       └─Table Scan | cpu_ts |       1 |
                         ----------------------------------------------
-
+                        
                           0 - keys: [hostname, ts2]
                               limit: 40
                           1 - columns: [ts2, hostname, usage_system, max_usage_system]
@@ -12804,7 +12804,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         |  2 |   └─Sort         |        |       1 |
                         |* 3 |     └─Table Scan | cpu_ts |       1 |
                         --------------------------------------------
-
+                        
                           0 - columns: [ts2, hostname, usage_system, max_usage_system]
                           1 - functions: [max(usage_system) AS max_usage_system]
                               partition by: [hostname]
@@ -12812,7 +12812,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                               frame: range between 3s preceding and current row
                           2 - keys: [ts2]
                           3 - filter: ts2 >= '1970-01-01T00:00:00.000001Z'::TIMESTAMP
-
+                        
                         Note
                           - output ordered by ts2
                         """)
@@ -12861,14 +12861,14 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         |  2 |   └─Window       |        |       1 |
                         |  3 |     └─Table Scan | cpu_ts |       1 |
                         --------------------------------------------
-
+                        
                           0 - keys: [ts1 desc]
                           1 - columns: [ts1, hostname, usage_system, max_usage_system]
                           2 - functions: [max(usage_system) AS max_usage_system]
                               partition by: [hostname]
                               order by: [ts1]
                               frame: range between 3s preceding and current row
-
+                        
                         Note
                           - output ordered by ts1 desc
                         """)
@@ -12917,14 +12917,14 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         |  3 |     └─Window       |        |       1 |
                         |  4 |       └─Table Scan | cpu_ts |       1 |
                         ----------------------------------------------
-
+                        
                           0 - keys: [ts1 desc]
                           1 - columns: [ts1, hostname, usage_system, first_usage_system]
                           2 - keys: [ts2]
                           3 - functions: [first_value(usage_system) AS first_usage_system]
                               partition by: [hostname]
                               frame: range between unbounded preceding and current row
-
+                        
                         Note
                           - output ordered by ts1 desc
                         """)
@@ -12978,7 +12978,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         |  3 |     └─Sort         |        |       1 |
                         |* 4 |       └─Table Scan | cpu_ts |       1 |
                         ----------------------------------------------
-
+                        
                           0 - keys: [ts2, hostname]
                               limit: 40
                           1 - columns: [ts2, hostname, usage_system, max_usage_system]
@@ -12988,7 +12988,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                               frame: range between 3s preceding and current row
                           3 - keys: [ts2]
                           4 - filter: ts2 >= '1970-01-01T00:00:00.000001Z'::TIMESTAMP
-
+                        
                         Note
                           - output ordered by ts2
                         """)
@@ -13042,14 +13042,14 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         |  1 | └─Cached Window |        |       1 |
                         |  2 |   └─Table Scan  | cpu_ts |       1 |
                         -------------------------------------------
-
+                        
                           0 - columns: [ts1, hostname, usage_system, row_number, rank, lead, lag, dense_rank]
                           1 - functions: [row_number(), rank(), lead(usage_system), lag(usage_system), dense_rank()]
                               partition by: [hostname]
                               order by: [ts1 desc]
                               frame: range between 3s preceding and current row
                           2 - order: ts1 desc
-
+                        
                         Note
                           - output ordered by ts1 desc
                         """)
@@ -13174,12 +13174,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             |  1 | └─Top K        |       |       1 |
                             |  2 |   └─Table Scan | hits  |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: %s
                               1 - keys: [c desc]
                                   limit: 10
                                   keys: [ClientIP]
-
+                            
                             Note
                               - operation 1 fuses partition merge into top-N
                             """.formatted(batchColumns))

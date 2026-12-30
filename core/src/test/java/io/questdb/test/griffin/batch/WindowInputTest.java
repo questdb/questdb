@@ -159,7 +159,9 @@ public class WindowInputTest extends AbstractCairoTest {
     // calls whose arithmetic depends on the order of its steps
     private static final Pattern STATISTIC = Pattern.compile("(corr|covar_|stddev_|var_).*|avg\\(.*'.*");
 
-    /** A call with the same result in each row needs neither its argument nor its key, and no window. */
+    /**
+     * A call with the same result in each row needs neither its argument nor its key, and no window.
+     */
     @Test
     public void testCallWithoutARowIsAConstant() throws Exception {
         assertOnDrivers(1, queries -> {
@@ -216,7 +218,9 @@ public class WindowInputTest extends AbstractCairoTest {
         assertOnDrivers(1, WindowInputTest::assertFailures);
     }
 
-    /** LEGACY takes the first value from the second row on, where the frame is still empty, see {@link #isWrongOnLegacy}. */
+    /**
+     * LEGACY takes the first value from the second row on, where the frame is still empty, see {@link #isWrongOnLegacy}.
+     */
     @Test
     public void testFirstValueOfAFrameThatEndsBeforeTheRow() throws Exception {
         assertOnDrivers(1, queries -> Assert.assertEquals(
@@ -235,7 +239,9 @@ public class WindowInputTest extends AbstractCairoTest {
         assertOnDrivers(1, ROWS_OF_BATCHES, WindowInputTest::assertWaitsAndFailures);
     }
 
-    /** The rows behind a LIMIT are not read, so none of them waits or fails, over frames that end at the current row or before it. */
+    /**
+     * The rows behind a LIMIT are not read, so none of them waits or fails, over frames that end at the current row or before it.
+     */
     @Test
     public void testLimitKeepsLaterRowsFromTheWindow() throws Exception {
         assertOnDrivers(1, queries -> {
@@ -282,7 +288,9 @@ public class WindowInputTest extends AbstractCairoTest {
         assertOnDrivers(1, WindowInputTest::assertManyInputsOncePerRow);
     }
 
-    /** -0.0 is lower than 0.0, whichever of them joins and leaves the frame first. */
+    /**
+     * -0.0 is lower than 0.0, whichever of them joins and leaves the frame first.
+     */
     @Test
     public void testMaxOrdersTheZeros() throws Exception {
         assertOnDrivers(1, queries -> {
@@ -297,7 +305,9 @@ public class WindowInputTest extends AbstractCairoTest {
         });
     }
 
-    /** The sum of a frame that has too many digits fails where a result is read, whichever call waits beside it. */
+    /**
+     * The sum of a frame that has too many digits fails where a result is read, whichever call waits beside it.
+     */
     @Test
     public void testOverflowAfterAWait() throws Exception {
         assertOnDrivers(1, queries -> {
@@ -345,7 +355,9 @@ public class WindowInputTest extends AbstractCairoTest {
         assertOnDrivers(1, WindowInputTest::assertDrawsAroundAWait);
     }
 
-    /** Infinity, NaN and the zeros of both signs, which arithmetic and comparisons treat each in a way of their own. */
+    /**
+     * Infinity, NaN and the zeros of both signs, which arithmetic and comparisons treat each in a way of their own.
+     */
     @Test
     public void testSpecialValues() throws Exception {
         // LEGACY orders the zeros, but takes one for the other when it leaves the frame, see testMaxOrdersTheZeros. The lists
@@ -647,7 +659,9 @@ public class WindowInputTest extends AbstractCairoTest {
         });
     }
 
-    /** Compares rows of x, c and the results of {@code calls}, and accepts other last digits of a {@link #STATISTIC}. */
+    /**
+     * Compares rows of x, c and the results of {@code calls}, and accepts other last digits of a {@link #STATISTIC}.
+     */
     private static void assertRows(List<String> calls, List<String> expected, List<String> actual) {
         if (expected.equals(actual)) {
             return;
@@ -746,7 +760,9 @@ public class WindowInputTest extends AbstractCairoTest {
         };
     }
 
-    /** Replaces {@code input} in the row {@code :n} and {@code before}, if any, in the row before it with {@code value}. */
+    /**
+     * Replaces {@code input} in the row {@code :n} and {@code before}, if any, in the row before it with {@code value}.
+     */
     private static String inRow(String template, Input input, @Nullable Input before, String value) {
         final String replaced = input.replace(template, column -> "CASE WHEN x = :n THEN " + value + castOf(column) + " ELSE " + column + " END");
         return before == null ? replaced
@@ -788,7 +804,9 @@ public class WindowInputTest extends AbstractCairoTest {
         return call.matches("first_value\\(\\{[tv]}\\)") && shape.key.isEmpty() && frame.equals("ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING");
     }
 
-    /** The query of {@link #template} with one window that all {@code calls} name. */
+    /**
+     * The query of {@link #template} with one window that all {@code calls} name.
+     */
     private static String namedTemplate(String table, List<String> calls, Shape shape, String frame) {
         final StringBuilder sql = new StringBuilder("SELECT x, {c}");
         for (String call : calls) {
@@ -797,12 +815,16 @@ public class WindowInputTest extends AbstractCairoTest {
         return sql.append(" FROM ").append(shape.source(table)).append(" WINDOW w AS (").append(shape.window()).append(frame).append(')').toString();
     }
 
-    /** The query of a template whose inputs, but for those already replaced, are their columns. */
+    /**
+     * The query of a template whose inputs, but for those already replaced, are their columns.
+     */
     private static String plain(String template) {
         return template.replaceAll("\\{(\\w)}", "$1");
     }
 
-    /** The query of {@code calls} over {@code table}, with its inputs in braces. */
+    /**
+     * The query of {@code calls} over {@code table}, with its inputs in braces.
+     */
     private static String template(String table, List<String> calls, Shape shape, String frame) {
         final StringBuilder sql = new StringBuilder("SELECT x, {c}");
         for (String call : calls) {
@@ -815,7 +837,9 @@ public class WindowInputTest extends AbstractCairoTest {
         return "CASE WHEN x <> " + row + " OR wait_wal_table('observed') THEN " + column + " END";
     }
 
-    /** The inputs of a window, each with the columns of the table that stand for it. */
+    /**
+     * The inputs of a window, each with the columns of the table that stand for it.
+     */
     private enum Input {
         // the column beside the results, the key, the order, the second argument and the first one
         CARRIED("c"), KEY("k"), ORDER("g"), SECOND("fjuw"), VALUE("eitv");
@@ -853,6 +877,7 @@ public class WindowInputTest extends AbstractCairoTest {
         private final Map<String, List<String>> legacyRows = new HashMap<>();
         private final String[] readers;
         private final Shape[] shapes;
+        private final Map<SupportedKey, List<String>> supportedCalls = new HashMap<>();
         private final int[] testedRows;
 
         private Queries(SqlExecutionContext context, int drivers, int rowCount) {
@@ -866,7 +891,9 @@ public class WindowInputTest extends AbstractCairoTest {
             this.commits = engine.getTableSequencerAPI().getTxnTracker(engine.verifyTableName("observed"));
         }
 
-        /** Checks that BATCH draws one number per row, which the column r of the {@code reference} holds, or none that is not needed. */
+        /**
+         * Checks that BATCH draws one number per row, which the column r of the {@code reference} holds, or none that is not needed.
+         */
         void assertDraws(String sql, String reference, List<String> calls) {
             check(sql, () -> {
                 final List<String> expected = rows(QueryEngine.LEGACY, reference);
@@ -887,7 +914,9 @@ public class WindowInputTest extends AbstractCairoTest {
             context.getBindVariableService().setLong("n", row);
         }
 
-        /** Cancels an execution where it waits; one that finishes first read no row that waits. */
+        /**
+         * Cancels an execution where it waits; one that finishes first read no row that waits.
+         */
         void cancelAtTheWait(RecordCursorFactory factory) throws Exception {
             final AtomicReference<TaskWait> wait = new AtomicReference<>();
             final TaskWait.Sink previousSink = TaskWait.enter(wait::set);
@@ -913,7 +942,9 @@ public class WindowInputTest extends AbstractCairoTest {
             }
         }
 
-        /** Runs one case of a test, which goes on after a failure and reports all of them at its end. */
+        /**
+         * Runs one case of a test, which goes on after a failure and reports all of them at its end.
+         */
         void check(String name, Case test) {
             try {
                 test.run();
@@ -922,7 +953,9 @@ public class WindowInputTest extends AbstractCairoTest {
             }
         }
 
-        /** Commits to the table that queries wait for, which applies the commit once {@link #rows} waits. */
+        /**
+         * Commits to the table that queries wait for, which applies the commit once {@link #rows} waits.
+         */
         void commit() throws SqlException {
             context.setQueryEngine(QueryEngine.LEGACY);
             engine.execute("INSERT INTO observed VALUES (1)", context);
@@ -972,7 +1005,9 @@ public class WindowInputTest extends AbstractCairoTest {
             }
         }
 
-        /** The rows as text, with the infinities that a {@link CursorPrinter} prints as null. */
+        /**
+         * The rows as text, with the infinities that a {@link CursorPrinter} prints as null.
+         */
         List<String> rows(QueryEngine queryEngine, RecordCursorFactory factory) throws Exception {
             final AtomicReference<TaskWait> wait = new AtomicReference<>();
             final TaskWait.Sink previousSink = TaskWait.enter(wait::set);
@@ -1020,7 +1055,9 @@ public class WindowInputTest extends AbstractCairoTest {
             }
         }
 
-        /** The calls of {@link #supported} whose results need each of their inputs. */
+        /**
+         * The calls of {@link #supported} whose results need each of their inputs.
+         */
         List<String> callsOfAllInputs(Shape shape, String frame) throws Exception {
             if (frame.contains("BETWEEN 2 PRECEDING AND 5 PRECEDING") || frame.contains("3 FOLLOWING AND 1 FOLLOWING") || frame.equals("ROWS CURRENT ROW")) {
                 return List.of();
@@ -1030,16 +1067,27 @@ public class WindowInputTest extends AbstractCairoTest {
             return calls;
         }
 
-        /** The calls that LEGACY computes over {@code frame} in the window {@code shape}. */
+        /**
+         * The calls that LEGACY computes over {@code frame} in the window {@code shape}.
+         */
         List<String> supported(Shape shape, String frame) throws Exception {
-            final List<String> calls = new ArrayList<>();
-            for (String call : CALLS) {
-                if (!isWrongOnLegacy(call, shape, frame) && outcome(QueryEngine.LEGACY, plain(template("d", List.of(call), shape, frame))).failure == null) {
-                    calls.add(call);
+            final SupportedKey key = new SupportedKey(shape, frame);
+            List<String> cached = supportedCalls.get(key);
+            if (cached == null) {
+                final List<String> calls = new ArrayList<>();
+                for (String call : CALLS) {
+                    if (!isWrongOnLegacy(call, shape, frame) && outcome(QueryEngine.LEGACY, plain(template("d", List.of(call), shape, frame))).failure == null) {
+                        calls.add(call);
+                    }
                 }
+                cached = List.copyOf(calls);
+                supportedCalls.put(key, cached);
             }
-            return calls;
+            return new ArrayList<>(cached);
         }
+    }
+
+    private record SupportedKey(Shape shape, String frame) {
     }
 
     private record Failure(String message, int position) {

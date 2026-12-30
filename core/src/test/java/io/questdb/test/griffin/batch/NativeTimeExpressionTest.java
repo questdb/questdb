@@ -74,7 +74,9 @@ import java.util.regex.Pattern;
  * time or fails to.
  */
 public class NativeTimeExpressionTest extends AbstractCairoTest {
-    /** Tick expressions that an exchange filters. */
+    /**
+     * Tick expressions that an exchange filters.
+     */
     private static final String[] CALENDAR_TICKS = {
             "2025#XNYS", "2025-W05#XNYS", "2025-W06#XHKG", "2025-01-24T03:59#XHKG", "2025-01-24T04:00#XHKG", "2025-01-24T14:29:59.999999999#XNYS", "2025-01-24T14:30:00.000000001#XNYS",
             "2025-01-24T21:00:00.000000000#XNYS", "2025-01-24T20:59:59.999999#XNYS", "2025-01-24@-05:00#XNYS;1h", "2025-01-[24..28]T15:00@-05:00#XNYS;1h", "2025-01-25#XNYS;1h", "2025-01-24#XNYS;-1h",
@@ -85,11 +87,17 @@ public class NativeTimeExpressionTest extends AbstractCairoTest {
     };
     private static final String COLUMNS = "t, o, n, m, d, e, l, i, c, z, y, p, s, v";
     private static final long DAY = 86_400_000_000L;
-    /** The rows of each tick expression, with another key. */
+    /**
+     * The rows of each tick expression, with another key.
+     */
     private static final int TICK_PROBES = 12;
-    /** Characters DATEADD and DATEDIFF take for a unit, and others. */
+    /**
+     * Characters DATEADD and DATEDIFF take for a unit, and others.
+     */
     private static final String UNITS = "nuUTsmhHdwMyYDx \u0000\u00e9\u016d";
-    /** Tick expressions with the parts and the errors that the random ones have rarely. */
+    /**
+     * Tick expressions with the parts and the errors that the random ones have rarely.
+     */
     private static final String[] TICKS = {
             "2024", "2024-02", "2024-02-29", "2024-02-29T10", "2024-02-29T10:11:12.5", "2024-02-29T10:11:12.123456001Z", "2024-02-29T10:11:12.123456789Z", "0", "1709201472000000", " 0", "-1",
             "9223372036854775807", "", " ", "[]", "[ ]", "[2024", "2024]", "2024-[01", "[2024-01-01,]", "[,2024-01-01]", "2024-[]", "2024-[02..01]", "2024-[a]", "2024-[1.2]", "2024-[1,,2]",
@@ -364,7 +372,9 @@ public class NativeTimeExpressionTest extends AbstractCairoTest {
         compareAll(projections);
     }
 
-    /** The names of months, days and halves of the day in the locale of the server. */
+    /**
+     * The names of months, days and halves of the day in the locale of the server.
+     */
     @Test
     public void testLocales() throws Exception {
         assertMemoryLeak(() -> {
@@ -389,7 +399,9 @@ public class NativeTimeExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** Microseconds meet nanoseconds as nanoseconds in every operation that compares, whichever side has them. */
+    /**
+     * Microseconds meet nanoseconds as nanoseconds in every operation that compares, whichever side has them.
+     */
     @Test
     public void testMixedPrecisions() throws Exception {
         final long micro = 1_709_201_472_123_456L;
@@ -474,7 +486,9 @@ public class NativeTimeExpressionTest extends AbstractCairoTest {
         compareAll(projections);
     }
 
-    /** A symbol equals an instant that its text spells in the type of the instant, and no other. */
+    /**
+     * A symbol equals an instant that its text spells in the type of the instant, and no other.
+     */
     @Test
     public void testSymbols() throws Exception {
         assertMemoryLeak(() -> {
@@ -560,7 +574,9 @@ public class NativeTimeExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** The exchanges that a tick expression names, of a service that knows two. */
+    /**
+     * The exchanges that a tick expression names, of a service that knows two.
+     */
     @Test
     public void testTickCalendars() throws Exception {
         setCurrentMicros(1_737_727_872_123_456L);
@@ -662,7 +678,9 @@ public class NativeTimeExpressionTest extends AbstractCairoTest {
         compareAll(projections);
     }
 
-    /** Every zone, around the changes of its offset and in years that only its rules know. */
+    /**
+     * Every zone, around the changes of its offset and in years that only its rules know.
+     */
     @Test
     public void testZoneTransitions() throws Exception {
         assertMemoryLeak(() -> {
@@ -708,7 +726,9 @@ public class NativeTimeExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** Checks that {@code expression} is what {@code predicate} tells of the values of each row. */
+    /**
+     * Checks that {@code expression} is what {@code predicate} tells of the values of each row.
+     */
     private static void assertPairs(NativeExpressionComparison x, String expression, ObjList<Long> left, ObjList<Long> right, BiPredicate<Long, Long> predicate) throws Exception {
         final String[] expected = new String[left.size()];
         for (int i = 0; i < expected.length; i++) {
@@ -725,7 +745,9 @@ public class NativeTimeExpressionTest extends AbstractCairoTest {
         return sink.toString();
     }
 
-    /** Compares the engine with the batch engine's kernels on {@code SELECT <projection> FROM t}. */
+    /**
+     * Compares the engine with the batch engine's kernels on {@code SELECT <projection> FROM t}.
+     */
     private static void compare(String projection) throws Exception {
         comparison().compare(projection);
     }
@@ -738,7 +760,9 @@ public class NativeTimeExpressionTest extends AbstractCairoTest {
         compareAll(array);
     }
 
-    /** Compares every projection, and reports each that differs. */
+    /**
+     * Compares every projection, and reports each that differs.
+     */
     private static void compareAll(String... projections) throws Exception {
         assertMemoryLeak(() -> {
             createTable();
@@ -805,7 +829,9 @@ public class NativeTimeExpressionTest extends AbstractCairoTest {
         }
     }
 
-    /** Compares each text of {@code texts} as the element of an IN. */
+    /**
+     * Compares each text of {@code texts} as the element of an IN.
+     */
     private static void compareTicks(Rnd rnd, ObjList<String> texts) throws Exception {
         createEmptyTable();
         final String[] keys = {"t", "n", "d"};
@@ -949,7 +975,9 @@ public class NativeTimeExpressionTest extends AbstractCairoTest {
         row.putTimestamp(column, values.getQuick(i % values.size()));
     }
 
-    /** A tick expression of random parts, and at times with a character that does not belong there. */
+    /**
+     * A tick expression of random parts, and at times with a character that does not belong there.
+     */
     private static String tickExpression(Rnd rnd) {
         while (true) {
             final StringSink sink = new StringSink();
@@ -1000,7 +1028,8 @@ public class NativeTimeExpressionTest extends AbstractCairoTest {
             case 1 -> pick(rnd, "-W01", "-W[01..03]", "-W[51..53]", "-W[9]", "-W54");
             case 2 -> pick(rnd, "-W01-1", "-W09-[1..7]", "-W[01,53]-[2,4]", "-W10-[6..8]");
             case 3, 4 -> pick(rnd, "-02", "-[01,02]", "-[01..12]", "-2", "-13", "-[3,1]", "-[02]");
-            default -> pick(rnd, "-02", "-02", "-[01,02]", "-[1..3]", "-12") + pick(rnd, "-29", "-29", "-[01..05]", "-[28..31]", "-[5,1,3]", "-[1 .. 4, 7]", "-1", "-30", "-[27..29]", "-[29]");
+            default ->
+                    pick(rnd, "-02", "-02", "-[01,02]", "-[1..3]", "-12") + pick(rnd, "-29", "-29", "-[01..05]", "-[28..31]", "-[5,1,3]", "-[1 .. 4, 7]", "-1", "-30", "-[27..29]", "-[29]");
         };
     }
 
@@ -1044,7 +1073,9 @@ public class NativeTimeExpressionTest extends AbstractCairoTest {
         return values[rnd.nextInt(values.length)];
     }
 
-    /** A text of row {@code row}: that of an instant of the row to some number of digits, or one of {@link #TIMES}. */
+    /**
+     * A text of row {@code row}: that of an instant of the row to some number of digits, or one of {@link #TIMES}.
+     */
     private static String time(Rnd rnd, int row, long micros, long nanos, long millis) {
         final StringSink sink = new StringSink();
         switch (row % 5) {

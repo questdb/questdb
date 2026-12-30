@@ -55,7 +55,9 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
-/** Built-in windows read each partition key before committing the corresponding row update. */
+/**
+ * Built-in windows read each partition key before committing the corresponding row update.
+ */
 public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
 
     /**
@@ -66,7 +68,9 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
     public interface RowsFrames {
     }
 
-    /** Re-reading a suspended argument on its current row does not repeat a window update. */
+    /**
+     * Re-reading a suspended argument on its current row does not repeat a window update.
+     */
     public abstract static class ResumableArguments extends AbstractWindowFunctionFactory {
     }
 
@@ -89,6 +93,7 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
         final long wrapped = idx - capacity;
         return wrapped + (capacity & (wrapped >> 63));
     }
+
     @Override
     public boolean isWindow() {
         return true;
@@ -155,6 +160,7 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
                     .put("` with the argument type: ").put(ColumnType.nameOf(argType));
         }
     }
+
     // Reject SYMBOL arguments that the parser routes to these TIMESTAMP factories via implicit casting.
     // These functions preserve the argument's type for timestamp precision, so a SYMBOL argument
     // would produce a column that advertises SYMBOL but stores a long without a symbol table.

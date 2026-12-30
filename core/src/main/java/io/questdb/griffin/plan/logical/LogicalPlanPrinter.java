@@ -379,13 +379,16 @@ public final class LogicalPlanPrinter {
         sink.put(']');
     }
 
-    /** Prints a constant; a NULL of text, INT or CHAR prints as legacy's plan prints it, not as a value. */
+    /**
+     * Prints a constant; a NULL of text, INT or CHAR prints as legacy's plan prints it, not as a value.
+     */
     private void constant(ConstantExpression constant) {
         final int type = constant.getDataType();
         switch (ColumnType.tagOf(type)) {
             case ColumnType.NULL -> sink.put("null");
             case ColumnType.BOOLEAN -> sink.put(constant.getLongValue() != 0);
-            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.LONG, ColumnType.DATE -> sink.put(constant.getLongValue());
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.LONG, ColumnType.DATE ->
+                    sink.put(constant.getLongValue());
             case ColumnType.INT -> sink.put((int) constant.getLongValue());
             case ColumnType.CHAR -> {
                 final char value = (char) constant.getLongValue();
@@ -507,10 +510,8 @@ public final class LogicalPlanPrinter {
             case ColumnType.FLOAT, ColumnType.DOUBLE -> sink.put(Double.longBitsToDouble(l0));
             case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64 ->
                     appendNonNegativeLongDecimal(l0, ColumnType.getDecimalScale(orderType));
-            case ColumnType.DECIMAL128 ->
-                    appendUnsignedDecimal(ColumnType.getDecimalScale(orderType), l0, l1, 0, 0);
-            case ColumnType.DECIMAL256 ->
-                    appendUnsignedDecimal(ColumnType.getDecimalScale(orderType), l0, l1, l2, l3);
+            case ColumnType.DECIMAL128 -> appendUnsignedDecimal(ColumnType.getDecimalScale(orderType), l0, l1, 0, 0);
+            case ColumnType.DECIMAL256 -> appendUnsignedDecimal(ColumnType.getDecimalScale(orderType), l0, l1, l2, l3);
             default -> sink.put(l0);
         }
     }
@@ -1110,6 +1111,7 @@ public final class LogicalPlanPrinter {
         }
         sink.put(']');
     }
+
     /**
      * Prints the call as SQL writes it, with the parentheses the SQL parser's operator precedence requires.
      */

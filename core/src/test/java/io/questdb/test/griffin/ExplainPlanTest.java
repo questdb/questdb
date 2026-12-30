@@ -232,12 +232,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  8 |     └─Build            |         |       1 |
                         |  9 |       └─Table Scan     | table_2 |       1 |
                         ---------------------------------------------------
-
+                        
                           0 - columns: [a.name, a.age, b.address, a.ts, dateadd('m', -1, b.ts), dateadd('m', 1, b.ts) AS dateadd1]
                           1 - filter: a.ts >= dateadd('m', -1, b2.ts)
                           3 - filter: a.ts >= dateadd('m', -1, b.ts) AND a.ts <= dateadd('m', 1, b.ts)
                           7 - filter: b.age = 10
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -284,11 +284,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  6 |   └─Build                 |         |       1 |
                         |  7 |     └─Table Scan          | table_2 |       1 |
                         ------------------------------------------------------
-
+                        
                           0 - columns: [a.name, a.age, b.address, a.ts, dateadd('m', -1, b.ts), dateadd('m', 1, b.ts) AS dateadd1]
                           1 - filter: a.ts >= dateadd('m', -1, b2.ts) AND b.age = 10
                           2 - filter: a.ts >= dateadd('m', -1, b.ts) AND a.ts <= dateadd('m', 1, b.ts)
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -333,12 +333,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  7 |     └─Build          |         |       1 |
                         |  8 |       └─Table Scan   | table_2 |       1 |
                         -------------------------------------------------
-
+                        
                           0 - columns: [a.name, a.age, b.address, a.ts, dateadd('m', -1, b.ts), dateadd('m', 1, b.ts) AS dateadd1]
                           1 - filter: a.ts >= dateadd('m', -1, b2.ts)
                           3 - condition: a.age = b.age
                               filter: a.ts >= dateadd('m', -1, b.ts) AND a.ts <= dateadd('m', 1, b.ts)
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -381,10 +381,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |   └─Build               |         |       1 |
                         |  4 |     └─Table Scan        | table_2 |       1 |
                         ----------------------------------------------------
-
+                        
                           0 - columns: [a.name, a.age, b.address, a.ts, dateadd('m', -1, b.ts), dateadd('m', 1, b.ts) AS dateadd1]
                           1 - filter: a.ts >= dateadd('m', -1, b.ts) AND a.ts <= dateadd('m', 1, b.ts) AND a.age = 10
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -419,11 +419,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |   └─Build               |         |       1 |
                         |* 4 |     └─Table Scan        | table_2 |       1 |
                         ----------------------------------------------------
-
+                        
                           0 - columns: [a.name, a.age, b.address, a.ts]
                           1 - filter: a.ts >= dateadd('m', -1, b.ts) AND a.ts <= dateadd('m', 1, b.ts)
                           4 - filter: b.age = 10
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -459,11 +459,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  4 |     └─Build        |         |       1 |
                         |* 5 |       └─Table Scan | table_2 |       1 |
                         -----------------------------------------------
-
+                        
                           0 - columns: [a.name, a.age, b.address, a.ts, dateadd('m', -1, b.ts), dateadd('m', 1, b.ts) AS dateadd1]
                           1 - filter: a.ts >= dateadd('m', -1, b.ts) AND a.ts <= dateadd('m', 1, b.ts)
                           5 - filter: b.age = 10
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -505,10 +505,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  4 |     └─Build        |         |       1 |
                         |  5 |       └─Table Scan | table_2 |       1 |
                         -----------------------------------------------
-
+                        
                           0 - columns: [a.name, a.age, b.address, a.ts]
                           1 - filter: a.ts >= dateadd('m', -1, b.ts) AND a.ts <= dateadd('m', 1, b.ts) AND a.age * b.age = 10
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -541,11 +541,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  4 |     └─Build               |         |       1 |
                         |  5 |       └─Table Scan        | table_2 |       1 |
                         ------------------------------------------------------
-
+                        
                           0 - columns: [a.name, a.age, b.address, a.ts]
                           1 - filter: a.age * coalesce(b.age, 1) = 10
                           2 - filter: a.ts >= dateadd('m', -1, b.ts) AND a.ts <= dateadd('m', 1, b.ts)
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -581,11 +581,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |   └─Build               |         |       1 |
                         |  4 |     └─Table Scan        | table_2 |       1 |
                         ----------------------------------------------------
-
+                        
                           0 - columns: [a.name, a.age, b.address, a.ts, dateadd('m', -1, b.ts), dateadd('m', 1, b.ts) AS dateadd1]
                           1 - filter: a.ts >= dateadd('m', -1, b.ts) AND a.ts <= dateadd('m', 1, b.ts)
                           2 - filter: a.age = 10
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -620,7 +620,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tango |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [[](arr1, 1)]
                             """)
                     .assertsPlan(commonPart1 + "arr1[1]" + commonPart2);
@@ -633,7 +633,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tango |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [[](arr1, 1 : 1)]
                             """)
                     .assertsPlan(commonPart1 + "arr1[1:1]" + commonPart2);
@@ -646,7 +646,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tango |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [[](arr3, 1 : 1, 2 : 3, :(4))]
                             """)
                     .assertsPlan(commonPart1 + "arr3[1:1,2:3,4:]" + commonPart2);
@@ -659,7 +659,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tango |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [array(1.0, 2) AS ARRAY]
                             """)
                     .assertsPlan(commonPart1 + "ARRAY[1.0,2.0]" + commonPart2);
@@ -672,7 +672,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tango |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [array(array(1.0, 2), array(3.0, 4)) AS ARRAY]
                             """)
                     .assertsPlan(commonPart1 + "ARRAY[ARRAY[1.0,2.0],ARRAY[3.0,4.0]]" + commonPart2);
@@ -685,7 +685,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tango |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [array(a, a) AS ARRAY]
                             """)
                     .assertsPlan(commonPart1 + "ARRAY[a,a]" + commonPart2);
@@ -698,7 +698,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tango |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [array(arr1, arr1) AS ARRAY]
                             """)
                     .assertsPlan(commonPart1 + "ARRAY[arr1,arr1]" + commonPart2);
@@ -711,7 +711,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tango |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [array([](arr1, 1 : 2), [](arr2, 1)) AS ARRAY]
                             """)
                     .assertsPlan(commonPart1 + "ARRAY[arr1[1:2],arr2[1]]" + commonPart2);
@@ -724,7 +724,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tango |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [transpose(arr2)]
                             """)
                     .assertsPlan(commonPart1 + "transpose(arr2)" + commonPart2);
@@ -737,7 +737,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tango |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [arr2 * transpose(arr2) AS column]
                             """)
                     .assertsPlan(commonPart1 + "arr2*transpose(arr2)" + commonPart2);
@@ -762,10 +762,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |     ├─Table Scan           | a     |       1 |
                             |  4 |     └─Table Scan           | b     |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, b.i AS i1, b.ts AS ts1]
                               1 - filter: a.i = b.ts::INT
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -801,10 +801,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |     ├─Table Scan           | a     |       1 |
                             |  4 |     └─Table Scan           | b     |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - columns: [a.ts, b.ts AS ts1, a.i, b.i AS i1]
                               1 - filter: a.i / 10 = b.i
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -839,9 +839,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   ├─Table Scan           | a     |       1 |
                             |  3 |   └─Table Scan           | b     |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, b.i AS i1, b.ts AS ts1]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -876,10 +876,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |   └─Limit         |       |       1 |
                             |  4 |     └─Table Scan  | b     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, _xQdbA1.i AS i1, _xQdbA1.ts AS ts1]
                               3 - limit: 10
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -915,10 +915,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |   └─Sort          |       |       1 |
                             |  4 |     └─Table Scan  | b     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, _xQdbA1.i AS i1, _xQdbA1.ts AS ts1]
                               3 - keys: [ts, i]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -956,9 +956,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |   │ └─Table Scan           | b     |       1 |
                             |  5 |   └─Table Scan             | a     |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, b.i AS i1, b.ts AS ts1, c.i AS i2, c.ts AS ts2]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -997,10 +997,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |     ├─Table Scan           | a     |       1 |
                             |  4 |     └─Table Scan           | b     |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, b.i AS i1, b.ts AS ts1]
                               1 - filter: a.i = b.i
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1077,10 +1077,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  2 |   ├─Table Scan           | a     |       1 |
                                 |  3 |   └─Table Scan           | b     |       1 |
                                 ---------------------------------------------------
-
+                                
                                   0 - columns: [a.i, a.ts, b.i AS i1, b.ts AS ts1]
                                   1 - condition: a.i = b.i
-
+                                
                                 Note
                                   - output ordered by ts
                                 """)
@@ -1116,10 +1116,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |* 2 |   ├─Table Scan           | a     |       1 |
                             |  3 |   └─Table Scan           | b     |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, b.i AS i1, b.ts AS ts1]
                               2 - filter: a.i > 0
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1146,10 +1146,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |* 2 |   ├─Table Scan           | a     |       1 |
                             |  3 |   └─Table Scan           | b     |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, b.i AS i1, b.ts AS ts1]
                               2 - filter: a.i > 0
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1185,9 +1185,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   ├─Table Scan           | a     |       1 |
                             |  3 |   └─Table Scan           | b     |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, b.i AS i1, b.ts AS ts1]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1221,9 +1221,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   ├─Table Scan           | a     |       1 |
                             |  3 |   └─Table Scan           | b     |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, b.i AS i1, b.ts AS ts1]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1257,9 +1257,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   ├─Table Scan           | a     |       1 |
                             |  3 |   └─Table Scan           | b     |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [a.ts, a.i, b.i AS i1, b.ts AS ts1]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1299,7 +1299,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  0 | Limit        |       |       1 |
                                 |* 1 | └─Table Scan | y     |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - limit: :lim
                                   1 - filter: i > 0
                                 """)
@@ -1323,7 +1323,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  0 | Limit        |       |       1 |
                                 |* 1 | └─Table Scan | y     |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - limit: :lim
                                   1 - filter: i > 0
                                 """)
@@ -1359,7 +1359,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - limit: 3
                               1 - columns: [i, row_number, avg, sum, first_value]
                               2 - functions: [row_number()]
@@ -1400,7 +1400,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [rnd_float()::DOUBLE]
                           1 - count: 1
                         """)
@@ -1445,7 +1445,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |   9 |     └─Hash Build           |       |       1 |
                             |  10 |       └─Table Scan         | t2    |       1 |
                             ------------------------------------------------------
-
+                            
                                0 - columns: [t0.k, t1.k AS k1, t2.k AS k2]
                                1 - filter: t0.c = $1
                                2 - condition: t0.k = t2.k
@@ -1500,7 +1500,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  6 |     └─Hash Build         |       |       1 |
                             |  7 |       └─Table Scan       | t2    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [t0.k, t2.k AS k1]
                               1 - filter: t0.s = $1
                               2 - condition: t0.k = t2.k
@@ -1548,7 +1548,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  6 |     └─Hash Build     |       |       1 |
                             |  7 |       └─Table Scan   | tr    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [tl.c, tl.k, tr.k AS k1]
                               1 - filter: tl.c = $1
                               2 - condition: tl.k = tr.k
@@ -1595,7 +1595,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  7 |     └─Hash Build           |       |       1 |
                             |  8 |       └─Table Scan         | t2    |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - columns: [sub.k, t2.k AS k1]
                               1 - filter: sub.k = $1
                               2 - condition: sub.k = t2.k
@@ -1639,7 +1639,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: d + $1 + 4 > 10
                         """)
                 .assertsPlan("""
@@ -1661,7 +1661,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: d + 1 + 4 > 10
                         """)
                 .assertsPlan("""
@@ -1683,7 +1683,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l & 3 & 5 > 0
                         """)
                 .assertsPlan("""
@@ -1705,7 +1705,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: 4 + (d + 1) > 10
                         """)
                 .assertsPlan("""
@@ -1729,7 +1729,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |  2 |   └─Table Scan | x     |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [k, c1, c1 AS cstar, ci, cl, cd, cdat, cts]
                           1 - keys: [k]
                               values: [count() AS c1, count(i) AS ci, count(l) AS cl, count(d) AS cd, count(dat) AS cdat, count(ts) AS cts]
@@ -1761,7 +1761,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  5 |     └─Projection   |       |       1 |
                         |  6 |       └─Table Scan | a     |       1 |
                         ---------------------------------------------
-
+                        
                           0 - columns: [a.i, a.s1, a.s2, b.i AS i1, b.s1 AS s11, b.s2 AS s21]
                           1 - condition: length(a.s1) = length(b.s2)
                           2 - columns: [a.i, a.s1, a.s2, length(a.s1) AS key]
@@ -1803,7 +1803,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |   └─Build        |       |       1 |
                         |  4 |     └─Table Scan | a     |       1 |
                         -------------------------------------------
-
+                        
                           0 - columns: [a.i, b.i AS i1]
                         """)
                 .assertsPlan("""
@@ -1835,7 +1835,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  6 |   └─Build          |       |       1 |
                         |  7 |     └─Table Scan   | a     |       1 |
                         ---------------------------------------------
-
+                        
                           0 - columns: [a.i, b.i AS i1, c.i AS i2]
                         """)
                 .assertsPlan("""
@@ -1873,9 +1873,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  3 |   └─Build        |       |       1 |
                                 |  4 |     └─Table Scan | t     |       1 |
                                 -------------------------------------------
-
+                                
                                   0 - columns: [t1.x, t1.ts, t2.x AS x1, t2.ts AS ts1]
-
+                                
                                 Note
                                   - output ordered by ts
                                 """)
@@ -1927,11 +1927,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |   └─Build        |       |       1 |
                             |  5 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [t1.x, t1.ts, t2.x AS x1, t2.ts AS ts1]
                               2 - limit: 10
                               3 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -1967,10 +1967,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |   └─Build        |       |       1 |
                             |  5 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [t1.x, t1.ts, t2.x AS x1, t2.ts AS ts1]
                               2 - limit: 10
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2007,11 +2007,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  5 |     └─Build        |       |       1 |
                             |  6 |       └─Table Scan | t     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [ts desc]
                               1 - columns: [t1.x, t1.ts, t2.x AS x1, t2.ts AS ts1]
                               3 - limit: 10
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -2049,10 +2049,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |   └─Build        |       |       1 |
                             |  5 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [t1.x, t1.ts, t2.x AS x1, t2.ts AS ts1]
                               2 - limit: 10
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2083,10 +2083,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts in 2020-01-01T01:01:00Z
                                   filter: id = 42
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2106,9 +2106,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: id = 42 AND dateadd('h', -1, ts2) = '2020-01-01T00:01'::TIMESTAMP
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2128,10 +2128,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts in [2019-12-31T00:01:00Z, 294247-01-09T04:00:54.775808Z)
                                   filter: id < 42
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2151,9 +2151,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: dateadd('d', 1, ts2) >= '2020-01-01T00:01'::TIMESTAMP AND id < 42
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2173,10 +2173,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts in [2020-01-01T00:02:00Z, 2020-01-01T00:03:00.000001Z)
                                   filter: id IN (1, 2, 3)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2196,9 +2196,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: id IN (1, 2, 3) AND dateadd('m', -1, ts2) BETWEEN '2020-01-01T00:01'::TIMESTAMP AND '2020-01-01T00:02'::TIMESTAMP
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2229,7 +2229,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | test  |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [avg]
                                   values: []
                               1 - functions: [avg(event)]
@@ -2271,11 +2271,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Stream Group By |       |       1 |
                         |  2 |   └─Table Scan    | di    |       1 |
                         --------------------------------------------
-
+                        
                           0 - limit: 10
                           1 - keys: [ts]
                               values: []
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -2301,12 +2301,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Stream Group By |       |       1 |
                         |  2 |   └─Table Scan    | di    |       1 |
                         --------------------------------------------
-
+                        
                           0 - limit: 10
                           1 - keys: [ts]
                               values: []
                           2 - order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -2332,7 +2332,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Stream Group By |       |       1 |
                         |  2 |   └─Table Scan    | di    |       1 |
                         --------------------------------------------
-
+                        
                           0 - limit: 10
                           1 - keys: [ts]
                               values: []
@@ -2359,7 +2359,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Stream Group By |       |       1 |
                         |  2 |   └─Table Scan    | di    |       1 |
                         --------------------------------------------
-
+                        
                           0 - limit: -10
                           1 - keys: [ts]
                               values: []
@@ -2387,7 +2387,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Stream Group By |       |       1 |
                         |* 2 |   └─Table Scan    | di    |       1 |
                         --------------------------------------------
-
+                        
                           0 - limit: 10
                           1 - keys: [ts]
                               values: []
@@ -2416,7 +2416,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Stream Group By |       |       1 |
                         |* 2 |   └─Table Scan    | di    |       1 |
                         --------------------------------------------
-
+                        
                           0 - limit: -10
                           1 - keys: [ts]
                               values: []
@@ -2446,7 +2446,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Stream Group By |       |       1 |
                         |* 2 |   └─Table Scan    | di    |       1 |
                         --------------------------------------------
-
+                        
                           0 - limit: 10
                           1 - keys: [ts]
                               values: []
@@ -2475,7 +2475,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Stream Group By |       |       1 |
                         |* 2 |   └─Table Scan    | di    |       1 |
                         --------------------------------------------
-
+                        
                           0 - limit: -10
                           1 - keys: [ts]
                               values: []
@@ -2505,7 +2505,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Stream Group By |       |       1 |
                         |* 2 |   └─Table Scan    | di    |       1 |
                         --------------------------------------------
-
+                        
                           0 - limit: 10, 20
                           1 - keys: [ts]
                               values: []
@@ -2534,7 +2534,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |  2 |   └─Table Scan | di    |       1 |
                         -----------------------------------------
-
+                        
                           0 - keys: [x]
                               limit: 10
                           1 - keys: [x]
@@ -2564,7 +2564,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |  2 |   └─Table Scan | di    |       1 |
                         -----------------------------------------
-
+                        
                           0 - keys: [x desc]
                               limit: 10
                           1 - keys: [x]
@@ -2594,7 +2594,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |  2 |   └─Table Scan | di    |       1 |
                         -----------------------------------------
-
+                        
                           0 - limit: 10
                           1 - keys: [x]
                               values: []
@@ -2623,7 +2623,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |  2 |   └─Table Scan | di    |       1 |
                         -----------------------------------------
-
+                        
                           0 - limit: -10
                           1 - keys: [x]
                               values: []
@@ -2652,7 +2652,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |* 2 |   └─Table Scan | di    |       1 |
                         -----------------------------------------
-
+                        
                           0 - limit: 10
                           1 - keys: [x]
                               values: []
@@ -2682,7 +2682,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |* 2 |   └─Table Scan | di    |       1 |
                         -----------------------------------------
-
+                        
                           0 - limit: -10
                           1 - keys: [x]
                               values: []
@@ -2712,7 +2712,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |* 2 |   └─Table Scan | di    |       1 |
                         -----------------------------------------
-
+                        
                           0 - limit: 10
                           1 - keys: [x]
                               values: []
@@ -2742,7 +2742,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |* 2 |   └─Table Scan | di    |       1 |
                         -----------------------------------------
-
+                        
                           0 - limit: -10
                           1 - keys: [x]
                               values: []
@@ -2772,7 +2772,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |* 2 |   └─Table Scan | di    |       1 |
                         -----------------------------------------
-
+                        
                           0 - limit: 10, 20
                           1 - keys: [x]
                               values: []
@@ -2804,11 +2804,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |   └─Hash Build   |       |       1 |
                         |  4 |     └─Table Scan | a     |       1 |
                         -------------------------------------------
-
+                        
                           0 - keys: [i, s]
                               values: []
                           1 - condition: i = right.i AND s = right.s
-
+                        
                         Note
                           - operation 3 keeps the keys of its rows
                         """)
@@ -2837,9 +2837,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 | └─Hash Build   |       |       1 |
                         |  3 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - condition: i = right.i AND s = right.s
-
+                        
                         Note
                           - operation 2 keeps the keys of its rows
                         """)
@@ -2873,11 +2873,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build   |       |       1 |
                             |  5 |     └─Table Scan | a     |       1 |
                             -------------------------------------------
-
+                            
                               1 - condition: i = right.i AND ts = right.ts AND l = right.l
                               2 - limit: 10
                               3 - order: ts desc
-
+                            
                             Note
                               - operation 4 keeps the keys of its rows
                               - output ordered by ts desc
@@ -2914,10 +2914,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build   |       |       1 |
                             |  5 |     └─Table Scan | a     |       1 |
                             -------------------------------------------
-
+                            
                               1 - condition: i = right.i AND ts = right.ts AND l = right.l
                               2 - limit: 10
-
+                            
                             Note
                               - operation 4 keeps the keys of its rows
                               - output ordered by ts
@@ -2955,12 +2955,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  5 |     └─Hash Build   |       |       1 |
                             |  6 |       └─Table Scan | a     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [ts]
                               2 - condition: i = right.i AND ts = right.ts AND l = right.l
                               3 - limit: 10
                               4 - order: ts desc
-
+                            
                             Note
                               - operation 5 keeps the keys of its rows
                               - output ordered by ts
@@ -3000,11 +3000,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  5 |     └─Hash Build   |       |       1 |
                             |  6 |       └─Table Scan | a     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [ts desc]
                               2 - condition: i = right.i AND ts = right.ts AND l = right.l
                               3 - limit: 10
-
+                            
                             Note
                               - operation 5 keeps the keys of its rows
                               - output ordered by ts desc
@@ -3050,10 +3050,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Stream Group By        |       |       1 |
                         |  2 |   └─Table Scan           | tab   |       1 |
                         ---------------------------------------------------
-
+                        
                           1 - keys: [timestamp_floor_utc('30s', ts, null, '00:00', null) AS ts, k]
                               values: [avg(v)]
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -3113,7 +3113,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Projection      |               |       1 |
                         |  2 |   └─Function Scan | long_sequence |       1 |
                         ----------------------------------------------------
-
+                        
                           1 - columns: [x, 1 AS 1]
                           2 - count: 10
                         """)
@@ -3165,12 +3165,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Frame Scan    | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('15m', ts, null, '00:00', null) AS ts, id]
                                   values: [last(val)]
                               1 - filter: id = 'XXX'
                                   selectivity: at least 1 of 1 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3285,7 +3285,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Projection      |               |       1 |
                             |  2 |   └─Function Scan | long_sequence |       1 |
                             ----------------------------------------------------
-
+                            
                               1 - columns: [x, 1 AS 1]
                               2 - count: 10
                             """)
@@ -3399,7 +3399,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | ├─Table Scan | a     |       1 |
                         |* 2 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           2 - filter: i = 0
                         """)
                 .assertsPlan("""
@@ -3431,7 +3431,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  5 |       └─Sort         |       |       1 |
                         |  6 |         └─Table Scan | a     |       1 |
                         -----------------------------------------------
-
+                        
                           0 - columns: [a.i, a.s, b.i AS i1]
                           1 - condition: a.i = b.i
                           4 - columns: [i]
@@ -3467,7 +3467,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Limit        |       |       1 |
                             |  1 | └─Table Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - limit: 10
                             """)
                     .assertsPlan("""
@@ -3492,7 +3492,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Update       | a     |       1 |
                             |  1 | └─Table Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - set: [1 AS l, 10.1 AS d]
                             """)
                     .assertsPlan("""
@@ -3523,7 +3523,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - set: [1 AS l1, b.d2 AS d1]
                               1 - condition: a.l1 = b.l2
                             """)
@@ -3571,7 +3571,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |* 1 | └─Filter       |        |       1 |
                         |  2 |   └─Empty Scan | trades |       1 |
                         ------------------------------------------
-
+                        
                           0 - set: [0 AS amount]
                           1 - filter: ts IN ('2022-11-11')
                         """)
@@ -3596,7 +3596,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Update          | a     |       1 |
                         |* 1 | └─Interval Scan | a     |       1 |
                         ------------------------------------------
-
+                        
                           0 - set: [20 AS l, d + rnd_double() AS d]
                           1 - intervals: ts > dateadd('d', 1, now())
                               filter: d < 100.0
@@ -3629,7 +3629,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(value)]
                                   partition by: [key]
@@ -3654,7 +3654,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(value)]
                                   partition by: [key]
@@ -3679,7 +3679,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(value)]
                                   partition by: [key]
@@ -4109,7 +4109,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [1 AS 1]
                           1 - count: 1
                         """)
@@ -4194,13 +4194,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   └─Limit           |        |       1 |
                         |* 3 |     └─Interval Scan | trades |       1 |
                         -----------------------------------------------
-
+                        
                           0 - columns: [x, btcusd]
                           1 - values: [last(timestamp) AS x, last(price) AS btcusd]
                           2 - limit: -1
                           3 - intervals: timestamp > dateadd('m', -30, now())
                               filter: symbol = 'BTC-USD'
-
+                        
                         Note
                           - output ordered by x
                         """)
@@ -4256,7 +4256,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Index Scan | trips |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [count desc]
                               1 - keys: [s]
                                   values: [count()]
@@ -4286,7 +4286,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count()]
                               1 - filter: s IS NOT NULL
@@ -4310,7 +4310,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count()]
                               1 - filter: s NOT IN (null, 'A1000')
@@ -4336,7 +4336,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count()]
                               1 - filter: s IS NOT NULL AND s != :s1
@@ -4360,7 +4360,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count()]
                               1 - filter: l != 0 AND s IS NOT NULL
@@ -4384,7 +4384,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count()]
                               1 - filter: s IS NOT NULL OR l != 0
@@ -4408,7 +4408,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count()]
                               1 - filter: l != 0 AND s IS NOT NULL
@@ -4432,7 +4432,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count()]
                               1 - filter: l != 0 OR s IS NOT NULL
@@ -4456,7 +4456,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count()]
                               1 - filter: l > 100 OR l != 0 AND s IS NOT NULL
@@ -4480,7 +4480,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count()]
                               1 - filter: l > 100 OR l != 0 AND s NOT IN (null, 'A1000', 'A2000')
@@ -4507,7 +4507,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count()]
                               1 - filter: l > 100 OR l != 0 AND s NOT IN (null, 'A1000', :s1)
@@ -4539,7 +4539,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count()]
                               1 - filter: s IS NOT NULL
@@ -4566,7 +4566,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count()]
                               1 - filter: s IS NOT NULL
@@ -4590,7 +4590,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count()]
                               1 - filter: s NOT IN (null, 'A1000')
@@ -4616,7 +4616,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count()]
                               1 - filter: s IS NOT NULL AND s != :s1
@@ -4640,7 +4640,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count()]
                               1 - filter: s IS NOT NULL AND l != 0
@@ -4664,7 +4664,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count()]
                               1 - filter: s IS NOT NULL OR l != 0
@@ -4688,7 +4688,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count()]
                               1 - filter: l != 0 AND s IS NOT NULL
@@ -4712,7 +4712,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count()]
                               1 - filter: l != 0 OR s IS NOT NULL
@@ -4736,7 +4736,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count()]
                               1 - filter: l > 100 OR l != 0 AND s IS NOT NULL
@@ -4763,7 +4763,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | trips |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   values: [count()]
                               1 - filter: l > 100 OR l != 0 AND s NOT IN (null, 'A1000', :s1)
@@ -4833,7 +4833,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |                  |       1 |
                             |* 1 | └─Frame Scan | reference_prices |       1 |
                             --------------------------------------------------
-
+                            
                               0 - keys: [referencePriceType]
                                   values: [count()]
                               1 - key filter: venue IN ('VENUE1', 'VENUE2')
@@ -4861,7 +4861,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |                  |       1 |
                             |* 1 | └─Frame Scan | reference_prices |       1 |
                             --------------------------------------------------
-
+                            
                               0 - keys: [referencePriceType]
                                   values: [count()]
                               1 - key filter: venue IN ('VENUE1', 'VENUE2')
@@ -4897,7 +4897,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  5 |       └─Limit        |       |       1 |
                                 |* 6 |         └─Table Scan | a     |       1 |
                                 -----------------------------------------------
-
+                                
                                   0 - columns: [a.l, b.l AS l1]
                                   1 - condition: a.l = b.l
                                   4 - filter: b.l + b.l > 0
@@ -4944,7 +4944,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  4 |     └─Limit        |       |       1 |
                                 |  5 |       └─Table Scan | a     |       1 |
                                 ---------------------------------------------
-
+                                
                                   0 - columns: [a.l, _xQdbA1.l AS l1]
                                   1 - condition: a.l = _xQdbA1.l
                                   4 - limit: 40
@@ -5055,7 +5055,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  5 |     └─Projection   |       |       1 |
                                 |* 6 |       └─Table Scan | tabb  |       1 |
                                 ---------------------------------------------
-
+                                
                                   0 - columns: [taba.a1, taba.a2, tabb.b1, tabb.b2]
                                   1 - condition: taba.a1 = tabb.b1 AND taba.a2 = tabb.b2 AND abs(taba.a2 + 1) = abs(tabb.b2)
                                   2 - columns: [taba.a1, taba.a2, abs(taba.a2 + 1) AS key]
@@ -5543,7 +5543,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [b]
                               values: [min(l)]
                         """)
@@ -5569,7 +5569,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [concat(b1, b2)]
                               values: [min(l)]
                         """)
@@ -5596,7 +5596,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |* 1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [b]
                               values: [min(l)]
                           1 - filter: b = true
@@ -5623,7 +5623,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [d]
                               values: [min(l)]
                         """)
@@ -5649,7 +5649,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [f]
                               values: [min(l)]
                         """)
@@ -5675,7 +5675,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [hour(ts)]
                               values: [min(d)]
                         """)
@@ -5700,7 +5700,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |* 1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [hour(ts)]
                               values: [min(d)]
                           1 - filter: d > 0
@@ -5738,7 +5738,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |  2 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [min, hour]
                           1 - keys: [hour(ts)]
                               values: [min(d)]
@@ -5766,7 +5766,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |  2 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [min, i]
                           1 - keys: [i]
                               values: [min(d)]
@@ -5794,7 +5794,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |  2 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [i, i AS i1, min]
                           1 - keys: [i]
                               values: [min(d)]
@@ -5822,7 +5822,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |  2 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [i, max - min AS delta]
                           1 - keys: [i]
                               values: [min(l), max(l)]
@@ -5851,7 +5851,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |  2 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [min, i * 42 AS column]
                           1 - keys: [i]
                               values: [min(d)]
@@ -5879,7 +5879,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s AS symbol]
                               values: [count()]
                         """)
@@ -5904,7 +5904,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               values: [count()]
                         """)
@@ -5937,13 +5937,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | b     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [d]
                                   values: [max(i)]
                               1 - keys: [i, d]
                                   values: []
                               2 - condition: i = right.j AND d = right.e
-
+                            
                             Note
                               - operation 4 keeps the keys of its rows
                             """)
@@ -5982,13 +5982,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | b     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [d]
                                   values: [max(i)]
                               1 - keys: [i, d]
                                   values: []
                               2 - condition: i = right.j AND d = right.e
-
+                            
                             Note
                               - operation 4 keeps the keys of its rows
                             """)
@@ -6022,7 +6022,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |     ├─Table Scan | a     |       1 |
                         |  4 |     └─Table Scan | a     |       1 |
                         -------------------------------------------
-
+                        
                           0 - keys: [d]
                               values: [max(i)]
                           1 - keys: [i, d]
@@ -6055,7 +6055,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   ├─Table Scan | a     |       1 |
                         |  3 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - keys: [d]
                               values: [max(i)]
                         """)
@@ -6084,7 +6084,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [l]
                               values: [min(d)]
                         """)
@@ -6110,7 +6110,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [i]
                               values: []
                         """)
@@ -6135,7 +6135,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |* 1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [i]
                               values: []
                           1 - filter: d < 42
@@ -6161,7 +6161,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [i]
                               values: []
                         """)
@@ -6186,7 +6186,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [i, j]
                               values: []
                         """)
@@ -6211,7 +6211,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |* 1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [i, j]
                               values: []
                           1 - filter: d > 42
@@ -6237,7 +6237,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               values: []
                         """)
@@ -6262,7 +6262,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |* 1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               values: []
                           1 - filter: d = 42
@@ -6288,7 +6288,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               values: []
                         """)
@@ -6313,7 +6313,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |* 1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               values: []
                           1 - filter: s LIKE '%foobar%'
@@ -6339,7 +6339,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [min(d)]
                         """)
                 .assertsPlan("""
@@ -6367,7 +6367,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |   └─Hash Build   |       |       1 |
                         |  4 |     └─Table Scan | a     |       1 |
                         -------------------------------------------
-
+                        
                           0 - values: [max(a.i)]
                           1 - condition: a.i = b.i
                         """)
@@ -6402,7 +6402,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [first(gb), last(gb), first(gs) AS first1, last(gs) AS last1, first(gi) AS first2, last(gi) AS last2, first(gl) AS first3, last(gl) AS last3]
                         """)
                 .assertsPlan("""
@@ -6427,7 +6427,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |* 1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [first(gb), last(gb), first(gs) AS first1, last(gs) AS last1, first(gi) AS first2, last(gi) AS last2, first(gl) AS first3, last(gl) AS last3]
                           1 - filter: i > 42
                         """)
@@ -6454,7 +6454,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |  2 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [max - min AS column]
                           1 - values: [min(i), max(i)]
                         """)
@@ -6482,7 +6482,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [min(d), max(d * d)]
                         """)
                 .assertsPlan("""
@@ -6507,7 +6507,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [max(d + 1)]
                         """)
                 .assertsPlan("""
@@ -6532,7 +6532,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [count(), max(i), min(d)]
                         """)
                 .assertsPlan("""
@@ -6557,7 +6557,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [first(10), last(d), avg(10), min(10), max(10)]
                         """)
                 .assertsPlan("""
@@ -6582,7 +6582,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |* 1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [max(i)]
                           1 - filter: i < 10
                         """)
@@ -6608,7 +6608,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [max(i)]
                         """)
                 .assertsPlan("""
@@ -6634,7 +6634,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Top K        |       |       1 |
                         |  2 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - values: [max(i)]
                           1 - keys: [d]
                               limit: 10
@@ -6664,7 +6664,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   ├─Table Scan | a     |       1 |
                         |  3 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - values: [max(i)]
                         """)
                 .assertsPlan("""
@@ -6691,7 +6691,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [concat(s1, s2) AS s]
                               values: [avg(l) AS a]
                         """)
@@ -6718,7 +6718,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |* 1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [concat(s1, s2) AS s]
                               values: [avg(l) AS a]
                           1 - filter: l > 42
@@ -6746,7 +6746,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               values: [avg(l) AS a]
                         """)
@@ -6772,7 +6772,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |  2 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [s, max - min AS a]
                           1 - keys: [s]
                               values: [min(l), max(l)]
@@ -6800,7 +6800,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s::SYMBOL]
                               values: [avg(l) AS a]
                         """)
@@ -6827,7 +6827,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   └─Subquery #1  |       |       1 |
                         |* 3 |     └─Table Scan | a     |       1 |
                         -------------------------------------------
-
+                        
                           0 - keys: [s]
                               values: [avg(l) AS a]
                           1 - filter: s IN (subquery #1)
@@ -6861,7 +6861,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |  2 |   └─Table Scan | di    |       1 |
                         -----------------------------------------
-
+                        
                           0 - keys: [x]
                               limit: 10
                           1 - keys: [x]
@@ -6891,7 +6891,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |  2 |   └─Table Scan | di    |       1 |
                         -----------------------------------------
-
+                        
                           0 - keys: [y desc]
                               limit: 1
                           1 - keys: [y]
@@ -6922,7 +6922,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |  2 |   └─Table Scan | di    |       1 |
                         -----------------------------------------
-
+                        
                           0 - keys: [c]
                               limit: 42
                           1 - keys: [y]
@@ -6955,7 +6955,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | di    |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [c]
                                   limit: 42
                               1 - keys: [y]
@@ -6989,13 +6989,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   └─Group By     |       |       1 |
                         |  3 |     └─Table Scan | di    |       1 |
                         -------------------------------------------
-
+                        
                           0 - columns: [y, 42 AS 42, c]
                           1 - keys: [c]
                               limit: 42
                           2 - keys: [y]
                               values: [count() AS c]
-
+                        
                         Note
                           - operation 0 computes the rows the sort below it emits
                         """)
@@ -7027,7 +7027,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   └─Group By     |       |       1 |
                         |  3 |     └─Table Scan | di    |       1 |
                         -------------------------------------------
-
+                        
                           0 - columns: [y, c]
                           1 - keys: [c]
                               limit: 42
@@ -7061,7 +7061,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   └─Group By     |       |       1 |
                         |  3 |     └─Table Scan | di    |       1 |
                         -------------------------------------------
-
+                        
                           0 - columns: [y, c]
                           1 - keys: [ts]
                               limit: 13
@@ -7095,13 +7095,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   └─Group By     |       |       1 |
                         |  3 |     └─Table Scan | di    |       1 |
                         -------------------------------------------
-
+                        
                           0 - columns: [ts, 42 AS 42, c]
                           1 - keys: [ts]
                               limit: 2
                           2 - keys: [ts]
                               values: [count() AS c]
-
+                        
                         Note
                           - operation 0 computes the rows the sort below it emits
                           - output ordered by ts
@@ -7133,7 +7133,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |  2 |   └─Table Scan | di    |       1 |
                         -----------------------------------------
-
+                        
                           0 - keys: [c]
                               limit: 2
                           1 - keys: [i]
@@ -7163,7 +7163,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |  2 |   └─Table Scan | di    |       1 |
                         -----------------------------------------
-
+                        
                           0 - keys: [x desc]
                               limit: 10
                           1 - keys: [x]
@@ -7193,7 +7193,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |  2 |   └─Table Scan | di    |       1 |
                         -----------------------------------------
-
+                        
                           0 - limit: 10
                           1 - keys: [x]
                               values: [count()]
@@ -7221,7 +7221,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |  2 |   └─Table Scan | di    |       1 |
                         -----------------------------------------
-
+                        
                           0 - limit: -10
                           1 - keys: [x]
                               values: [count()]
@@ -7249,7 +7249,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |* 2 |   └─Table Scan | di    |       1 |
                         -----------------------------------------
-
+                        
                           0 - limit: 10
                           1 - keys: [x]
                               values: [count()]
@@ -7279,7 +7279,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |* 2 |   └─Table Scan | di    |       1 |
                         -----------------------------------------
-
+                        
                           0 - limit: -10
                           1 - keys: [x]
                               values: [count()]
@@ -7309,7 +7309,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |* 2 |   └─Table Scan | di    |       1 |
                         -----------------------------------------
-
+                        
                           0 - limit: 10
                           1 - keys: [x]
                               values: [count()]
@@ -7339,7 +7339,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |* 2 |   └─Table Scan | di    |       1 |
                         -----------------------------------------
-
+                        
                           0 - limit: -10
                           1 - keys: [x]
                               values: [count()]
@@ -7369,7 +7369,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |* 2 |   └─Table Scan | di    |       1 |
                         -----------------------------------------
-
+                        
                           0 - limit: 10, 20
                           1 - keys: [x]
                               values: [count()]
@@ -7399,13 +7399,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Stream Group By |       |       1 |
                         |* 2 |   └─Table Scan    | di    |       1 |
                         --------------------------------------------
-
+                        
                           0 - limit: 10
                           1 - keys: [ts]
                               values: [count()]
                           2 - filter: y = 5
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -7442,7 +7442,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.s1, b.s2]
                               1 - condition: a.i = b.i AND a.s1 = b.s2
                                   filter: b.i < b.i
@@ -7487,11 +7487,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  5 |   │   └─Table Scan       | tabb  |       1 |
                                 |  6 |   └─Table Scan           | tabc  |       1 |
                                 ---------------------------------------------------
-
+                                
                                   0 - columns: [taba.a1, taba.ts1, tabb.b1, tabb.b2, tabc.c1, tabc.c2, tabc.ts3]
                                   1 - condition: tabb.b1 = tabc.c1
                                   2 - condition: taba.a1 = tabb.b1
-
+                                
                                 Note
                                   - output ordered by ts1
                                 """)
@@ -7689,7 +7689,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  6 |   └─Hash Build      |       |       1 |
                             |* 7 |     └─Table Scan    | l1    |       1 |
                             ----------------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - condition: a.k = l1.k
                                   filter: true
@@ -7735,7 +7735,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  6 |   └─Hash Build      |       |       1 |
                                 |* 7 |     └─Table Scan    | l1    |       1 |
                                 ----------------------------------------------
-
+                                
                                   0 - values: [count()]
                                   1 - condition: a.k = l1.k
                                       filter: true
@@ -7782,14 +7782,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  8 |   └─Hash Build               |       |       1 |
                             |* 9 |     └─Table Scan             | l1    |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - condition: a.k = l1.k
                                   filter: true
                               2 - condition: a.k = m.k
                               3 - filter: r.y > a.x
                               9 - filter: l1.x > 1
-
+                            
                             Note
                               - operation 3 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -7837,14 +7837,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  8 |   └─Hash Build       |       |       1 |
                             |  9 |     └─Table Scan     | l2    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - condition: a.k = l2.k
                                   filter: true
                               2 - condition: a.k = l1.k
                                   filter: true
                               3 - condition: a.k = r.k
-
+                            
                             Note
                               - operation 3 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -7892,7 +7892,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  5 |   └─Hash Build   |       |       1 |
                             |* 6 |     └─Table Scan | l1    |       1 |
                             -------------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - condition: a_ts.k = l1.k
                                   filter: true
@@ -7938,7 +7938,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - condition: a.k = b.k
                                   filter: rnd_boolean()
@@ -7974,7 +7974,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  3 |   └─Hash Build   |       |       1 |
                                 |  4 |     └─Table Scan | b     |       1 |
                                 -------------------------------------------
-
+                                
                                   0 - values: [count()]
                                   1 - condition: a.k = b.k
                                       filter: rnd_boolean()
@@ -8006,7 +8006,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  3 |   └─Hash Build    |       |       1 |
                                 |  4 |     └─Table Scan  | b     |       1 |
                                 --------------------------------------------
-
+                                
                                   0 - values: [count()]
                                   1 - condition: a.k = b.k
                                       filter: b.ts < dateadd('m', -1, systimestamp())
@@ -8039,7 +8039,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  3 |   └─Hash Build    |       |       1 |
                                 |  4 |     └─Table Scan  | b     |       1 |
                                 --------------------------------------------
-
+                                
                                   0 - values: [count()]
                                   1 - condition: a.k = b.k
                                       filter: b.ts < dateadd('m', -1, systimestamp())
@@ -8072,7 +8072,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - condition: a.k = b.k
                                   filter: b.d < sysdate()
@@ -8108,12 +8108,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  6 |   └─Hash Build     |       |       1 |
                             |  7 |     └─Table Scan   | c     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - condition: b.k = c.k
                               2 - condition: a.k = b.k
                                   filter: rnd_boolean()
-
+                            
                             Note
                               - operation 6 counts matches per key
                             """)
@@ -8183,9 +8183,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | a     |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: u IN ('11111111-1111-1111-1111-111111111111', '22222222-2222-2222-2222-222222222222', '33333333-3333-3333-3333-333333333333')
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -8220,7 +8220,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |   └─Hash Build   |       |       1 |
                         |* 4 |     └─Index Scan | tb    |       1 |
                         -------------------------------------------
-
+                        
                           0 - columns: [a.akey AS ka, b.bkey AS kb, b.bv]
                           1 - condition: a.akey = b.bkey
                           2 - keys: akey = 'x'
@@ -8265,7 +8265,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |   └─Hash Build   |       |       1 |
                         |* 4 |     └─Index Scan | tb    |       1 |
                         -------------------------------------------
-
+                        
                           0 - columns: [a.akey AS k, a.av, b.bv]
                           1 - condition: a.akey = b.bkey
                           2 - keys: akey = 'x'
@@ -8480,7 +8480,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build   |        |       1 |
                             |  5 |     └─Table Scan | uuid_b |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [a.order_id, a.v, b.order_id AS order_id1, b.v AS v1]
                               1 - condition: a.order_id = b.order_id
                               2 - filter: a.order_id = rnd_uuid4()
@@ -8516,11 +8516,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |   └─Hash Build   |       |       1 |
                         |  4 |     └─Table Scan | a     |       1 |
                         -------------------------------------------
-
+                        
                           0 - keys: [i, s]
                               values: []
                           1 - condition: i = right.i AND s = right.s
-
+                        
                         Note
                           - operation 3 keeps the keys of its rows
                         """)
@@ -8550,12 +8550,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |   └─Hash Build   |       |       1 |
                         |* 4 |     └─Table Scan | a     |       1 |
                         -------------------------------------------
-
+                        
                           0 - keys: [i, s]
                               values: []
                           1 - condition: i = right.i AND s = right.s
                           4 - filter: i > 0
-
+                        
                         Note
                           - operation 3 keeps the keys of its rows
                         """)
@@ -8586,9 +8586,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 | └─Hash Build   |       |       1 |
                         |  3 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - condition: i = right.i AND s = right.s
-
+                        
                         Note
                           - operation 2 keeps the keys of its rows
                         """)
@@ -8622,11 +8622,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build   |       |       1 |
                             |  5 |     └─Table Scan | a     |       1 |
                             -------------------------------------------
-
+                            
                               1 - condition: i = right.i AND ts = right.ts AND l = right.l
                               2 - limit: 10
                               3 - order: ts desc
-
+                            
                             Note
                               - operation 4 keeps the keys of its rows
                               - output ordered by ts desc
@@ -8663,10 +8663,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build   |       |       1 |
                             |  5 |     └─Table Scan | a     |       1 |
                             -------------------------------------------
-
+                            
                               1 - condition: i = right.i AND ts = right.ts AND l = right.l
                               2 - limit: 10
-
+                            
                             Note
                               - operation 4 keeps the keys of its rows
                               - output ordered by ts
@@ -8704,12 +8704,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  5 |     └─Hash Build   |       |       1 |
                             |  6 |       └─Table Scan | a     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [ts]
                               2 - condition: i = right.i AND ts = right.ts AND l = right.l
                               3 - limit: 10
                               4 - order: ts desc
-
+                            
                             Note
                               - operation 5 keeps the keys of its rows
                               - output ordered by ts
@@ -8749,11 +8749,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  5 |     └─Hash Build   |       |       1 |
                             |  6 |       └─Table Scan | a     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [ts desc]
                               2 - condition: i = right.i AND ts = right.ts AND l = right.l
                               3 - limit: 10
-
+                            
                             Note
                               - operation 5 keeps the keys of its rows
                               - output ordered by ts desc
@@ -8788,7 +8788,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [k]
                                   values: [ksum(x), nsum(x)]
                             """)
@@ -8841,7 +8841,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |* 4 |     │ └─Interval Scan    | maps  |       1 |
                             |  5 |     └─Table Scan         | maps  |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - keys: [bits desc]
                                   limit: 10
                               1 - columns: [_xQdbA3.timestamp, _xQdbA3.cluster, _xQdbA3.alias, _xQdbA3.timestamp - maps.timestamp AS interval, (_xQdbA3.octets - maps.octets) * 8 AS bits, _xQdbA3.packets - maps.packets AS packets]
@@ -8899,7 +8899,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Sample By    |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - keys: [s]
                                   timestamp: ts
@@ -8907,7 +8907,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                   keys: [ts]
                                   values: [max(s) AS s]
                                   align: first observation
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -8944,7 +8944,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By    |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [i]
                               timestamp: ts
                           1 - order: ts desc
@@ -8971,7 +8971,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |* 4 |       ├─Table Scan    | a     |       1 |
                         |* 5 |       └─Table Scan    | a     |       1 |
                         ------------------------------------------------
-
+                        
                           0 - columns: [i]
                           1 - keys: [i]
                               timestamp: ts
@@ -9010,14 +9010,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |* 1 | └─Latest By    |       |       1 |
                         |* 2 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [ts, i]
                           1 - keys: [s]
                               timestamp: ts
                               filter: s IN ('ABC')
                           2 - filter: i > 0
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -9047,14 +9047,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |* 1 | └─Latest By    |       |       1 |
                             |* 2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i]
                               1 - keys: [s]
                                   timestamp: ts
                                   filter: s IN ('a1')
                               2 - filter: i > 0
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -9085,13 +9085,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |* 1 | └─Latest By    |       |       1 |
                             |  2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i]
                               1 - keys: [s]
                                   timestamp: ts
                                   filter: s IN ('a1')
                               2 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -9119,13 +9119,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Latest By    |       |       1 |
                             |* 1 | └─Index Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   timestamp: ts
                               1 - keys: s = 'a1'
                                   filter: i > 0
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -9149,11 +9149,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By    |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [i]
                               timestamp: ts
                           1 - order: ts desc
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -9175,12 +9175,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By    |       |       1 |
                         |* 1 | └─Index Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts
                           1 - keys: s IN ('S1', 'S2')
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -9202,12 +9202,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |* 0 | Latest By    |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts
                               filter: s IN ('S1', 'S2')
                           1 - order: ts desc
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -9232,7 +9232,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |   └─Group By     |       |       1 |
                         |  4 |     └─Table Scan | a     |       1 |
                         -------------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts
                               filter: s IN (subquery #1)
@@ -9240,7 +9240,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                               order: ts desc
                           3 - keys: [s]
                               values: []
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -9273,14 +9273,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |   └─Group By     |       |       1 |
                         |  4 |     └─Table Scan | a     |       1 |
                         -------------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts
                               filter: s IN (subquery #1)
                           1 - order: ts desc
                           3 - keys: [s]
                               values: []
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -9312,7 +9312,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |     └─Group By     |       |       1 |
                         |  4 |       └─Table Scan | a     |       1 |
                         ---------------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts
                           1 - keys: s IN (subquery #1)
@@ -9320,7 +9320,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                               order: ts desc
                           3 - keys: [s]
                               values: []
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -9353,14 +9353,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |     └─Group By     |       |       1 |
                         |  4 |       └─Table Scan | a     |       1 |
                         ---------------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts
                           1 - keys: s IN (subquery #1)
                               order: ts desc
                           3 - keys: [s]
                               values: []
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -9389,12 +9389,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By    |       |       1 |
                         |* 1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s1, s2]
                               timestamp: ts
                           1 - filter: s1 IN ('S1', 'S2') AND s2 = 'S3' AND i > 0
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -9419,12 +9419,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By    |       |       1 |
                         |* 1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s1, s2]
                               timestamp: ts
                           1 - filter: s1 IN ('S1', 'S2') AND s2 = 'S3'
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -9449,13 +9449,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By       |       |       1 |
                         |* 1 | └─Interval Scan | a     |       1 |
                         ------------------------------------------
-
+                        
                           0 - keys: [s1, s2]
                               timestamp: ts
                           1 - intervals: ts in [1970-01-01T00:00:00.000001Z, +inf)
                               filter: s1 = 'S1'
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -9500,12 +9500,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By    |       |       1 |
                         |* 1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s1, s2]
                               timestamp: ts
                           1 - filter: %s
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts
                         """.formatted(c[2])
@@ -9518,12 +9518,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   └─Subquery #1  |       |       1 |
                         |  3 |     └─Table Scan | a     |       1 |
                         -------------------------------------------
-
+                        
                           0 - keys: [s1, s2]
                               timestamp: ts
                           1 - filter: s1 = 'S1' AND s2 IN (subquery #1)
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts
                         """;
@@ -9547,7 +9547,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Projection   |       |       1 |
                         |* 2 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - keys: [i1]
                               timestamp: ts
                           1 - columns: [ts, i AS i1, i AS i2]
@@ -9576,13 +9576,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Latest By    |       |       1 |
                         |* 2 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [ts, i AS i1, i AS i2]
                           1 - keys: [i]
                               timestamp: ts
                           2 - filter: 0 < i AND i < 10
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -9608,12 +9608,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Latest By    |       |       1 |
                         |  2 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [ts, d]
                           1 - keys: [i]
                               timestamp: ts
                           2 - order: ts desc
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -9638,7 +9638,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By       |       |       1 |
                         |* 1 | └─Interval Scan | a     |       1 |
                         ------------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts
                           1 - intervals: ts in [1970-01-01, +inf)
@@ -9663,7 +9663,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By    |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts
                         """)
@@ -9687,7 +9687,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By       |       |       1 |
                         |* 1 | └─Interval Scan | a     |       1 |
                         ------------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts
                           1 - intervals: ts in [1970-01-01, +inf)
@@ -9714,7 +9714,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Projection   |       |       1 |
                         |  2 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - keys: [k]
                               timestamp: ts
                           1 - columns: [s AS k, i, ts]
@@ -9741,7 +9741,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By    |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts2
                         """)
@@ -9770,7 +9770,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By    |       |       1 |
                         |  1 | └─Table Scan | a2    |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts
                         """)
@@ -9795,7 +9795,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By    |       |       1 |
                         |  1 | └─Table Scan | a2    |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts2
                         """)
@@ -9828,7 +9828,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build   |       |       1 |
                             |  5 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [_xQdbA1.i, _xQdbA1.s, _xQdbA1.ts, b.s2, b.v]
                               1 - condition: _xQdbA1.s = b.s2
                               2 - keys: [s]
@@ -9861,7 +9861,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | b     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [s]
                                   timestamp: ts
                               1 - columns: [a.i, a.s, a.ts, b.s2, b.v]
@@ -9898,7 +9898,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By    |       |       1 |
                         |* 1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts
                           1 - filter: i > 0
@@ -9919,7 +9919,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By    |       |       1 |
                         |* 1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts
                           1 - filter: i > 0
@@ -9941,7 +9941,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Limit        |       |       1 |
                         |  2 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts
                           1 - limit: 1
@@ -9961,7 +9961,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By    |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts
                           1 - order: ts desc
@@ -9987,7 +9987,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  5 |     └─Projection    |       |       1 |
                         |  6 |       └─Table Scan  | a     |       1 |
                         ----------------------------------------------
-
+                        
                           0 - columns: [i, s, ts]
                           1 - keys: [s]
                               timestamp: ts
@@ -10009,11 +10009,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By    |       |       1 |
                         |  1 | └─Index Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts
                           1 - order: ts desc
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -10035,12 +10035,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By    |       |       1 |
                         |* 1 | └─Index Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts
                           1 - keys: s = 'S1'
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -10067,12 +10067,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Latest By    |       |       1 |
                             |* 1 | └─Index Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   timestamp: ts
                               1 - keys: s IN ('def1', 'def2')
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -10099,12 +10099,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Latest By    |       |       1 |
                             |* 1 | └─Index Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   timestamp: ts
                               1 - keys: s IN ('1', 'deferred')
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -10131,12 +10131,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Latest By    |       |       1 |
                             |* 1 | └─Index Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   timestamp: ts
                               1 - keys: s IN ('1', '2')
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -10159,13 +10159,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By    |       |       1 |
                         |* 1 | └─Index Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts
                           1 - keys: s IN ('S1', 'S2')
                               filter: i > 0
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -10188,13 +10188,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By    |       |       1 |
                         |* 1 | └─Index Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts
                           1 - keys: s IN ('S1', 'S2')
                               filter: length(s) < 10
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -10221,12 +10221,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Latest By    |       |       1 |
                             |* 1 | └─Index Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   timestamp: ts
                               1 - keys: s = 's1'
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -10254,12 +10254,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Latest By    |       |       1 |
                             |* 1 | └─Index Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   timestamp: ts
                               1 - keys: s = 'bogus_key'
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -10283,13 +10283,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By    |       |       1 |
                         |* 1 | └─Index Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts
                           1 - keys: s = 'S1'
                               filter: length(s) = 10
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -10312,13 +10312,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Latest By    |       |       1 |
                         |* 1 | └─Index Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               timestamp: ts
                           1 - keys: s = 'S1'
                               filter: length(s) = 10
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -10345,13 +10345,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Latest By    |       |       1 |
                             |* 1 | └─Index Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   timestamp: ts
                               1 - keys: s = 'S1'
                                   filter: length(s) = 10
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -10386,7 +10386,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |   └─Hash Build   |       |       1 |
                         |* 4 |     └─Index Scan | tb    |       1 |
                         -------------------------------------------
-
+                        
                           0 - columns: [a.akey AS k, a.av, b.bv]
                           1 - condition: a.akey = b.bkey
                           2 - keys: akey = 'x'
@@ -10432,7 +10432,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |   └─Hash Build   |       |       1 |
                         |* 4 |     └─Index Scan | tb    |       1 |
                         -------------------------------------------
-
+                        
                           0 - columns: [a.akey AS k, a.av, b.bv]
                           1 - condition: a.akey = b.bkey
                           2 - keys: akey = :kp
@@ -10518,7 +10518,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |   └─Hash Build   |       |       1 |
                         |* 4 |     └─Index Scan | tb    |       1 |
                         -------------------------------------------
-
+                        
                           0 - columns: [a.akey AS ka, b.bkey AS kb, b.bv]
                           1 - condition: a.akey = b.bkey
                           2 - keys: akey = 'x'
@@ -10601,7 +10601,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  6 |   └─Hash Build     |                 |       1 |
                             |* 7 |     └─Index Scan   | events          |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - columns: [e.id AS entity_id, e.created_at, e.status, related_event.created_at AS terminal_at, decision_event.payload AS decision_payload]
                               1 - condition: e.id = related_event.entity_id AND e.last_event_id = related_event.id
                               2 - condition: e.id = decision_event.entity_id AND e.created_at = decision_event.created_at
@@ -10610,7 +10610,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                   filter: decision_event.event_type = 'decision'
                               7 - keys: entity_id = 'x'
                                   filter: related_event.event_type = 'terminal'
-
+                            
                             Note
                               - output ordered by created_at
                             """)
@@ -10767,7 +10767,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  6 |   └─Hash Build     |                 |       1 |
                             |* 7 |     └─Index Scan   | events          |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - columns: [e.id AS entity_id, e.created_at, e.status, related_event.created_at AS terminal_at, decision_event.payload AS decision_payload]
                               1 - condition: e.id = related_event.entity_id AND e.last_event_id = related_event.id
                               2 - condition: e.id = decision_event.entity_id AND e.created_at = decision_event.created_at
@@ -10776,7 +10776,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                   filter: decision_event.event_type = 'decision'
                               7 - keys: entity_id = 'x'
                                   filter: related_event.event_type = 'terminal'
-
+                            
                             Note
                               - output ordered by created_at
                             """)
@@ -10877,7 +10877,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |   └─Build               |       |       1 |
                             |  4 |     └─Table Scan        | tabb  |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [taba.a1, taba.a2, tabb.b1, tabb.b2]
                               1 - filter: taba.a1 = tabb.b1 OR taba.a2 = tabb.b2
                             """)
@@ -10915,7 +10915,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |     └─Build        |       |       1 |
                             |  5 |       └─Table Scan | tabb  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [taba.a1, taba.a2, tabb.b1, tabb.b2]
                               1 - filter: (taba.a1 = tabb.b1 OR taba.a2 = tabb.b2) AND taba.a1 > tabb.b2
                             """)
@@ -10972,7 +10972,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  5 |     └─Projection   |       |       1 |
                             |  6 |       └─Table Scan | tabb  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [taba.a1, taba.a2, tabb.b1, tabb.b2]
                               1 - condition: abs(taba.a2 + 1) = abs(tabb.b2)
                               2 - columns: [taba.a1, taba.a2, abs(taba.a2 + 1) AS key]
@@ -11010,7 +11010,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |   └─Build               |       |       1 |
                             |  4 |     └─Table Scan        | tabb  |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [taba.a1, taba.a2, tabb.b1, tabb.b2]
                               1 - filter: abs(taba.a2 + 1) = abs(tabb.b2) OR taba.a2 / 2 = tabb.b2 + 1
                             """)
@@ -11739,7 +11739,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | tab   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: s1 LIKE '%a' AND s2 ILIKE '%a' AND s3 LIKE 'a%' AND s4 ILIKE 'a%' AND s5 LIKE '%a%' AND s6 ILIKE '%a%'
                             """)
                     .assertsPlan("""
@@ -11770,10 +11770,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  0 | Limit        |       |       1 |
                                 |* 1 | └─Table Scan | t     |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - limit: 100
                                   1 - filter: v = 0
-
+                                
                                 Note
                                   - output ordered by ts
                                 """)
@@ -11795,11 +11795,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  0 | Limit        |       |       1 |
                                 |* 1 | └─Table Scan | t     |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - limit: 100
                                   1 - filter: v = 0
                                       order: ts desc
-
+                                
                                 Note
                                   - output ordered by ts desc
                                 """)
@@ -11822,10 +11822,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  0 | Limit        |       |       1 |
                                 |* 1 | └─Table Scan | t     |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - limit: 0, 10
                                   1 - filter: v = 0
-
+                                
                                 Note
                                   - output ordered by ts
                                 """)
@@ -11852,7 +11852,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  4 |     └─Hash Build   |       |       1 |
                                 |  5 |       └─Table Scan | s     |       1 |
                                 ---------------------------------------------
-
+                                
                                   0 - limit: 10
                                   1 - columns: [a.x, b.y]
                                   2 - condition: a.x = b.x
@@ -11887,7 +11887,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |* 3 |     ├─Table Scan | t     |       1 |
                                 |  4 |     └─Table Scan | q     |       1 |
                                 -------------------------------------------
-
+                                
                                   0 - limit: 10
                                   1 - columns: [a.x, h.offset, b.y]
                                   2 - offsets: [0s]
@@ -11917,10 +11917,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  0 | Limit        |       |       1 |
                                 |* 1 | └─Table Scan | t     |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - limit: 100
                                   1 - filter: vc = 'hit'
-
+                                
                                 Note
                                   - output ordered by ts
                                 """)
@@ -11942,11 +11942,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  0 | Limit        |       |       1 |
                                 |* 1 | └─Table Scan | t     |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - limit: 100
                                   1 - filter: vc = 'hit'
                                       order: ts desc
-
+                                
                                 Note
                                   - output ordered by ts desc
                                 """)
@@ -11968,10 +11968,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  0 | Limit        |       |       1 |
                                 |* 1 | └─Table Scan | t     |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - limit: 0, 10
                                   1 - filter: vc = 'hit'
-
+                                
                                 Note
                                   - output ordered by ts
                                 """)
@@ -11997,7 +11997,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  4 |     └─Hash Build   |       |       1 |
                                 |  5 |       └─Table Scan | s     |       1 |
                                 ---------------------------------------------
-
+                                
                                   0 - limit: 10
                                   1 - columns: [a.x, b.y]
                                   2 - condition: a.x = b.x
@@ -12042,10 +12042,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |     ├─Table Scan         | a     |       1 |
                             |  4 |     └─Table Scan         | b     |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [a.ts AS ts1, b.ts AS ts2, a.i AS i1, b.i AS i2]
                               1 - filter: a.ts::LONG * a.i < b.ts::LONG * b.i
-
+                            
                             Note
                               - output ordered by ts1
                             """)
@@ -12080,9 +12080,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   ├─Table Scan         | a     |       1 |
                             |  3 |   └─Table Scan         | b     |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, b.i AS i1, b.ts AS ts1]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -12119,10 +12119,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |     ├─Table Scan         | a     |       1 |
                             |  4 |     └─Table Scan         | b     |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, b.i AS i1, b.ts AS ts1]
                               1 - filter: a.i = b.ts
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -12158,10 +12158,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |     ├─Table Scan         | a     |       1 |
                             |  4 |     └─Table Scan         | b     |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, b.i AS i1, b.ts AS ts1]
                               1 - filter: a.i = b.ts
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -12197,10 +12197,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |     ├─Table Scan         | a     |       1 |
                             |  4 |     └─Table Scan         | b     |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, b.i AS i1, b.ts AS ts1]
                               1 - filter: a.i = b.ts
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -12236,10 +12236,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |   └─Limit        |       |       1 |
                             |  4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, _xQdbA1.i AS i1, _xQdbA1.ts AS ts1]
                               3 - limit: 10
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -12277,10 +12277,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  2 |   ├─Table Scan         | a     |       1 |
                                 |  3 |   └─Table Scan         | b     |       1 |
                                 -------------------------------------------------
-
+                                
                                   0 - columns: [a.i, a.ts, b.i AS i1, b.ts AS ts1]
                                   1 - condition: a.i = b.i
-
+                                
                                 Note
                                   - output ordered by ts
                                 """)
@@ -12316,10 +12316,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |* 2 |   ├─Table Scan         | a     |       1 |
                             |  3 |   └─Table Scan         | b     |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, b.i AS i1, b.ts AS ts1]
                               2 - filter: a.i > 0
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -12355,9 +12355,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   ├─Table Scan         | a     |       1 |
                             |  3 |   └─Table Scan         | b     |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, b.i AS i1, b.ts AS ts1]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -12391,9 +12391,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   ├─Table Scan         | a     |       1 |
                             |  3 |   └─Table Scan         | b     |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, b.i AS i1, b.ts AS ts1]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -12427,9 +12427,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   ├─Table Scan         | a     |       1 |
                             |  3 |   └─Table Scan         | b     |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [a.ts, a.i, b.i AS i1, b.ts AS ts1]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -12464,10 +12464,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |   └─Sort         |       |       1 |
                             |  4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, _xQdbA1.i AS i1, _xQdbA1.ts AS ts1]
                               3 - keys: [ts, i]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -12505,9 +12505,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |   │ └─Table Scan         | b     |       1 |
                             |  5 |   └─Table Scan           | a     |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, b.i AS i1, b.ts AS ts1, c.i AS i2, c.ts AS ts2]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -12545,12 +12545,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  6 |   └─Hash Build     |       |       1 |
                         |  7 |     └─Table Scan   | a     |       1 |
                         ---------------------------------------------
-
+                        
                           0 - keys: [i, s]
                               values: []
                           1 - condition: i = right.i AND s = right.s
                           2 - condition: i = right.i AND s = right.s
-
+                        
                         Note
                           - operation 4 keeps the keys of its rows
                           - operation 6 keeps the keys of its rows
@@ -12589,12 +12589,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  6 |   └─Hash Build     |       |       1 |
                         |  7 |     └─Table Scan   | a     |       1 |
                         ---------------------------------------------
-
+                        
                           0 - keys: [i, s]
                               values: []
                           1 - condition: i = right.i AND s = right.s
                           2 - condition: i = right.i AND s = right.s
-
+                        
                         Note
                           - operation 4 keeps the keys of its rows
                           - operation 6 keeps the keys of its rows
@@ -12631,7 +12631,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  4 |   │ └─Table Scan | a     |       1 |
                         |  5 |   └─Table Scan   | a     |       1 |
                         -------------------------------------------
-
+                        
                           0 - keys: [i, s]
                               values: []
                         """)
@@ -12718,7 +12718,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     |  6 |     └─Hash Build     |       |       1 |
                     |  7 |       └─Table Scan   | s     |       1 |
                     -----------------------------------------------
-
+                    
                       0 - limit: -10
                       1 - columns: [m.i, s.k]
                       2 - condition: m.i = s.k
@@ -12754,10 +12754,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  3 |   └─Build               |       |       1 |
                                 |  4 |     └─Table Scan        | t     |       1 |
                                 --------------------------------------------------
-
+                                
                                   0 - columns: [t1.x, t1.ts, t2.x AS x1, t2.ts AS ts1]
                                   1 - filter: t1.x * t2.x > 0
-
+                                
                                 Note
                                   - output ordered by ts
                                 """)
@@ -12809,12 +12809,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |   └─Build               |       |       1 |
                             |  5 |     └─Table Scan        | t     |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [t1.x, t1.ts, t2.x AS x1, t2.ts AS ts1]
                               1 - filter: t1.x * t2.x > 0
                               2 - limit: 10
                               3 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -12847,7 +12847,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Update       | tab   |       1 |
                             |  1 | └─Empty Scan |       |       1 |
                             ---------------------------------------
-
+                            
                               0 - set: [true AS b]
                             """)
                     .assertsPlan("""
@@ -12869,7 +12869,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - set: [true AS b]
                               1 - condition: t1.b = t2.b
                             """)
@@ -12906,7 +12906,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Projection   |       1 |
                             |  1 | └─Empty Scan |       1 |
                             -------------------------------
-
+                            
                               0 - columns: [T1.b, T1.ts, T2.b AS b1, T2.ts AS ts1]
                             """)
                     .assertsPlan("""
@@ -12933,7 +12933,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  4 |     └─Hash Build   |       |       1 |
                         |  5 |       └─Table Scan | tab   |       1 |
                         ---------------------------------------------
-
+                        
                           0 - set: [true AS b]
                           1 - filter: NOT sleep(60000)
                           2 - condition: t1.b = t2.b
@@ -12974,7 +12974,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | tab   |       1 |
                             ---------------------------------------------
-
+                            
                               0 - set: [true AS b]
                               1 - filter: now()::LONG > -1
                               2 - condition: t1.b = t2.b
@@ -13009,7 +13009,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | tab   |       1 |
                             ---------------------------------------------
-
+                            
                               0 - set: [true AS b]
                               1 - filter: now()::LONG < 0
                               2 - condition: t1.b = t2.b
@@ -13069,7 +13069,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  10 |     └─Hash Build                |       |       1 |
                             |* 11 |       └─Table Scan              | m     |       1 |
                             -----------------------------------------------------------
-
+                            
                                0 - keys: [ak, r1k, r2k, mk]
                                1 - columns: [a.k AS ak, r1.k AS r1k, r2.k AS r2k, m.k AS mk]
                                2 - condition: r2.k = m.k
@@ -13129,7 +13129,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  7 |     └─Build                 |       |       1 |
                             |* 8 |       └─Table Scan          | m     |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - keys: [ak, r1k, mk]
                               1 - columns: [a.k AS ak, r1.k AS r1k, m.k AS mk]
                               3 - filter: r1.x > a.x
@@ -13187,7 +13187,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  14 |     └─Hash Build                  |       |       1 |
                             |  15 |       └─Table Scan                | m     |       1 |
                             -------------------------------------------------------------
-
+                            
                                0 - keys: [ak, r1k, l1k, r2k, mk]
                                1 - columns: [a.k AS ak, r1.k AS r1k, l1.k AS l1k, r2.k AS r2k, m.k AS mk]
                                2 - condition: r2.k = m.k
@@ -13255,7 +13255,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  11 |       └─Hash Build                 |       |       1 |
                             |  12 |         └─Table Scan               | m     |       1 |
                             --------------------------------------------------------------
-
+                            
                                0 - keys: [ak, r1k, qv, mk]
                                1 - columns: [a.k AS ak, r1.k AS r1k, q.v AS qv, m.k AS mk]
                                2 - filter: q.v > 0
@@ -13307,7 +13307,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | x     |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [min(ts), max(ts), min(ts1) AS min1, max(ts1) AS max1]
                         """)
                 .assertsPlan("""
@@ -13341,12 +13341,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Projection   |             |       1 |
                             |* 2 |   └─Table Scan | device_data |       1 |
                             -----------------------------------------------
-
+                            
                               0 - limit: 1
                               1 - columns: [timestamp AS date, val, val + 1 AS column]
                               2 - filter: id = '12345678'
                                   order: timestamp desc
-
+                            
                             Note
                               - output ordered by date desc
                             """)
@@ -13377,11 +13377,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Projection   |             |       1 |
                             |* 2 |   └─Table Scan | device_data |       1 |
                             -----------------------------------------------
-
+                            
                               0 - limit: -1
                               1 - columns: [timestamp AS date, val, val + 1 AS column]
                               2 - filter: id = '12345678'
-
+                            
                             Note
                               - output ordered by date
                             """)
@@ -13412,12 +13412,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Projection   |             |       1 |
                             |* 2 |   └─Table Scan | device_data |       1 |
                             -----------------------------------------------
-
+                            
                               0 - limit: -2
                               1 - columns: [timestamp AS date, val, val + 1 AS column]
                               2 - filter: id = '12345678'
                                   order: timestamp desc
-
+                            
                             Note
                               - output ordered by date desc
                             """)
@@ -13449,12 +13449,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Projection   |             |       1 |
                             |* 2 |   └─Table Scan | device_data |       1 |
                             -----------------------------------------------
-
+                            
                               0 - limit: 1, 3
                               1 - columns: [timestamp AS date, val, val + 1 AS column]
                               2 - filter: id = '12345678'
                                   order: timestamp desc
-
+                            
                             Note
                               - output ordered by date desc
                             """)
@@ -13487,12 +13487,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Projection   |             |       1 |
                             |* 2 |   └─Table Scan | device_data |       1 |
                             -----------------------------------------------
-
+                            
                               0 - limit: 1
                               1 - columns: [timestamp, val, now()]
                               2 - filter: id = '12345678'
                                   order: timestamp desc
-
+                            
                             Note
                               - output ordered by timestamp desc
                             """)
@@ -13523,11 +13523,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Projection   |             |       1 |
                             |* 2 |   └─Table Scan | device_data |       1 |
                             -----------------------------------------------
-
+                            
                               0 - limit: -3
                               1 - columns: [timestamp, val, now()]
                               2 - filter: id = '12345678'
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -13561,12 +13561,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Projection   |             |       1 |
                             |* 2 |   └─Table Scan | device_data |       1 |
                             -----------------------------------------------
-
+                            
                               0 - limit: 1
                               1 - columns: [timestamp AS date, val, val + 1 AS column]
                               2 - filter: id = '12345678'
                                   order: timestamp desc
-
+                            
                             Note
                               - output ordered by date desc
                             """)
@@ -13597,11 +13597,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Projection   |             |       1 |
                             |* 2 |   └─Table Scan | device_data |       1 |
                             -----------------------------------------------
-
+                            
                               0 - limit: -1
                               1 - columns: [timestamp AS date, val, val + 1 AS column]
                               2 - filter: id = '12345678'
-
+                            
                             Note
                               - output ordered by date
                             """)
@@ -13632,12 +13632,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Projection   |             |       1 |
                             |* 2 |   └─Table Scan | device_data |       1 |
                             -----------------------------------------------
-
+                            
                               0 - limit: -2
                               1 - columns: [timestamp AS date, val, val + 1 AS column]
                               2 - filter: id = '12345678'
                                   order: timestamp desc
-
+                            
                             Note
                               - output ordered by date desc
                             """)
@@ -13669,12 +13669,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Projection   |             |       1 |
                             |* 2 |   └─Table Scan | device_data |       1 |
                             -----------------------------------------------
-
+                            
                               0 - limit: 1, 3
                               1 - columns: [timestamp AS date, val, val + 1 AS column]
                               2 - filter: id = '12345678'
                                   order: timestamp desc
-
+                            
                             Note
                               - output ordered by date desc
                             """)
@@ -13717,11 +13717,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  4 |   └─Sort          |            |       1 |
                         |  5 |     └─Table Scan  | gas_prices |       1 |
                         -------------------------------------------------
-
+                        
                           0 - columns: [gp1.timestamp, gp1.galon_price, gp2.timestamp AS timestamp1, gp2.galon_price AS galon_price1]
                           2 - keys: [timestamp, galon_price desc]
                           4 - keys: [timestamp, galon_price desc]
-
+                        
                         Note
                           - output ordered by timestamp
                         """
@@ -13736,11 +13736,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  4 |   └─Sort         |            |       1 |
                         |  5 |     └─Table Scan | gas_prices |       1 |
                         ------------------------------------------------
-
+                        
                           0 - columns: [gp1.timestamp, gp1.galon_price, gp2.timestamp AS timestamp1, gp2.galon_price AS galon_price1]
                           2 - keys: [timestamp, galon_price desc]
                           4 - keys: [timestamp, galon_price desc]
-
+                        
                         Note
                           - output ordered by timestamp
                         """;
@@ -13798,12 +13798,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  5 |     └─Sort         |            |       1 |
                             |  6 |       └─Table Scan | gas_prices |       1 |
                             --------------------------------------------------
-
+                            
                               0 - keys: [timestamp]
                               1 - columns: [gp1.timestamp, gp1.galon_price, gp2.timestamp AS timestamp1, gp2.galon_price AS galon_price1]
                               3 - keys: [timestamp, galon_price desc]
                               5 - keys: [timestamp, galon_price desc]
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -13865,7 +13865,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |   9 |       └─Projection        |               |       1 |
                             |  10 |         └─Function Scan   | long_sequence |       1 |
                             -------------------------------------------------------------
-
+                            
                                0 - keys: [timestamp]
                                1 - keys: [timestamp, galon_price]
                                    values: []
@@ -13875,7 +13875,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                8 - columns: [to_timestamp, galon_price::DOUBLE]
                                9 - columns: [1676851200000000::TIMESTAMP AS to_timestamp, null AS galon_price]
                               10 - count: 1
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -13898,7 +13898,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |   9 |       └─Projection        |               |       1 |
                             |  10 |         └─Function Scan   | long_sequence |       1 |
                             -------------------------------------------------------------
-
+                            
                                0 - keys: [timestamp]
                                1 - keys: [timestamp, galon_price]
                                    values: []
@@ -13908,7 +13908,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                8 - columns: [to_timestamp, galon_price::DOUBLE]
                                9 - columns: [1676851200000000::TIMESTAMP AS to_timestamp, null AS galon_price]
                               10 - count: 1
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -13927,10 +13927,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Top K        |       |       1 |
                         |  1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [ts, i desc]
                               limit: 10
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -13954,11 +13954,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Top K        |       |       1 |
                         |  1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [ts desc, i]
                               limit: 10
                           1 - order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -14542,7 +14542,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Empty Scan |       |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [taba.a1, taba.a2, tabb.b1, tabb.b2]
                               1 - condition: taba.a1 = tabb.b1 AND taba.a2 = tabb.b2
                                   filter: false
@@ -14570,7 +14570,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build    |       |       1 |
                             |  4 |     └─Table Scan  | tabb  |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [taba.a1, taba.a2, tabb.b1, tabb.b2]
                               1 - condition: taba.a1 = tabb.b1 AND taba.a2 = tabb.b2
                                   filter: false
@@ -14597,11 +14597,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   ├─Table Scan   | taba  |       1 |
                             |  3 |   └─Table Scan   | tabb  |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [taba.a1, taba.a2, tabb.b1, tabb.b2]
                               1 - condition: taba.a1 = tabb.b1 AND taba.a2 = tabb.b2
                                   filter: false
-
+                            
                             Note
                               - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -14937,7 +14937,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  7 |     └─Build          |       |       1 |
                             |  8 |       └─Table Scan   | test  |       1 |
                             -----------------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - filter: T1.event < T2.event
                               3 - condition: T2.created = T3.created
@@ -14988,7 +14988,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  6 |       └─Projection      |               |       1 |
                             |  7 |         └─Function Scan | long_sequence |       1 |
                             ----------------------------------------------------------
-
+                            
                               0 - filter: rownum = 1 AND c = 5
                               1 - functions: [row_number() AS rownum]
                                   partition by: [a]
@@ -15029,7 +15029,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |* 2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [x, ROW_NUMBER]
                               1 - functions: [row_number() AS ROW_NUMBER]
                                   frame: range between unbounded preceding and current row
@@ -15055,7 +15055,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - filter: x = 10
                               1 - functions: [row_number() AS ROW_NUMBER]
                                   frame: range between unbounded preceding and current row
@@ -15083,7 +15083,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  5 |   └─Projection   |       |       1 |
                             |  6 |     └─Empty Scan |       |       1 |
                             -------------------------------------------
-
+                            
                               1 - filter: x = 10
                               2 - functions: [row_number() AS ROW_NUMBER]
                                   frame: range between unbounded preceding and current row
@@ -15118,7 +15118,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  6 |         └─Projection      |               |       1 |
                             |  7 |           └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------------
-
+                            
                               0 - filter: tab.x = 10
                               1 - functions: [row_number() AS ROW_NUMBER]
                                   frame: range between unbounded preceding and current row
@@ -15155,7 +15155,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  6 |     └─Projection   |       |       1 |
                             |  7 |       └─Empty Scan |       |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [_xQdbA1.x, _xQdbA1.ROW_NUMBER, _xQdbA2.y, _xQdbA2.11]
                               1 - condition: _xQdbA1.x = _xQdbA2.y
                               2 - filter: x = 10
@@ -15202,7 +15202,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |* 0 | Filter          |              |       1 |
                                 |* 1 | └─Function Scan | read_parquet |       1 |
                                 -------------------------------------------------
-
+                                
                                   0 - filter: a_long = 42
                                   1 - path: 'x.parquet'
                                       dictionary filter: a_long = 42
@@ -15223,7 +15223,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  0 | Group By        |              |       1 |
                                 |  1 | └─Function Scan | read_parquet |       1 |
                                 -------------------------------------------------
-
+                                
                                   0 - values: [avg(a_long)]
                                   1 - path: 'x.parquet'
                                 """)
@@ -15245,7 +15245,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  0 | Group By        |              |       1 |
                                 |  1 | └─Function Scan | read_parquet |       1 |
                                 -------------------------------------------------
-
+                                
                                   0 - keys: [a_str]
                                       values: [max(a_long)]
                                   1 - path: 'x.parquet'
@@ -15276,7 +15276,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [sum(x), sum(x + 10) AS sum1]
                             """)
                     .assertsPlan("""
@@ -15298,7 +15298,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [sum(x), sum(10 + x) AS sum1]
                             """)
                     .assertsPlan("""
@@ -15332,7 +15332,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | tabb  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [sum, sum1, sum + COUNT * 10 AS sum2, sum1 + COUNT1 * 10 AS sum3]
                               1 - values: [sum(taba.x), sum(tabb.x) AS sum1, count(taba.x) AS COUNT, count(tabb.x) AS COUNT1]
                               2 - condition: taba.id = tabb.id
@@ -15372,7 +15372,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | tabb  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [sum, sum1, COUNT * 10 + sum1 AS sum2, COUNT1 * 10 + sum AS sum3]
                               1 - values: [sum(tabb.x), sum(taba.x) AS sum1, count(taba.x) AS COUNT, count(tabb.x) AS COUNT1]
                               2 - condition: taba.id = tabb.id
@@ -15416,7 +15416,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum, sum + COUNT * 10 AS sum1]
                               1 - values: [sum(x), count(x) AS COUNT]
                             """)
@@ -15442,7 +15442,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum, COUNT * 10 + sum AS sum1]
                               1 - values: [sum(x), count(x) AS COUNT]
                             """)
@@ -15475,7 +15475,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum, sum * 10 AS sum1]
                               1 - values: [sum(x)]
                             """)
@@ -15501,7 +15501,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum, 10 * sum AS sum1]
                               1 - values: [sum(x)]
                             """)
@@ -15534,7 +15534,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum, sum - COUNT * 10 AS sum1]
                               1 - values: [sum(x), count(x) AS COUNT]
                             """)
@@ -15560,7 +15560,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum, COUNT * 10 - sum AS sum1]
                               1 - values: [sum(x), count(x) AS COUNT]
                             """)
@@ -15593,7 +15593,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum, sum + COUNT * 2 AS sum1]
                               1 - values: [sum(x), count(x) AS COUNT]
                             """)
@@ -15619,7 +15619,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum, COUNT * 2 + sum AS sum1]
                               1 - values: [sum(x), count(x) AS COUNT]
                             """)
@@ -15652,7 +15652,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum, sum * 10 AS sum1]
                               1 - values: [sum(x)]
                             """)
@@ -15678,7 +15678,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum, 10 * sum AS sum1]
                               1 - values: [sum(x)]
                             """)
@@ -15711,7 +15711,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum, sum - COUNT * 10 AS sum1]
                               1 - values: [sum(x), count(x) AS COUNT]
                             """)
@@ -15737,7 +15737,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum, COUNT * 10 - sum AS sum1]
                               1 - values: [sum(x), count(x) AS COUNT]
                             """)
@@ -15769,7 +15769,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [sum(x), sum(x * 10) AS sum1]
                             """)
                     .assertsPlan("""
@@ -15791,7 +15791,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [sum(x), sum(10 * x) AS sum1]
                             """)
                     .assertsPlan("""
@@ -15820,7 +15820,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [sum(x), sum(x * 10.0) AS sum1]
                             """)
                     .assertsPlan("""
@@ -15842,7 +15842,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [sum(x), sum(10.0 * x) AS sum1]
                             """)
                     .assertsPlan("""
@@ -15876,7 +15876,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | tabb  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [sum, sum1, sum * 10 AS sum2, sum1 * 10 AS sum3]
                               1 - values: [sum(taba.x), sum(tabb.x) AS sum1]
                               2 - condition: taba.id = tabb.id
@@ -15916,7 +15916,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | tabb  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [sum, sum1, 10 * sum AS sum2, 10 * sum1 AS sum3]
                               1 - values: [sum(taba.x), sum(tabb.x) AS sum1]
                               2 - condition: taba.id = tabb.id
@@ -15960,7 +15960,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum, sum + COUNT * 42 AS sum1]
                               1 - values: [sum(x), count() AS COUNT]
                             """)
@@ -15986,7 +15986,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum, COUNT * 42 + sum AS sum1]
                               1 - values: [sum(x), count() AS COUNT]
                             """)
@@ -16019,7 +16019,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum, sum * 10 AS sum1]
                               1 - values: [sum(x)]
                             """)
@@ -16045,7 +16045,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum, 10 * sum AS sum1]
                               1 - values: [sum(x)]
                             """)
@@ -16078,7 +16078,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum, sum - COUNT * 10 AS sum1]
                               1 - values: [sum(x), count() AS COUNT]
                             """)
@@ -16104,7 +16104,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum, COUNT * 10 - sum AS sum1]
                               1 - values: [sum(x), count() AS COUNT]
                             """)
@@ -16136,7 +16136,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [sum(x), sum(x - 10) AS sum1]
                             """)
                     .assertsPlan("""
@@ -16158,7 +16158,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [sum(x), sum(10 - x) AS sum1]
                             """)
                     .assertsPlan("""
@@ -16192,7 +16192,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | tabb  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [sum, sum1, sum - COUNT * 10 AS sum2, sum1 - COUNT1 * 10 AS sum3]
                               1 - values: [sum(taba.x), sum(tabb.x) AS sum1, count(taba.x) AS COUNT, count(tabb.x) AS COUNT1]
                               2 - condition: taba.id = tabb.id
@@ -16232,7 +16232,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | tabb  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [sum, sum1, COUNT * 10 - sum AS sum2, COUNT1 * 10 - sum1 AS sum3]
                               1 - values: [sum(taba.x), sum(tabb.x) AS sum1, count(taba.x) AS COUNT, count(tabb.x) AS COUNT1]
                               2 - condition: taba.id = tabb.id
@@ -16282,7 +16282,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | hits  |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum, count, sum AS SUM1, sum + count1 AS column, sum + count * 1 AS SUM2, sum * 2 AS SUM3, sum AS sUM4, count1]
                               1 - values: [sum(ResolutionWidth), count(ResolutionWidth), count() AS count1]
                             """)
@@ -16319,7 +16319,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | hits2 |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [sum, count, SUM1, SUM1 + count1 AS column, sum + count * 1 AS SUM2, SUM1 * 2 AS SUM3, sum AS sUM4, count1]
                               1 - values: [sum(h1.ResolutionWidth), count(h1.ResolutionWidth), sum(h2.ResolutionWidth) AS SUM1, count() AS count1]
                               2 - condition: h1.id = h2.id
@@ -16371,7 +16371,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | test  |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count_distinct(s), count_distinct(x) AS count_distinct1]
                             """)
                     .assertsPlan(expected);
@@ -16384,7 +16384,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | test  |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count_distinct(s), count_distinct(x) AS count_distinct1]
                             """)
                     .assertsPlan(expected);
@@ -16408,7 +16408,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | test  |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count_distinct(10)]
                             """)
                     .assertsPlan(expected);
@@ -16421,7 +16421,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | test  |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count_distinct(10)]
                             """)
                     .assertsPlan(expected);
@@ -16446,7 +16446,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | test  |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [count() AS count_distinct]
                               1 - keys: [s]
                                   values: []
@@ -16463,7 +16463,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | test  |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [count() AS count_distinct]
                               1 - keys: [s]
                                   values: []
@@ -16491,7 +16491,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | test  |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [count() AS count_distinct]
                               1 - keys: [s]
                                   values: []
@@ -16508,7 +16508,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | test  |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [count() AS count_distinct]
                               1 - keys: [s]
                                   values: []
@@ -16537,7 +16537,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | test  |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [count() AS count_distinct]
                               1 - keys: [substring(s, 1, 1)]
                                   values: []
@@ -16554,7 +16554,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | test  |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [count() AS count_distinct]
                               1 - keys: [substring(s, 1, 1)]
                                   values: []
@@ -16583,7 +16583,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | test  |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [count() AS count_distinct]
                               1 - keys: [substring(s, 1, 1)]
                                   values: []
@@ -16600,7 +16600,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | test  |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [count() AS count_distinct]
                               1 - keys: [substring(s, 1, 1)]
                                   values: []
@@ -16629,7 +16629,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | test  |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [count() AS count_distinct]
                               1 - keys: [substring(s, 1, 1)]
                                   values: []
@@ -16646,7 +16646,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | test  |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [count() AS count_distinct]
                               1 - keys: [substring(s, 1, 1)]
                                   values: []
@@ -16675,7 +16675,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | test  |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [count() AS count_distinct]
                               1 - keys: [x + 1 AS column]
                                   values: []
@@ -16692,7 +16692,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | test  |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [count() AS count_distinct]
                               1 - keys: [x + 1 AS column]
                                   values: []
@@ -16721,7 +16721,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | test  |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [count() AS cnt_dst]
                               1 - keys: [x + 1 AS column]
                                   values: []
@@ -16738,7 +16738,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | test  |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [count() AS cnt_dst]
                               1 - keys: [x + 1 AS column]
                                   values: []
@@ -16782,7 +16782,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | test  |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [count() AS count_distinct]
                               1 - keys: [x + 1 AS column]
                                   values: []
@@ -16799,7 +16799,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | test  |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [count() AS count_distinct]
                               1 - keys: [x + 1 AS column]
                                   values: []
@@ -16837,7 +16837,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Sample By    |       |       1 |
                             |  1 | └─Table Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - stride: 1h
                                   keys: []
                                   values: [first(i)]
@@ -16862,7 +16862,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | a     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [first]
                               1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [first(i)]
@@ -16895,7 +16895,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Sample By    |       |       1 |
                             |  2 |   └─Table Scan | x     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - stride: 2m
                                   keys: [a]
@@ -16924,7 +16924,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - columns: [a, sum]
                               2 - keys: [a, timestamp_floor_utc('2m', ts, null, '00:00', null) AS ts]
@@ -16955,7 +16955,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - columns: [a, sum]
                               2 - keys: [a, timestamp_floor_utc('2m', ts, null, '00:00', 'Europe/Paris') AS ts]
@@ -16986,7 +16986,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [a, sum]
                               1 - keys: [column]
                               2 - keys: [a, timestamp_floor_utc('2m', ts, null, '00:00', 'Europe/Paris') AS ts, 10 * a AS column]
@@ -17017,7 +17017,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [a desc]
                               1 - columns: [a, sum]
                               2 - keys: [a, timestamp_floor_utc('2m', ts, null, '00:00', 'Europe/Paris') AS ts]
@@ -17048,7 +17048,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [a10]
                               1 - columns: [a10, sum]
                               2 - keys: [10 * a AS a10, timestamp_floor_utc('2m', ts, null, '00:00', 'Europe/Paris') AS ts]
@@ -17079,7 +17079,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [a0, sum]
                               1 - keys: [column desc, a0]
                               2 - keys: [a AS a0, timestamp_floor_utc('2m', ts, null, '00:00', 'Europe/Paris') AS ts, 10 * a AS column]
@@ -17110,7 +17110,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [a0, sum, ts]
                               1 - keys: [column desc, a0]
                               2 - keys: [a AS a0, timestamp_floor_utc('2m', ts, null, '00:00', 'Europe/Paris') AS ts, 10 * a AS column]
@@ -17142,7 +17142,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |     └─Stream Group By |       |       1 |
                             |  4 |       └─Table Scan    | x     |       1 |
                             ------------------------------------------------
-
+                            
                               0 - columns: [ts, berlin_ts, a0, sum]
                               1 - keys: [column desc, a0, berlin_ts desc]
                               2 - columns: [ts, to_utc(ts, 'Europe/Berlin') AS berlin_ts, a0, sum, 10 * a0 AS column]
@@ -17182,7 +17182,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [b, sum, k1, k]
                               1 - columns: [b, sum, k1, k1 AS k, ts]
                               2 - keys: [b, k AS k1, timestamp_floor_utc('3h', ts, null, '00:00', null) AS ts]
@@ -17212,7 +17212,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [b, sum, k, k1]
                               1 - columns: [b, sum, k, k AS k1, ts]
                               2 - keys: [b, k, timestamp_floor_utc('3h', ts, null, '00:00', null) AS ts]
@@ -17247,7 +17247,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Sample By    |       |       1 |
                             |  2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - fill: [LINEAR]
                               1 - stride: 1h
                                   keys: []
@@ -17273,7 +17273,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Sample By    |       |       1 |
                             |  2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - fill: [LINEAR]
                               1 - stride: 1h
                                   keys: []
@@ -17310,7 +17310,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Sample By    |       |       1 |
                             |  3 |     └─Table Scan | a     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [first]
                               1 - stride: 1h
                                   fill: [NULL]
@@ -17343,7 +17343,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | a     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [first]
                               1 - stride: 1h
                                   fill: [NULL]
@@ -17376,7 +17376,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | a     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [first]
                               1 - stride: 1h
                                   fill: [NULL]
@@ -17414,7 +17414,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Sample By    |       |       1 |
                             |  3 |     └─Table Scan | a     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [s, first]
                               1 - stride: 1h
                                   fill: [PREV]
@@ -17447,7 +17447,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | a     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [s, first]
                               1 - stride: 1h
                                   fill: [PREV]
@@ -17484,7 +17484,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | b     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [k, s, a]
                               1 - stride: 1h
                                   fill: [PREV, PREV(s)]
@@ -17529,7 +17529,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Sample By    |       |       1 |
                             |  3 |     └─Table Scan | a     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [first]
                               1 - stride: 1h
                                   fill: [PREV]
@@ -17562,7 +17562,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | a     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [first]
                               1 - stride: 1h
                                   fill: [PREV]
@@ -17597,7 +17597,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  5 |         ├─Table Scan           | a     |       1 |
                             |  6 |         └─Table Scan           | a     |       1 |
                             ---------------------------------------------------------
-
+                            
                               0 - columns: [first]
                               1 - stride: 1h
                                   fill: [PREV]
@@ -17638,7 +17638,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | c     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [s, b]
                               1 - stride: 1h
                                   fill: [PREV, PREV(s)]
@@ -17681,7 +17681,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Sample By    |       |       1 |
                             |  3 |     └─Table Scan | a     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [s, first]
                               1 - stride: 1h
                                   fill: [1]
@@ -17714,7 +17714,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | a     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [s, first]
                               1 - stride: 1h
                                   fill: [1]
@@ -17754,7 +17754,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Sample By    |       |       1 |
                             |  3 |     └─Table Scan | a     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [first]
                               1 - stride: 1h
                                   fill: [1]
@@ -17787,7 +17787,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | a     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [first]
                               1 - stride: 1h
                                   fill: [1]
@@ -17820,7 +17820,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | a     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [first]
                               1 - stride: 1h
                                   fill: [1]
@@ -17866,13 +17866,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | a     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [ts, 'tag' AS c, a, b]
                               1 - stride: 1h
                                   fill: [-1, 99]
                               2 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [first(i) AS a, sum(j) AS b]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17902,13 +17902,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | a     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [ts, 'tag' AS c, a, b]
                               1 - stride: 1h
                                   fill: [PREV, PREV]
                               2 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [first(i) AS a, sum(j) AS b]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17942,7 +17942,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Sample By    |       |       1 |
                             |* 1 | └─Index Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - stride: 1h
                                   keys: [sym]
                                   values: [first(i), last(s), first(l) AS first1]
@@ -17971,7 +17971,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |* 2 |   └─Index Scan    | a     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [sym, first, last, first1]
                               1 - keys: [sym, timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [first(i), last(s), first(l) AS first1]
@@ -18012,7 +18012,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |       ├─Table Scan           | x     |       1 |
                             |  5 |       └─Table Scan           | x     |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - stride: 2m
                                   keys: [x1.a]
@@ -18049,7 +18049,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |       ├─Table Scan           | x     |       1 |
                             |  5 |       └─Table Scan           | x     |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - columns: [a, sum]
                               2 - keys: [x1.a, timestamp_floor_utc('2m', x1.ts, null, '00:00', null) AS ts]
@@ -18084,7 +18084,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |       ├─Table Scan           | x     |       1 |
                             |  5 |       └─Table Scan           | x     |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - columns: [a, sum]
                               2 - keys: [x1.a, timestamp_floor_utc('2m', x1.ts, null, '00:00', 'Europe/Paris') AS ts]
@@ -18119,7 +18119,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |       ├─Table Scan           | x     |       1 |
                             |  5 |       └─Table Scan           | x     |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - columns: [a, sum]
                               1 - keys: [column]
                               2 - keys: [x1.a, timestamp_floor_utc('2m', x1.ts, null, '00:00', 'Europe/Paris') AS ts, 10 * x1.a AS column]
@@ -18154,7 +18154,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |       ├─Table Scan           | x     |       1 |
                             |  5 |       └─Table Scan           | x     |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - keys: [a desc]
                               1 - columns: [a, sum]
                               2 - keys: [x1.a, timestamp_floor_utc('2m', x1.ts, null, '00:00', 'Europe/Paris') AS ts]
@@ -18189,7 +18189,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |       ├─Table Scan           | x     |       1 |
                             |  5 |       └─Table Scan           | x     |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - keys: [a10]
                               1 - columns: [a10, sum]
                               2 - keys: [10 * x1.a AS a10, timestamp_floor_utc('2m', x1.ts, null, '00:00', 'Europe/Paris') AS ts]
@@ -18224,7 +18224,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |       ├─Table Scan           | x     |       1 |
                             |  5 |       └─Table Scan           | x     |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - columns: [a0, sum]
                               1 - keys: [column desc, a0]
                               2 - keys: [x1.a AS a0, timestamp_floor_utc('2m', x1.ts, null, '00:00', 'Europe/Paris') AS ts, 10 * x1.a AS column]
@@ -18259,7 +18259,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |       ├─Table Scan           | x     |       1 |
                             |  5 |       └─Table Scan           | x     |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - columns: [a0, sum, ts]
                               1 - keys: [column desc, a0]
                               2 - keys: [x1.a AS a0, timestamp_floor_utc('2m', x1.ts, null, '00:00', 'Europe/Paris') AS ts, 10 * x1.a AS column]
@@ -18295,7 +18295,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  5 |         ├─Table Scan           | x     |       1 |
                             |  6 |         └─Table Scan           | x     |       1 |
                             ---------------------------------------------------------
-
+                            
                               0 - columns: [ts, berlin_ts, a0, sum]
                               1 - keys: [column desc, a0, berlin_ts desc]
                               2 - columns: [ts, to_utc(ts, 'Europe/Berlin') AS berlin_ts, a0, sum, 10 * a0 AS column]
@@ -18335,7 +18335,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Sample By    |       |       1 |
                             |  1 | └─Table Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - stride: 1h
                                   keys: [l, i]
                                   values: [first(i)]
@@ -18360,7 +18360,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | a     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [l, i, first]
                               1 - keys: [l, i, timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [first(i)]
@@ -18392,7 +18392,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Sample By    |       |       1 |
                             |  1 | └─Table Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - stride: 1h
                                   keys: [l, i]
                                   values: [first(i)]
@@ -18417,7 +18417,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | a     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [l, i, first]
                               1 - keys: [l, i, timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [first(i)]
@@ -18451,7 +18451,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Sample By    |       |       1 |
                             |  3 |     └─Table Scan | a     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [l, first]
                               1 - stride: 1h
                                   fill: [NULL]
@@ -18484,7 +18484,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | a     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [l, first]
                               1 - stride: 1h
                                   fill: [NULL]
@@ -18523,7 +18523,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Sample By    |       |       1 |
                             |  2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - fill: [LINEAR]
                               1 - stride: 1d
                                   keys: [l]
@@ -18550,7 +18550,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Sample By    |       |       1 |
                             |  2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - fill: [LINEAR]
                               1 - stride: 1d
                                   keys: [l]
@@ -18588,7 +18588,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Sample By    |       |       1 |
                             |  2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - fill: [LINEAR]
                               1 - stride: 1d
                                   keys: [l, m]
@@ -18615,7 +18615,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Sample By    |       |       1 |
                             |  2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - fill: [LINEAR]
                               1 - stride: 1d
                                   keys: [l, m]
@@ -18654,7 +18654,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Sample By    |       |       1 |
                             |  3 |     └─Table Scan | a     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [l, first, last]
                               1 - stride: 1d
                                   fill: [1, 2]
@@ -18687,7 +18687,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | a     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [l, first, last]
                               1 - stride: 1d
                                   fill: [1, 2]
@@ -18727,7 +18727,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Sample By    |       |       1 |
                             |  3 |     └─Table Scan | a     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [l, first, last]
                               1 - stride: 1d
                                   fill: [PREV, PREV]
@@ -18760,7 +18760,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | a     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [l, first, last]
                               1 - stride: 1d
                                   fill: [PREV, PREV]
@@ -18800,7 +18800,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Sample By    |       |       1 |
                             |  2 |   └─Table Scan | x     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - stride: 2m
                                   keys: [a]
@@ -18829,7 +18829,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - columns: [a, sum]
                               2 - keys: [a, timestamp_floor_utc('2m', ts, null, '00:00', null) AS ts]
@@ -18860,7 +18860,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - columns: [a, sum]
                               2 - keys: [a, timestamp_floor_utc('2m', ts, null, '00:00', 'Europe/Paris') AS ts]
@@ -18891,7 +18891,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [a, sum]
                               1 - keys: [column]
                               2 - keys: [a, timestamp_floor_utc('2m', ts, null, '00:00', 'Europe/Paris') AS ts, 10 * a AS column]
@@ -18922,7 +18922,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [a desc]
                               1 - columns: [a, sum]
                               2 - keys: [a, timestamp_floor_utc('2m', ts, null, '00:00', 'Europe/Paris') AS ts]
@@ -18953,7 +18953,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [a10]
                               1 - columns: [a10, sum]
                               2 - keys: [10 * a AS a10, timestamp_floor_utc('2m', ts, null, '00:00', 'Europe/Paris') AS ts]
@@ -18984,7 +18984,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [a0, sum]
                               1 - keys: [column desc, a0]
                               2 - keys: [a AS a0, timestamp_floor_utc('2m', ts, null, '00:00', 'Europe/Paris') AS ts, 10 * a AS column]
@@ -19015,7 +19015,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [a0, sum, ts]
                               1 - keys: [column desc, a0]
                               2 - keys: [a AS a0, timestamp_floor_utc('2m', ts, null, '00:00', 'Europe/Paris') AS ts, 10 * a AS column]
@@ -19047,7 +19047,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |     └─Stream Group By |       |       1 |
                             |  4 |       └─Table Scan    | x     |       1 |
                             ------------------------------------------------
-
+                            
                               0 - columns: [ts, berlin_ts, a0, sum]
                               1 - keys: [column desc, a0, berlin_ts desc]
                               2 - columns: [ts, to_utc(ts, 'Europe/Berlin') AS berlin_ts, a0, sum, 10 * a0 AS column]
@@ -19088,12 +19088,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [berlin_ts desc]
                               1 - columns: [a, sum, to_timezone(ts, 'Europe/Berlin') AS berlin_ts]
                               2 - keys: [a, timestamp_floor_utc('2m', ts, null, '00:00', null) AS ts]
                                   values: [sum(b)]
-
+                            
                             Note
                               - output ordered by berlin_ts desc
                             """)
@@ -19123,12 +19123,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [berlin_ts]
                               1 - columns: [a, sum, to_timezone(ts, 'Europe/Berlin') AS berlin_ts]
                               2 - keys: [a, timestamp_floor_utc('2m', ts, null, '00:00', null) AS ts]
                                   values: [sum(b)]
-
+                            
                             Note
                               - output ordered by berlin_ts
                             """)
@@ -19158,12 +19158,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [berlin_ts]
                               1 - columns: [a, sum, to_timezone(ts, 'Europe/Berlin') AS berlin_ts]
                               2 - keys: [a, timestamp_floor_utc('2m', ts, null, '00:00', null) AS ts]
                                   values: [sum(b)]
-
+                            
                             Note
                               - output ordered by berlin_ts
                             """)
@@ -19193,12 +19193,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [berlin_ts desc, a, month_ts]
                               1 - columns: [a, timestamp_floor('M', ts) AS month_ts, sum, to_timezone(ts, 'Europe/Berlin') AS berlin_ts]
                               2 - keys: [a, timestamp_floor_utc('2m', ts, null, '00:00', null) AS ts]
                                   values: [sum(b)]
-
+                            
                             Note
                               - output ordered by berlin_ts desc
                             """)
@@ -19229,7 +19229,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |  0 | Table Scan | a     |       1 |
                         -------------------------------------
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -19251,7 +19251,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [concat('a', 'b', rnd_str('c', 'd', 'e'))]
                           1 - count: 1
                         """)
@@ -19273,7 +19273,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [count()]
                         """)
                 .assertsPlan("""
@@ -19296,7 +19296,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Limit        |       |       1 |
                         |  2 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - values: [count()]
                           1 - limit: 1
                         """)
@@ -19322,7 +19322,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   ├─Table Scan         | a     |       1 |
                         |  3 |   └─Table Scan         | a     |       1 |
                         -------------------------------------------------
-
+                        
                           0 - values: [count()]
                         """)
                 .assertsPlan("""
@@ -19350,7 +19350,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   ├─Table Scan           | a     |       1 |
                         |  3 |   └─Table Scan           | a     |       1 |
                         ---------------------------------------------------
-
+                        
                           0 - values: [count()]
                         """)
                 .assertsPlan("""
@@ -19379,7 +19379,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |   └─Build        |       |       1 |
                         |  4 |     └─Table Scan | a     |       1 |
                         -------------------------------------------
-
+                        
                           0 - values: [count()]
                         """)
                 .assertsPlan("""
@@ -19404,10 +19404,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Index Scan | a     |       1 |
                         -------------------------------------
-
+                        
                           0 - keys: s = 'S1'
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -19429,9 +19429,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Index Scan | a     |       1 |
                         -------------------------------------
-
+                        
                           0 - keys: s = 'S1'
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -19455,7 +19455,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |  2 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - values: [count()]
                           1 - keys: [i, j]
                               values: []
@@ -19483,7 +19483,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |* 2 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - values: [count()]
                           1 - keys: [i, j]
                               values: []
@@ -19511,7 +19511,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [count()]
                         """)
                 .assertsPlan("""
@@ -19533,7 +19533,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [count()]
                         """)
                 .assertsPlan("""
@@ -19555,7 +19555,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |* 1 | └─Index Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [count()]
                           1 - keys: s = 'S1'
                         """)
@@ -19581,7 +19581,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   ├─Table Scan | a     |       1 |
                         |  3 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - values: [count()]
                         """)
                 .assertsPlan("""
@@ -19612,7 +19612,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  5 |     └─Projection   |       |       1 |
                         |  6 |       └─Table Scan | a     |       1 |
                         ---------------------------------------------
-
+                        
                           0 - values: [count()]
                           1 - keys: [i, s]
                               values: []
@@ -19648,12 +19648,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  4 |     └─Hash Build   |       |       1 |
                         |  5 |       └─Table Scan | a     |       1 |
                         ---------------------------------------------
-
+                        
                           0 - values: [count()]
                           1 - keys: [i, s]
                               values: []
                           2 - condition: i = right.i AND s = right.s
-
+                        
                         Note
                           - operation 4 keeps the keys of its rows
                         """)
@@ -19681,7 +19681,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Empty Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [count()]
                         """)
                 .assertsPlan("""
@@ -19701,7 +19701,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [count()]
                         """)
                 .assertsPlan("""
@@ -19730,7 +19730,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [count_distinct(s)]
                         """)
                 .assertsPlan(expected);
@@ -19742,7 +19742,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [count_distinct(s)]
                         """)
                 .assertsPlan(expected);
@@ -19766,7 +19766,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [count_distinct(s)]
                         """)
                 .assertsPlan(expected);
@@ -19778,7 +19778,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [count_distinct(s)]
                         """)
                 .assertsPlan(expected);
@@ -19805,7 +19805,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |* 2 |   └─Table Scan | tab   |       1 |
                         -----------------------------------------
-
+                        
                           0 - values: [count() AS count_distinct]
                           1 - keys: [l]
                               values: []
@@ -19821,7 +19821,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |* 2 |   └─Table Scan | tab   |       1 |
                         -----------------------------------------
-
+                        
                           0 - values: [count() AS count_distinct]
                           1 - keys: [l]
                               values: []
@@ -19850,7 +19850,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               values: [count_distinct(i)]
                         """)
@@ -19863,7 +19863,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               values: [count_distinct(i)]
                         """)
@@ -19890,7 +19890,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               values: [count_distinct(ip)]
                         """)
@@ -19903,7 +19903,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               values: [count_distinct(ip)]
                         """)
@@ -19930,7 +19930,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               values: [count_distinct(l)]
                         """)
@@ -19943,7 +19943,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               values: [count_distinct(l)]
                         """)
@@ -19970,7 +19970,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |* 1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [count_distinct(s)]
                           1 - filter: s = 'foobar'
                         """)
@@ -19983,7 +19983,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |* 1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [count_distinct(s)]
                           1 - filter: s = 'foobar'
                         """)
@@ -20010,7 +20010,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [count_distinct(s), first(s)]
                         """)
                 .assertsPlan(expected);
@@ -20022,7 +20022,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [count_distinct(s), first(s)]
                         """)
                 .assertsPlan(expected);
@@ -20038,9 +20038,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |  0 | Table Scan | a     |       1 |
                         -------------------------------------
-
+                        
                           0 - order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -20062,9 +20062,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Sort         |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [ts desc]
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -20092,12 +20092,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  4 |     └─Projection      |               |       1 |
                         |  5 |       └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------------
-
+                        
                           0 - keys: [ts desc]
                           3 - columns: [1, null::TIMESTAMP]
                           4 - columns: [1 AS 1, null AS null]
                           5 - count: 1
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -20125,7 +20125,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Stream Group By |       |       1 |
                         |  1 | └─Table Scan    | tab   |       1 |
                         ------------------------------------------
-
+                        
                           0 - keys: [l, ts]
                               values: []
                         """)
@@ -20164,7 +20164,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [l]
                               values: []
                         """)
@@ -20189,7 +20189,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               values: []
                         """)
@@ -20214,7 +20214,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s]
                               values: []
                         """)
@@ -20239,7 +20239,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [ts, l]
                               values: []
                         """)
@@ -20266,7 +20266,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | t     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: d IN (5, -1, 1, null)
                             """)
                     .assertsPlan("""
@@ -20285,7 +20285,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | t     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: d NOT IN (5, -1, 1, null)
                             """)
                     .assertsPlan("""
@@ -20309,9 +20309,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |* 0 | Filter       |       |       1 |
                         |  1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - filter: ts > sysdate()
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -20335,9 +20335,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |* 0 | Filter       |       |       1 |
                         |  1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - filter: ts > systimestamp()
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -20360,9 +20360,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         ----------------------------------------
                         |* 0 | Interval Scan | tab   |       1 |
                         ----------------------------------------
-
+                        
                           0 - intervals: ts > now()
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -20384,9 +20384,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         ----------------------------------------
                         |* 0 | Interval Scan | tab   |       1 |
                         ----------------------------------------
-
+                        
                           0 - intervals: ts > dateadd('d', -1, now()) AND ts < now()
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -20408,9 +20408,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         ----------------------------------------
                         |* 0 | Interval Scan | tab   |       1 |
                         ----------------------------------------
-
+                        
                           0 - intervals: ts > '2022-01-01'::TIMESTAMP AND ts > now()
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -20432,10 +20432,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         ----------------------------------------
                         |* 0 | Interval Scan | tab   |       1 |
                         ----------------------------------------
-
+                        
                           0 - intervals: ts > '2022-01-01'::TIMESTAMP AND ts > now()
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -20499,7 +20499,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         ------------------------------------------------
                         |  0 | Function Scan | table_columns |       1 |
                         ------------------------------------------------
-
+                        
                           0 - of: tab
                         """)
                 .assertsPlan("show_columns of: tab\n");
@@ -20515,7 +20515,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         ---------------------------------------------------
                         |  0 | Function Scan | table_partitions |       1 |
                         ---------------------------------------------------
-
+                        
                           0 - of: tab
                         """)
                 .assertsPlan("show_partitions of: tab\n");
@@ -20546,11 +20546,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Index Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 1
                           1 - keys: s = 'S1'
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -20574,11 +20574,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Index Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 1
                           1 - keys: s = 'S1'
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -20602,11 +20602,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Index Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 1
                           1 - keys: s = 'S1'
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -20630,11 +20630,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Index Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 1
                           1 - keys: s = 'S1'
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -20690,7 +20690,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Top K        |       |       1 |
                             |* 1 | └─Frame Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s desc]
                                   limit: 5
                               1 - filter: s IN (:s1, :s2)
@@ -20719,7 +20719,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Top K        |       |       1 |
                             |* 1 | └─Frame Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   limit: 5
                               1 - filter: s IN (:s1, :s2)
@@ -20750,7 +20750,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Index Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 1
                           1 - keys: s IN ('S1', 'S2')
                               filter: length(s) = 2
@@ -20781,11 +20781,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 1
                           1 - filter: s = $1 OR s = $2
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -20810,11 +20810,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Index Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 1
                           1 - keys: s IN ('S1', 'S2')
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -20839,10 +20839,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Top K        |       |       1 |
                         |  1 | └─Empty Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [ts desc]
                               limit: 1
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -20870,7 +20870,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  6 |       └─Projection      |               |       1 |
                         |  7 |         └─Function Scan | long_sequence |       1 |
                         ----------------------------------------------------------
-
+                        
                           0 - limit: 1
                           1 - keys: s IN (subquery #1)
                               order: ts desc
@@ -20878,7 +20878,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                           5 - count: 1
                           6 - columns: ['S2' AS S2]
                           7 - count: 1
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -20914,7 +20914,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  6 |       └─Projection      |               |       1 |
                         |  7 |         └─Function Scan | long_sequence |       1 |
                         ----------------------------------------------------------
-
+                        
                           0 - limit: 1
                           1 - keys: s IN (subquery #1)
                               filter: length(s) = 2
@@ -20923,7 +20923,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                           5 - count: 1
                           6 - columns: ['S2' AS S2]
                           7 - count: 1
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -20954,7 +20954,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Index Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 10
                           1 - keys: s = 'S1'
                               order: s
@@ -20980,7 +20980,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Projection   |       |       1 |
                         |* 2 |   └─Index Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - limit: 10
                           1 - columns: [s, ts]
                           2 - keys: s = 'S1'
@@ -21014,7 +21014,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | a     |       1 |
                             -------------------------------------
-
+                            
                               0 - keys: s != 'S1'
                                   filter: length(s) = 2
                                   order: s
@@ -21028,7 +21028,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | a     |       1 |
                             -------------------------------------
-
+                            
                               0 - keys: s != 'S1'
                                   filter: length(s) = 2
                                   order: s desc
@@ -21060,7 +21060,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | a     |       1 |
                             -------------------------------------
-
+                            
                               0 - keys: s != 'S1'
                                   intervals: ts in [2023-03-15, 2023-03-16)
                                   filter: length(s) = 2
@@ -21076,7 +21076,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | a     |       1 |
                             -------------------------------------
-
+                            
                               0 - keys: s != 'S1'
                                   intervals: ts in [2023-03-15, 2023-03-16)
                                   filter: length(s) = 2
@@ -21101,7 +21101,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | a     |       1 |
                             -------------------------------------
-
+                            
                               0 - keys: s != 'a'
                                   order: s
                             """)
@@ -21132,7 +21132,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | a     |       1 |
                             -------------------------------------
-
+                            
                               0 - keys: s != 'a'
                                   order: s desc
                             """)
@@ -21167,7 +21167,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | a     |       1 |
                             -------------------------------------
-
+                            
                               0 - keys: s != null
                                   order: s desc
                             """)
@@ -21206,7 +21206,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Index Scan | a     |       1 |
                         -------------------------------------
-
+                        
                           0 - intervals: ts in [1970-01-01, 1970-01-01T00:00:00.0001Z)
                               order: s, ts
                         """)
@@ -21230,10 +21230,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Index Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 1
                           1 - keys: s IN ('S1', 'S2')
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -21272,12 +21272,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Limit        |       |       1 |
                             |* 1 | └─Frame Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - limit: 1
                               1 - key filter: s IN ('S1', 'S2')
                                   filter: length(s) = 2
                                   selectivity: at least 1 of 10 sampled rows, threshold 1/20
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -21310,11 +21310,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Limit        |       |       1 |
                             |* 1 | └─Index Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - limit: 1
                               1 - keys: s2 = 'S2'
                                   filter: s1 IN ('S1', 'S2')
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -21342,10 +21342,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | a     |       1 |
                             -------------------------------------
-
+                            
                               0 - keys: s1 = 'S1'
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -21371,10 +21371,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | a     |       1 |
                             -------------------------------------
-
+                            
                               0 - keys: s1 = 'S1'
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -21403,7 +21403,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | a     |       1 |
                             -------------------------------------
-
+                            
                               0 - keys: s1 = 'S1'
                                   intervals: ts in [1970-01-01T00:00:00.000001Z, 1970-01-01T00:00:00.000009Z)
                                   order: s1, ts desc
@@ -21431,7 +21431,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | a     |       1 |
                             -------------------------------------
-
+                            
                               0 - keys: s1 IN ('S1', 'S2')
                                   intervals: ts in [1970-01-01T00:00:00.000001Z, 1970-01-01T00:00:00.000009Z)
                                   order: s1, ts desc
@@ -21462,7 +21462,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | a     |       1 |
                             -------------------------------------
-
+                            
                               0 - keys: s1 IN ('S1', 'S2')
                                   intervals: ts in [1970-01-01T00:00:00.000001Z, 1970-01-01T00:00:00.000009Z)
                                   order: s1, ts desc
@@ -21495,11 +21495,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Limit        |       |       1 |
                             |* 1 | └─Frame Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - limit: 5
                               1 - filter: s1 NOT IN ('S1', 'S2')
                                   selectivity: at least 1 of 2 sampled rows, threshold 1/20
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -21539,7 +21539,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Index Scan | a     |       1 |
                         -------------------------------------
-
+                        
                           0 - keys: s != 'S1'
                               filter: length(s) = 2
                               order: s, ts
@@ -21566,7 +21566,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | t     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: l IN (5, -1, 1, null)
                             """)
                     .assertsPlan("""
@@ -21585,7 +21585,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | t     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: l NOT IN (5, -1, 1, null)
                             """)
                     .assertsPlan("""
@@ -21613,9 +21613,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Limit        |       |       1 |
                             |  1 | └─Table Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - limit: -5
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -21643,9 +21643,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Limit        |       |       1 |
                             |  1 | └─Table Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - limit: -8
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -21669,10 +21669,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: -10
                           1 - order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -21694,7 +21694,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |  0 | Table Scan | a     |       1 |
                         -------------------------------------
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -21721,10 +21721,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [ts desc]
                               1 - limit: 5
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -21755,11 +21755,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [ts]
                               1 - limit: 5
                               2 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -21785,10 +21785,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: -9223372036854775807
                           1 - order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -21811,10 +21811,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: -1000000
                           1 - order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -21837,10 +21837,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: -10
                           1 - order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -21863,9 +21863,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: -5
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -21893,13 +21893,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Sample By    |       |       1 |
                             |  2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - limit: -5
                               1 - stride: 1s
                                   keys: [ts]
                                   values: [count()]
                                   align: first observation
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -21923,7 +21923,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - limit: -5
                               1 - keys: [i]
                                   values: [count()]
@@ -21948,7 +21948,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - limit: -5
                               1 - keys: [i]
                                   values: [count()]
@@ -21973,7 +21973,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - limit: -5
                               1 - keys: [i]
                                   values: []
@@ -22002,7 +22002,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Sort         |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [i]
                         """)
                 .assertsPlan("""
@@ -22025,7 +22025,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Sort         |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [i desc]
                         """)
                 .assertsPlan("""
@@ -22048,7 +22048,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Top K        |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [i]
                               limit: 10, 100
                         """)
@@ -22073,7 +22073,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [rnd_boolean()]
                           1 - count: 1
                         """)
@@ -22094,9 +22094,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         ----------------------------------------
                         |* 0 | Interval Scan | tab   |       1 |
                         ----------------------------------------
-
+                        
                           0 - intervals: ts in [2020-03-01T00:00:00.000001Z, +inf)
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -22119,7 +22119,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Sort            |       |       1 |
                         |* 1 | └─Interval Scan | tab   |       1 |
                         ------------------------------------------
-
+                        
                           0 - keys: [l desc]
                           1 - intervals: ts in [2020-01-01T03:00:00Z, 2020-01-01T04:00:00Z), [2020-01-02T03:00:00Z, 2020-01-02T04:00:00Z), [2020-01-03T03:00:00Z, 2020-01-03T04:00:00Z)
                         """)
@@ -22144,7 +22144,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Sort            |       |       1 |
                         |* 1 | └─Interval Scan | tab   |       1 |
                         ------------------------------------------
-
+                        
                           0 - keys: [l desc, ts desc]
                           1 - intervals: ts in [2020-01-01T03:00:00Z, 2020-01-01T04:00:00Z), [2020-01-02T03:00:00Z, 2020-01-02T04:00:00Z), [2020-01-03T03:00:00Z, 2020-01-03T04:00:00Z)
                         """)
@@ -22168,9 +22168,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         ----------------------------------------
                         |* 0 | Interval Scan | tab   |       1 |
                         ----------------------------------------
-
+                        
                           0 - intervals: ts in [2020-03-01, 2020-03-02)
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -22192,9 +22192,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         ----------------------------------------
                         |* 0 | Interval Scan | tab   |       1 |
                         ----------------------------------------
-
+                        
                           0 - intervals: ts in [2020-03-01, 2020-03-02), [2020-03-10, 2020-03-11)
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -22216,7 +22216,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |  0 | Empty Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -22233,9 +22233,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         ----------------------------------------
                         |* 0 | Interval Scan | tab   |       1 |
                         ----------------------------------------
-
+                        
                           0 - intervals: ts in [2020-03-10T00:00:00.000001Z, 2020-04-01)
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -22257,9 +22257,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         ----------------------------------------
                         |* 0 | Interval Scan | tab   |       1 |
                         ----------------------------------------
-
+                        
                           0 - intervals: ts in [2020-03-01T00:00:00.000001Z, 2020-03-10T00:00:00Z), [2020-04-01T00:00:00.000001Z, 2020-04-10T00:00:00Z)
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -22281,9 +22281,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         ----------------------------------------
                         |* 0 | Interval Scan | tab   |       1 |
                         ----------------------------------------
-
+                        
                           0 - intervals: ts in [2020-03-01T00:00:00Z, 2020-03-10T00:00:00.000001Z), [2020-04-01T00:00:00Z, 2020-04-10T00:00:00.000001Z)
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -22305,9 +22305,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         ----------------------------------------
                         |* 0 | Interval Scan | tab   |       1 |
                         ----------------------------------------
-
+                        
                           0 - intervals: ts in [2020-01-01T03:00:00Z, 2020-01-01T04:00:00Z), [2020-01-02T03:00:00Z, 2020-01-02T04:00:00Z), [2020-01-03T03:00:00Z, 2020-01-03T04:00:00Z)
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -22329,10 +22329,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         ----------------------------------------
                         |* 0 | Interval Scan | tab   |       1 |
                         ----------------------------------------
-
+                        
                           0 - intervals: ts in [2020-01-01T03:00:00Z, 2020-01-01T04:00:00Z), [2020-01-02T03:00:00Z, 2020-01-02T04:00:00Z), [2020-01-03T03:00:00Z, 2020-01-03T04:00:00Z)
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -22354,7 +22354,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: ts > '2020-03-01'::TIMESTAMP
                         """)
                 .assertsPlan("""
@@ -22376,7 +22376,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         ---------------------------------------------------
                         |  0 | Function Scan | wal_transactions |       1 |
                         ---------------------------------------------------
-
+                        
                           0 - of: tab
                         """)
                 .assertsPlan("wal_transactions of: tab\n");
@@ -22393,7 +22393,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Top K        |       |       1 |
                         |* 1 | └─Table Scan | xx    |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [str, x]
                               limit: 10
                           1 - filter: str = 'A'
@@ -22419,7 +22419,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Top K        |       |       1 |
                         |* 1 | └─Table Scan | xx    |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [str, x]
                               limit: 10
                           1 - filter: str IS NOT NULL
@@ -22445,7 +22445,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Top K        |       |       1 |
                         |  1 | └─Table Scan | xx    |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [id desc, x]
                               limit: 10
                         """)
@@ -22471,7 +22471,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Projection   |       |       1 |
                         |* 2 |   └─Table Scan | xx    |       1 |
                         -----------------------------------------
-
+                        
                           0 - keys: [str desc]
                               limit: 10
                           1 - columns: [x, x AS x1, str]
@@ -22501,13 +22501,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   └─Top K        |       |       1 |
                         |* 3 |     └─Table Scan | xx    |       1 |
                         -------------------------------------------
-
+                        
                           0 - columns: [xp]
                           1 - columns: [x + 1 AS xp, str]
                           2 - keys: [str desc]
                               limit: 10
                           3 - filter: str IS NOT NULL
-
+                        
                         Note
                           - operation 1 computes the rows the sort below it emits
                         """)
@@ -22536,12 +22536,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Top K        |       |       1 |
                         |* 2 |   └─Table Scan | xx    |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [x + 1 AS xp, x, str]
                           1 - keys: [str desc]
                               limit: 10
                           2 - filter: str IS NOT NULL
-
+                        
                         Note
                           - operation 0 computes the rows the sort below it emits
                         """)
@@ -22569,7 +22569,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Projection   |       |       1 |
                         |  2 |   └─Table Scan | xx    |       1 |
                         -----------------------------------------
-
+                        
                           0 - keys: [str desc]
                               limit: 10
                           1 - columns: [x, x AS x1, str]
@@ -22597,7 +22597,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Projection   |       |       1 |
                         |* 2 |   └─Table Scan | xx    |       1 |
                         -----------------------------------------
-
+                        
                           0 - keys: [xp desc]
                               limit: 10
                           1 - columns: [x + 1 AS xp]
@@ -22628,7 +22628,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Projection   |       |       1 |
                         |* 2 |   └─Table Scan | xx    |       1 |
                         -----------------------------------------
-
+                        
                           0 - keys: [str desc]
                               limit: 10, 20
                           1 - columns: [x, x AS x1, str]
@@ -22661,12 +22661,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Top K        |       |       1 |
                         |* 2 |   └─Table Scan | xx    |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [x + 1 AS xp, x AS a, x AS b, str]
                           1 - keys: [a desc]
                               limit: 10
                           2 - filter: str IS NOT NULL
-
+                        
                         Note
                           - operation 0 computes the rows the sort below it emits
                         """)
@@ -22694,7 +22694,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Projection   |       |       1 |
                         |* 2 |   └─Table Scan | xx    |       1 |
                         -----------------------------------------
-
+                        
                           0 - keys: [str desc, x]
                               limit: 10
                           1 - columns: [x, x AS x1, str]
@@ -22724,13 +22724,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   └─Top K        |       |       1 |
                         |* 3 |     └─Table Scan | xx    |       1 |
                         -------------------------------------------
-
+                        
                           0 - columns: [xp, x]
                           1 - columns: [x + 1 AS xp, x, str]
                           2 - keys: [str desc, x]
                               limit: 10
                           3 - filter: str IS NOT NULL
-
+                        
                         Note
                           - operation 1 computes the rows the sort below it emits
                         """)
@@ -22765,13 +22765,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   └─Top K        |       |       1 |
                         |* 3 |     └─Table Scan | xx    |       1 |
                         -------------------------------------------
-
+                        
                           0 - columns: [xp, x]
                           1 - columns: [x + 1 AS xp, x, str]
                           2 - keys: [str desc]
                               limit: 10
                           3 - filter: str IS NOT NULL
-
+                        
                         Note
                           - operation 1 computes the rows the sort below it emits
                         """)
@@ -22798,7 +22798,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l > 100
                         """)
                 .assertsPlan("""
@@ -22820,7 +22820,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: s IN ('A', 'B')
                         """)
                 .assertsPlan("""
@@ -22842,7 +22842,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: ts IN ('2020-01-01'::TIMESTAMP, '2020-01-02'::TIMESTAMP)
                         """)
                 .assertsPlan("""
@@ -22864,7 +22864,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: ts IN ('2020-01-01'::TIMESTAMP, '2020-01-03'::TIMESTAMP) AND s = 'ABC'
                         """)
                 .assertsPlan("""
@@ -22886,7 +22886,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: ts IN ('2020-01-01') AND s = 'ABC'
                         """)
                 .assertsPlan("""
@@ -22908,7 +22908,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l IN (12, 15)
                         """)
                 .assertsPlan("""
@@ -22930,7 +22930,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l = 12.345
                         """)
                 .assertsPlan("""
@@ -22952,7 +22952,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: b = false
                         """)
                 .assertsPlan("""
@@ -22974,7 +22974,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: b != false AND ts != 123
                         """)
                 .assertsPlan("""
@@ -22996,7 +22996,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l1 < l2
                         """)
                 .assertsPlan("""
@@ -23018,7 +23018,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l1 * l2 > 0
                         """)
                 .assertsPlan("""
@@ -23040,7 +23040,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l > 100 AND l < 1000
                         """)
                 .assertsPlan("""
@@ -23062,7 +23062,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l1 * l2 > l3
                         """)
                 .assertsPlan("""
@@ -23084,7 +23084,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l = $1
                         """)
                 .assertsPlan("""
@@ -23106,7 +23106,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: d = 1025.1
                         """)
                 .assertsPlan("""
@@ -23128,7 +23128,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: d IS NULL
                         """)
                 .assertsPlan("""
@@ -23151,10 +23151,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 1
                           1 - filter: d = 1.2
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -23179,10 +23179,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: -1
                           1 - filter: d = 1.2
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -23207,10 +23207,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: -1
                           1 - filter: d = 1.2
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -23235,11 +23235,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 1
                           1 - filter: d = 1.2
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -23264,10 +23264,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: -1
                           1 - filter: d = 1.2
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -23294,10 +23294,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: :maxRows
                           1 - filter: d = 1.2
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -23322,11 +23322,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 1
                           1 - filter: d = 1.2
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -23351,10 +23351,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: -1
                           1 - filter: d = 1.2
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -23378,7 +23378,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: s IS NULL
                         """)
                 .assertsPlan("""
@@ -23400,7 +23400,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: v IS NULL
                         """)
                 .assertsPlan("""
@@ -23422,7 +23422,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l > 100 AND l < 1000 AND ts = '2022-01-01'::TIMESTAMP
                         """)
                 .assertsPlan("""
@@ -23444,7 +23444,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l > 100 AND l < 1000 AND l = 20
                         """)
                 .assertsPlan("""
@@ -23466,7 +23466,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l > 100 AND l < 1000 OR l = 20
                         """)
                 .assertsPlan("""
@@ -23488,7 +23488,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l > 100 AND l < 1000 OR ts = 123
                         """)
                 .assertsPlan("""
@@ -23510,9 +23510,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l > 100 AND l < 1000 OR ts > '2021-01-01'::TIMESTAMP
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -23535,10 +23535,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         ----------------------------------------
                         |* 0 | Interval Scan | tab   |       1 |
                         ----------------------------------------
-
+                        
                           0 - intervals: ts in [2021-01-01, 2021-01-02)
                               filter: l > 100 AND l < 1000
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -23562,7 +23562,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l IN (100, 200)
                         """)
                 .assertsPlan("""
@@ -23585,9 +23585,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 10
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -23610,9 +23610,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 10, 100
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -23635,9 +23635,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: -10, -100
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -23660,9 +23660,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: -10
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -23684,7 +23684,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l = 12
                         """)
                 .assertsPlan("""
@@ -23706,7 +23706,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: s = 1
                         """)
                 .assertsPlan("""
@@ -23728,7 +23728,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: b = true
                         """)
                 .assertsPlan("""
@@ -23750,7 +23750,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l = 1024
                         """)
                 .assertsPlan("""
@@ -23772,7 +23772,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: d = 1024.1
                         """)
                 .assertsPlan("""
@@ -23794,7 +23794,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: d = NaN
                         """)
                 .assertsPlan("""
@@ -23816,7 +23816,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l | l > 0
                         """)
                 .assertsPlan("""
@@ -23838,7 +23838,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l & l > 0
                         """)
                 .assertsPlan("""
@@ -23860,7 +23860,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l ^ l > 0
                         """)
                 .assertsPlan("""
@@ -23883,7 +23883,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: -1
                           1 - filter: l ^ l > 0
                         """)
@@ -23911,7 +23911,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: :maxRows
                           1 - filter: l ^ l > 0
                         """)
@@ -23935,7 +23935,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l = 12
                         """)
                 .assertsPlan("""
@@ -23957,7 +23957,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l = '123'
                         """)
                 .assertsPlan("""
@@ -23981,7 +23981,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |* 0 | Filter       |       |       1 |
                         |  1 | └─Table Scan | tab   |       1 |
                         ---------------------------------------
-
+                        
                           0 - filter: l = rnd_long()
                         """)
                 .assertsPlan("""
@@ -24003,7 +24003,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l = case(l > 0, 1, l = 0, 0, -1)
                         """)
                 .assertsPlan("""
@@ -24025,7 +24025,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l = $1
                         """)
                 .assertsPlan("""
@@ -24047,7 +24047,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: s = 'test'
                         """)
                 .assertsPlan("""
@@ -24069,7 +24069,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tab   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: b = 1
                         """)
                 .assertsPlan("""
@@ -24091,7 +24091,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | tst   |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: timestamp NOT BETWEEN '2021-01-01'::TIMESTAMP AND '2021-01-10'::TIMESTAMP
                         """)
                 .assertsPlan("""
@@ -24114,10 +24114,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 10
                           1 - order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -24140,10 +24140,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: -10
                           1 - order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -24167,7 +24167,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Projection   |       |       1 |
                         |  2 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - limit: -10
                           1 - columns: [i]
                           2 - order: ts desc
@@ -24192,9 +24192,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |  1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: -10
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -24218,7 +24218,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Projection   |       |       1 |
                         |  2 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - limit: -10
                           1 - columns: [i]
                         """)
@@ -24241,9 +24241,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | a     |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l < i
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -24266,9 +24266,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | a     |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: l::SHORT < i
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -24295,13 +24295,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |     └─Projection   |       |       1 |
                         |* 4 |       └─Table Scan | a     |       1 |
                         ---------------------------------------------
-
+                        
                           0 - columns: [i2, i1, ts1]
                           1 - filter: l1 * i2 != 0
                           2 - limit: 100
                           3 - columns: [ts AS ts1, l AS l1, i AS i1, i AS i2]
                           4 - filter: l::SHORT < i
-
+                        
                         Note
                           - output ordered by ts1
                         """)
@@ -24332,13 +24332,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |     └─Projection   |       |       1 |
                         |  4 |       └─Table Scan | a     |       1 |
                         ---------------------------------------------
-
+                        
                           0 - columns: [i2, i1, ts1]
                           1 - filter: i1 * i2 != 0
                           2 - keys: [ts1, l1]
                               limit: 100
                           3 - columns: [ts AS ts1, l AS l1, i AS i1, i AS i2]
-
+                        
                         Note
                           - output ordered by ts1
                         """)
@@ -24368,13 +24368,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |     └─Projection   |       |       1 |
                         |  4 |       └─Table Scan | a     |       1 |
                         ---------------------------------------------
-
+                        
                           0 - columns: [i2, i1, ts, ts1]
                           1 - filter: i1 * i2 != 0
                           2 - keys: [ts, l1]
                               limit: 100
                           3 - columns: [ts, ts AS ts1, l AS l1, i AS i1, i AS i2]
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -24404,13 +24404,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |     └─Projection   |       |       1 |
                         |  4 |       └─Table Scan | a     |       1 |
                         ---------------------------------------------
-
+                        
                           0 - columns: [i2, i1, ts, ts1]
                           1 - filter: i1 * i2 != 0
                           2 - keys: [ts, l1]
                               limit: 100
                           3 - columns: [ts, ts AS ts1, l AS l1, i AS i1, i AS i2]
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -24440,13 +24440,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |     └─Projection   |       |       1 |
                         |  4 |       └─Table Scan | a     |       1 |
                         ---------------------------------------------
-
+                        
                           0 - columns: [i2, i1, ts, ts1]
                           1 - filter: i1 * i2 != 0
                           2 - keys: [ts1, l1]
                               limit: 100
                           3 - columns: [ts, ts AS ts1, l AS l1, i AS i1, i AS i2]
-
+                        
                         Note
                           - output ordered by ts1
                         """)
@@ -24473,7 +24473,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |* 1 | └─Table Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [l AS k]
                               values: [max(ts)]
                           1 - filter: l::SHORT < i AND l < 0
@@ -24504,7 +24504,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   └─Stream Group By |       |       1 |
                         |* 3 |     └─Table Scan    | a     |       1 |
                         ----------------------------------------------
-
+                        
                           0 - columns: [mil, k, minl, mini]
                           1 - filter: mil + mini > 1
                           2 - keys: [ts AS k]
@@ -24564,9 +24564,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Limit        |       |       1 |
                             |  1 | └─Table Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - limit: 10
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -24593,11 +24593,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Top K        |       |       1 |
                             |  1 | └─Table Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [ts desc, l desc]
                                   limit: 10
                               1 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -24628,11 +24628,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |   │ └─Table Scan       | a     |       1 |
                             |  4 |   └─Table Scan         | a     |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [_xQdbA1.i, _xQdbA1.ts, _xQdbA1.l, _xQdbA2.i AS i1, _xQdbA2.ts AS ts1, _xQdbA2.l AS l1]
                               2 - keys: [ts, l]
                                   limit: 10
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -24668,11 +24668,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |   │ └─Table Scan       | a     |       1 |
                             |  4 |   └─Table Scan         | a     |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [_xQdbA1.i, _xQdbA1.ts, _xQdbA1.l, _xQdbA2.i AS i1, _xQdbA2.ts AS ts1, _xQdbA2.l AS l1]
                               2 - keys: [ts, l]
                                   limit: 10
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -24707,12 +24707,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Top K        |       |       1 |
                             |  2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [ts]
                               1 - keys: [ts desc, l desc]
                                   limit: 10
                               2 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -24750,12 +24750,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  7 |   │       └─Table Scan | a     |       1 |
                             |  8 |   └─Table Scan         | a     |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [_xQdbA1.i, _xQdbA1.ts, _xQdbA1.l, _xQdbA1.i1, _xQdbA1.ts1, _xQdbA1.l1, _xQdbA2.i AS i2, _xQdbA2.ts AS ts2, _xQdbA2.l AS l2]
                               2 - keys: [_xQdbA1.ts, _xQdbA1.l]
                                   limit: 10
                               3 - columns: [_xQdbA5.i, _xQdbA5.ts, _xQdbA5.l, _xQdbA6.i AS i1, _xQdbA6.ts AS ts1, _xQdbA6.l AS l1]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -24797,11 +24797,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |     └─Build        |       |       1 |
                             |  5 |       └─Table Scan | a     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - columns: [_xQdbA3.i, _xQdbA3.ts, _xQdbA3.l, _xQdbA4.i AS i1, _xQdbA4.ts AS ts1, _xQdbA4.l AS l1]
                               3 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -24834,10 +24834,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [ts desc]
                               1 - limit: 10
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -24866,10 +24866,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Limit        |       |       1 |
                             |  1 | └─Table Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - limit: 10
                               1 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -24897,11 +24897,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [ts]
                               1 - limit: 10
                               2 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -24930,10 +24930,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Top K        |       |       1 |
                             |  1 | └─Table Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [ts, l]
                                   limit: 10
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -24964,10 +24964,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Top K        |       |       1 |
                             |  1 | └─Table Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [ts, l]
                                   limit: 10, -10
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -25002,7 +25002,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |     ├─Table Scan | a     |       1 |
                             |  4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, a.l, b.i AS i1, b.ts AS ts1, b.l AS l1]
                               1 - filter: a.i = b.ts
                               2 - condition: a.ts = b.ts
@@ -25040,7 +25040,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |     ├─Table Scan | a     |       1 |
                             |  4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, a.l, b.i AS i1, b.ts AS ts1, b.l AS l1]
                               1 - filter: a.i + b.i = 1
                               2 - condition: a.ts = b.ts
@@ -25077,7 +25077,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   ├─Table Scan | a     |       1 |
                             |  3 |   └─Table Scan | b     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, b.i AS i1, b.ts AS ts1]
                               1 - condition: a.ts = b.ts
                             """)
@@ -25113,7 +25113,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |   └─Limit        |       |       1 |
                             |  4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, _xQdbA1.i AS i1, _xQdbA1.ts AS ts1]
                               1 - condition: a.ts = _xQdbA1.ts
                               3 - limit: 10
@@ -25151,7 +25151,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |   └─Sort         |       |       1 |
                             |  4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, _xQdbA1.i AS i1, _xQdbA1.ts AS ts1]
                               1 - condition: a.ts = _xQdbA1.ts
                               3 - keys: [ts, i]
@@ -25190,7 +25190,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |     ├─Table Scan | a     |       1 |
                             |  4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.i, a.ts, b.i AS i1, b.ts AS ts1]
                               1 - filter: a.i = b.i
                             """)
@@ -25220,7 +25220,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Projection      |               |       1 |
                             |  1 | └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: ['{}'::DOUBLE[]]
                               1 - count: 1
                             """)
@@ -25239,7 +25239,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Projection      |               |       1 |
                             |  1 | └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: ['{}'::DOUBLE[][][]]
                               1 - count: 1
                             """)
@@ -25295,14 +25295,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  14 |   │   └─Table Scan       | desks  |       1 |
                             |  15 |   └─Table Scan           | quotes |       1 |
                             -----------------------------------------------------
-
+                            
                                0 - columns: [a0.k, a0.ts, a1.t, a2.t AS t1, q.bid]
                                2 - condition: a3.tn = a2.t
                                3 - condition: a3.l = a1.l AND a3.t = a1.t
                                4 - condition: a4.s = a3.s
                                5 - condition: a0.k = a4.k
                               10 - filter: __timestamp_key_eq(a3.t, a3.tn)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -25371,14 +25371,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  14 |   │   └─Table Scan       | desks  |       1 |
                                 |  15 |   └─Table Scan           | quotes |       1 |
                                 -----------------------------------------------------
-
+                                
                                    0 - columns: [a0.k, a0.ts, a1.t, a2.t AS t1, q.bid]
                                    2 - condition: a3.tn = a2.t
                                    3 - condition: a3.l = a1.l AND a3.t = a1.t
                                    4 - condition: a4.s = a3.s
                                    5 - condition: a0.k = a4.k
                                   10 - filter: __timestamp_key_eq(a3.t, a3.tn)
-
+                                
                                 Note
                                   - output ordered by ts
                                 """)
@@ -25447,13 +25447,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  11 |   │   └─Table Scan       | desks  |       1 |
                             |  12 |   └─Table Scan           | quotes |       1 |
                             -----------------------------------------------------
-
+                            
                                0 - columns: [a0.k, a0.ts, a1.t, a2.t AS t1, q.bid]
                                2 - condition: a3.tn = a2.t
                                3 - condition: a3.t = a1.t
                                4 - condition: a0.k = a3.k
                                7 - filter: __timestamp_key_eq(a3.t, a3.tn)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -25521,7 +25521,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  15 |   │   └─Table Scan       | desks  |       1 |
                             |  16 |   └─Table Scan           | quotes |       1 |
                             -----------------------------------------------------
-
+                            
                                0 - columns: [a0.k, a0.ts, a1.t, a2.t AS t1, q.bid]
                                2 - condition: a3.tn = a2.t
                                3 - condition: a3.l = a1.l AND a3.t = a1.t
@@ -25529,7 +25529,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                5 - condition: a0.k = a4.k
                               10 - filter: __timestamp_key_eq(a3.t, a3.tn)
                               12 - columns: [dateadd('s', 0, t) AS t, l]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -25605,14 +25605,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  14 |   │   └─Table Scan       | desks  |       1 |
                             |  15 |   └─Table Scan           | quotes |       1 |
                             -----------------------------------------------------
-
+                            
                                0 - columns: [a0.k, a0.ts, a1.t, a1.tn, q.bid]
                                2 - condition: a1.t = a2.t
                                3 - condition: a3.l = a1.l AND a3.t = a1.t
                                4 - condition: a4.s = a3.s
                                5 - condition: a0.k = a4.k
                               12 - filter: __timestamp_key_eq(a1.tn, a1.t)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -25686,14 +25686,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  14 |   │   └─Table Scan       | desks  |       1 |
                             |  15 |   └─Table Scan           | quotes |       1 |
                             -----------------------------------------------------
-
+                            
                                0 - columns: [a0.k, a0.ts, a1.s, a2.s AS s1, q.bid]
                                2 - condition: a3.v = a2.s
                                3 - condition: a3.l = a1.l AND a3.s = a1.s
                                4 - condition: a4.s = a3.s
                                5 - condition: a0.k = a4.k
                               10 - filter: a3.s = a3.v
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -25777,7 +25777,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | w     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: -10000
                               1 - columns: [t.id, w.k]
                               2 - condition: t.k = w.k
@@ -25811,7 +25811,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | w     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: -10001
                               1 - columns: [t.id, w.k]
                               2 - condition: t.k = w.k
@@ -25843,7 +25843,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | w     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: 5
                               1 - columns: [t.id, w.k]
                               2 - condition: t.k = w.k
@@ -25876,7 +25876,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | w     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: -10000, -2
                               1 - columns: [t.id, w.k]
                               2 - condition: t.k = w.k
@@ -25910,7 +25910,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | w     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: -10001, -2
                               1 - columns: [t.id, w.k]
                               2 - condition: t.k = w.k
@@ -25943,7 +25943,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |       ├─Table Scan           | t     |       1 |
                             |  5 |       └─Table Scan           | q     |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - limit: -10000
                               1 - columns: [t.id, q.v]
                               2 - filter: q.v > 0
@@ -25976,7 +25976,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |       ├─Table Scan           | t     |       1 |
                             |  5 |       └─Table Scan           | q     |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - limit: -10001
                               1 - columns: [t.id, q.v]
                               2 - filter: q.v > 0
@@ -26016,7 +26016,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     |  4 |     └─Hash Build   |       |       1 |
                                     |  5 |       └─Table Scan | w     |       1 |
                                     ---------------------------------------------
-
+                                    
                                       0 - limit: -10000
                                       1 - columns: [t.id, w.k]
                                       2 - condition: t.k = w.k
@@ -26052,7 +26052,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     |  4 |     └─Hash Build   |       |       1 |
                                     |  5 |       └─Table Scan | w     |       1 |
                                     ---------------------------------------------
-
+                                    
                                       0 - limit: -10001
                                       1 - columns: [t.id, w.k]
                                       2 - condition: t.k = w.k
@@ -26092,7 +26092,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  4 |       ├─Table Scan           | t     |       1 |
                                 |  5 |       └─Table Scan           | q     |       1 |
                                 -------------------------------------------------------
-
+                                
                                   0 - limit: :n
                                   1 - columns: [t.id, q.v]
                                   2 - filter: q.v > 0
@@ -26126,7 +26126,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  4 |       ├─Table Scan           | t     |       1 |
                                 |  5 |       └─Table Scan           | q     |       1 |
                                 -------------------------------------------------------
-
+                                
                                   0 - limit: :n
                                   1 - columns: [t.id, q.v]
                                   2 - filter: q.v > 0
@@ -26159,7 +26159,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  4 |       ├─Table Scan           | t     |       1 |
                                 |  5 |       └─Table Scan           | q     |       1 |
                                 -------------------------------------------------------
-
+                                
                                   0 - limit: :n
                                   1 - columns: [t.id, q.v]
                                   2 - filter: q.v > 0
@@ -26193,7 +26193,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  4 |     └─Hash Build    |       |       1 |
                                 |  5 |       └─Table Scan  | w     |       1 |
                                 ----------------------------------------------
-
+                                
                                   0 - limit: -10
                                   1 - columns: [t.id, w.k]
                                   2 - condition: t.k = w.k
@@ -26230,7 +26230,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 |  4 |       ├─Table Scan           | t     |       1 |
                                 |  5 |       └─Table Scan           | q     |       1 |
                                 -------------------------------------------------------
-
+                                
                                   0 - limit: -10000
                                   1 - columns: [t.id, q.v]
                                   2 - filter: q.v > 0
@@ -26276,7 +26276,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   └─Group By     |       |       1 |
                         |  3 |     └─Table Scan | x     |       1 |
                         -------------------------------------------
-
+                        
                           0 - filter: ts = (subquery #1)
                           2 - values: [min(ts)]
                         """)
@@ -26310,11 +26310,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |     └─Limit        |       |       1 |
                         |  4 |       └─Table Scan | x     |       1 |
                         ---------------------------------------------
-
+                        
                           0 - intervals: ts = (subquery #1)
                           2 - values: [min(ts)]
                           3 - limit: 1
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -26339,7 +26339,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   └─Group By     |       |       1 |
                         |  3 |     └─Table Scan | x     |       1 |
                         -------------------------------------------
-
+                        
                           0 - filter: ts > (subquery #1)
                           2 - values: [min(ts)]
                         """)
@@ -26373,11 +26373,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |     └─Limit        |       |       1 |
                         |  4 |       └─Table Scan | x     |       1 |
                         ---------------------------------------------
-
+                        
                           0 - intervals: ts > (subquery #1)
                           2 - values: [min(ts)]
                           3 - limit: 1
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -26402,7 +26402,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   └─Group By     |       |       1 |
                         |  3 |     └─Table Scan | x     |       1 |
                         -------------------------------------------
-
+                        
                           0 - filter: ts < (subquery #1)
                           2 - values: [max(ts)]
                         """)
@@ -26436,12 +26436,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  3 |     └─Limit        |       |       1 |
                         |  4 |       └─Table Scan | x     |       1 |
                         ---------------------------------------------
-
+                        
                           0 - intervals: ts < (subquery #1)
                           2 - values: [max(ts)]
                           3 - limit: 1
                           4 - order: ts desc
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -26466,7 +26466,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   ├─Table Scan | a     |       1 |
                         |  3 |   └─Table Scan | a     |       1 |
                         -----------------------------------------
-
+                        
                           0 - keys: [i, s]
                               values: []
                         """)
@@ -26520,11 +26520,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  0 | Limit        |       |       1 |
                             |* 1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - limit: -5
                               1 - filter: x < 100
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -26564,9 +26564,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | a     |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: u IN ('11111111-1111-1111-1111-111111111111', '22222222-2222-2222-2222-222222222222', '33333333-3333-3333-3333-333333333333')
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -26591,7 +26591,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  1 | └─Cached Window |       |       1 |
                         |  2 |   └─Table Scan  | t     |       1 |
                         ------------------------------------------
-
+                        
                           0 - columns: [ts, str, row_number, row_number1]
                           1 - functions: [row_number()]
                               order by: [l]
@@ -26623,7 +26623,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   └─Projection   |       |       1 |
                         |  3 |     └─Table Scan | t     |       1 |
                         -------------------------------------------
-
+                        
                           0 - columns: [str, ts, l, 10, row_number]
                           1 - functions: [row_number()]
                               partition by: [l]
@@ -26655,7 +26655,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  2 |   └─Projection   |       |       1 |
                         |  3 |     └─Table Scan | t     |       1 |
                         -------------------------------------------
-
+                        
                           0 - columns: [str, ts, l AS l1, tsum, row_number]
                           1 - functions: [row_number()]
                               partition by: [l, ts]
@@ -26689,12 +26689,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, i, j, avg, sum, first_value]
                               1 - functions: [avg(j), sum(j), first_value(j)]
                                   order by: [i, j]
                                   frame: rows between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -26717,13 +26717,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, j, avg, sum, first_value]
                               1 - functions: [avg(j), sum(j), first_value(j)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: rows between 1 preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -26746,7 +26746,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [row_number, avg, sum, first_value]
                               1 - functions: [row_number()]
                                   partition by: [i]
@@ -26781,7 +26781,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | tab   |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [row_number, avg, sum, first_value, rank]
                               1 - columns: [ts, row_number, avg, sum, first_value, 1 AS rank]
                               2 - functions: [row_number()]
@@ -26825,7 +26825,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |     ├─Table Scan | x     |       1 |
                             |  4 |     └─Table Scan | x     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - columns: [a, case(count > 0, b::LONG * count) AS sum]
                               2 - range: between 1s preceding and 2s following
@@ -26860,7 +26860,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |       ├─Table Scan | x     |       1 |
                             |  5 |       └─Table Scan | x     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a, sum]
                               1 - keys: [column]
                               2 - columns: [a, case(count > 0, b::LONG * count) AS sum, 10 * a AS column]
@@ -26898,7 +26898,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |     ├─Table Scan | x     |       1 |
                             |  4 |     └─Table Scan | x     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [a desc]
                               1 - columns: [a, case(count > 0, b::LONG * count) AS sum]
                               2 - range: between 1s preceding and 2s following
@@ -26932,7 +26932,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  3 |     ├─Table Scan | x     |       1 |
                             |  4 |     └─Table Scan | x     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [a10]
                               1 - columns: [10 * a AS a10, case(count > 0, b::LONG * count) AS sum]
                               2 - range: between 1s preceding and 2s following
@@ -26969,7 +26969,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |       ├─Table Scan | x     |       1 |
                             |  5 |       └─Table Scan | x     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a0, sum]
                               1 - keys: [column desc, a0]
                               2 - columns: [a AS a0, case(count > 0, b::LONG * count) AS sum, 10 * a AS column]
@@ -27008,7 +27008,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |       ├─Table Scan | x     |       1 |
                             |  5 |       └─Table Scan | x     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a0, sum, ts]
                               1 - keys: [column desc, a0]
                               2 - columns: [a AS a0, case(count > 0, b::LONG * count) AS sum, ts, 10 * a AS column]
@@ -27047,7 +27047,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  4 |       ├─Table Scan | x     |       1 |
                             |  5 |       └─Table Scan | x     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [ts, berlin_ts, a0, sum]
                               1 - keys: [column desc, a0, berlin_ts desc]
                               2 - columns: [ts, to_utc(ts, 'Europe/Berlin') AS berlin_ts, a AS a0, case(count > 0, b::LONG * count) AS sum, 10 * a AS column]
@@ -27098,7 +27098,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | cpu_ts |       1 |
                             ------------------------------------------
-
+                            
                               0 - values: [sum(avg), sum(sum) AS sum1, sum(first_value) AS sum2]
                               1 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
@@ -27128,7 +27128,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | cpu_ts |       1 |
                             ------------------------------------------
-
+                            
                               0 - values: [sum(avg), sum(sum) AS sum1, sum(first_value) AS sum2]
                               1 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
@@ -27165,7 +27165,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | cpu_ts |       1 |
                             ------------------------------------------
-
+                            
                               0 - values: [sum(avg), sum(sum) AS sm, sum(first_value) AS fst]
                               1 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
@@ -27202,7 +27202,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | cpu_ts |       1 |
                             ------------------------------------------
-
+                            
                               0 - values: [sum(avg), sum(sum) AS sum1, first(first_value)]
                               1 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
@@ -27232,7 +27232,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | cpu_ts |       1 |
                             ------------------------------------------
-
+                            
                               0 - values: [sum(avg), sum(sum) AS sum1, first(first_value)]
                               1 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
@@ -27266,7 +27266,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |        |       1 |
                             |  2 |   └─Table Scan  | cpu_ts |       1 |
                             -------------------------------------------
-
+                            
                               0 - values: [sum(avg), sum(sum) AS sum1, count(first_value)]
                               1 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
@@ -27302,7 +27302,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Window       |        |       1 |
                             |  3 |     └─Table Scan | cpu_ts |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [ts]
                               1 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               2 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
@@ -27310,7 +27310,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                   order by: [ts desc]
                                   frame: rows between 100 preceding and current row
                               3 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -27337,14 +27337,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Window       |        |       1 |
                             |  3 |     └─Table Scan | cpu_ts |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [ts desc]
                               1 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               2 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
                                   order by: [ts]
                                   frame: rows between 100 preceding and current row
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -27371,7 +27371,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Window       |        |       1 |
                             |  3 |     └─Table Scan | cpu_ts |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [hostname]
                               1 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               2 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
@@ -27401,13 +27401,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |        |       1 |
                             |  2 |   └─Table Scan  | cpu_ts |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               1 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
                                   order by: [ts desc]
                                   frame: rows between 100 preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -27431,14 +27431,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |        |       1 |
                             |  2 |   └─Table Scan  | cpu_ts |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               1 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
                                   order by: [ts]
                                   frame: rows between 100 preceding and current row
                               2 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -27463,7 +27463,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Window       |        |       1 |
                             |  3 |     └─Table Scan | cpu_ts |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [hostname]
                               1 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               2 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
@@ -27494,7 +27494,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Window       |        |       1 |
                             |  3 |     └─Table Scan | cpu_ts |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [hostname]
                               1 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               2 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
@@ -27525,7 +27525,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Window       |        |       1 |
                             |  3 |     └─Table Scan | cpu_ts |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [ts]
                               1 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               2 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
@@ -27533,7 +27533,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                   order by: [ts desc]
                                   frame: rows between 100 preceding and current row
                               3 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -27560,14 +27560,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Window       |        |       1 |
                             |  3 |     └─Table Scan | cpu_ts |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [ts desc]
                               1 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               2 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
                                   order by: [ts]
                                   frame: rows between 100 preceding and current row
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -27594,7 +27594,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Window       |        |       1 |
                             |  3 |     └─Table Scan | cpu_ts |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [hostname]
                               1 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               2 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
@@ -27641,13 +27641,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | cpu_ts |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               1 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
                                   order by: [ts]
                                   frame: rows between 100 preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -27663,13 +27663,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | cpu_ts |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               1 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
                                   order by: [ts]
                                   frame: rows between 100 preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -27685,13 +27685,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | cpu_ts |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               1 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
                                   order by: [ts]
                                   frame: rows between 100 preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -27707,13 +27707,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | cpu_ts |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               1 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
                                   order by: [ts]
                                   frame: rows between 100 preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -27739,13 +27739,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | cpu_ts |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               1 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
                                   order by: [ts]
                                   frame: rows between 100 preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -27761,13 +27761,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | cpu_ts |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               1 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
                                   order by: [ts]
                                   frame: rows between 100 preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -27792,14 +27792,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | cpu_ts |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               1 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
                                   order by: [ts desc]
                                   frame: rows between 100 preceding and current row
                               2 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -27815,14 +27815,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | cpu_ts |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               1 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
                                   order by: [ts desc]
                                   frame: rows between 100 preceding and current row
                               2 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -27838,14 +27838,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | cpu_ts |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               1 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
                                   order by: [ts desc]
                                   frame: rows between 100 preceding and current row
                               2 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -27861,14 +27861,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | cpu_ts |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               1 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
                                   order by: [ts desc]
                                   frame: rows between 100 preceding and current row
                               2 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -27894,14 +27894,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | cpu_ts |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               1 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
                                   order by: [ts desc]
                                   frame: rows between 100 preceding and current row
                               2 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -27917,14 +27917,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | cpu_ts |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, hostname, usage_system, avg, sum, first_value]
                               1 - functions: [avg(usage_system), sum(usage_system), first_value(usage_system)]
                                   partition by: [hostname]
                                   order by: [ts desc]
                                   frame: rows between 100 preceding and current row
                               2 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -27949,7 +27949,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             |  2 |   └─Window       |       |       1 |
                             |  3 |     └─Table Scan | x     |       1 |
                             -------------------------------------------
-
+                            
                               0 - limit: 3
                               1 - columns: [i, row_number, avg, sum, first_value]
                               2 - functions: [row_number()]
@@ -28107,7 +28107,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Table Scan | t     |       1 |
                         -------------------------------------
-
+                        
                           0 - filter: x = :v1
                         """)
                 .assertsPlan("Async Filter workers: 1\n" + "  filter: x=:v1::" + type + "\n" + "    PageFrame\n" + "        Row forward scan\n" + "        Frame forward scan on: t\n");
@@ -28272,11 +28272,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  5 |   │   └─Table Scan       | tabb  |       1 |
                         |  6 |   └─Table Scan           | tabc  |       1 |
                         ---------------------------------------------------
-
+                        
                           0 - columns: [taba.a1, taba.ts1, tabb.b1, tabb.b2, tabb.ts2, tabc.c1, tabc.c2, tabc.ts3]
                           1 - condition: tabb.b1 = tabc.c1
                           2 - condition: taba.a1 = tabb.b1
-
+                        
                         Note
                           - output ordered by ts1
                         """)
@@ -28296,7 +28296,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  5 |   └─Hash Build             |       |       1 |
                         |  6 |     └─Table Scan           | tabc  |       1 |
                         -----------------------------------------------------
-
+                        
                           0 - columns: [taba.a1, taba.ts1, tabb.b1, tabb.b2, tabb.ts2, tabc.c1, tabc.c2, tabc.ts3]
                           1 - condition: tabb.b1 = tabc.c1
                           2 - condition: taba.a1 = tabb.b1
@@ -28317,7 +28317,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  5 |   └─Hash Build             |       |       1 |
                         |  6 |     └─Table Scan           | tabc  |       1 |
                         -----------------------------------------------------
-
+                        
                           0 - columns: [taba.a1, taba.ts1, tabb.b1, tabb.b2, tabb.ts2, tabc.c1, tabc.c2, tabc.ts3]
                           1 - condition: tabb.b1 = tabc.c1
                           2 - condition: taba.a1 = tabb.b1
@@ -28348,7 +28348,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Index Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 5
                           1 - keys: s IN (:s1, :s2)
                               order: s desc%s
@@ -28385,7 +28385,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Index Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 5
                           1 - keys: s IN (:s1, :s2)
                               order: s%s
@@ -28433,7 +28433,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Index Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 5
                           1 - keys: s IN (:s1, :s2)
                               intervals: ts in [1970-01-01, 1970-01-02)
@@ -28472,7 +28472,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Index Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 5
                           1 - keys: s IN (:s1, :s2)
                               intervals: ts in [1970-01-01, 1970-01-02)
@@ -28520,11 +28520,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Frame Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 5
                           1 - filter: s IN (:s2, :s1)
                               selectivity: at least %s sampled rows, threshold 1/20
-
+                        
                         Note
                           - output ordered by ts
                         """.formatted(isPartitioned ? "1 of 2" : "2 of 5"))
@@ -28559,12 +28559,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |* 1 | └─Frame Scan | a     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 5
                           1 - filter: s IN (:s2, :s1)
                               order: ts desc
                               selectivity: at least %s sampled rows, threshold 1/20
-
+                        
                         Note
                           - output ordered by ts desc
                         """.formatted(isPartitioned ? "1 of 3" : "2 of 5"))

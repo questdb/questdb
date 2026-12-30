@@ -61,7 +61,9 @@ public final class NativeSymbolTable implements SymbolTable {
         this.source = source;
     }
 
-    /** Forgets every key, as the execution ends. */
+    /**
+     * Forgets every key, as the execution ends.
+     */
     public void clear() {
         count = 0;
         flags = 0;
@@ -70,7 +72,9 @@ public final class NativeSymbolTable implements SymbolTable {
         values = 0;
     }
 
-    /** Another reader of the same dictionary, with texts of its own, which sees the keys this one sees. */
+    /**
+     * Another reader of the same dictionary, with texts of its own, which sees the keys this one sees.
+     */
     public NativeSymbolTable newView() {
         return new NativeSymbolTable(source);
     }
@@ -92,7 +96,9 @@ public final class NativeSymbolTable implements SymbolTable {
         return this;
     }
 
-    /** Every key stays valid without the row that has it. */
+    /**
+     * Every key stays valid without the row that has it.
+     */
     @Override
     public boolean supportsKeyValueAccess() {
         return true;
@@ -108,7 +114,9 @@ public final class NativeSymbolTable implements SymbolTable {
         return source.text(key, textA);
     }
 
-    /** Writes the {@link NativeExpressions#SYMBOLS_DESC_SIZE description} of the shared dictionary to {@code descriptor}. */
+    /**
+     * Writes the {@link NativeExpressions#SYMBOLS_DESC_SIZE description} of the shared dictionary to {@code descriptor}.
+     */
     void describe(long descriptor) {
         assert isShared();
         Unsafe.setMemory(descriptor, NativeExpressions.SYMBOLS_DESC_SIZE, (byte) 0);
@@ -117,12 +125,16 @@ public final class NativeSymbolTable implements SymbolTable {
         Unsafe.putLong(descriptor + NativeExpressions.SYMBOLS_DESC_OFFSETS_OFFSET, source.offsets);
     }
 
-    /** Whether the dictionary is one that the drivers of an execution share. */
+    /**
+     * Whether the dictionary is one that the drivers of an execution share.
+     */
     boolean isShared() {
         return (source.flags & NativeExpressions.SYMBOLS_DESC_FLAG_SHARED) != 0;
     }
 
-    /** The address of the text of {@code key} in the segments of a shared dictionary, or 0 for a key without one. */
+    /**
+     * The address of the text of {@code key} in the segments of a shared dictionary, or 0 for a key without one.
+     */
     private long sharedText(int key) {
         final long position = (long) key + (1L << NativeExpressions.DIRECTORY_FIRST_SEGMENT_BITS);
         final int bits = 63 - Long.numberOfLeadingZeros(position);

@@ -82,7 +82,9 @@ public class TimeZoneRuleFactory {
         }
     }
 
-    /** The number of zones, whose indexes start from 0. */
+    /**
+     * The number of zones, whose indexes start from 0.
+     */
     public int getTimeZoneCount() {
         return ruleList.size() / 3;
     }

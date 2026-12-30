@@ -60,7 +60,9 @@ final class NativeSlot {
     private final Supplier<Reader> readers;
     private final int type;
 
-    /** A slot that is equal to no other one. */
+    /**
+     * A slot that is equal to no other one.
+     */
     NativeSlot(int type, boolean isList, ObjList<BoundExpression> operands, Supplier<Reader> readers) {
         this(type, isList, operands, null, readers);
     }
@@ -96,7 +98,9 @@ final class NativeSlot {
         return new NativeSlot(ColumnType.LONG, true, listOf(call), CHECKS, CHECKS);
     }
 
-    /** The slot of the clock of the execution, a timestamp of {@code type}. */
+    /**
+     * The slot of the clock of the execution, a timestamp of {@code type}.
+     */
     static NativeSlot now(int type) {
         return new NativeSlot(type, false, new ObjList<>(), NOW, () -> NOW);
     }
@@ -112,13 +116,17 @@ final class NativeSlot {
                 () -> NativeCursorReader.scalar(position, type, rounding));
     }
 
-    /** The slot of the texts that {@code cursor}, the sub-query of an IN, returns in its first column. */
+    /**
+     * The slot of the texts that {@code cursor}, the sub-query of an IN, returns in its first column.
+     */
     static NativeSlot texts(BoundExpression cursor) {
         final int position = cursor.getPosition();
         return new NativeSlot(ColumnType.STRING, true, listOf(cursor), "texts", () -> NativeCursorReader.texts(position));
     }
 
-    /** The slot of the value of {@code expression}, in its type, or as text for a SYMBOL. */
+    /**
+     * The slot of the value of {@code expression}, in its type, or as text for a SYMBOL.
+     */
     static NativeSlot value(BoundExpression expression) {
         final int type = expression.getDataType();
         if (expression instanceof CursorExpression cursor && ColumnType.isTimestamp(type) && cursor.getPlan().getOutput().getColumnType(0) == type) {
@@ -181,7 +189,9 @@ final class NativeSlot {
         return readers.get();
     }
 
-    /** Whether the expressions have the same value in every execution. */
+    /**
+     * Whether the expressions have the same value in every execution.
+     */
     private static boolean hasSameValue(BoundExpression expression, BoundExpression other) {
         if (expression == other) {
             return true;
@@ -220,25 +230,39 @@ final class NativeSlot {
             return count;
         }
 
-        /** Ends the read, which may not have completed. */
+        /**
+         * Ends the read, which may not have completed.
+         */
         default @Nullable Throwable release(@Nullable Throwable failure) {
             return failure;
         }
     }
 
-    /** How the text that a scalar sub-query returns becomes a timestamp of lower precision to compare with. */
+    /**
+     * How the text that a scalar sub-query returns becomes a timestamp of lower precision to compare with.
+     */
     enum Rounding {
-        /** The sub-query returns no text, or the comparison is not one of timestamps. */
+        /**
+         * The sub-query returns no text, or the comparison is not one of timestamps.
+         */
         NONE,
-        /** To the last timestamp not after the text. */
+        /**
+         * To the last timestamp not after the text.
+         */
         DOWN,
-        /** To the first timestamp not before the text. */
+        /**
+         * To the first timestamp not before the text.
+         */
         UP,
-        /** Not at all: the slot holds no value for a text between two timestamps, which is equal to neither. */
+        /**
+         * Not at all: the slot holds no value for a text between two timestamps, which is equal to neither.
+         */
         EXACT
     }
 
-    /** The value of a scalar sub-query as {@code type}. */
+    /**
+     * The value of a scalar sub-query as {@code type}.
+     */
     private record Scalar(int type, Rounding rounding) {
     }
 }

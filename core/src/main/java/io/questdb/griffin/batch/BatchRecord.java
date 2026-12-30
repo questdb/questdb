@@ -462,8 +462,10 @@ public final class BatchRecord implements Record, QuietCloseable {
     public int getVarcharSize(int col) {
         final ColumnView column = batch.getColumn(col);
         return switch (column.getLayout()) {
-            case ColumnView.LAYOUT_VARCHAR -> VarcharTypeDriver.getValueSize(column.getAuxAddress(), column.physicalRow(row));
-            case ColumnView.LAYOUT_VARCHAR_SLICE -> VarcharTypeDriver.getSliceValueSize(column.getAuxAddress(), column.physicalRow(row));
+            case ColumnView.LAYOUT_VARCHAR ->
+                    VarcharTypeDriver.getValueSize(column.getAuxAddress(), column.physicalRow(row));
+            case ColumnView.LAYOUT_VARCHAR_SLICE ->
+                    VarcharTypeDriver.getSliceValueSize(column.getAuxAddress(), column.physicalRow(row));
             case ColumnView.LAYOUT_DICT -> {
                 final int code = Unsafe.getInt(column.getDataAddress() + (column.physicalRow(row) << 2));
                 yield code < 0 ? TableUtils.NULL_LEN : VarcharTypeDriver.getSliceValueSize(column.getAuxAddress(), code);
@@ -488,7 +490,9 @@ public final class BatchRecord implements Record, QuietCloseable {
         return this;
     }
 
-    /** Binds the record to {@code batch}, whose columns a row of a result reads as they are now. */
+    /**
+     * Binds the record to {@code batch}, whose columns a row of a result reads as they are now.
+     */
     public void of(BatchView batch) {
         this.batch = batch;
         this.row = 0;

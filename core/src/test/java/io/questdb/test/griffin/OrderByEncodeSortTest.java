@@ -1054,7 +1054,7 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                             |  0 | Top K        |       |       1 |
                             |  1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [v]
                                   limit: null
                             """)

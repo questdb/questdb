@@ -740,10 +740,10 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Projection   |         |       1 |
                             |  3 |     └─Table Scan | no_rows |       1 |
                             ---------------------------------------------
-
+                            
                               0 - filter: sym IN (subquery #1)
                               2 - columns: [null AS NULL]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -771,10 +771,10 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  3 |   └─Projection   |         |       1 |
                             |  4 |     └─Table Scan | no_rows |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [ts, sym IN (subquery #1) AS m]
                               3 - columns: [null AS NULL]
-
+                            
                             Note
                               - output ordered by ts
                             """)

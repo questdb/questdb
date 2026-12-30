@@ -180,12 +180,12 @@ public class UniformWindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, uniform]
                               1 - functions: [uniform(3)]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)

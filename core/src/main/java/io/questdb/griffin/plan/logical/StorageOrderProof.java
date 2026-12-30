@@ -300,7 +300,8 @@ public final class StorageOrderProof {
                     value == ColumnType.BYTE || value == ColumnType.SHORT || value == ColumnType.INT || value == ColumnType.LONG;
             case ColumnType.SYMBOL, ColumnType.STRING, ColumnType.VARCHAR ->
                     value == ColumnType.SYMBOL || value == ColumnType.STRING || value == ColumnType.VARCHAR || value == ColumnType.CHAR;
-            case ColumnType.BOOLEAN, ColumnType.CHAR, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.UUID, ColumnType.IPv4,
+            case ColumnType.BOOLEAN, ColumnType.CHAR, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.UUID,
+                 ColumnType.IPv4,
                  ColumnType.LONG128, ColumnType.LONG256 -> columnType == valueType;
             default -> false;
         };

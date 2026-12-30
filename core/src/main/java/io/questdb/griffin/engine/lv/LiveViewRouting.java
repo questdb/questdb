@@ -285,7 +285,10 @@ public final class LiveViewRouting {
         final long slotSeqTxn = slot.lvSeqTxn();
         return slotSeqTxn != Numbers.LONG_NULL && slotSeqTxn > diskSeqTxn;
     }
-    /** The table reader and its fenced lead slot stay pinned until every alias closes. */
+
+    /**
+     * The table reader and its fenced lead slot stay pinned until every alias closes.
+     */
     public static final class Snapshot extends AbstractPartitionFrameCursorFactory.Snapshot {
         private boolean isBound;
         private int slotIdx = -1;

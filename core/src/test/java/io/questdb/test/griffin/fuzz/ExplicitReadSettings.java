@@ -52,7 +52,8 @@ import org.jetbrains.annotations.Nullable;
  * The seed picks every setting without drawing from it, as it picks the hash join build mode, so a seed replays the
  * same tables and queries whatever it picks: the draws come from a generator of its own, seeded from the run's.
  */
-public record ExplicitReadSettings(boolean isExplicitRead, int readWorkerCount, boolean isDirectIo, long windowByteLimit, double lateFractionLimit,
+public record ExplicitReadSettings(boolean isExplicitRead, int readWorkerCount, boolean isDirectIo,
+                                   long windowByteLimit, double lateFractionLimit,
                                    long lateGapBytes) {
     // the default fraction of the scans, and none, which reads every window late
     private static final double[] LATE_FRACTION_LIMITS = {0.5, Double.POSITIVE_INFINITY};

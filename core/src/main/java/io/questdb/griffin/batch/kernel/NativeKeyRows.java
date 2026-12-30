@@ -34,22 +34,34 @@ import static java.lang.foreign.ValueLayout.JAVA_LONG;
  * selected ones come from. It begins the span, and reads the rows in its order, as many at a time as it likes.
  */
 public final class NativeKeyRows {
-    /** The keys that need no bits, see {@link #SPAN_BITS_OFFSET}. */
+    /**
+     * The keys that need no bits, see {@link #SPAN_BITS_OFFSET}.
+     */
     public static final int MAX_COMPARED_KEYS = 16;
-    /** The address of a bit for each key, and the number of their words, for a span of symbols of more keys. */
+    /**
+     * The address of a bit for each key, and the number of their words, for a span of symbols of more keys.
+     */
     public static final int SPAN_BITS_OFFSET = 104;
     public static final int SPAN_BITS_SIZE_OFFSET = 112;
-    /** The rows of the frame, and whether the read goes from the last one to the first. */
+    /**
+     * The rows of the frame, and whether the read goes from the last one to the first.
+     */
     public static final int SPAN_END_ROW_OFFSET = 64;
-    /** The row of the partition that is row 0 of the frame. Before it is the bitmap index of the partition, see
-     * {@code BitmapSnapshot}. */
+    /**
+     * The row of the partition that is row 0 of the frame. Before it is the bitmap index of the partition, see
+     * {@code BitmapSnapshot}.
+     */
     public static final int SPAN_FIRST_OFFSET = 48;
     public static final int SPAN_IS_BACKWARD_OFFSET = 72;
-    /** The address of the keys of the index, INTs, 0 for NULL, and their number. */
+    /**
+     * The address of the keys of the index, INTs, 0 for NULL, and their number.
+     */
     public static final int SPAN_KEYS_OFFSET = 80;
     public static final int SPAN_KEY_COUNT_OFFSET = 88;
     public static final int SPAN_START_ROW_OFFSET = 56;
-    /** The address of the symbols of the rows of the frame, or 0 for a column without values. */
+    /**
+     * The address of the symbols of the rows of the frame, or 0 for a column without values.
+     */
     public static final int SPAN_SYMBOLS_OFFSET = 96;
     private static final MethodHandle BEGIN_INDEX = NativeCalls.bind("qdb_key_rows_of_index", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle BEGIN_MARKS = NativeCalls.bind("qdb_key_rows_of_marks", JAVA_LONG, JAVA_LONG);

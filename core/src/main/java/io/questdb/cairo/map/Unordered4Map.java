@@ -350,7 +350,9 @@ public class Unordered4Map implements Map, Reopenable {
         }
     }
 
-    /** Reads the first value address, or zero if absent. The map must stay unchanged while the caller reads it. */
+    /**
+     * Reads the first value address, or zero if absent. The map must stay unchanged while the caller reads it.
+     */
     public long findValueAddress(int rawKey) {
         if (rawKey == 0) {
             return hasZero ? zeroMemStart + KEY_SIZE : 0;
@@ -368,7 +370,9 @@ public class Unordered4Map implements Map, Reopenable {
         }
     }
 
-    /** Increments the single LONG count of each raw INT key when the current table fits the whole batch. */
+    /**
+     * Increments the single LONG count of each raw INT key when the current table fits the whole batch.
+     */
     public boolean tryCountIntBatch(long columnAddress, long rowIndexes, int rowCount) {
         assert valueSize == Long.BYTES;
         if (free <= rowCount) {
@@ -378,7 +382,9 @@ public class Unordered4Map implements Map, Reopenable {
         return true;
     }
 
-    /** Probes only when the current table can accept the entire batch without changing its layout. */
+    /**
+     * Probes only when the current table can accept the entire batch without changing its layout.
+     */
     public long tryProbeIntBatch(long columnAddress, long rowIndexes, int rowCount, long output) {
         return free > rowCount ? probeBatchUnsafe(columnAddress, 0, rowCount, output, rowIndexes, false) : 0;
     }

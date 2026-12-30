@@ -34,7 +34,9 @@ import io.questdb.std.Unsafe;
  * {@code held::KeyDesc} (16 bytes) in {@code qdbr/src/kernel/held.rs}.
  */
 public final class NativeColumns {
-    /** A column of a batch by its index and its type ({@code held::TypedColumn}). */
+    /**
+     * A column of a batch by its index and its type ({@code held::TypedColumn}).
+     */
     public static final int COLUMN_INDEX_OFFSET = 0;
     public static final int COLUMN_SIZE = 8;
     public static final int COLUMN_TYPE_OFFSET = 4;
@@ -54,23 +56,31 @@ public final class NativeColumns {
     private NativeColumns() {
     }
 
-    /** Returns the byte size of {@code count} {@link #COLUMN_SIZE}-byte column descriptions. */
+    /**
+     * Returns the byte size of {@code count} {@link #COLUMN_SIZE}-byte column descriptions.
+     */
     public static long columnsSize(int count) {
         return (long) count * COLUMN_SIZE;
     }
 
-    /** Returns the byte size of {@code count} {@link #KEY_SIZE}-byte key descriptions. */
+    /**
+     * Returns the byte size of {@code count} {@link #KEY_SIZE}-byte key descriptions.
+     */
     public static long keysSize(int count) {
         return (long) count * KEY_SIZE;
     }
 
-    /** Writes a {@link #COLUMN_SIZE}-byte column description to {@code address}. */
+    /**
+     * Writes a {@link #COLUMN_SIZE}-byte column description to {@code address}.
+     */
     public static void putColumn(long address, int column, int type) {
         Unsafe.putInt(address + COLUMN_INDEX_OFFSET, column);
         Unsafe.putInt(address + COLUMN_TYPE_OFFSET, type);
     }
 
-    /** Writes a {@link #KEY_SIZE}-byte join key description to {@code address}. */
+    /**
+     * Writes a {@link #KEY_SIZE}-byte join key description to {@code address}.
+     */
     public static void putKey(long address, int type, int buildOrRightColumn, int probeOrLeftColumn, boolean isNullEqual) {
         Unsafe.putInt(address + KEY_TYPE_OFFSET, type);
         Unsafe.putInt(address + KEY_BUILD_OFFSET, buildOrRightColumn);

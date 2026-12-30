@@ -117,7 +117,9 @@ public final class LiveViewFrameScan extends LiveViewScan {
         return read.source().getSymbolTable(columnIndex);
     }
 
-    /** A raw skip sets the scan's lower bound before the first claim or decode. */
+    /**
+     * A raw skip sets the scan's lower bound before the first claim or decode.
+     */
     @TestOnly
     public boolean hasDeferredSkip() {
         return skipped > 0 && !isStarted && read.scan.claimedScanRows() == 0;

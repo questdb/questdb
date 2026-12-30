@@ -69,8 +69,8 @@ public final class PhysicalProjection extends PhysicalOperator<BatchOperator> {
     private final RecordMetadata metadata;
 
     private PhysicalProjection(ExpressionPlanData planData, BatchTraits traits, boolean canFailMergeOrder, ObjList<BoundExpression> computed,
-                                 IntList computedTypes, @Nullable BitSet compactRoots, OutputSchema input, RecordMetadata metadata,
-                                 IntList inputIndexes, @Nullable IntList identityOrderInputs) {
+                               IntList computedTypes, @Nullable BitSet compactRoots, OutputSchema input, RecordMetadata metadata,
+                               IntList inputIndexes, @Nullable IntList identityOrderInputs) {
         super(planData, traits);
         this.canFailMergeOrder = canFailMergeOrder;
         this.computed = computed;
@@ -89,7 +89,7 @@ public final class PhysicalProjection extends PhysicalOperator<BatchOperator> {
      * columns of {@code base} have, which pass behind the columns of the plan, or null.
      */
     public static PhysicalProjection of(ProjectPlan project, RecordMetadata base, boolean isTextResult, @Nullable BuildRowNumbers numbers,
-                                   @Nullable BitSet compactRoots, ExecutionScope scope) throws SqlException {
+                                        @Nullable BitSet compactRoots, ExecutionScope scope) throws SqlException {
         assert !BatchOperatorLowering.isReferencing(project);
         final IntList inputIndexes = new IntList(project.getExpressions().size() + 1);
         final GenericRecordMetadata metadata = BatchOperatorLowering.projectionLayout(project, base, inputIndexes);
@@ -113,7 +113,7 @@ public final class PhysicalProjection extends PhysicalOperator<BatchOperator> {
      * {@code isTextResult}: see {@link #of}.
      */
     public static RecordMetadata addStages(ProjectPlan project, RecordMetadata base, boolean isTextResult, ExecutionScope scope,
-                                    ObjList<PhysicalOperator<?>> operators) throws SqlException {
+                                           ObjList<PhysicalOperator<?>> operators) throws SqlException {
         final ObjList<BoundExpression> rawExpressions = project.getExpressions();
         final OutputSchema output = project.getOutput();
         final int count = rawExpressions.size();
@@ -196,7 +196,9 @@ public final class PhysicalProjection extends PhysicalOperator<BatchOperator> {
         return metadata;
     }
 
-    /** Replaces column references in {@code aliases} with fresh non-pooled nodes pointing at their canonical column ID. */
+    /**
+     * Replaces column references in {@code aliases} with fresh non-pooled nodes pointing at their canonical column ID.
+     */
     private static BoundExpression resolveAliases(BoundExpression expr, IntIntHashMap aliases) {
         if (expr instanceof ColumnExpression col) {
             final int resolved = aliases.get(col.getColumnId());
@@ -227,7 +229,9 @@ public final class PhysicalProjection extends PhysicalOperator<BatchOperator> {
         return expr;
     }
 
-    /** Sets in {@code inputIndexes} the columns of {@code input} that {@code expressions} pass on. */
+    /**
+     * Sets in {@code inputIndexes} the columns of {@code input} that {@code expressions} pass on.
+     */
     private static void passColumns(ObjList<BoundExpression> expressions, OutputSchema input, IntList inputIndexes) {
         for (int i = 0, n = expressions.size(); i < n; i++) {
             if (inputIndexes.getQuick(i) < 0 && expressions.getQuick(i) instanceof ColumnExpression column) {
@@ -241,12 +245,12 @@ public final class PhysicalProjection extends PhysicalOperator<BatchOperator> {
      * computes from {@code expressions}, if any.
      */
     public static PhysicalProjection of(ObjList<BoundExpression> expressions, OutputSchema input, RecordMetadata metadata, IntList inputIndexes,
-                                   boolean isTextResult, ExecutionScope scope) throws SqlException {
+                                        boolean isTextResult, ExecutionScope scope) throws SqlException {
         return of(expressions, input, metadata, inputIndexes, isTextResult, null, scope);
     }
 
     public static PhysicalProjection of(ObjList<BoundExpression> expressions, OutputSchema input, RecordMetadata metadata, IntList inputIndexes,
-                                   boolean isTextResult, @Nullable BitSet compactRoots, ExecutionScope scope) throws SqlException {
+                                        boolean isTextResult, @Nullable BitSet compactRoots, ExecutionScope scope) throws SqlException {
         final ObjList<BoundExpression> computed = new ObjList<>();
         final IntList computedTypes = new IntList();
         BitSet textColumns = null;

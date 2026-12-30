@@ -98,7 +98,8 @@ final class SetOperationLowering implements OptimiserPass {
     private static boolean isDuplicateKeeping(LogicalPlan plan) {
         return switch (plan) {
             case ProjectPlan project -> LogicalPlans.isStableWithinExecution(project.getExpressions());
-            case FilterPlan filter -> filter.getLimitCount() == null && LogicalPlans.isStableWithinExecution(filter.getPredicate());
+            case FilterPlan filter ->
+                    filter.getLimitCount() == null && LogicalPlans.isStableWithinExecution(filter.getPredicate());
             default -> false;
         };
     }

@@ -245,6 +245,7 @@ public class PostingIndexBwdReader extends AbstractPostingIndexReader {
         PostingIndexBwdReader owner() {
             return PostingIndexBwdReader.this;
         }
+
         private int blockBufferPos;
         private boolean bufferRangeChecked;
         private int cacheReplayEnd;

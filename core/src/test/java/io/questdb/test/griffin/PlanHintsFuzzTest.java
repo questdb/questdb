@@ -237,7 +237,8 @@ public class PlanHintsFuzzTest extends AbstractBatchPlanTest {
                 case 4 -> alias + ".k + 1 = " + other + ".k";
                 case 5 -> alias + ".k = " + other + ".j + " + another + ".j";
                 case 6 -> alias + ".j = coalesce(" + other + ".k, " + another + ".j, 1)";
-                case 7 -> alias + ".id % 4 = " + other + ".k - " + another + ".j AND " + alias + ".y = " + another + ".y";
+                case 7 ->
+                        alias + ".id % 4 = " + other + ".k - " + another + ".j AND " + alias + ".y = " + another + ".y";
                 default -> alias + ".k = " + other + ".k";
             };
             switch (rnd.nextInt(8)) {
@@ -249,7 +250,8 @@ public class PlanHintsFuzzTest extends AbstractBatchPlanTest {
                     }
                     sql.put(" LEFT JOIN ").put(name).put(' ').put(alias).put(" ON ").put(condition);
                 }
-                case 2 -> sql.put(rnd.nextInt(3) == 0 ? " FULL JOIN " : " RIGHT JOIN ").put(name).put(' ').put(alias).put(" ON ").put(condition);
+                case 2 ->
+                        sql.put(rnd.nextInt(3) == 0 ? " FULL JOIN " : " RIGHT JOIN ").put(name).put(' ').put(alias).put(" ON ").put(condition);
                 case 3 -> {
                     sql.put(" CROSS JOIN ").put(name).put(' ').put(alias);
                     conditions.put(conditions.isEmpty() ? "" : " AND ").put(condition);
@@ -327,7 +329,8 @@ public class PlanHintsFuzzTest extends AbstractBatchPlanTest {
         return switch (rnd.nextInt(6)) {
             case 0 -> "read_mode(" + modes[rnd.nextInt(3)] + ") ";
             case 1 -> "read_mode(" + modes[rnd.nextInt(3)] + " " + alias() + ") ";
-            case 2 -> "read_mode((" + modes[rnd.nextInt(3)] + " " + alias() + ") (" + modes[rnd.nextInt(3)] + " " + alias() + ")) ";
+            case 2 ->
+                    "read_mode((" + modes[rnd.nextInt(3)] + " " + alias() + ") (" + modes[rnd.nextInt(3)] + " " + alias() + ")) ";
             case 3 -> "read_mode((" + modes[rnd.nextInt(3)] + ") (" + modes[rnd.nextInt(3)] + " " + alias() + ")) ";
             default -> "";
         };

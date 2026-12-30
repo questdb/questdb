@@ -571,7 +571,9 @@ public class OrderedMap implements Map, Reopenable {
         return Unsafe.getLong(offsetsAddr + ((long) index << 3));
     }
 
-    /** The ordered heap preserves insertion order. An observed bounded integer range can index that heap directly. */
+    /**
+     * The ordered heap preserves insertion order. An observed bounded integer range can index that heap directly.
+     */
     public void tryCompactNumericKeys() {
         if (triedCompactInts || keyOffset != 0 || keySize != Integer.BYTES || size < 65_536) {
             return;
@@ -612,7 +614,9 @@ public class OrderedMap implements Map, Reopenable {
         compactIntOffsets = offsets;
     }
 
-    /** Reads the primary hash slots before registering a batch of fixed numeric keys. */
+    /**
+     * Reads the primary hash slots before registering a batch of fixed numeric keys.
+     */
     public void readNumericSlots(long column, int rowCount, long output) {
         if (compactIntOffsets != 0) {
             // If a later key in this batch leaves the range, no stale hash entry may be reused.

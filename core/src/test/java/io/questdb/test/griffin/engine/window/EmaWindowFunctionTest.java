@@ -322,12 +322,12 @@ public class EmaWindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, val, avg]
                               1 - functions: [avg(val, 'alpha', 0.5)]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -350,13 +350,13 @@ public class EmaWindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, val, avg]
                               1 - functions: [avg(val, 'period', 10)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -379,12 +379,12 @@ public class EmaWindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, val, avg]
                               1 - functions: [avg(val, 'second', 1)]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -407,13 +407,13 @@ public class EmaWindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, val, avg]
                               1 - functions: [avg(val, 'minute', 5)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)

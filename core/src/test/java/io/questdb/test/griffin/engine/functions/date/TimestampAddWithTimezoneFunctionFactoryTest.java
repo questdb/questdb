@@ -132,7 +132,7 @@ public class TimestampAddWithTimezoneFunctionFactoryTest extends AbstractFunctio
                             |  0 | Projection   |          |       1 |
                             |* 1 | └─Table Scan | test_tab |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [dateadd(period, stride, ts, tz) AS val, dateadd(period, stride, null, tz) AS val2, dateadd(period, stride, ts_ns, tz) AS val3, ts, period, stride, tz]
                               1 - filter: stride IS NOT NULL AND tz NOT IN ('unknown/unknown', null) AND period NOT IN (null, 'x')
                             """)
@@ -250,7 +250,7 @@ public class TimestampAddWithTimezoneFunctionFactoryTest extends AbstractFunctio
                             |  0 | Projection      |               |       1 |
                             |  1 | └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [1730077200000000::TIMESTAMP AS dateadd]
                               1 - count: 1
                             """)
@@ -269,7 +269,7 @@ public class TimestampAddWithTimezoneFunctionFactoryTest extends AbstractFunctio
                             |  0 | Projection      |               |       1 |
                             |  1 | └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [1730077211123456789::TIMESTAMP_NS AS dateadd]
                               1 - count: 1
                             """)
@@ -367,7 +367,7 @@ public class TimestampAddWithTimezoneFunctionFactoryTest extends AbstractFunctio
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [dateadd('U', -5, now(), 'Europe/Bratislava')]
                           1 - count: 1
                         """)
@@ -401,7 +401,7 @@ public class TimestampAddWithTimezoneFunctionFactoryTest extends AbstractFunctio
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [dateadd('y', switch(x, 1, x::INT, null), 1587275359886758, '03:00')]
                           1 - count: 2
                         """)
@@ -420,7 +420,7 @@ public class TimestampAddWithTimezoneFunctionFactoryTest extends AbstractFunctio
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [dateadd('y', switch(x, 1, x::INT, null), 1587275359886758000::TIMESTAMP_NS, '03:00')]
                           1 - count: 2
                         """)

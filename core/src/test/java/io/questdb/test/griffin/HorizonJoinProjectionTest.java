@@ -3231,80 +3231,80 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                 assertQuery(oneSlave + horizon + " WHERE t.price > 15")
                         .withBatchPlanContaining("Horizon Join", "condition: t.sym = q.sym", "filter: t.price > 15")
                         .assertsPlan("""
-                        SelectedRecord
-                            Async JIT Horizon Join Projection workers: 1 offsets: 100
-                              filter: 15<price
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: TaqTrade
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: TaqQuote
-                        """);
+                                SelectedRecord
+                                    Async JIT Horizon Join Projection workers: 1 offsets: 100
+                                      filter: 15<price
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: TaqTrade
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: TaqQuote
+                                """);
             }
             for (String horizon : List.of("RANGE FROM 0s TO 100s STEP 1s AS h", listOffsets(101))) {
                 assertQuery(oneSlave + horizon + " WHERE t.price > 15")
                         .withBatchPlanContaining("Horizon Join", "condition: t.sym = q.sym", "filter: t.price > 15")
                         .assertsPlan("""
-                        SelectedRecord
-                            Horizon Join Projection offsets: 101
-                                Async JIT Filter workers: 1
-                                  filter: 15<price
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: TaqTrade
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: TaqQuote
-                        """);
+                                SelectedRecord
+                                    Horizon Join Projection offsets: 101
+                                        Async JIT Filter workers: 1
+                                          filter: 15<price
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: TaqTrade
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: TaqQuote
+                                """);
                 assertQuery(oneSlave + horizon)
                         .withBatchPlanContaining("Horizon Join", "condition: t.sym = q.sym")
                         .assertsPlan("""
-                        SelectedRecord
-                            Horizon Join Projection offsets: 101
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: TaqTrade
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: TaqQuote
-                        """);
+                                SelectedRecord
+                                    Horizon Join Projection offsets: 101
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: TaqTrade
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: TaqQuote
+                                """);
             }
 
             final String twoSlaves = "SELECT t.ts, h.offset, q.bid, p.px FROM TaqTrade t HORIZON JOIN TaqQuote q ON (sym) HORIZON JOIN TaqPrint p ";
             assertQuery(twoSlaves + "RANGE FROM 0s TO 49s STEP 1s AS h WHERE concat(t.sym, '') = 'A'")
                     .withBatchPlanContaining("Horizon Join", "TaqQuote", "TaqPrint", "filter: concat(t.sym, '') = 'A'")
                     .assertsPlan("""
-                    SelectedRecord
-                        Async Horizon Join Projection workers: 1 offsets: 50
-                          filter: concat([sym,''])='A'
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: TaqTrade
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: TaqQuote
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: TaqPrint
-                    """);
+                            SelectedRecord
+                                Async Horizon Join Projection workers: 1 offsets: 50
+                                  filter: concat([sym,''])='A'
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: TaqTrade
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: TaqQuote
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: TaqPrint
+                            """);
             assertQuery(twoSlaves + "RANGE FROM 0s TO 50s STEP 1s AS h WHERE concat(t.sym, '') = 'A'")
                     .withBatchPlanContaining("Horizon Join", "TaqQuote", "TaqPrint", "filter: concat(t.sym, '') = 'A'")
                     .assertsPlan("""
-                    SelectedRecord
-                        Horizon Join Projection offsets: 51
-                            Async Filter workers: 1
-                              filter: concat([sym,''])='A'
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: TaqTrade
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: TaqQuote
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: TaqPrint
-                    """);
+                            SelectedRecord
+                                Horizon Join Projection offsets: 51
+                                    Async Filter workers: 1
+                                      filter: concat([sym,''])='A'
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: TaqTrade
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: TaqQuote
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: TaqPrint
+                            """);
 
             assertQuery("""
                     SELECT h.offset, avg(q.bid) FROM TaqTrade t
@@ -3312,32 +3312,32 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                     """)
                     .withBatchPlanContaining("Group By", "keys: [h.offset]", "values: [avg(q.bid)]", "Horizon Join")
                     .assertsPlan("""
-                    Async Horizon Join workers: 1 offsets: 101
-                      keys: [offset]
-                      values: [avg(q.bid)]
-                        PageFrame
-                            Row forward scan
-                            Frame forward scan on: TaqTrade
-                        PageFrame
-                            Row forward scan
-                            Frame forward scan on: TaqQuote
-                    """);
+                            Async Horizon Join workers: 1 offsets: 101
+                              keys: [offset]
+                              values: [avg(q.bid)]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: TaqTrade
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: TaqQuote
+                            """);
 
             sqlExecutionContext.setParallelHorizonJoinEnabled(false);
             assertQuery(oneSlave + "RANGE FROM 0s TO 99s STEP 1s AS h WHERE t.price > 15")
                     .withBatchPlanContaining("Horizon Join", "condition: t.sym = q.sym", "filter: t.price > 15")
                     .assertsPlan("""
-                    SelectedRecord
-                        Horizon Join Projection offsets: 100
-                            Async JIT Filter workers: 1
-                              filter: 15<price
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: TaqTrade
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: TaqQuote
-                    """);
+                            SelectedRecord
+                                Horizon Join Projection offsets: 100
+                                    Async JIT Filter workers: 1
+                                      filter: 15<price
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: TaqTrade
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: TaqQuote
+                            """);
         });
     }
 

@@ -68,7 +68,7 @@ import java.util.List;
 import java.util.Objects;
 
 final class PlanOrder {
-    enum Mode { SEQUENCE, UNORDERED, KEYS, CUT }
+    enum Mode {SEQUENCE, UNORDERED, KEYS, CUT}
 
     private static final double FLOAT_TOLERANCE = 1e-5;
     final LogicalPlan boundary;
@@ -372,13 +372,15 @@ final class PlanOrder {
     private static double accumulationTolerance(FunctionExpression call) {
         return switch (call.getName()) {
             // sum_t is the sum of the tests
-            case "sum", "sum_t", "avg", "ksum", "nsum", "geomean", "haversine_dist_deg", "corr", "covar_pop", "covar_samp", "regr_intercept", "regr_r2", "regr_slope",
+            case "sum", "sum_t", "avg", "ksum", "nsum", "geomean", "haversine_dist_deg", "corr", "covar_pop",
+                 "covar_samp", "regr_intercept", "regr_r2", "regr_slope",
                  "stddev", "stddev_pop", "stddev_samp", "var_pop", "var_samp", "variance", "vwap", "weighted_avg",
-                 "weighted_stddev", "weighted_stddev_freq", "weighted_stddev_rel" -> switch (ColumnType.tagOf(call.getDataType())) {
-                case ColumnType.DOUBLE -> 1e-12;
-                case ColumnType.FLOAT -> FLOAT_TOLERANCE;
-                default -> 0;
-            };
+                 "weighted_stddev", "weighted_stddev_freq", "weighted_stddev_rel" ->
+                    switch (ColumnType.tagOf(call.getDataType())) {
+                        case ColumnType.DOUBLE -> 1e-12;
+                        case ColumnType.FLOAT -> FLOAT_TOLERANCE;
+                        default -> 0;
+                    };
             // the third and fourth moments raise the rounding of a merge of partial states to the power of their order
             case "skewness", "skewness_pop", "skewness_samp", "kurtosis", "kurtosis_pop", "kurtosis_samp" -> 1e-9;
             default -> 0;
@@ -660,7 +662,7 @@ final class PlanOrder {
             output.checkMembers(projected, result);
             return;
         }
-        for (int i = lo; i < hi;) {
+        for (int i = lo; i < hi; ) {
             int start = i;
             int end = i + 1;
             while (start > 0 && sameKeys(reference.get(i), reference.get(start - 1))) {

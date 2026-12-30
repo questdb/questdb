@@ -25,7 +25,6 @@
 package io.questdb.griffin.engine.functions.str;
 
 
-
 public class SHA256StrFunctionFactory extends SHA256VarcharFunctionFactory {
     @Override
     public String getSignature() {

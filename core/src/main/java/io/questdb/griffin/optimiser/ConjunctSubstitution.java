@@ -106,11 +106,13 @@ final class ConjunctSubstitution implements ConjunctTest {
         final boolean isEqualityTest = comparison == ComparisonOperator.EQUAL || comparison == ComparisonOperator.NOT_EQUAL || call.isMembershipTest();
         final int type = cast.getDataType();
         final boolean isSame = switch (ColumnType.tagOf(column.getDataType())) {
-            case ColumnType.SYMBOL -> ColumnType.isVarcharOrString(type) && (isEqualityTest || call.getPatternMatch() != PatternMatch.NONE);
+            case ColumnType.SYMBOL ->
+                    ColumnType.isVarcharOrString(type) && (isEqualityTest || call.getPatternMatch() != PatternMatch.NONE);
             // not the other way round: a VARCHAR may hold bytes that are no text
             case ColumnType.STRING -> ColumnType.isVarchar(type) && isEqualityTest;
-            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT -> LogicalPlans.isInteger(type) && type > column.getDataType()
-                    && comparison != null && hasOnlyValues(call);
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT ->
+                    LogicalPlans.isInteger(type) && type > column.getDataType()
+                            && comparison != null && hasOnlyValues(call);
             default -> false;
         };
         return isSame ? column : null;

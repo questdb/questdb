@@ -35,70 +35,120 @@ import static java.lang.foreign.ValueLayout.JAVA_LONG;
  * follow each other.
  */
 public final class NativeLatestOn {
-    /** The number of the frame whose rows a read of an index looks for, greater for an older frame. */
+    /**
+     * The number of the frame whose rows a read of an index looks for, greater for an older frame.
+     */
     public static final int INDEX_FRAME_OFFSET = 88;
-    /** The row behind the last one of the frame in its partition. */
+    /**
+     * The row behind the last one of the frame in its partition.
+     */
     public static final int INDEX_END_ROW_OFFSET = 56;
-    /** By key the number of the newest frame that has a row of it, or {@link Integer#MAX_VALUE}, INTs that threads share. */
+    /**
+     * By key the number of the newest frame that has a row of it, or {@link Integer#MAX_VALUE}, INTs that threads share.
+     */
     public static final int INDEX_FOUND_OFFSET = 72;
-    /** The address of the keys of the index, INTs, 0 for NULL, and their number. */
+    /**
+     * The address of the keys of the index, INTs, 0 for NULL, and their number.
+     */
     public static final int INDEX_KEYS_OFFSET = 64;
     public static final int INDEX_KEY_COUNT_OFFSET = 80;
-    /** The keys that no frame had a row of until the read found one. */
+    /**
+     * The keys that no frame had a row of until the read found one.
+     */
     public static final int INDEX_NEW_KEYS_OFFSET = 120;
-    /** The keys that the read got through: it ends before the others where a writer is about to change one. */
+    /**
+     * The keys that the read got through: it ends before the others where a writer is about to change one.
+     */
     public static final int INDEX_READ_KEYS_OFFSET = 104;
     public static final int INDEX_READ_ROWS_OFFSET = 112;
-    /** The address for the rows that the read finds, INTs, with room for one of each key. */
+    /**
+     * The address for the rows that the read finds, INTs, with room for one of each key.
+     */
     public static final int INDEX_ROWS_OFFSET = 96;
-    /** Starts with the bitmap index of the partition, see {@code BitmapSnapshot}. */
+    /**
+     * Starts with the bitmap index of the partition, see {@code BitmapSnapshot}.
+     */
     public static final int INDEX_SIZE = 128;
     public static final int INPUT_COLUMNS_OFFSET = 0;
     public static final int INPUT_COLUMN_COUNT_OFFSET = 8;
-    /** The order token of the first row, those of the others count up from it. */
+    /**
+     * The order token of the first row, those of the others count up from it.
+     */
     public static final int INPUT_FIRST_TOKEN_OFFSET = 24;
-    /** The address of the description of the ids of the rows, see {@link NativeExpressions#COLUMN_LAYOUT_ROW_ID}, or 0. */
+    /**
+     * The address of the description of the ids of the rows, see {@link NativeExpressions#COLUMN_LAYOUT_ROW_ID}, or 0.
+     */
     public static final int INPUT_IDS_OFFSET = 32;
     public static final int INPUT_ROWS_OFFSET = 16;
     public static final int INPUT_SIZE = 40;
     public static final int KEYS_COLUMN_COUNT_OFFSET = 8;
-    /** How many keys the input has, or more. The input ends, and the output is cut, at as many, the newest ones. */
+    /**
+     * How many keys the input has, or more. The input ends, and the output is cut, at as many, the newest ones.
+     */
     public static final int KEYS_COUNT_OFFSET = 16;
-    /** Whether the listed symbols are those that the query leaves out, rather than the only ones it asks for. */
+    /**
+     * Whether the listed symbols are those that the query leaves out, rather than the only ones it asks for.
+     */
     public static final int KEYS_IS_EXCLUDED_OFFSET = 40;
-    /** The address of the listed symbols, INTs, or 0 without a list. */
+    /**
+     * The address of the listed symbols, INTs, or 0 without a list.
+     */
     public static final int KEYS_LISTED_OFFSET = 24;
     public static final int KEYS_LISTED_COUNT_OFFSET = 32;
     public static final int KEYS_SIZE = 48;
-    /** The address of the number of symbols of each key column, INTs. */
+    /**
+     * The address of the number of symbols of each key column, INTs.
+     */
     public static final int KEYS_SYMBOLS_OFFSET = 0;
-    /** The latest row of a key is the first one, as the input comes newest first. */
+    /**
+     * The latest row of a key is the first one, as the input comes newest first.
+     */
     public static final int NEWNESS_FIRST = 2;
-    /** It is the last one, as the input comes oldest first. */
+    /**
+     * It is the last one, as the input comes oldest first.
+     */
     public static final int NEWNESS_LAST = 1;
-    /** It is the one with the greatest value in the column at {@link #SPEC_TIME_OFFSET}, the last one of those with the same. */
+    /**
+     * It is the one with the greatest value in the column at {@link #SPEC_TIME_OFFSET}, the last one of those with the same.
+     */
     public static final int NEWNESS_TIME = 0;
-    /** The order in which the keys first came in the input. */
+    /**
+     * The order in which the keys first came in the input.
+     */
     public static final int ORDER_KEYS = 1;
-    /** That of the listed symbols, see {@link #KEYS_LISTED_OFFSET}. */
+    /**
+     * That of the listed symbols, see {@link #KEYS_LISTED_OFFSET}.
+     */
     public static final int ORDER_LISTED = 2;
-    /** The order of the rows in the input, from the oldest on. */
+    /**
+     * The order of the rows in the input, from the oldest on.
+     */
     public static final int ORDER_ROWS = 0;
-    /** The bits of the ids that change places for these to tell the order of the rows, see {@link #SPEC_IS_ID_ORDER_OFFSET}. */
+    /**
+     * The bits of the ids that change places for these to tell the order of the rows, see {@link #SPEC_IS_ID_ORDER_OFFSET}.
+     */
     public static final int SPEC_FLIP_OFFSET = 56;
-    /** Whether the output has the id of each row behind its columns, a LONG, which takes {@link #SPEC_IS_ID_ORDER_OFFSET}. */
+    /**
+     * Whether the output has the id of each row behind its columns, a LONG, which takes {@link #SPEC_IS_ID_ORDER_OFFSET}.
+     */
     public static final int SPEC_HAS_IDS_OFFSET = 52;
-    /** Whether the ids of the rows tell their order, from the oldest on, rather than their places in the input. */
+    /**
+     * Whether the ids of the rows tell their order, from the oldest on, rather than their places in the input.
+     */
     public static final int SPEC_IS_ID_ORDER_OFFSET = 48;
     public static final int SPEC_KEPT_COUNT_OFFSET = 24;
-    /** The address of the columns of the output. */
+    /**
+     * The address of the columns of the output.
+     */
     public static final int SPEC_KEPT_OFFSET = 16;
     public static final int SPEC_KEYS_OFFSET = 0;
     public static final int SPEC_KEY_COUNT_OFFSET = 8;
     public static final int SPEC_NEWNESS_OFFSET = 40;
     public static final int SPEC_ORDER_OFFSET = 44;
     public static final int SPEC_SIZE = 64;
-    /** The column of the timestamp, for {@link #NEWNESS_TIME}. */
+    /**
+     * The column of the timestamp, for {@link #NEWNESS_TIME}.
+     */
     public static final int SPEC_TIME_OFFSET = 32;
     private static final MethodHandle BEGIN_PART = NativeCalls.bind("qdb_latest_reader_begin", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle COUNT_PARTS = NativeCalls.bind("qdb_latest_parts", JAVA_LONG, JAVA_LONG);

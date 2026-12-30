@@ -1444,7 +1444,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                         |  3 |   └─Hash Build   |       |       1 |
                         |* 4 |     └─Table Scan | s     |       1 |
                         -------------------------------------------
-
+                        
                           0 - columns: [t.k]
                           1 - condition: t.k = s.k
                           2 - filter: t.vt IS NULL
@@ -1491,7 +1491,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                         |  5 |       └─Projection   |       |       1 |
                         |* 6 |         └─Table Scan | s     |       1 |
                         -----------------------------------------------
-
+                        
                           0 - columns: [t.k]
                           1 - condition: t.k = s.k
                           2 - filter: t.vt IS NULL
@@ -1533,7 +1533,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                         |  3 | └─Projection   |       |       1 |
                         |* 4 |   └─Table Scan | t     |       1 |
                         -----------------------------------------
-
+                        
                           1 - columns: [k]
                           2 - filter: ct = 'u'
                           3 - columns: [k]
@@ -6926,7 +6926,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                         |  4 |     └─Projection   |       |       1 |
                         |* 5 |       └─Table Scan | s     |       1 |
                         ---------------------------------------------
-
+                        
                           0 - columns: [t.k * 10 + s.k AS column]
                           4 - columns: [k]
                           5 - filter: ct = 'u'

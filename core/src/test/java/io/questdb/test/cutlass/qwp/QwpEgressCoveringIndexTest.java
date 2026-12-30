@@ -134,10 +134,10 @@ public class QwpEgressCoveringIndexTest extends AbstractReusedServerQwpEgressTes
                 assertQuery(serverMain, sql)
                         .withBatchPlanContaining("Index Scan", "columns: [price, dbl, d18, d9]", "keys: sym = 'A'", "covering index: sym")
                         .assertsPlan("""
-                        SelectedRecord
-                            CoveringIndex on: sym with: price, dbl, d18, d9
-                              filter: sym='A'
-                        """);
+                                SelectedRecord
+                                    CoveringIndex on: sym with: price, dbl, d18, d9
+                                      filter: sym='A'
+                                """);
                 serverMain.assertSql(sql, "price\tdbl\td18\td9\n1\t1.5\t10.25\t1.25\n3\t3.5\t30.25\t3.25\n");
                 Assert.assertEquals("1\t1.5\t10.25\t1.25\n3\t3.5\t30.25\t3.25\n", queryQwp(sql));
             }

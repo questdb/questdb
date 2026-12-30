@@ -180,7 +180,9 @@ public class DoubleHistogram extends EncodableHistogram implements DoubleValueRe
         this(highestToLowestValueRatio, numberOfSignificantValueDigits, internalCountsHistogramClass, internalCountsHistogram, mimicInternalModel, null);
     }
 
-    /** Creates the aggregate's ordinary HDR counts in its arena, or on heap for callers without one. */
+    /**
+     * Creates the aggregate's ordinary HDR counts in its arena, or on heap for callers without one.
+     */
     public static DoubleHistogram forGroupBy(long highestToLowestValueRatio, int digits, GroupByAllocator allocator) {
         return new DoubleHistogram(highestToLowestValueRatio, digits, Histogram.class, null, false, allocator);
     }

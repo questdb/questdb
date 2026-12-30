@@ -2185,7 +2185,6 @@ public class LastValueLongWindowFunctionFactory extends AbstractWindowFunctionFa
         }
 
 
-
         /**
          * Reset this function to its initial state for reuse.
          * <p>

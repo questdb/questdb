@@ -103,7 +103,7 @@ public class NoOpGroupByTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | x     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sym1, avgBid]
                               1 - keys: [sym1, sym2]
                                   values: [avg(bid) AS avgBid]

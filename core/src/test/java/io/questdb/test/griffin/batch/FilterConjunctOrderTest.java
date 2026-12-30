@@ -83,7 +83,9 @@ public class FilterConjunctOrderTest extends AbstractCairoTest {
         });
     }
 
-    /** A cast that fails for the rows past the middle, which it reaches when no guard precedes it. */
+    /**
+     * A cast that fails for the rows past the middle, which it reaches when no guard precedes it.
+     */
     @Test
     public void testFailingConjunct() throws Exception {
         assertMemoryLeak(() -> {
@@ -157,7 +159,9 @@ public class FilterConjunctOrderTest extends AbstractCairoTest {
         ));
     }
 
-    /** A random conjunct draws for the rows that the conjuncts written before it keep, so its rows tell its place. */
+    /**
+     * A random conjunct draws for the rows that the conjuncts written before it keep, so its rows tell its place.
+     */
     @Test
     public void testRandomConjunct() throws Exception {
         assertMemoryLeak(() -> {
@@ -169,7 +173,9 @@ public class FilterConjunctOrderTest extends AbstractCairoTest {
         });
     }
 
-    /** Drivers evaluate the conjuncts written before a random one, which draws on one driver in the order of the rows. */
+    /**
+     * Drivers evaluate the conjuncts written before a random one, which draws on one driver in the order of the rows.
+     */
     @Test
     public void testRandomConjunctFollowsThoseOfDrivers() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 20_000);
@@ -211,7 +217,9 @@ public class FilterConjunctOrderTest extends AbstractCairoTest {
         ));
     }
 
-    /** Two random calls draw row by row from one sequence, so the rows tell which rows drew, and in which order. */
+    /**
+     * Two random calls draw row by row from one sequence, so the rows tell which rows drew, and in which order.
+     */
     @Test
     public void testRandomConjunctsShareTheirSequence() throws Exception {
         assertMemoryLeak(() -> {
@@ -245,7 +253,9 @@ public class FilterConjunctOrderTest extends AbstractCairoTest {
         TestUtils.assertEquals(sql, print(sql, QueryEngine.LEGACY), printBatch(sql));
     }
 
-    /** The conjunctions of {@code conjuncts} in every order. */
+    /**
+     * The conjunctions of {@code conjuncts} in every order.
+     */
     private static ObjList<String> orders(String... conjuncts) {
         final ObjList<String> orders = new ObjList<>();
         addOrders("", new ObjList<>(conjuncts), orders);
@@ -256,7 +266,9 @@ public class FilterConjunctOrderTest extends AbstractCairoTest {
         return print(engine, sqlExecutionContext, sql, queryEngine);
     }
 
-    /** The rows of {@code sql} and the error that ends them, if any. */
+    /**
+     * The rows of {@code sql} and the error that ends them, if any.
+     */
     private static String print(CairoEngine engine, SqlExecutionContext context, String sql, QueryEngine queryEngine) throws Exception {
         final StringSink sink = new StringSink();
         final QueryEngine previous = context.getQueryEngine();
@@ -276,7 +288,9 @@ public class FilterConjunctOrderTest extends AbstractCairoTest {
         return sink.toString();
     }
 
-    /** The rows of the batch engine without compiled filters, which would take a conjunction as a whole. */
+    /**
+     * The rows of the batch engine without compiled filters, which would take a conjunction as a whole.
+     */
     private static String printBatch(String sql) throws Exception {
         final int jitMode = sqlExecutionContext.getJitMode();
         sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);

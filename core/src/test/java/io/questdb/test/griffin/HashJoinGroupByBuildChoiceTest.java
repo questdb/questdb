@@ -151,11 +151,11 @@ public class HashJoinGroupByBuildChoiceTest extends AbstractCairoTest {
                                 |* 2 |   ├─Interval Scan | r     |       1 |
                                 |  3 |   └─Table Scan    | p     |       1 |
                                 --------------------------------------------
-
+                                
                                   0 - values: [count() AS n, sum(r.energy_kwh) AS energy, sum(p.installed_kwp) AS capacity]
                                   1 - condition: r.plant_id = p.plant_id
                                   2 - intervals: reading_ts in [2020-01-01, 2020-01-01T04:00:00Z)
-
+                                
                                 Note
                                   - operation 1 builds the input that reports fewer rows when it executes and probes the other
                                 """)

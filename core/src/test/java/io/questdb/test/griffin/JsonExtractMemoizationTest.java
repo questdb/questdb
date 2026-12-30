@@ -52,7 +52,7 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
                         |  0 | Projection   |       |       1 |
                         |  1 | └─Table Scan | t     |       1 |
                         ---------------------------------------
-
+                        
                           0 - columns: [json_extract(x, '$.byte')::BYTE AS res, res + 1 AS column]
                         """)
                 .withPlan("""
@@ -80,7 +80,7 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
                         |  0 | Projection   |       |       1 |
                         |  1 | └─Table Scan | t     |       1 |
                         ---------------------------------------
-
+                        
                           0 - columns: [json_extract(x, '$.ipv4', 25) AS res, res + 1 AS column]
                         """)
                 .withPlan("""
@@ -108,7 +108,7 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
                         |  0 | Projection   |       |       1 |
                         |  1 | └─Table Scan | t     |       1 |
                         ---------------------------------------
-
+                        
                           0 - columns: [json_extract(x, '$.ts', 8) AS res, res + 1 AS column]
                         """)
                 .withPlan("""
@@ -136,7 +136,7 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
                         |  0 | Projection   |       |       1 |
                         |  1 | └─Table Scan | t     |       1 |
                         ---------------------------------------
-
+                        
                           0 - columns: [json_extract(x, '$.uuid')::UUID AS res, res AS res1]
                         """)
                 .withPlan("""
@@ -164,7 +164,7 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
                         |  0 | Projection   |       |       1 |
                         |  1 | └─Table Scan | t     |       1 |
                         ---------------------------------------
-
+                        
                           0 - columns: [json_extract(x, '$.date', 7) AS res, res + 1 AS column]
                         """)
                 .withPlan("""
@@ -192,7 +192,7 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
                         |  0 | Projection   |       |       1 |
                         |  1 | └─Table Scan | t     |       1 |
                         ---------------------------------------
-
+                        
                           0 - columns: [json_extract(x, '$.char')::CHAR AS res, concat(res, 'r')]
                         """)
                 .withPlan("""
@@ -220,7 +220,7 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
                         |  0 | Projection   |       |       1 |
                         |  1 | └─Table Scan | t     |       1 |
                         ---------------------------------------
-
+                        
                           0 - columns: [json_extract(x, '$.bool', 1) AS res, res AS res1]
                         """)
                 .withPlan("""
@@ -248,7 +248,7 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
                         |  0 | Projection   |       |       1 |
                         |  1 | └─Table Scan | t     |       1 |
                         ---------------------------------------
-
+                        
                           0 - columns: [json_extract(x, '$.float', 10) AS res, res + 1 AS column]
                         """)
                 .withPlan("""
@@ -276,7 +276,7 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
                         |  0 | Projection   |       |       1 |
                         |  1 | └─Table Scan | t     |       1 |
                         ---------------------------------------
-
+                        
                           0 - columns: [json_extract(x, '$.long256')::LONG256 AS res, res AS res1]
                         """)
                 .withPlan("""
@@ -314,7 +314,7 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
                         |  0 | Projection   |       |       1 |
                         |  1 | └─Table Scan | t     |       1 |
                         ---------------------------------------
-
+                        
                           0 - columns: [json_extract(x, '$.a')::BYTE AS res, res + 1 AS column]
                         """)
                 .withPlan("""
@@ -340,7 +340,7 @@ public class JsonExtractMemoizationTest extends AbstractCairoTest {
                         |  0 | Projection   |       |       1 |
                         |  1 | └─Table Scan | t     |       1 |
                         ---------------------------------------
-
+                        
                           0 - columns: [json_extract(x, '$.b')::BYTE AS res, res + 1 AS column]
                         """)
                 .withPlan("""

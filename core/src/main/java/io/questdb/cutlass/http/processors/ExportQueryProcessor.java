@@ -519,6 +519,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
         }
         return false;
     }
+
     private static boolean isExpUrl(Utf8Sequence tok) {
         if (tok.size() != 4) {
             return false;

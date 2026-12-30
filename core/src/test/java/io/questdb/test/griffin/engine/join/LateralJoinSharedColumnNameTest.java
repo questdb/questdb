@@ -351,7 +351,7 @@ public class LateralJoinSharedColumnNameTest extends AbstractCairoTest {
                             |  5 |       └─Projection   |       |       1 |
                             |  6 |         └─Table Scan | pt    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [o.id, l.sym, l.px, l.qty, l.ts]
                               1 - filter: l.ts > o.ts
                               2 - condition: o.sym = l.__qdb_outer_ref__0_sym
@@ -372,7 +372,7 @@ public class LateralJoinSharedColumnNameTest extends AbstractCairoTest {
                             |  5 |       └─Projection   |       |       1 |
                             |  6 |         └─Table Scan | pt    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [o.id, l.px, l.qty]
                               1 - filter: l.ts > o.ts
                               2 - condition: o.sym = l.__qdb_outer_ref__0_sym
@@ -429,7 +429,7 @@ public class LateralJoinSharedColumnNameTest extends AbstractCairoTest {
                             |  8 |           └─Hash Build   |       |       1 |
                             |* 9 |             └─Table Scan | wb    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - keys: [oid, id]
                               1 - columns: [o.id AS oid, l.id, l.x, l.id1, l.x1]
                               2 - condition: o.k = l.__qdb_outer_ref__0_k

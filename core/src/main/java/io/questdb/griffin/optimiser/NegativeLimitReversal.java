@@ -99,7 +99,8 @@ final class NegativeLimitReversal implements OptimiserPass {
                     return bucketId == fill.getTimestampColumnId() && LogicalPlans.skipFilters(fill.getChild()) instanceof GroupingPlan grouping
                             && grouping.getGroupingExpressions().size() == 1 && isTimeKey(grouping, bucketId) ? fill : null;
                 }
-                case ProjectPlan project -> bucketId = bucketId >= 0 ? LogicalPlans.orderSourceColumnId(project, bucketId) : -1;
+                case ProjectPlan project ->
+                        bucketId = bucketId >= 0 ? LogicalPlans.orderSourceColumnId(project, bucketId) : -1;
                 case SortPlan sort -> {
                     if (bucketId >= 0 || sort.getColumnIds().size() > 1 || sort.getDirections().getQuick(0) != SortDirection.ASCENDING) {
                         return null;

@@ -55,7 +55,7 @@ public final class PhysicalDistinct extends PhysicalOperator<BatchOperator> {
     }
 
     private PhysicalDistinct(RecordMetadata metadata, IntList columns, @Nullable LimitPlan limit, boolean isInDriver,
-                               @Nullable Handle<DriverSegment> segment) throws SqlException {
+                             @Nullable Handle<DriverSegment> segment) throws SqlException {
         super(BatchDistinct.traits(columns, limit != null && !isInDriver));
         if (limit != null) {
             PhysicalLimit.checkBounds(limit);

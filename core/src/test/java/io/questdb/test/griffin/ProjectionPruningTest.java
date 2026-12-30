@@ -94,7 +94,7 @@ public class ProjectionPruningTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |* 4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.id, b.id AS bid]
                               1 - condition: a.k = b.k
                               4 - filter: b.x > 4

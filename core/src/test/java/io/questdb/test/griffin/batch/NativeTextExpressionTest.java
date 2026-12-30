@@ -66,7 +66,9 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
     private static final String COLUMNS = "v, w, s, z, b, a, c, n, m, l, d, late, tail";
     private static final String NUMBER_COLUMNS = "bo, by, sh, c, i, l, f, d, dt, ip, lo, hi";
     private static final int[] NUMBERS = {Numbers.INT_NULL, Numbers.INT_NULL + 1, -7, -2, -1, 0, 1, 2, 3, 5, 9, 40, Integer.MAX_VALUE};
-    /** The projections of the table {@code numbers}. */
+    /**
+     * The projections of the table {@code numbers}.
+     */
     private static final String[] NUMBER_PROJECTIONS = {
             "bo::STRING, by::STRING, sh::STRING, c::STRING, i::STRING, l::STRING, f::STRING, d::STRING",
             "bo::VARCHAR, by::VARCHAR, sh::VARCHAR, c::VARCHAR, i::VARCHAR, l::VARCHAR, f::VARCHAR, d::VARCHAR",
@@ -80,7 +82,9 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
             "CASE WHEN bo THEN i::STRING ELSE d::STRING END, coalesce(i::VARCHAR, l::VARCHAR), nullif(i::STRING, l::STRING)",
             "i = '7', i != '7', '7' = i, i = 'seven', i != 'seven', i = '-2_147_483_648', i = ''",
     };
-    /** The projections every table runs. */
+    /**
+     * The projections every table runs.
+     */
     private static final String[] PROJECTIONS = {
             // equality, and the NULL test of a column
             "v = w, v != w, s = z, s != z",
@@ -155,7 +159,9 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
             "b, a, length(v)",
             "late, tail, late = v, late < w, length(late), coalesce(late, v), left(tail, 2), tail IN ('a', NULL), length(tail)",
     };
-    /** Texts that spell values, or come close to one. */
+    /**
+     * Texts that spell values, or come close to one.
+     */
     private static final String[] SPELLINGS = {
             null, "", " ", "  ", "true", "TRUE", "tRuE", "false", "t", "truee", " true", "0", "-0", "+0", "00", "1", "-1", "+1", "--1", "+-1", "- 1",
             "7", "007", "42", "127", "128", "-128", "-129", "255", "256", "32767", "32768", "-32768", "-32769", "65535", "65536",
@@ -176,7 +182,9 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
             "9999", "10000", "-9999", "99.9", "9.95", "0x1p3", "0x1.8p1", "0X1P3", "0x1.fffffffffffffp1023", "0x1p1024", "0x1p-1074", "0x1p-1075", "0x.8p1", "0x1p",
             "0xg", "0x10", "0x", "1x", "$1", "1,5", "1/2", "pg_class", "pg_namespace", "PG_CLASS", "pg_clas", "pg_namespaces"
     };
-    /** The projections of the table {@code spelled}. */
+    /**
+     * The projections of the table {@code spelled}.
+     */
     private static final String[] SPELLED_PROJECTIONS = {
             "v::BOOLEAN, v::BYTE, v::SHORT, v::CHAR, v::INT, v::LONG, v::FLOAT, v::DOUBLE",
             "s::BOOLEAN, s::BYTE, s::SHORT, s::CHAR, s::INT, s::LONG, s::FLOAT, s::DOUBLE",
@@ -217,7 +225,9 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** The operands that a call reads once for all rows, among them those it prepares its kernel from. */
+    /**
+     * The operands that a call reads once for all rows, among them those it prepares its kernel from.
+     */
     @Test
     public void testBindVariablesOfTransforms() throws Exception {
         assertMemoryLeak(() -> {
@@ -238,7 +248,9 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** The decimals of every width, as text and in a concatenation. */
+    /**
+     * The decimals of every width, as text and in a concatenation.
+     */
     @Test
     public void testDecimals() throws Exception {
         assertMemoryLeak(() -> {
@@ -315,7 +327,9 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** Every character changes its case, and counts as a letter, as {@code Character} tells. */
+    /**
+     * Every character changes its case, and counts as a letter, as {@code Character} tells.
+     */
     @Test
     public void testEveryCharacter() throws Exception {
         assertMemoryLeak(() -> {
@@ -370,7 +384,9 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** Results at the limit of a text, one below it and one past it, and the counts that REPLACE makes of them. */
+    /**
+     * Results at the limit of a text, one below it and one past it, and the counts that REPLACE makes of them.
+     */
     @Test
     public void testLimits() throws Exception {
         assertMemoryLeak(() -> {
@@ -418,7 +434,9 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** Every value of a small type, the special values of the others and the numbers around them. */
+    /**
+     * Every value of a small type, the special values of the others and the numbers around them.
+     */
     @Test
     public void testNumbers() throws Exception {
         assertMemoryLeak(() -> {
@@ -429,7 +447,9 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** The parse an EXPIRE ROWS policy makes of a text, which SQL cannot call. */
+    /**
+     * The parse an EXPIRE ROWS policy makes of a text, which SQL cannot call.
+     */
     @Test
     public void testPolicyText() throws Exception {
         assertMemoryLeak(() -> {
@@ -466,7 +486,9 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** A program holds at most 65,535 instructions, which the writer checks rather than write a count that wraps. */
+    /**
+     * A program holds at most 65,535 instructions, which the writer checks rather than write a count that wraps.
+     */
     @Test
     public void testProgramOfTooManyInstructions() throws Exception {
         assertMemoryLeak(() -> {
@@ -486,7 +508,9 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** Numbers of random bits and of random digits, which print and parse as in Java. */
+    /**
+     * Numbers of random bits and of random digits, which print and parse as in Java.
+     */
     @Test
     public void testRandomNumbers() throws Exception {
         assertMemoryLeak(() -> {
@@ -540,7 +564,9 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** Texts that spell values, some of them malformed, as every type that reads a text. */
+    /**
+     * Texts that spell values, some of them malformed, as every type that reads a text.
+     */
     @Test
     public void testSpelledValues() throws Exception {
         assertMemoryLeak(() -> {
@@ -575,7 +601,9 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** A set the execution passes as one column of values, NULL among them. */
+    /**
+     * A set the execution passes as one column of values, NULL among them.
+     */
     @Test
     public void testValueList() throws Exception {
         assertMemoryLeak(() -> {
@@ -631,7 +659,9 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** A field that is 0 fails the execution as it opens, at the position of the field. */
+    /**
+     * A field that is 0 fails the execution as it opens, at the position of the field.
+     */
     @Test
     public void testZeroFieldFailsTheExecution() throws Exception {
         assertMemoryLeak(() -> {
@@ -677,12 +707,16 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** Compares the engine with the batch engine's kernels on {@code SELECT <projection> FROM t}. */
+    /**
+     * Compares the engine with the batch engine's kernels on {@code SELECT <projection> FROM t}.
+     */
     private static void compare(String projection) throws Exception {
         compare("t", COLUMNS, projection);
     }
 
-    /** Compares the engine with the batch engine's kernels on {@code SELECT <projection> FROM <table>}. */
+    /**
+     * Compares the engine with the batch engine's kernels on {@code SELECT <projection> FROM <table>}.
+     */
     private static void compare(String table, String columns, String projection) throws Exception {
         new NativeExpressionComparison(sqlExecutionContext, columns, table).compare(projection);
     }
@@ -734,7 +768,9 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
         }
     }
 
-    /** The texts in both encodings, their first characters, and an INT. */
+    /**
+     * The texts in both encodings, their first characters, and an INT.
+     */
     private static void createSpelled(String... texts) throws Exception {
         execute("CREATE TABLE spelled (v VARCHAR, s STRING, c CHAR, i INT)");
         try (TableWriter writer = getWriter("spelled")) {
@@ -981,7 +1017,9 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
         }
     }
 
-    /** Evaluates the program of {@code writer} over the first batch of {@code sql}, whose columns are its inputs. */
+    /**
+     * Evaluates the program of {@code writer} over the first batch of {@code sql}, whose columns are its inputs.
+     */
     private static void evaluateProgram(NativeProgramWriter writer, String sql, Evaluated evaluated) throws Exception {
         final long allocator = Unsafe.getNativeAllocator(MemoryTag.NATIVE_DEFAULT);
         final long program = NativeExpressions.createProgram(allocator, writer.program(), writer.size());
@@ -1028,7 +1066,9 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
         };
     }
 
-    /** The VARCHAR of {@code bytes}, which may be no UTF-8. */
+    /**
+     * The VARCHAR of {@code bytes}, which may be no UTF-8.
+     */
     private static Utf8String varcharOf(byte[] bytes) {
         boolean isAscii = true;
         for (byte b : bytes) {

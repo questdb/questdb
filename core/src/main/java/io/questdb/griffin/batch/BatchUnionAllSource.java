@@ -75,7 +75,9 @@ public final class BatchUnionAllSource implements BatchSource {
         CairoException.rethrowCleanupFailure(failure);
     }
 
-    /** The branches take the keys of a SYMBOL column from one dictionary, see {@code BatchSetPlanner}. */
+    /**
+     * The branches take the keys of a SYMBOL column from one dictionary, see {@code BatchSetPlanner}.
+     */
     @Override
     public SymbolTable getSymbolTable(int columnIndex) {
         return branches.getQuick(0).getSymbolTable(columnIndex);

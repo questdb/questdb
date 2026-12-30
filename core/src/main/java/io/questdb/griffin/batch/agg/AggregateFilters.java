@@ -45,7 +45,9 @@ import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
-/** The FILTER of an aggregate as a condition on its argument, which the batch expression kernels evaluate. */
+/**
+ * The FILTER of an aggregate as a condition on its argument, which the batch expression kernels evaluate.
+ */
 public final class AggregateFilters {
     private static final FunctionFactoryDescriptor AND;
     private static final FunctionFactoryDescriptor CASE;

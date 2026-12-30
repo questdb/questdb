@@ -745,7 +745,7 @@ public class SpliceJoinTest extends AbstractCairoTest {
                             |  5 |   │   └─Table Scan        | tb    |       1 |
                             |  6 |   └─Table Scan            | tc    |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - columns: [ta.x, ta.k, ta.ts, tb.y, tb.k AS kb, tb.ts AS tsb, tc.z, tc.k AS kc, tc.ts AS tsc]
                               1 - condition: ta.k = tc.k
                               2 - filter: tb.y > ta.x
@@ -1165,7 +1165,7 @@ public class SpliceJoinTest extends AbstractCairoTest {
                             |  6 |         └─Limit        |       |       1 |
                             |  7 |           └─Table Scan | t     |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [t.l, x.r, x.k]
                               3 - columns: [r, k]
                               4 - columns: [r, 42 AS k]

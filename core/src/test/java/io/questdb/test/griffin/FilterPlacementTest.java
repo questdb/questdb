@@ -136,7 +136,7 @@ public class FilterPlacementTest extends AbstractCairoTest {
                             |  0 | Top K        |       |       1 |
                             |* 1 | └─Index Scan | c     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [price desc]
                                   limit: 2
                               1 - keys: sym = 'a'
@@ -173,7 +173,7 @@ public class FilterPlacementTest extends AbstractCairoTest {
                             |  0 | Top K        |       |       1 |
                             |* 1 | └─Index Scan | c     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [price desc]
                                   limit: 2
                               1 - keys: sym = 'a'

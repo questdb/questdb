@@ -40,7 +40,9 @@ public final class NativeAggregates {
     private NativeAggregates() {
     }
 
-    /** The code of the aggregate family {@code name}. */
+    /**
+     * The code of the aggregate family {@code name}.
+     */
     public static int function(String name) {
         final long address = Unsafe.malloc(name.length(), MemoryTag.NATIVE_DEFAULT);
         try {

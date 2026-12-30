@@ -379,7 +379,7 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     |  1 | └─Latest By    |       |       1 |
                     |  2 |   └─Table Scan | lp    |       1 |
                     -----------------------------------------
-
+                    
                       0 - columns: [id]
                       1 - keys: [k]
                       2 - order: backward
@@ -618,12 +618,12 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     |  0 | Latest By    |       |       1 |
                     |* 1 | └─Index Scan | t     |       1 |
                     ---------------------------------------
-
+                    
                       0 - keys: [s]
                           timestamp: ts
                       1 - keys: s = 'x'
                           order: ts desc
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -637,7 +637,7 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     |  1 | └─Latest By    |       |       1 |
                     |* 2 |   └─Index Scan | t     |       1 |
                     -----------------------------------------
-
+                    
                       0 - columns: [a]
                       1 - keys: [s]
                           timestamp: ts
@@ -652,11 +652,11 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     |  0 | Latest By    |       |       1 |
                     |  1 | └─Index Scan | t     |       1 |
                     ---------------------------------------
-
+                    
                       0 - keys: [s]
                           timestamp: ts
                       1 - order: ts desc
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -667,12 +667,12 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     |  0 | Latest By    |       |       1 |
                     |* 1 | └─Index Scan | t     |       1 |
                     ---------------------------------------
-
+                    
                       0 - keys: [s]
                           timestamp: ts
                       1 - intervals: ts in [2024-01-02T00:00:00.000001Z, +inf)
                           order: ts desc
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -684,12 +684,12 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     |* 0 | Latest By    |       |       1 |
                     |  1 | └─Index Scan | t     |       1 |
                     ---------------------------------------
-
+                    
                       0 - keys: [s]
                           timestamp: ts
                           filter: within(g, GEOHASH(3c) constant)
                       1 - order: ts desc
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -702,13 +702,13 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     |  2 |   └─Subquery #1  |       |       1 |
                     |  3 |     └─Table Scan | u     |       1 |
                     -------------------------------------------
-
+                    
                       0 - keys: [s]
                           timestamp: ts
                       1 - keys: s IN (subquery #1)
                           intervals: ts in [2024-01-02T00:00:00.000001Z, +inf)
                           order: ts desc
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -1169,7 +1169,7 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     |  0 | Latest By    |       |       1 |
                     |* 1 | └─Table Scan | t     |       1 |
                     ---------------------------------------
-
+                    
                       0 - keys: [s, k]
                           timestamp: ts
                       1 - filter: a > 0
@@ -1416,23 +1416,23 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                 sqlExecutionContext.setQueryEngine(previousEngine);
             }
             assertExplain("SELECT * FROM t WHERE s IN (SELECT s FROM u) LATEST ON ts PARTITION BY s", """
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |* 0 | Latest By      |       |       1 |
-                            |  1 | ├─Table Scan   | t     |       1 |
-                            |  2 | └─Subquery #1  |       |       1 |
-                            |  3 |   └─Table Scan | u     |       1 |
-                            -----------------------------------------
-
-                              0 - keys: [s]
-                                  timestamp: ts
-                                  filter: s IN (subquery #1)
-                              1 - order: ts desc
-
-                            Note
-                              - output ordered by ts
-                            """);
+                    -----------------------------------------
+                    | Id | Operation      | Table | Workers |
+                    -----------------------------------------
+                    |* 0 | Latest By      |       |       1 |
+                    |  1 | ├─Table Scan   | t     |       1 |
+                    |  2 | └─Subquery #1  |       |       1 |
+                    |  3 |   └─Table Scan | u     |       1 |
+                    -----------------------------------------
+                    
+                      0 - keys: [s]
+                          timestamp: ts
+                          filter: s IN (subquery #1)
+                      1 - order: ts desc
+                    
+                    Note
+                      - output ordered by ts
+                    """);
         });
     }
 
@@ -1521,7 +1521,7 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     |  1 | └─Latest By    |           |       1 |
                     |  2 |   └─Empty Scan | lp_latest |       1 |
                     ---------------------------------------------
-
+                    
                       0 - columns: [id]
                       1 - keys: [s]
                           timestamp: ts
@@ -1632,13 +1632,13 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     |  0 | Latest By    |       |       1 |
                     |* 1 | └─Table Scan | t     |       1 |
                     ---------------------------------------
-
+                    
                       0 - keys: [s, k]
                           timestamp: ts
                       1 - filter: a > 0
                           order: ts desc
                           read after filter: ts, s, k
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -1654,7 +1654,7 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     |* 1 | └─Latest By    |       |       1 |
                     |* 2 |   └─Table Scan | t     |       1 |
                     -----------------------------------------
-
+                    
                       0 - columns: [a]
                       1 - keys: [s]
                           timestamp: ts
@@ -1672,13 +1672,13 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     |* 0 | Latest By       |       |       1 |
                     |* 1 | └─Interval Scan | t     |       1 |
                     ------------------------------------------
-
+                    
                       0 - keys: [s]
                           timestamp: ts
                           filter: s NOT IN (null)
                       1 - intervals: ts > $1
                           order: ts desc
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -2113,7 +2113,9 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory factory = select("SELECT x FROM lv UNION ALL SELECT x FROM lv")) {
                 final RuntimeException failure = new RuntimeException("failed after pin");
-                LiveViewRecordCursorFactory.setOnSlotPinnedHook(() -> { throw failure; });
+                LiveViewRecordCursorFactory.setOnSlotPinnedHook(() -> {
+                    throw failure;
+                });
                 try {
                     Assert.assertSame(failure, Assert.assertThrows(RuntimeException.class, () -> factory.getCursor(sqlExecutionContext)));
                 } finally {
@@ -2154,9 +2156,9 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     -------------------------------------
                     |  0 | Table Scan | lv    |       1 |
                     -------------------------------------
-
+                    
                       0 - in memory: true
-
+                    
                     Note
                       - output ordered by ts
                     """, 0);
@@ -2166,10 +2168,10 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     ----------------------------------------
                     |* 0 | Interval Scan | lv    |       1 |
                     ----------------------------------------
-
+                    
                       0 - intervals: ts in [2026-05-12T00:00:03Z, +inf)
                           in memory: true
-
+                    
                     Note
                       - output ordered by ts
                     """, 0);
@@ -3060,7 +3062,7 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     |  0 | Sample By       |       |       1 |
                     |* 1 | └─Interval Scan | t     |       1 |
                     ------------------------------------------
-
+                    
                       0 - stride: 1h
                           keys: [ts]
                           values: [sum(a)]
@@ -3070,7 +3072,7 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                       1 - intervals: ts in [-inf, 2024-01-02)
                           filter: a > 1
                           read after filter: ts
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -3554,12 +3556,12 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     |  1 | └─Stream Group By |       |       1 |
                     |  2 |   └─Table Scan    | t     |       1 |
                     --------------------------------------------
-
+                    
                       0 - stride: 1h
                           fill: [PREV]
                       1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts, s]
                           values: [sum(a)]
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -3571,14 +3573,14 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     |  1 | └─Stream Group By |       |       1 |
                     |* 2 |   └─Interval Scan | t     |       1 |
                     --------------------------------------------
-
+                    
                       0 - stride: 1h
                           fill: [NULL, PREV]
                           range: ['2024-01-01', '2024-01-02')
                       1 - keys: [timestamp_floor_utc('1h', ts, '2024-01-01'::TIMESTAMP, '00:00', null) AS ts]
                           values: [sum(a) AS a, avg(d) AS d]
                       2 - intervals: ts in [2024-01-01, 2024-01-02)
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -3590,14 +3592,14 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     |  1 | └─Stream Group By |       |       1 |
                     |* 2 |   └─Interval Scan | t     |       1 |
                     --------------------------------------------
-
+                    
                       0 - stride: 1h
                           fill: [PREV, PREV(a)]
                           range: [-inf, '2024-01-02')
                       1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                           values: [sum(a) AS a, max(a::LONG) AS b]
                       2 - intervals: ts in [-inf, 2024-01-02)
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -3609,14 +3611,14 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     |  1 | └─Sample By    |       |       1 |
                     |  2 |   └─Table Scan | t     |       1 |
                     -----------------------------------------
-
+                    
                       0 - stride: 1h
                           fill: [NULL]
                       1 - stride: 1h
                           keys: [ts, s]
                           values: [sum(a)]
                           align: first observation
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -3627,7 +3629,7 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     |  0 | Sample By       |       |       1 |
                     |* 1 | └─Interval Scan | t     |       1 |
                     ------------------------------------------
-
+                    
                       0 - stride: 1d
                           keys: [ts, s]
                           values: [sum(a)]
@@ -3638,7 +3640,7 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                       1 - intervals: ts in [2023-12-31T23:00:00Z, +inf)
                           filter: a > 1
                           read after filter: ts, s
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -3650,14 +3652,14 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     |  1 | └─Sample By    |       |       1 |
                     |  2 |   └─Table Scan | t     |       1 |
                     -----------------------------------------
-
+                    
                       0 - fill: [PREV, LINEAR]
                       1 - stride: 1h
                           keys: [ts]
                           values: [sum(a), avg(d)]
                           align: calendar
                           offset: '00:00'
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -3847,7 +3849,7 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                     |  1 | └─Sample By    |       |       1 |
                     |  2 |   └─Table Scan | tab   |       1 |
                     -----------------------------------------
-
+                    
                       0 - fill: [LINEAR]
                       1 - stride: 1h
                           keys: [k]
@@ -4673,7 +4675,7 @@ public class BatchEngineSampleByAndFillTest extends AbstractBatchEngineTest {
                                 TestUtils.assertContains(error.getFlyweightMessage(), call.endsWith("ch)")
                                         ? "inconvertible value: x [CHAR -> DOUBLE]"
                                         : call.endsWith("s)") ? "inconvertible value: `oops` [STRING -> DOUBLE]"
-                                        : "inconvertible value: `oops` [VARCHAR -> DOUBLE]");
+                                          : "inconvertible value: `oops` [VARCHAR -> DOUBLE]");
                             }
                         }
                     } finally {

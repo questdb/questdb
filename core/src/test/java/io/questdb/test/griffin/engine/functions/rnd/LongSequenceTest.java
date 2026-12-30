@@ -132,7 +132,7 @@ public class LongSequenceTest extends AbstractFunctionFactoryTest {
                             ------------------------------------------------
                             |  0 | Function Scan | long_sequence |       1 |
                             ------------------------------------------------
-
+                            
                               0 - count: 100_000 * 30_000
                                   seed: 1, 2
                             """)
@@ -225,7 +225,7 @@ public class LongSequenceTest extends AbstractFunctionFactoryTest {
                             ------------------------------------------------
                             |  0 | Function Scan | long_sequence |       1 |
                             ------------------------------------------------
-
+                            
                               0 - count: 100_000 * 30_000L
                             """)
                     .assertsPlan("long_sequence count: 3000000000\n");
@@ -295,7 +295,7 @@ public class LongSequenceTest extends AbstractFunctionFactoryTest {
                             ------------------------------------------------
                             |  0 | Function Scan | long_sequence |       1 |
                             ------------------------------------------------
-
+                            
                               0 - count: 100_000 * 30_000
                             """)
                     .assertsPlan("long_sequence count: 0\n");
@@ -307,7 +307,7 @@ public class LongSequenceTest extends AbstractFunctionFactoryTest {
                             ------------------------------------------------
                             |  0 | Function Scan | long_sequence |       1 |
                             ------------------------------------------------
-
+                            
                               0 - count: 100_000 * 50_000
                             """)
                     .assertsPlan("long_sequence count: " + COUNT_WRAPPED_POSITIVE + "\n");

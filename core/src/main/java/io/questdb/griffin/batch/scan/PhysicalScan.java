@@ -107,11 +107,11 @@ public final class PhysicalScan extends PhysicalTableScan {
      * wait for WAL progress.
      */
     public PhysicalScan(ReadPathPolicy readPaths, CairoConfiguration configuration, ScanPlan scan, TableDescriptor table, int partitionBy,
-                   boolean hasParquetPartitions, boolean hasCatalogPartitions, boolean isExplicitCatalogReadSupported,
-                   long partitionTableVersion, RecordMetadata metadata,
-                   IntList columnIndexes, IntList columnSizeShifts, @Nullable Index index, @Nullable TableToken liveView, boolean isUpdate,
-                   @Nullable IntervalModelTemplate intervals, boolean isIntervalWaiting, boolean forceAscending,
-                   @Nullable RuntimeIntrinsicIntervalModel initialIntervals) throws SqlException {
+                        boolean hasParquetPartitions, boolean hasCatalogPartitions, boolean isExplicitCatalogReadSupported,
+                        long partitionTableVersion, RecordMetadata metadata,
+                        IntList columnIndexes, IntList columnSizeShifts, @Nullable Index index, @Nullable TableToken liveView, boolean isUpdate,
+                        @Nullable IntervalModelTemplate intervals, boolean isIntervalWaiting, boolean forceAscending,
+                        @Nullable RuntimeIntrinsicIntervalModel initialIntervals) throws SqlException {
         super(readPaths.ofTableScan(index != null, liveView != null || scan.getTableToken().isLiveView(), isUpdate, hasCatalogPartitions,
                 isExplicitCatalogReadSupported, isIntervalWaiting, scan.getBindingAlias(), scan.getQbName(),
                 scan.getBindingAlias() != null ? scan.getBindingAlias() : scan.getTableToken().getTableName()));
@@ -378,9 +378,11 @@ public final class PhysicalScan extends PhysicalTableScan {
      * The index read of a scan, see {@link IndexScan}: the key set of {@code kind}, from the values, the pattern or the
      * sub-query that the plan holds, and the order it delivers.
      */
-    public record Index(int kind, int keyColumnIndex, boolean isCoveringForced, @Nullable int[] coveringMapping, ObjList<BoundExpression> values,
-                 @Nullable FunctionExpression pattern, boolean isNegated, boolean isKeyOrder, boolean isRankDescending, boolean isRowBackward,
-                 boolean isLatest, @Nullable LimitPlan limit) {
+    public record Index(int kind, int keyColumnIndex, boolean isCoveringForced, @Nullable int[] coveringMapping,
+                        ObjList<BoundExpression> values,
+                        @Nullable FunctionExpression pattern, boolean isNegated, boolean isKeyOrder,
+                        boolean isRankDescending, boolean isRowBackward,
+                        boolean isLatest, @Nullable LimitPlan limit) {
 
         public static Index of(int kind, int keyColumnIndex, boolean isCoveringForced, @Nullable int[] coveringMapping, ObjList<BoundExpression> values,
                                @Nullable FunctionExpression pattern, boolean isNegated, boolean isKeyOrder, boolean isRankDescending, boolean isRowBackward,
@@ -432,9 +434,11 @@ public final class PhysicalScan extends PhysicalTableScan {
         }
     }
 
-    /** The function of {@code pattern}, a LIKE or a match of a SYMBOL column, which finds the keys of the values that match. */
+    /**
+     * The function of {@code pattern}, a LIKE or a match of a SYMBOL column, which finds the keys of the values that match.
+     */
     static Function newPattern(FunctionExpression pattern, OutputSchema input, RecordMetadata metadata, FunctionInstantiator instantiator,
-                            CairoConfiguration configuration, SqlExecutionContext context) throws SqlException {
+                               CairoConfiguration configuration, SqlExecutionContext context) throws SqlException {
         final FunctionExpression positive = pattern.getArgumentCount() == 1 ? (FunctionExpression) pattern.argumentAt(0) : pattern;
         final ObjList<Function> arguments = new ObjList<>(2);
         final IntList positions = new IntList(2);

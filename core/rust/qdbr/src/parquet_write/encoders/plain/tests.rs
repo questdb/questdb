@@ -710,7 +710,7 @@ fn encode_string_delta_round_trip() {
 
 #[test]
 fn encode_varchar_delta_round_trip() {
-    let aux = vec![
+    let aux = [
         make_varchar_aux_inlined(b"hi"),
         make_varchar_aux_inlined(b"abcdefghi"),
         make_varchar_aux_split(b"hello world!!", 0),
@@ -841,7 +841,7 @@ fn encode_string_truncated_header_errors() {
 
 #[test]
 fn encode_varchar_split_out_of_bounds_errors() {
-    let aux = vec![make_varchar_aux_split(b"hello world!!", 1_000_000)];
+    let aux = [make_varchar_aux_split(b"hello world!!", 1_000_000)];
     let data: Vec<u8> = vec![];
     let col = make_varlen_column(
         ColumnTypeTag::Varchar,
@@ -1706,7 +1706,7 @@ fn encode_string_plain_and_delta_with_bloom() {
 
 #[test]
 fn encode_varchar_plain_and_delta_with_bloom() {
-    let aux = vec![
+    let aux = [
         make_varchar_aux_inlined(b"hi"),
         make_varchar_aux_inlined(b"bye"),
     ];

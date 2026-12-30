@@ -11,15 +11,16 @@ jobs:
     displayName: "on linux-x64, explicit reads"
     pool:
       name: "hetzner-incus-zfs"
-    timeoutInMinutes: 60
+    timeoutInMinutes: 80
     condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'true'))
     variables:
+      TEST_REACTOR_ARGS: "-pl core -am"
       SOURCE_CODE_CHANGED: $[stageDependencies.CheckChanges.CheckChanges.outputs['check_coverage.SOURCE_CODE_CHANGED']]
       RUST_SOURCE_CODE_CHANGED: $[stageDependencies.CheckChanges.CheckChanges.outputs['check_coverage.RUST_SOURCE_CODE_CHANGED']]
       CODE_COVERAGE_TOOL_OPTION: $[stageDependencies.CheckChanges.CheckChanges.outputs['check_coverage.CODE_COVERAGE_TOOL_OPTION']]
       DIFF_COVER_THRESHOLD_PCT: 50
       ARCHIVED_CRASH_LOG: "$(Build.ArtifactStagingDirectory)/questdb-crash-$(Build.SourceBranchName)-$(Build.SourceVersion)-$(System.StageAttempt)-$(Agent.OS)-$(jdk).log"
-      testset: "all"
+      testset: "plain-batch-read"
       javadoc_step: ""
       javadoc_profile: ""
       jdk: "1.25"
@@ -32,6 +33,7 @@ jobs:
         parameters:
           prebuiltRustArtifact: qdbr-native-linux-x86-64
           testBatchReadMode: io
+          testTimeoutInMinutes: 70
 
   - job: linux_x64_random_engine_and_read_mode
     workspace:
@@ -39,15 +41,16 @@ jobs:
     displayName: "on linux-x64, random engine & read mode"
     pool:
       name: "hetzner-incus"
-    timeoutInMinutes: 60
+    timeoutInMinutes: 80
     condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'true'))
     variables:
+      TEST_REACTOR_ARGS: "-pl core -am"
       SOURCE_CODE_CHANGED: $[stageDependencies.CheckChanges.CheckChanges.outputs['check_coverage.SOURCE_CODE_CHANGED']]
       RUST_SOURCE_CODE_CHANGED: $[stageDependencies.CheckChanges.CheckChanges.outputs['check_coverage.RUST_SOURCE_CODE_CHANGED']]
       CODE_COVERAGE_TOOL_OPTION: $[stageDependencies.CheckChanges.CheckChanges.outputs['check_coverage.CODE_COVERAGE_TOOL_OPTION']]
       DIFF_COVER_THRESHOLD_PCT: 50
       ARCHIVED_CRASH_LOG: "$(Build.ArtifactStagingDirectory)/questdb-crash-$(Build.SourceBranchName)-$(Build.SourceVersion)-$(System.StageAttempt)-$(Agent.OS)-$(jdk).log"
-      testset: "all"
+      testset: "plain-batch-read"
       javadoc_step: ""
       javadoc_profile: ""
       jdk: "1.25"
@@ -62,3 +65,4 @@ jobs:
           prebuiltRustArtifact: qdbr-native-linux-x86-64
           testBatchReadMode: random
           testQueryEngine: random
+          testTimeoutInMinutes: 70

@@ -90,7 +90,9 @@ public class ObjectPool<T extends Mutable> implements Mutable {
         peakPos = 0;
     }
 
-    /** Transfers the checked-out objects to their owner without clearing them. */
+    /**
+     * Transfers the checked-out objects to their owner without clearing them.
+     */
     public void detachUsed() {
         peakPos = Math.max(peakPos, pos);
         for (int i = 0; i < pos; i++) {

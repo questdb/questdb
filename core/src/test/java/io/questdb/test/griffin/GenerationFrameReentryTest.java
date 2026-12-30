@@ -63,7 +63,7 @@ public class GenerationFrameReentryTest extends AbstractCairoTest {
                             |  7 |           ├─Table Scan | r     |       1 |
                             |  8 |           └─Table Scan | r     |       1 |
                             -------------------------------------------------
-
+                            
                               0 - keys: [ts, sym]
                               1 - stride: 1h
                                   keys: [ts, sym]
@@ -73,7 +73,7 @@ public class GenerationFrameReentryTest extends AbstractCairoTest {
                                   limit: 1
                               5 - keys: [w]
                                   values: []
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -113,7 +113,7 @@ public class GenerationFrameReentryTest extends AbstractCairoTest {
                             |  8 |           ├─Table Scan | r      |       1 |
                             |  9 |           └─Table Scan | r      |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [sym, ts, s, w, c]
                               1 - range: between 1m preceding and 1m following
                                   prevailing: exclude
@@ -123,7 +123,7 @@ public class GenerationFrameReentryTest extends AbstractCairoTest {
                                   limit: 1
                               6 - keys: [w]
                                   values: []
-
+                            
                             Note
                               - output ordered by ts
                             """)

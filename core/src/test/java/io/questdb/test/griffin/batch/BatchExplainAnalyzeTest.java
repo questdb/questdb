@@ -452,7 +452,7 @@ public class BatchExplainAnalyzeTest extends AbstractCairoTest {
                     """;
             // the groups each driver found depend on the morsels it took
             final String details = """
-
+                    
                       0 - keys: [k]
                           values: [sum(x) AS v]
                     """;

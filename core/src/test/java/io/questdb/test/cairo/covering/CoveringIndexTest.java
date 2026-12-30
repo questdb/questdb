@@ -3927,7 +3927,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Group By     |         |       1 |
                             |* 1 | └─Index Scan | t_count |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [count() AS COUNT]
                               1 - keys: sym = 'A'
                                   covering index: sym
@@ -5020,7 +5020,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Index Scan | t_cnt |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - keys: sym = 'A'
                                   covering index: sym
@@ -5066,7 +5066,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             -----------------------------------------------
                             |  0 | Distinct Index Scan | t_dist |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [sym]
                             """)
                     .returns("""
@@ -5229,7 +5229,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Projection   |               |       1 |
                             |* 1 | └─Index Scan | t_fastlag_acc |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [price, qty]
                               1 - keys: sym = 'A'
                                   covering index: sym
@@ -5439,7 +5439,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Index Scan | t_grp |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [sym]
                                   values: [sum(price), avg(qty)]
                               1 - keys: sym IN ('A', 'B')
@@ -5525,7 +5525,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Group By     |          |       1 |
                             |* 1 | └─Index Scan | t_minmax |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [sym]
                                   values: [min(price), max(price)]
                               1 - keys: sym = 'A'
@@ -5612,7 +5612,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  1 | └─Latest By    |       |       1 |
                             |* 2 |   └─Index Scan | t_lat |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [price]
                               1 - keys: [sym]
                                   timestamp: ts
@@ -6118,7 +6118,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |* 2 |   └─Index Scan | t_ord |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [price]
                               1 - columns: [price]
                               2 - keys: sym = 'A'
@@ -6589,7 +6589,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Projection   |         |       1 |
                             |* 1 | └─Index Scan | t_resid |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [price]
                               1 - keys: sym = 'A'
                                   covering index: sym
@@ -6717,7 +6717,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  1 | └─Latest By    |               |       1 |
                             |* 2 |   └─Index Scan | t_latest_plan |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [price]
                               1 - keys: [sym]
                                   timestamp: ts
@@ -8414,7 +8414,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Projection   |        |       1 |
                             |* 1 | └─Index Scan | t_plan |       1 |
                             ----------------------------------------
-
+                            
                               0 - columns: [price]
                               1 - keys: sym = 'A'
                                   covering index: sym
@@ -8493,7 +8493,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Index Scan | t_in  |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [price]
                               1 - keys: sym IN ('A', 'B')
                                   covering index: sym
@@ -8735,10 +8735,10 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             ------------------------------------------
                             |* 0 | Index Scan | t_in_unres |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: sym IN ('A', 'B', 'XQCE')
                                   covering index: sym
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -10472,7 +10472,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Projection   |               |       1 |
                             |* 1 | └─Index Scan | t_fsst_string |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [label]
                               1 - keys: sym = 'X'
                                   covering index: sym
@@ -10537,7 +10537,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Projection   |            |       1 |
                             |* 1 | └─Index Scan | t_ts_cover |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [event_ts, extra]
                               1 - keys: sym = 'A'
                                   covering index: sym
@@ -10666,7 +10666,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Projection   |                |       1 |
                             |* 1 | └─Index Scan | t_fsst_varchar |       1 |
                             ------------------------------------------------
-
+                            
                               0 - columns: [name]
                               1 - keys: sym = 'K0'
                                   covering index: sym
@@ -10742,7 +10742,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Projection   |           |       1 |
                             |* 1 | └─Index Scan | t_fsst_in |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [name]
                               1 - keys: sym IN ('A', 'B')
                                   covering index: sym
@@ -10792,7 +10792,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Projection   |              |       1 |
                             |* 1 | └─Index Scan | t_fsst_mixed |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [name, price]
                               1 - keys: sym = 'A'
                                   covering index: sym
@@ -10839,7 +10839,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Projection   |             |       1 |
                             |* 1 | └─Index Scan | t_fsst_null |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [name]
                               1 - keys: sym = 'A'
                                   covering index: sym
@@ -11017,10 +11017,10 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             ------------------------------------------
                             |* 0 | Index Scan | t_cover_ts |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: sym = 'GOLD'
                                   covering index: sym
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -11067,10 +11067,10 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             ----------------------------------------------
                             |* 0 | Index Scan | t_cover_ts_wal |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: sym = 'GOLD'
                                   covering index: sym
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -11134,10 +11134,10 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             --------------------------------------------
                             |* 0 | Index Scan | t_cover_tsns |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: sym = 'GOLD'
                                   covering index: sym
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -11187,10 +11187,10 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             ------------------------------------------------
                             |* 0 | Index Scan | t_cover_tsns_wal |       1 |
                             ------------------------------------------------
-
+                            
                               0 - keys: sym = 'GOLD'
                                   covering index: sym
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -11461,7 +11461,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             --------------------------------------------------------
                             |  0 | Distinct Index Scan | t_dist_nofilter |       1 |
                             --------------------------------------------------------
-
+                            
                               0 - keys: [sym]
                             """)
                     .returns("""
@@ -11543,7 +11543,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Group By     |                |       1 |
                             |  1 | └─Table Scan | t_distinct_bmp |       1 |
                             ------------------------------------------------
-
+                            
                               0 - keys: [sym]
                                   values: []
                             """)
@@ -11652,7 +11652,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             --------------------------------------------------------
                             |  0 | Distinct Index Scan | t_distinct_plan |       1 |
                             --------------------------------------------------------
-
+                            
                               0 - keys: [sym]
                             """)
                     .assertsPlan("""
@@ -12186,7 +12186,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             -----------------------------------------------
                             |  0 | Distinct Index Scan | t_dist |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [sym]
                             """)
                     .assertsPlan("""
@@ -12231,7 +12231,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             -----------------------------------------------------
                             |* 0 | Distinct Index Scan | t_dist_where |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - keys: [sym]
                                   intervals: ts in [2024-01-02, +inf)
                             """)
@@ -14736,7 +14736,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  1 | └─Latest By    |                 |       1 |
                             |* 2 |   └─Index Scan | t_latest_filter |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [price, qty]
                               1 - keys: [sym]
                                   timestamp: ts
@@ -15445,7 +15445,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Projection   |            |       1 |
                             |* 1 | └─Index Scan | t_multi_vc |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [name, info]
                               1 - keys: sym = 'A'
                                   covering index: sym
@@ -15527,7 +15527,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Projection   |        |       1 |
                             |* 1 | └─Index Scan | t_hint |       1 |
                             ----------------------------------------
-
+                            
                               0 - columns: [price]
                               1 - keys: sym = 'A'
                                   covering index: sym
@@ -15669,7 +15669,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Projection   |         |       1 |
                             |* 1 | └─Index Scan | t_noidx |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [price]
                               1 - keys: sym = 'A'
                                   covering index: sym
@@ -17918,7 +17918,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  1 | └─Group By     |        |       1 |
                             |* 2 |   └─Index Scan | t_bug9 |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [e0]
                               1 - keys: [k AS e0]
                                   values: [avg(-1) AS a0]
@@ -17960,7 +17960,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  1 | └─Group By     |        |       1 |
                             |* 2 |   └─Index Scan | t_bug9 |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [e0]
                               1 - keys: [k AS e0]
                                   values: [avg(-1) AS a0]
@@ -21156,7 +21156,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Projection   |           |       1 |
                             |* 1 | └─Index Scan | t_vw_plan |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [name, price]
                               1 - keys: sym = 'A'
                                   covering index: sym
@@ -21211,7 +21211,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Group By     |          |       1 |
                             |* 1 | └─Index Scan | t_vw_agg |       1 |
                             ------------------------------------------
-
+                            
                               0 - values: [count(), min(price), max(price)]
                               1 - keys: sym = 'A'
                                   covering index: sym
@@ -21356,7 +21356,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Projection   |          |       1 |
                             |* 1 | └─Index Scan | t_wide10 |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [c0, c9]
                               1 - keys: sym = 'A'
                                   covering index: sym
@@ -22045,7 +22045,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Projection   |         |       1 |
                             |* 1 | └─Index Scan | t_30col |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [price, qty]
                               1 - keys: sym = 'A'
                                   covering index: sym
@@ -22108,7 +22108,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             |  0 | Projection   |           |       1 |
                             |* 1 | └─Index Scan | t_partial |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [price, qty]
                               1 - keys: sym = 'A'
                                   covering index: sym

@@ -317,7 +317,9 @@ public final class PlanRules {
         return false;
     }
 
-    /** Whether the projection calls a function whose calls others count, see {@link SqlExecutionRequirements#hasObservedCall}. */
+    /**
+     * Whether the projection calls a function whose calls others count, see {@link SqlExecutionRequirements#hasObservedCall}.
+     */
     static boolean hasObservedCall(ProjectPlan project) {
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
             if (SqlExecutionRequirements.hasObservedCall(project.getExpressions().getQuick(i))) {
@@ -343,12 +345,15 @@ public final class PlanRules {
      */
     public static boolean isIndexedLatestBy(ScanPlan scan) {
         return switch (scan.getAccessPath()) {
-            case LATEST_BY_VALUE, LATEST_BY_VALUES, LATEST_BY_SUBQUERY, LATEST_BY_ALL_INDEXED -> scan.getIndexRead() != ScanPlan.IndexRead.NONE;
+            case LATEST_BY_VALUE, LATEST_BY_VALUES, LATEST_BY_SUBQUERY, LATEST_BY_ALL_INDEXED ->
+                    scan.getIndexRead() != ScanPlan.IndexRead.NONE;
             default -> false;
         };
     }
 
-    /** Whether no row changes the value of {@code expression}, which reads no column. */
+    /**
+     * Whether no row changes the value of {@code expression}, which reads no column.
+     */
     public static boolean hasNoInputRow(BoundExpression expression) {
         if (expression instanceof FunctionExpression call) {
             if ((call.getFunctionFlags() & BoundExpression.CONSTANT) != 0) {

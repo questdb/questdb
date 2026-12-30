@@ -98,7 +98,8 @@ public final class BatchFallibility {
             case ConstantExpression _, BindVariableExpression _, TypeExpression _ -> false;
             case ColumnExpression column -> column.isCast() || canColumnFail(input, column.getColumnId());
             // the value of a scalar sub-query loads before any row, unless it waits for WAL progress
-            case CursorExpression operand -> !PlanRules.isScalarValue(operand) || SqlExecutionRequirements.requiresLiveWalProgress(operand);
+            case CursorExpression operand ->
+                    !PlanRules.isScalarValue(operand) || SqlExecutionRequirements.requiresLiveWalProgress(operand);
             // decimal arithmetic or a choice of decimals whose result has room for its operands' digits reads each operand
             // as a decimal of its own scale or rescales it without overflow, see DecimalDigits, and fails only where an
             // operand does
@@ -267,12 +268,15 @@ public final class BatchFallibility {
                  BITWISE_XOR_LONG, CEIL_DOUBLE, CEIL_FLOAT, CONCAT, COS, COT, CURRENT_USER,
                  DATE_TRUNC, DAY, DAYS_IN_MONTH, DAY_OF_WEEK, DAY_OF_WEEK_SUNDAY_FIRST,
                  DEGREES, DIV_DOUBLE, DIV_FLOAT, DIV_INT, DIV_LONG, DUMP_MEMORY_USAGE, DUMP_THREAD_STACKS, EQ_BINARY,
-                 EQ_BOOLEAN, EQ_BOOLEAN_CHAR, EQ_BYTE, EQ_CHAR, EQ_DATE, EQ_DOUBLE, EQ_DOUBLE_KEY, EQ_GEOHASH, EQ_GEOHASH_STR, EQ_INT,
+                 EQ_BOOLEAN, EQ_BOOLEAN_CHAR, EQ_BYTE, EQ_CHAR, EQ_DATE, EQ_DOUBLE, EQ_DOUBLE_KEY, EQ_GEOHASH,
+                 EQ_GEOHASH_STR, EQ_INT,
                  EQ_INTERVAL, EQ_INT_STR, EQ_IPV4, EQ_LONG, EQ_LONG128, EQ_LONG256, EQ_LONG256_STR, EQ_LONG_CHAR,
                  EQ_SHORT, EQ_STR, EQ_STR_CHAR, EQ_SYMBOL, EQ_SYMBOL_CHAR, EQ_SYMBOL_LONG, EQ_SYMBOL_STR,
-                 EQ_TIMESTAMP_KEY, EQ_UUID, EQ_UUID_STR, EQ_VARCHAR, EQ_VARCHAR_STR, EXP, EXTRACT, FLOOR_DOUBLE, FLOOR_FLOAT,
+                 EQ_TIMESTAMP_KEY, EQ_UUID, EQ_UUID_STR, EQ_VARCHAR, EQ_VARCHAR_STR, EXP, EXTRACT, FLOOR_DOUBLE,
+                 FLOOR_FLOAT,
                  FLUSH_QUERY_CACHE, FOLDED, GLOB, HOUR, ILIKE, INTERVAL_END, INTERVAL_START, INT_ARRAY_DEREFERENCE,
-                 INT_INTERVAL, INT_PLUS_IPV4, IN_CHAR, IN_DOUBLE, IN_IPV4, IN_LONG, IN_LONG256, IN_STR, IN_SYMBOL, IN_SYMBOL_CURSOR,
+                 INT_INTERVAL, INT_PLUS_IPV4, IN_CHAR, IN_DOUBLE, IN_IPV4, IN_LONG, IN_LONG256, IN_STR, IN_SYMBOL,
+                 IN_SYMBOL_CURSOR,
                  IN_UUID, IN_VARCHAR, IN_VARCHAR_ARRAY, IPV4_CONTAINED_BY, IPV4_CONTAINED_BY_OR_EQUAL, IPV4_CONTAINS,
                  IPV4_CONTAINS_OR_EQUAL, IPV4_MINUS_INT, IPV4_MINUS_IPV4, IPV4_PLUS_INT, IS_END_OF_MONTH, IS_LEAP_YEAR,
                  JSON_EXTRACT, L2PRICE, LEFT, LENGTH_BINARY, LENGTH_BYTES, LENGTH_STR, LENGTH_SYMBOL, LENGTH_VARCHAR,
@@ -353,7 +357,9 @@ public final class BatchFallibility {
         return false;
     }
 
-    /** Whether an execution gives {@code expr} one value for all rows. */
+    /**
+     * Whether an execution gives {@code expr} one value for all rows.
+     */
     static boolean isFixed(BoundExpression expr) {
         return (expr.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) != 0;
     }

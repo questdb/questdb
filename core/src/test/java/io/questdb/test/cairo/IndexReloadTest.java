@@ -70,10 +70,10 @@ public class IndexReloadTest extends AbstractCairoTest {
                             ------------------------------------------
                             |* 0 | Index Scan | test_table |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: code = 'MLLEOYPHR'
                                   intervals: ts in [2023-01-01T01:00:00Z, 2023-01-01T02:00:00Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -228,10 +228,10 @@ public class IndexReloadTest extends AbstractCairoTest {
                             ------------------------------------------
                             |* 0 | Index Scan | test_table |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: code = 'MLLEOYPHR'
                                   intervals: ts in [2023-01-01T01:00:00Z, 2023-01-01T02:00:00Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)

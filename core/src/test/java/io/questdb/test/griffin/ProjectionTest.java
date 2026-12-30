@@ -68,7 +68,7 @@ public class ProjectionTest extends AbstractCairoTest {
                             ---------------------------------------------
                             |  0 | Table Scan | lp_projection |       1 |
                             ---------------------------------------------
-
+                            
                             Note
                               - output ordered by ts
                             """,
@@ -95,9 +95,9 @@ public class ProjectionTest extends AbstractCairoTest {
                             ---------------------------------------------
                             |* 0 | Table Scan | lp_projection |       1 |
                             ---------------------------------------------
-
+                            
                               0 - filter: id > 1
-
+                            
                             Note
                               - output ordered by ts
                             """,
@@ -122,10 +122,10 @@ public class ProjectionTest extends AbstractCairoTest {
                             ---------------------------------------------
                             |* 0 | Table Scan | lp_projection |       1 |
                             ---------------------------------------------
-
+                            
                               0 - filter: id > 1
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """,
@@ -152,10 +152,10 @@ public class ProjectionTest extends AbstractCairoTest {
                             |  0 | Projection   |               |       1 |
                             |* 1 | └─Table Scan | lp_projection |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [ts, sym]
                               1 - filter: id > 1
-
+                            
                             Note
                               - output ordered by ts
                             """,
@@ -182,10 +182,10 @@ public class ProjectionTest extends AbstractCairoTest {
                             |  0 | Projection   |               |       1 |
                             |* 1 | └─Table Scan | lp_projection |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [ts, sym AS label, sym AS duplicate]
                               1 - filter: id > 1
-
+                            
                             Note
                               - output ordered by ts
                             """,
@@ -381,11 +381,11 @@ public class ProjectionTest extends AbstractCairoTest {
                             |  1 | └─Projection      |               |       1 |
                             |  2 |   └─Function Scan | long_sequence |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - columns: [same]
                               1 - columns: [rnd_int() AS r, r = r AS same]
                               2 - count: 5
-
+                            
                             Note
                               - operation 1 computes each value when an operation above it first reads it
                             """)

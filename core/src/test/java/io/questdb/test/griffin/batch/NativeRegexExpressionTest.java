@@ -73,7 +73,9 @@ public class NativeRegexExpressionTest extends AbstractCairoTest {
      * A pattern that needs more takes a time that is exponential in the length of a text, and the engine gives up on it.
      */
     private static final int MAX_READS = 1 << 20;
-    /** Letters whose other case is special, marks, characters of every length, line terminators and flags of countries. */
+    /**
+     * Letters whose other case is special, marks, characters of every length, line terminators and flags of countries.
+     */
     private static final String[] PIECES = {
             "a", "b", "c", "a", "b", "A", "B", "1", "2", "_", " ", "-", "\n", "\r", "\r\n", "k", "K", "\u212a", "i", "I", "\u0130", "\u0131", "s", "\u017f", "\u00df", "\u1e9e",
             "\u00e9", "\u00c9", "e\u0301", "\u0301", "\u20ac", "\u0085", "\u2028", "\ud83d\ude00", "\ud801\udc28", "\ud801\udc00", "\ud83c\udde9\ud83c\uddea", "\u1100\u1161\u11a8",
@@ -413,7 +415,9 @@ public class NativeRegexExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** Cases a random pattern seldom has. */
+    /**
+     * Cases a random pattern seldom has.
+     */
     @Test
     public void testSemantics() throws Exception {
         assertMemoryLeak(() -> {
@@ -447,7 +451,9 @@ public class NativeRegexExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** A pattern Java runs over the bytes of a VARCHAR: with no class but of the form {@code [..]+}. */
+    /**
+     * A pattern Java runs over the bytes of a VARCHAR: with no class but of the form {@code [..]+}.
+     */
     private static String bytes(Rnd rnd) {
         final String[] tokens = {"a", "b", "(a|b)", "(.*)", "(.+)", "(.*?)", ".", ".*", "[^a]+", "([ab]+)", "([^b]+)", "(a)?", "(?:a|b)*", "(.)", "(..)", "(\\n)", "$", "(b*)", "|", "(?i)", "\\."};
         final StringSink sink = new StringSink();
@@ -457,26 +463,34 @@ public class NativeRegexExpressionTest extends AbstractCairoTest {
         return sink.toString();
     }
 
-    /** Compares the engine with LEGACY on {@code SELECT <projection> FROM t}. */
+    /**
+     * Compares the engine with LEGACY on {@code SELECT <projection> FROM t}.
+     */
     private static void compare(String projection) throws Exception {
         new NativeExpressionComparison(sqlExecutionContext, COLUMNS, "t").compare(projection);
     }
 
-    /** Compares the engine with {@code expected}, the value of the only row, where Java's stack overflows. */
+    /**
+     * Compares the engine with {@code expected}, the value of the only row, where Java's stack overflows.
+     */
     private static void compareWith(String projection, String expected) throws Exception {
         final ObjList<ObjList<String>> rows = new ObjList<>();
         rows.add(new ObjList<>(expected));
         new NativeExpressionComparison(sqlExecutionContext, COLUMNS, "t").compare(projection, rows);
     }
 
-    /** As {@link #compare}, for a statement that fails as a whole, with the same error at the same position in both. */
+    /**
+     * As {@link #compare}, for a statement that fails as a whole, with the same error at the same position in both.
+     */
     private static void compareFailure(String projection) throws Exception {
         final NativeExpressionComparison comparison = new NativeExpressionComparison(sqlExecutionContext, COLUMNS, "t");
         comparison.compare(projection);
         Assert.assertEquals(projection, 1, comparison.failureCount());
     }
 
-    /** Creates {@code t} with random texts, among them NULL, the empty text, lone surrogates and bytes that are no UTF-8. */
+    /**
+     * Creates {@code t} with random texts, among them NULL, the empty text, lone surrogates and bytes that are no UTF-8.
+     */
     private void createTable(Rnd rnd, int rows) throws Exception {
         texts.clear();
         execute("CREATE TABLE t (ts TIMESTAMP, v VARCHAR, s STRING, c CHAR) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
@@ -617,7 +631,9 @@ public class NativeRegexExpressionTest extends AbstractCairoTest {
         return sink.toString();
     }
 
-    /** Cancels the query at one of its checks. */
+    /**
+     * Cancels the query at one of its checks.
+     */
     private static class CancellingBreaker extends AtomicBooleanCircuitBreaker {
         private int cancelAt;
         private int checks;
@@ -634,7 +650,9 @@ public class NativeRegexExpressionTest extends AbstractCairoTest {
             super.statefulThrowExceptionIfTrippedNoThrottle();
         }
 
-        /** Reads the rows of {@code factory}, cancels at the check {@code cancelAt} unless that is 0, and returns how many there were. */
+        /**
+         * Reads the rows of {@code factory}, cancels at the check {@code cancelAt} unless that is 0, and returns how many there were.
+         */
         private int run(RecordCursorFactory factory, int cancelAt) throws Exception {
             reset();
             this.cancelAt = cancelAt;

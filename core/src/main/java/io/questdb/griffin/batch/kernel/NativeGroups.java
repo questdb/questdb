@@ -43,9 +43,13 @@ import static java.lang.foreign.ValueLayout.JAVA_LONG;
 public final class NativeGroups {
     public static final int CALL_ARGS_OFFSET = 8;
     public static final int CALL_ARG_COUNT_OFFSET = 16;
-    /** The BOOLEAN column with the condition of the call's FILTER, or -1. */
+    /**
+     * The BOOLEAN column with the condition of the call's FILTER, or -1.
+     */
     public static final int CALL_CONDITION_OFFSET = 40;
-    /** The code of the function, see {@link NativeAggregates#function}. */
+    /**
+     * The code of the function, see {@link NativeAggregates#function}.
+     */
     public static final int CALL_FUNCTION_OFFSET = 0;
     public static final int CALL_PARAMS_OFFSET = 24;
     public static final int CALL_PARAM_COUNT_OFFSET = 32;
@@ -54,32 +58,52 @@ public final class NativeGroups {
     public static final int CALL_SIZE = 48;
     public static final int INPUT_COLUMNS_OFFSET = 0;
     public static final int INPUT_COLUMN_COUNT_OFFSET = 8;
-    /** The place of the first row in the order of the input, of which each driver sees its part. */
+    /**
+     * The place of the first row in the order of the input, of which each driver sees its part.
+     */
     public static final int INPUT_FIRST_TOKEN_OFFSET = 32;
-    /** A byte for each column, 1 for one whose texts stay where they are for as long as the groups, or 0 for none. */
+    /**
+     * A byte for each column, 1 for one whose texts stay where they are for as long as the groups, or 0 for none.
+     */
     public static final int INPUT_LASTING_OFFSET = 40;
     public static final int INPUT_ROWS_OFFSET = 16;
     public static final int INPUT_SIZE = 48;
     public static final int SPEC_CALLS_OFFSET = 24;
     public static final int SPEC_CALL_COUNT_OFFSET = 32;
-    /** 1 when the rows of a stream come from the last one of their table on, else 0. */
+    /**
+     * 1 when the rows of a stream come from the last one of their table on, else 0.
+     */
     public static final int SPEC_IS_BACKWARD_OFFSET = 40;
     public static final int SPEC_KEYS_OFFSET = 0;
     public static final int SPEC_KEY_COUNT_OFFSET = 8;
-    /** The number of the first keys that order the rows, see {@link NativeStreamGroups}. */
+    /**
+     * The number of the first keys that order the rows, see {@link NativeStreamGroups}.
+     */
     public static final int SPEC_ORDERED_COUNT_OFFSET = 16;
     public static final int SPEC_SIZE = 48;
-    /** Return value of {@link #mergeWorker} when a fused consumer recorded a cell error. */
+    /**
+     * Return value of {@link #mergeWorker} when a fused consumer recorded a cell error.
+     */
     public static final int MERGE_FAILED_CELL = 1;
-    /** Return value of {@link #mergeWorker} when a bounded merge or fused-finish quantum yielded for cancellation checks. */
+    /**
+     * Return value of {@link #mergeWorker} when a bounded merge or fused-finish quantum yielded for cancellation checks.
+     */
     public static final int MERGE_NOT_DONE = 2;
-    /** Return value of {@link #nextRoundStep} when a fused consumer recorded a cell error. */
+    /**
+     * Return value of {@link #nextRoundStep} when a fused consumer recorded a cell error.
+     */
     public static final int ROUND_FAILED_CELL = -2;
-    /** Return value of {@link #nextRoundStep} when a bounded merge quantum yielded for cancellation checks. */
+    /**
+     * Return value of {@link #nextRoundStep} when a bounded merge quantum yielded for cancellation checks.
+     */
     public static final int ROUND_NOT_DONE = -1;
-    /** Return value of {@link #frozenPrefilterScan} when an absent column's NULL matches all rows. */
+    /**
+     * Return value of {@link #frozenPrefilterScan} when an absent column's NULL matches all rows.
+     */
     public static final int PREFILTER_SCAN_MATCH_ALL = -2;
-    /** Return value of {@link #frozenPrefilterScan} when the prefilter cannot evaluate the supplied column. */
+    /**
+     * Return value of {@link #frozenPrefilterScan} when the prefilter cannot evaluate the supplied column.
+     */
     public static final int PREFILTER_SCAN_UNSUPPORTED = -1;
     private static final MethodHandle BEGIN = NativeCalls.bind("qdb_group_begin", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle BEGIN_PART = NativeCalls.bindGetter("qdb_group_reader_begin", JAVA_LONG, JAVA_LONG);
@@ -154,7 +178,9 @@ public final class NativeGroups {
         }
     }
 
-    /** Starts to read a part of the groups. */
+    /**
+     * Starts to read a part of the groups.
+     */
     public static void beginPart(long reader, long part) {
         try {
             NativeCalls.check((long) BEGIN_PART.invokeExact(reader, part));
@@ -264,7 +290,9 @@ public final class NativeGroups {
     }
 
     /** The batches that it writes name no dictionary for their SYMBOL columns. */
-    /** A reader of the columns at the places {@code picked} among the keys and the results, or of all for null. */
+    /**
+     * A reader of the columns at the places {@code picked} among the keys and the results, or of all for null.
+     */
     public static long createReader(long spec, @Nullable IntList picked, long allocator) {
         final int count = picked != null ? picked.size() : 0;
         // no column is not every column
@@ -282,7 +310,9 @@ public final class NativeGroups {
         }
     }
 
-    /** The specification that the {@link #SPEC_SIZE description} asks for, which the call reads. */
+    /**
+     * The specification that the {@link #SPEC_SIZE description} asks for, which the call reads.
+     */
     public static long createSpec(long description, long allocator) {
         try {
             return NativeCalls.check((long) CREATE_SPEC.invokeExact(description, allocator));
@@ -359,7 +389,9 @@ public final class NativeGroups {
         }
     }
 
-    /** Ends the input of a driver, and returns the number of its groups. Threads may do so at once. */
+    /**
+     * Ends the input of a driver, and returns the number of its groups. Threads may do so at once.
+     */
     public static long finish(long grouping, long driver) {
         try {
             return NativeCalls.check((long) FINISH.invokeExact(grouping, driver));
@@ -427,7 +459,9 @@ public final class NativeGroups {
         }
     }
 
-    /** Writes the next groups of the part to {@code batch}, see {@link NativeRowBatch}, and returns the progress. */
+    /**
+     * Writes the next groups of the part to {@code batch}, see {@link NativeRowBatch}, and returns the progress.
+     */
     public static int next(long reader, long grouping, long batch) {
         try {
             return (int) NativeCalls.check((long) NEXT.invokeExact(reader, grouping, batch));
@@ -460,7 +494,9 @@ public final class NativeGroups {
         }
     }
 
-    /** The parts in which readers take the groups, once they are complete. */
+    /**
+     * The parts in which readers take the groups, once they are complete.
+     */
     public static int partCount(long grouping) {
         try {
             return (int) NativeCalls.check((long) PARTS.invokeExact(grouping));
@@ -510,7 +546,9 @@ public final class NativeGroups {
         }
     }
 
-    /** Renews a fused Top-N grouping with fresh order description and column dictionaries. */
+    /**
+     * Renews a fused Top-N grouping with fresh order description and column dictionaries.
+     */
     public static void renewTopN(long grouping, int driverCount, long excess, long orderDesc, long colDicts, int colDictCount) {
         try {
             NativeCalls.check((long) RENEW_TOPN.invokeExact(grouping, driverCount, excess, orderDesc, colDicts, (long) colDictCount));
@@ -519,7 +557,9 @@ public final class NativeGroups {
         }
     }
 
-    /** Renews a fused outer-aggregate grouping with fresh column dictionaries. */
+    /**
+     * Renews a fused outer-aggregate grouping with fresh column dictionaries.
+     */
     public static void renewOuterAgg(long grouping, int driverCount, long excess, long colDicts, int colDictCount) {
         try {
             NativeCalls.check((long) RENEW_OUTER_AGG.invokeExact(grouping, driverCount, excess, colDicts, (long) colDictCount));
@@ -528,7 +568,9 @@ public final class NativeGroups {
         }
     }
 
-    /** Writes {@code rowCount} rows starting at {@code from} of a fused Top-N result into {@code batch}. */
+    /**
+     * Writes {@code rowCount} rows starting at {@code from} of a fused Top-N result into {@code batch}.
+     */
     public static void topNRead(long grouping, long from, int rowCount, long batch) {
         try {
             NativeCalls.check((long) TOPN_READ.invokeExact(grouping, from, (long) rowCount, batch));
@@ -537,7 +579,9 @@ public final class NativeGroups {
         }
     }
 
-    /** Returns the number of surviving rows in a fused Top-N result, once complete. */
+    /**
+     * Returns the number of surviving rows in a fused Top-N result, once complete.
+     */
     public static long topNRows(long grouping) {
         try {
             return NativeCalls.check((long) TOPN_ROWS.invokeExact(grouping));
@@ -601,7 +645,9 @@ public final class NativeGroups {
         }
     }
 
-    /** Supplies the estimated total input rows across all drivers (0 when unknown). */
+    /**
+     * Supplies the estimated total input rows across all drivers (0 when unknown).
+     */
     public static void setExpectedRows(long grouping, long expectedRows) {
         try {
             NativeCalls.check((long) SET_EXPECTED_ROWS.invokeExact(grouping, expectedRows));
@@ -634,7 +680,9 @@ public final class NativeGroups {
         }
     }
 
-    /** Configures whether {@code reader} copies external VARCHAR texts into each output batch. */
+    /**
+     * Configures whether {@code reader} copies external VARCHAR texts into each output batch.
+     */
     public static void setKeepTexts(long reader, boolean isKeepingTexts) {
         try {
             NativeCalls.check((long) KEEP_TEXTS.invokeExact(reader, isKeepingTexts ? 1 : 0));

@@ -77,7 +77,9 @@ public class DateLocale {
         return ampmArray[index];
     }
 
-    /** The names {@link #matchAMPM} finds, see {@link #getZoneTokens()}. */
+    /**
+     * The names {@link #matchAMPM} finds, see {@link #getZoneTokens()}.
+     */
     public IntObjHashMap<ObjList<CharSequence>> getAMPMTokens() {
         return amspms;
     }
@@ -86,7 +88,9 @@ public class DateLocale {
         return eraArray[index];
     }
 
-    /** The names {@link #matchEra} finds, see {@link #getZoneTokens()}. */
+    /**
+     * The names {@link #matchEra} finds, see {@link #getZoneTokens()}.
+     */
     public IntObjHashMap<ObjList<CharSequence>> getEraTokens() {
         return eras;
     }
@@ -95,7 +99,9 @@ public class DateLocale {
         return monthArray[index];
     }
 
-    /** The names {@link #matchMonth} finds, see {@link #getZoneTokens()}. */
+    /**
+     * The names {@link #matchMonth} finds, see {@link #getZoneTokens()}.
+     */
     public IntObjHashMap<ObjList<CharSequence>> getMonthTokens() {
         return months;
     }
@@ -120,7 +126,9 @@ public class DateLocale {
         return weekdayArray[index];
     }
 
-    /** The names {@link #matchWeekday} finds, see {@link #getZoneTokens()}. */
+    /**
+     * The names {@link #matchWeekday} finds, see {@link #getZoneTokens()}.
+     */
     public IntObjHashMap<ObjList<CharSequence>> getWeekdayTokens() {
         return weekdays;
     }

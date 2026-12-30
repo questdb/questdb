@@ -930,13 +930,13 @@ public class CompiledFilterTest extends AbstractCairoTest {
                         |  1 | └─Stream Group By |             |       1 |
                         |* 2 |   └─Table Scan    | market_data |       1 |
                         --------------------------------------------------
-
+                        
                           0 - limit: 6
                           1 - keys: [timestamp_floor_utc('1s', timestamp, null, '00:00', null) AS Time]
                               values: [avg([](asks, 1, 1) - [](bids, 1, 1)) AS Spread, sum([](bids, 1, 1) * [](bids, 2, 1)) AS Bid_Volume, sum([](asks, 1, 1) * [](asks, 2, 1)) AS ask_volume]
                           2 - filter: symbol = '''
                               order: timestamp desc
-
+                        
                         Note
                           - output ordered by Time desc
                         """)

@@ -1008,7 +1008,9 @@ public class ExecutionMemoryTest extends AbstractKeptMemoryTest {
         }
     }
 
-    /** The rows under a memory limit of {@code limit} bytes, or without one for 0. */
+    /**
+     * The rows under a memory limit of {@code limit} bytes, or without one for 0.
+     */
     private String rows(RecordCursorFactory factory, long limit) throws Exception {
         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
         try {

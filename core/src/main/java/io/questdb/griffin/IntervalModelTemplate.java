@@ -106,7 +106,8 @@ public final class IntervalModelTemplate {
         }
     }
 
-    record Inverter(Bound head, @Nullable Bound lo, short loAdjustment, long loValue, @Nullable Bound hi, short hiAdjustment, long hiValue,
+    record Inverter(Bound head, @Nullable Bound lo, short loAdjustment, long loValue, @Nullable Bound hi,
+                    short hiAdjustment, long hiValue,
                     boolean isBetween, boolean isNullBoundMatching, TimestampDriver timestampDriver) implements Bound {
         @Override
         public Function build(IntervalBoundSource bounds, SqlExecutionContext executionContext) throws SqlException {

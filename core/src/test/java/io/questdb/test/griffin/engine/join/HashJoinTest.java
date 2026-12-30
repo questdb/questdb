@@ -375,7 +375,7 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | e     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [e.id, a.id AS id1]
                               1 - condition: e.x = a.x
                             """)
@@ -404,7 +404,7 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | e     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.id, e.id AS id1]
                               1 - condition: a.x = e.x
                             """)
@@ -442,7 +442,7 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |* 4 |     └─Table Scan | a     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [o.id, a.id AS id1]
                               1 - condition: o.x = a.x
                               4 - filter: a.v != 7
@@ -485,7 +485,7 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |* 4 |     └─Table Scan | o     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [o.id, a.id AS id1]
                               1 - condition: o.x = a.x
                               4 - filter: o.id != 2
@@ -537,7 +537,7 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | o     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [o.id, a.id AS id1]
                               1 - filter: a.v + 0 * o.id != 7
                               2 - condition: o.x = a.x
@@ -568,7 +568,7 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | o     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [o.id, a.id AS id1]
                               1 - condition: o.x = a.x
                             """)
@@ -633,7 +633,7 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  4 |     └─Limit        |       |       1 |
                             |  5 |       └─Table Scan | a     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [o.id, l.id AS id1]
                               1 - condition: o.x = l.x
                               4 - limit: 2
@@ -729,7 +729,7 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  4 |     └─Limit        |       |       1 |
                             |  5 |       └─Table Scan | a     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [l.id, o.id AS id1]
                               1 - condition: l.x = o.x
                               4 - limit: null, 2
@@ -766,7 +766,7 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build   |       |       1 |
                             |  5 |     └─Table Scan | o     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [o.id, l.id AS id1]
                               1 - condition: o.x = l.x
                               2 - limit: null, 9
@@ -818,7 +818,7 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  4 |     └─Limit        |             |       1 |
                             |  5 |       └─Table Scan | large_input |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [s.id, l.id AS id1]
                               1 - condition: s.k = l.k
                               4 - limit: 0, 2
@@ -865,11 +865,11 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  3 |   └─Limit        |             |       1 |
                             |  4 |     └─Table Scan | large_input |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [s.id, l.id AS id1]
                               1 - condition: s.k = l.k
                               3 - limit: :n
-
+                            
                             Note
                               - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -903,11 +903,11 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  3 |   │ └─Table Scan | large_input |       1 |
                             |  4 |   └─Table Scan   | small_input |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [l.id, s.id AS id1]
                               1 - condition: l.k = s.k
                               2 - limit: :n
-
+                            
                             Note
                               - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -942,7 +942,7 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  4 |     └─Limit        |             |       1 |
                             |  5 |       └─Table Scan | large_input |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [s.id, l.id AS id1]
                               1 - condition: s.k = l.k
                               4 - limit: 2
@@ -1000,7 +1000,7 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  4 |     └─Limit        |       |       1 |
                             |  5 |       └─Table Scan | o     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a.id, l.id AS id1]
                               1 - condition: a.x = l.x
                               4 - limit: :n
@@ -1040,7 +1040,7 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  4 |     └─Limit        |       |       1 |
                             |  5 |       └─Table Scan | o     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [l.id, a.id AS id1]
                               1 - condition: l.x = a.x
                               4 - limit: :n
@@ -1107,7 +1107,7 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  5 |     └─Limit        |       |       1 |
                             |  6 |       └─Table Scan | mid   |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [m.id, b.id AS id1]
                               1 - condition: m.k = b.k
                               2 - limit: :n
@@ -1151,12 +1151,12 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  4 |   └─Limit        |         |       1 |
                             |  5 |     └─Table Scan | y_input |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [x.id, y.id AS id1]
                               1 - condition: x.k = y.k
                               2 - limit: :a
                               4 - limit: :b
-
+                            
                             Note
                               - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -1209,11 +1209,11 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  3 |   └─Limit        |       |       1 |
                             |  4 |     └─Table Scan | l     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [s.id, l.id AS id1]
                               1 - condition: s.k = l.k
                               3 - limit: :n
-
+                            
                             Note
                               - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -1274,7 +1274,7 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  4 |     └─Sort         |       |       1 |
                             |  5 |       └─Table Scan | o     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [s.id, a.id AS id1]
                               1 - condition: s.x = a.x
                               4 - keys: [id desc]
@@ -1327,7 +1327,7 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  4 |     └─Projection   |       |       1 |
                             |* 5 |       └─Table Scan | t     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a.id, b.id AS id1]
                               1 - condition: a.k = b.k
                               4 - columns: [id, k]
@@ -1409,12 +1409,12 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  3 |   │ └─Function Scan | long_sequence |       1 |
                             |  4 |   └─Table Scan      | a             |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - columns: [s.id, a.id AS id1]
                               1 - condition: s.x = a.x
                               2 - columns: [x::INT AS id, x::INT AS x]
                               3 - count: 3
-
+                            
                             Note
                               - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -1485,7 +1485,7 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  17 |             └─Hash Build         |       |       1 |
                             |  18 |               └─Shared Read #1   |       |       1 |
                             ------------------------------------------------------------
-
+                            
                                0 - columns: [o.id, l.v]
                                1 - condition: o.x = l.__qdb_outer_ref__0_x AND o.id = l.__qdb_outer_ref__0_id
                                2 - filter: x <= 2
@@ -1568,11 +1568,11 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  2 |   ├─Table Scan    | a     |       1 |
                             |* 3 |   └─Interval Scan | b     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [a.id, b.id AS id1]
                               1 - condition: a.id = b.id
                               3 - intervals: ts in [2024-01-01, 2024-01-01T00:00:01Z)
-
+                            
                             Note
                               - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -1602,7 +1602,7 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |* 4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.id, b.id AS id1]
                               1 - condition: a.id = b.id
                               4 - filter: b.v = 1
@@ -1771,7 +1771,7 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build      |       |       1 |
                             |  5 |     └─Table Scan    | m     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [m.ts, s.ts AS ts1, s.c]
                               1 - condition: m.ts = s.ts
                               2 - keys: [ts]
@@ -1829,7 +1829,7 @@ public class HashJoinTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | m     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [m.id, s.id AS id1]
                               1 - condition: m.id = s.id
                             """)
@@ -1952,11 +1952,11 @@ public class HashJoinTest extends AbstractCairoTest {
             assertQuery(sql)
                     .withBatchPlanContaining("Hash Join", "Hash Build", "Table Scan | t")
                     .assertsPlanContaining("""
-                            Hash
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: t
-                    """);
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                            """);
         });
     }
 
@@ -3342,11 +3342,11 @@ public class HashJoinTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
                 final String expectedPlan = isBatchEngine()
                         ? switch (expectedPlanFragment) {
-                            case "Hash Left Outer Join Light\n", "Hash Left Outer Join\n", "Null key gate" -> "Hash Left Join";
-                            case "Hash Right Outer Join Light\n", "Hash Right Outer Join\n" -> "Hash Right Join";
-                            case "Hash Full Outer Join Light\n", "Hash Full Outer Join\n" -> "Hash Full Join";
-                            default -> expectedPlanFragment;
-                        }
+                    case "Hash Left Outer Join Light\n", "Hash Left Outer Join\n", "Null key gate" -> "Hash Left Join";
+                    case "Hash Right Outer Join Light\n", "Hash Right Outer Join\n" -> "Hash Right Join";
+                    case "Hash Full Outer Join Light\n", "Hash Full Outer Join\n" -> "Hash Full Join";
+                    default -> expectedPlanFragment;
+                }
                         : expectedPlanFragment;
                 TestUtils.assertContains(planText(factory), expectedPlan);
                 if (isBatchEngine()) {

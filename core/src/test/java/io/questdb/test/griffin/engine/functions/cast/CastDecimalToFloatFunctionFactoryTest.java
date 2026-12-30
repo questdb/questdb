@@ -145,7 +145,7 @@ public class CastDecimalToFloatFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::FLOAT]
                                       1 - columns: [DECIMAL(5,2) constant AS value]
                                       2 - count: 1
@@ -169,7 +169,7 @@ public class CastDecimalToFloatFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::FLOAT]
                                       1 - columns: [DECIMAL(3,0) constant AS value]
                                       2 - count: 1
@@ -192,7 +192,7 @@ public class CastDecimalToFloatFunctionFactoryTest extends AbstractCairoTest {
                                     |  0 | Projection      |               |       1 |
                                     |  1 | └─Function Scan | long_sequence |       1 |
                                     --------------------------------------------------
-
+                                    
                                       0 - columns: [123.45 AS cast]
                                       1 - count: 1
                                     """)
@@ -220,7 +220,7 @@ public class CastDecimalToFloatFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::FLOAT]
                                       1 - columns: [DECIMAL(2,0) constant AS value]
                                       2 - count: 1
@@ -244,7 +244,7 @@ public class CastDecimalToFloatFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::FLOAT]
                                       1 - columns: [DECIMAL(4,0) constant AS value]
                                       2 - count: 1
@@ -268,7 +268,7 @@ public class CastDecimalToFloatFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::FLOAT]
                                       1 - columns: [DECIMAL(9,0) constant AS value]
                                       2 - count: 1
@@ -292,7 +292,7 @@ public class CastDecimalToFloatFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::FLOAT]
                                       1 - columns: [DECIMAL(18,0) constant AS value]
                                       2 - count: 1
@@ -316,7 +316,7 @@ public class CastDecimalToFloatFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::FLOAT]
                                       1 - columns: [DECIMAL(20,0) constant AS value]
                                       2 - count: 1
@@ -340,7 +340,7 @@ public class CastDecimalToFloatFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::FLOAT]
                                       1 - columns: [DECIMAL(40,0) constant AS value]
                                       2 - count: 1
@@ -364,7 +364,7 @@ public class CastDecimalToFloatFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::FLOAT]
                                       1 - columns: [DECIMAL(4,2) constant AS value]
                                       2 - count: 1
@@ -387,7 +387,7 @@ public class CastDecimalToFloatFunctionFactoryTest extends AbstractCairoTest {
                                     |  0 | Projection      |               |       1 |
                                     |  1 | └─Function Scan | long_sequence |       1 |
                                     --------------------------------------------------
-
+                                    
                                       0 - columns: [99.0 AS cast]
                                       1 - count: 1
                                     """)
@@ -406,7 +406,7 @@ public class CastDecimalToFloatFunctionFactoryTest extends AbstractCairoTest {
                                     |  0 | Projection      |               |       1 |
                                     |  1 | └─Function Scan | long_sequence |       1 |
                                     --------------------------------------------------
-
+                                    
                                       0 - columns: [9999.0 AS cast]
                                       1 - count: 1
                                     """)
@@ -425,7 +425,7 @@ public class CastDecimalToFloatFunctionFactoryTest extends AbstractCairoTest {
                                     |  0 | Projection      |               |       1 |
                                     |  1 | └─Function Scan | long_sequence |       1 |
                                     --------------------------------------------------
-
+                                    
                                       0 - columns: [1.0E9 AS cast]
                                       1 - count: 1
                                     """)
@@ -445,7 +445,7 @@ public class CastDecimalToFloatFunctionFactoryTest extends AbstractCairoTest {
                                     |  0 | Projection      |               |       1 |
                                     |  1 | └─Function Scan | long_sequence |       1 |
                                     --------------------------------------------------
-
+                                    
                                       0 - columns: [123.45 AS cast]
                                       1 - count: 1
                                     """)
@@ -464,7 +464,7 @@ public class CastDecimalToFloatFunctionFactoryTest extends AbstractCairoTest {
                                     |  0 | Projection      |               |       1 |
                                     |  1 | └─Function Scan | long_sequence |       1 |
                                     --------------------------------------------------
-
+                                    
                                       0 - columns: [99.99 AS cast]
                                       1 - count: 1
                                     """)

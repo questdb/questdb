@@ -178,7 +178,7 @@ public class BatchSingleThreadFastPathTest extends AbstractCairoTest {
                         context.setQueryEngine(QueryEngine.BATCH);
                         final String actual = i == 5 ? rowsWithEvidence(factories[i], context, spliceEvidence)
                                 : i == 6 ? rowsWithEvidence(factories[i], context, sampleByEvidence)
-                                : rows(factories[i], context);
+                                  : rows(factories[i], context);
                         if (i == 3) {
                             Assert.assertEquals(16, actual.lines().count());
                         } else {
@@ -316,7 +316,7 @@ public class BatchSingleThreadFastPathTest extends AbstractCairoTest {
             Assert.assertFalse("unexpected Gather in guarded 1-thread plan:\n" + guardedPlan, guardedPlan.contains("Gather"));
             Assert.assertEquals("expected single box for guarded 1-thread plan:\n" + guardedPlan, 3, countSeparatorLines(guardedPlan));
             assertZeroLaunches(guardedSql, rows(compiler, context, QueryEngine.LEGACY,
-                    "SELECT d.k, count(t.v), sum(t.v) FROM d LEFT JOIN t ON d.k = t.k WHERE t.ts >= $1 GROUP BY d.k ORDER BY d.k"),
+                            "SELECT d.k, count(t.v), sum(t.v) FROM d LEFT JOIN t ON d.k = t.k WHERE t.ts >= $1 GROUP BY d.k ORDER BY d.k"),
                     compiler, context, runtime);
 
             // Single-group rounded FP sum/avg: 1T collapses to a single-box single-phase HashGroupBy (no Partial/Gather)

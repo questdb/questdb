@@ -181,7 +181,7 @@ public class CountTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | tab   |       1 |
                             ----------------------------------------------
-
+                            
                               0 - values: [count() AS dups]
                               1 - filter: c > 1
                               2 - keys: [ts, s]

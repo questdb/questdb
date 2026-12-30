@@ -95,7 +95,9 @@ abstract class NativeCursorReader implements NativeSlot.Reader {
         return new Scalar(position, slotType, rounding);
     }
 
-    /** The texts that the sub-query of an IN returns in its first column. */
+    /**
+     * The texts that the sub-query of an IN returns in its first column.
+     */
     static NativeCursorReader texts(int position) {
         return new Texts(position);
     }
@@ -149,7 +151,9 @@ abstract class NativeCursorReader implements NativeSlot.Reader {
         return isOpen;
     }
 
-    /** Appends the values of the rows, those after the ones it appended before a wait, and returns their number. */
+    /**
+     * Appends the values of the rows, those after the ones it appended before a wait, and returns their number.
+     */
     protected abstract int load(ColumnBuffer values) throws SqlException;
 
     protected final void openCursor(ObjList<Function> operands, SqlExecutionContext context) throws SqlException {
@@ -163,17 +167,23 @@ abstract class NativeCursorReader implements NativeSlot.Reader {
 
     protected abstract int published(Function function, ColumnBuffer values) throws SqlException;
 
-    /** Releases subclass-held state (such as zero-copy pins) before closing the open cursor. */
+    /**
+     * Releases subclass-held state (such as zero-copy pins) before closing the open cursor.
+     */
     protected @Nullable Throwable releaseState(@Nullable Throwable failure) {
         return failure;
     }
 
     protected abstract void start(SqlExecutionContext context);
 
-    /** The type of the first column of the sub-query of {@code factory}, the one that the reader takes. */
+    /**
+     * The type of the first column of the sub-query of {@code factory}, the one that the reader takes.
+     */
     protected abstract int typeOf(RecordCursorFactory factory) throws SqlException;
 
-    /** The first value not before the instant of the row, and the last one not after it. */
+    /**
+     * The first value not before the instant of the row, and the last one not after it.
+     */
     private static final class Bounds extends Row {
         private final CursorBound bound = new CursorBound();
         private final TimestampDriver driver;
@@ -191,7 +201,9 @@ abstract class NativeCursorReader implements NativeSlot.Reader {
         }
     }
 
-    /** Reads the one row of a scalar sub-query. */
+    /**
+     * Reads the one row of a scalar sub-query.
+     */
     private static abstract class Row extends NativeCursorReader {
         private final PublishedTimestampRecord publishedRecord = new PublishedTimestampRecord();
         private int count;
@@ -201,7 +213,9 @@ abstract class NativeCursorReader implements NativeSlot.Reader {
             super(position);
         }
 
-        /** Appends what {@code record} holds, or what a sub-query without a row stands for, and returns the number of values. */
+        /**
+         * Appends what {@code record} holds, or what a sub-query without a row stands for, and returns the number of values.
+         */
         protected abstract int append(@Nullable Record record, ColumnBuffer values) throws SqlException;
 
         @Override
@@ -271,8 +285,10 @@ abstract class NativeCursorReader implements NativeSlot.Reader {
                     sink.clear();
                     values.appendStr(record == null ? null : ScalarSubQueryUtils.readTextValue(record, tag, sink));
                 }
-                case ColumnType.DOUBLE -> values.appendDouble(record == null ? Double.NaN : ScalarSubQueryUtils.readDoubleValue(record, tag));
-                case ColumnType.LONG -> values.appendLong(record == null ? Numbers.LONG_NULL : ScalarSubQueryUtils.readLongValue(record, tag));
+                case ColumnType.DOUBLE ->
+                        values.appendDouble(record == null ? Double.NaN : ScalarSubQueryUtils.readDoubleValue(record, tag));
+                case ColumnType.LONG ->
+                        values.appendLong(record == null ? Numbers.LONG_NULL : ScalarSubQueryUtils.readLongValue(record, tag));
                 default -> {
                     final TimestampDriver driver = ColumnType.getTimestampDriver(slotType);
                     if (record == null || tag == ColumnType.NULL) {
@@ -397,7 +413,9 @@ abstract class NativeCursorReader implements NativeSlot.Reader {
             text = type == ColumnType.NULL ? null : SubqueryRows.textGetter(type);
         }
 
-        /** The other columns decide nothing. */
+        /**
+         * The other columns decide nothing.
+         */
         @Override
         protected int typeOf(RecordCursorFactory factory) {
             return factory.getMetadata().getColumnType(0);

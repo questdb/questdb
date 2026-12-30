@@ -711,105 +711,105 @@ public class ColdPathConsolidationTest extends AbstractCairoTest {
             final TestWorkerPool pool = new TestWorkerPool("cold-path-wal", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
             final DefaultTestCairoConfiguration walConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
             TestUtils.execute(pool, (engine, compiler, context) -> {
-            engine.getBatchTestHooks().setSmallDataShared(true);
-            try {
-                engine.execute("CREATE TABLE lo_gate (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL", context);
-                engine.execute("INSERT INTO lo_gate VALUES ('2024-01-01T00:00:00.000000Z', 1)", context);
-                drainWalQueue(engine);
+                engine.getBatchTestHooks().setSmallDataShared(true);
+                try {
+                    engine.execute("CREATE TABLE lo_gate (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL", context);
+                    engine.execute("INSERT INTO lo_gate VALUES ('2024-01-01T00:00:00.000000Z', 1)", context);
+                    drainWalQueue(engine);
 
-                engine.execute("""
-                        CREATE TABLE lo_t (
-                            ts TIMESTAMP,
-                            k SYMBOL,
-                            v LONG
-                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                        """, context);
-                engine.execute("""
-                        INSERT INTO lo_t
-                        SELECT
-                            ('2024-01-01'::TIMESTAMP + x * 60_000_000L)::TIMESTAMP,
-                            'k' || (x % 12),
-                            x
-                        FROM long_sequence(300)
-                        """, context);
+                    engine.execute("""
+                            CREATE TABLE lo_t (
+                                ts TIMESTAMP,
+                                k SYMBOL,
+                                v LONG
+                            ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                            """, context);
+                    engine.execute("""
+                            INSERT INTO lo_t
+                            SELECT
+                                ('2024-01-01'::TIMESTAMP + x * 60_000_000L)::TIMESTAMP,
+                                'k' || (x % 12),
+                                x
+                            FROM long_sequence(300)
+                            """, context);
 
-                // Keyed SAMPLE BY ... FROM <wait_wal_table> ... FILL(PREV) builds a RoundsInput(KeyedFill)
-                // with waitsAtOpen() == true, routing ResultInput.beginOpen through open.await(openResultStep)
-                // followed by open.then(deliverLocallyStep).
-                final String sql = """
-                        SELECT ts, k, sum(v)
-                        FROM lo_t
-                        SAMPLE BY 1h
-                        FROM CASE WHEN wait_wal_table('lo_gate') THEN '2024-01-01T00:00:00.000000Z'::TIMESTAMP END
-                        TO '2024-01-01T06:00:00.000000Z'::TIMESTAMP
-                        FILL(PREV)
-                        ORDER BY ts, k
-                        """;
+                    // Keyed SAMPLE BY ... FROM <wait_wal_table> ... FILL(PREV) builds a RoundsInput(KeyedFill)
+                    // with waitsAtOpen() == true, routing ResultInput.beginOpen through open.await(openResultStep)
+                    // followed by open.then(deliverLocallyStep).
+                    final String sql = """
+                            SELECT ts, k, sum(v)
+                            FROM lo_t
+                            SAMPLE BY 1h
+                            FROM CASE WHEN wait_wal_table('lo_gate') THEN '2024-01-01T00:00:00.000000Z'::TIMESTAMP END
+                            TO '2024-01-01T06:00:00.000000Z'::TIMESTAMP
+                            FILL(PREV)
+                            ORDER BY ts, k
+                            """;
 
-                assertParallelPlan(compiler, context, sql, "Fill", 4);
+                    assertParallelPlan(compiler, context, sql, "Fill", 4);
 
-                final QueryEngine previousEngine = context.getQueryEngine();
-                context.setQueryEngine(QueryEngine.LEGACY);
-                final String expected = runSql(compiler, context, sql);
+                    final QueryEngine previousEngine = context.getQueryEngine();
+                    context.setQueryEngine(QueryEngine.LEGACY);
+                    final String expected = runSql(compiler, context, sql);
 
-                context.setQueryEngine(QueryEngine.BATCH);
-                try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                    // 1) Suspend at open (RoundsInput waitsAtOpen() == true -> open.await + deliverLocally),
-                    //    then abandon and close cursor while pending -> must release cleanly with 0 leaks.
-                    engine.execute("INSERT INTO lo_gate VALUES ('2024-01-01T00:00:01.000000Z', 2)", context);
-                    final AtomicReference<TaskWait> pendingAbandon = new AtomicReference<>();
-                    final TaskWait.Sink prev1 = TaskWait.enter(pendingAbandon::set);
-                    try (RecordCursor cursor = factory.getCursor(context)) {
-                        Assert.assertThrows(QueryPendingException.class, cursor::hasNext);
-                        Assert.assertNotNull("Expected RoundsInput open to suspend on WAL wait", pendingAbandon.get());
-                    } finally {
-                        TaskWait.enter(prev1);
-                    }
-
-                    // 2) Suspend at open, verify wait wakes on WAL drain, then resume the same cursor to completion.
-                    final AtomicReference<TaskWait> pendingResume = new AtomicReference<>();
-                    final TaskWait.Sink prev2 = TaskWait.enter(pendingResume::set);
-                    try (RecordCursor cursor = factory.getCursor(context)) {
-                        Assert.assertThrows(QueryPendingException.class, cursor::hasNext);
-                        final TaskWait wait = pendingResume.get();
-                        Assert.assertNotNull("Expected RoundsInput open to suspend before WAL drain", wait);
-                        final AtomicInteger wakes = new AtomicInteger();
-                        wait.arm(wakes::incrementAndGet);
-                        drainWalQueue(engine);
-                        Assert.assertEquals("Expected WAL drain to wake suspended RoundsInput open", 1, wakes.get());
-                        TaskWait.enter(prev2);
-                        final String actual = printCursor(factory, cursor);
-                        TestUtils.assertEquals("resumed waitsAtOpen RoundsInput", expected, actual);
-                    } finally {
-                        TaskWait.enter(prev2);
-                    }
-
-                    // 3) Fail mid-open during OPEN_STEP via PendingInjection, then verify clean recovery on the same factory.
-                    final AtomicInteger stepCount = new AtomicInteger();
-                    engine.getBatchTestHooks().setPendingInjection((pipeline, sink, stage) -> {
-                        if (stage == BatchTestHooks.OPEN_STEP && stepCount.incrementAndGet() == 1) {
-                            throw new IllegalStateException("injected ResultInput mid-open failure");
+                    context.setQueryEngine(QueryEngine.BATCH);
+                    try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                        // 1) Suspend at open (RoundsInput waitsAtOpen() == true -> open.await + deliverLocally),
+                        //    then abandon and close cursor while pending -> must release cleanly with 0 leaks.
+                        engine.execute("INSERT INTO lo_gate VALUES ('2024-01-01T00:00:01.000000Z', 2)", context);
+                        final AtomicReference<TaskWait> pendingAbandon = new AtomicReference<>();
+                        final TaskWait.Sink prev1 = TaskWait.enter(pendingAbandon::set);
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            Assert.assertThrows(QueryPendingException.class, cursor::hasNext);
+                            Assert.assertNotNull("Expected RoundsInput open to suspend on WAL wait", pendingAbandon.get());
+                        } finally {
+                            TaskWait.enter(prev1);
                         }
-                    });
-                    try {
-                        final IllegalStateException thrown = Assert.assertThrows(
-                                IllegalStateException.class,
-                                () -> drainFactory(factory, context)
-                        );
-                        Assert.assertEquals("injected ResultInput mid-open failure", thrown.getMessage());
-                    } finally {
-                        engine.getBatchTestHooks().setPendingInjection(null);
-                    }
 
-                    // 4) Subsequent clean execution on the exact same factory matches LEGACY.
-                    TestUtils.assertEquals("after mid-open failure recovery", expected, drainFactory(factory, context));
+                        // 2) Suspend at open, verify wait wakes on WAL drain, then resume the same cursor to completion.
+                        final AtomicReference<TaskWait> pendingResume = new AtomicReference<>();
+                        final TaskWait.Sink prev2 = TaskWait.enter(pendingResume::set);
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            Assert.assertThrows(QueryPendingException.class, cursor::hasNext);
+                            final TaskWait wait = pendingResume.get();
+                            Assert.assertNotNull("Expected RoundsInput open to suspend before WAL drain", wait);
+                            final AtomicInteger wakes = new AtomicInteger();
+                            wait.arm(wakes::incrementAndGet);
+                            drainWalQueue(engine);
+                            Assert.assertEquals("Expected WAL drain to wake suspended RoundsInput open", 1, wakes.get());
+                            TaskWait.enter(prev2);
+                            final String actual = printCursor(factory, cursor);
+                            TestUtils.assertEquals("resumed waitsAtOpen RoundsInput", expected, actual);
+                        } finally {
+                            TaskWait.enter(prev2);
+                        }
+
+                        // 3) Fail mid-open during OPEN_STEP via PendingInjection, then verify clean recovery on the same factory.
+                        final AtomicInteger stepCount = new AtomicInteger();
+                        engine.getBatchTestHooks().setPendingInjection((pipeline, sink, stage) -> {
+                            if (stage == BatchTestHooks.OPEN_STEP && stepCount.incrementAndGet() == 1) {
+                                throw new IllegalStateException("injected ResultInput mid-open failure");
+                            }
+                        });
+                        try {
+                            final IllegalStateException thrown = Assert.assertThrows(
+                                    IllegalStateException.class,
+                                    () -> drainFactory(factory, context)
+                            );
+                            Assert.assertEquals("injected ResultInput mid-open failure", thrown.getMessage());
+                        } finally {
+                            engine.getBatchTestHooks().setPendingInjection(null);
+                        }
+
+                        // 4) Subsequent clean execution on the exact same factory matches LEGACY.
+                        TestUtils.assertEquals("after mid-open failure recovery", expected, drainFactory(factory, context));
+                    } finally {
+                        context.setQueryEngine(previousEngine);
+                    }
                 } finally {
-                    context.setQueryEngine(previousEngine);
+                    engine.getBatchTestHooks().setSmallDataShared(false);
                 }
-            } finally {
-                engine.getBatchTestHooks().setSmallDataShared(false);
-            }
-        }, walConfig, LOG);
+            }, walConfig, LOG);
         });
     }
 

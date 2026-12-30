@@ -72,7 +72,9 @@ public final class BatchWindowCompiler {
     private BatchWindowCompiler() {
     }
 
-    /** The partition expressions this ordinary window's bound SQL function visits. */
+    /**
+     * The partition expressions this ordinary window's bound SQL function visits.
+     */
     static ObjList<BoundExpression> partitionInputs(FunctionExpression call, WindowSpec spec) {
         final ObjList<BoundExpression> keys = spec.getPartitionBy();
         if (keys.size() == 0
@@ -136,14 +138,15 @@ public final class BatchWindowCompiler {
     public static boolean isStreamable(FunctionExpression call, WindowSpec spec) {
         return switch (call.getOverload().getWindowLowering()) {
             case null -> false;
-            case AVG, CORR, COUNT, COVAR_POP, COVAR_SAMP, KSUM, MAX, MIN, STDDEV_POP, STDDEV_SAMP, SUM, VAR_POP, VAR_SAMP ->
-                    WindowFrameKernels.isStreamable(shapeOf(call, spec));
+            case AVG, CORR, COUNT, COVAR_POP, COVAR_SAMP, KSUM, MAX, MIN, STDDEV_POP, STDDEV_SAMP, SUM, VAR_POP,
+                 VAR_SAMP -> WindowFrameKernels.isStreamable(shapeOf(call, spec));
             case CUME_DIST, PERCENT_RANK -> spec.getOrderByColumnIds().size() == 0;
             case DENSE_RANK, EMA, LAG, LEAD, RANK, ROW_NUMBER, VWEMA -> true;
             case FIRST_VALUE -> WindowValueKernels.isStreamable(WindowValueKernels.FIRST, shapeOf(call, spec));
             case LAST_VALUE -> WindowValueKernels.isStreamable(WindowValueKernels.LAST, shapeOf(call, spec));
             case NTH_VALUE -> WindowValueKernels.isStreamable(WindowValueKernels.NTH, shapeOf(call, spec));
-            case CADENCE, LTTB, M4, MINMAX, MULTI_PERCENTILE_CONT, MULTI_PERCENTILE_DISC, NTILE, PERCENTILE_CONT, PERCENTILE_DISC, SDT, UNIFORM -> false;
+            case CADENCE, LTTB, M4, MINMAX, MULTI_PERCENTILE_CONT, MULTI_PERCENTILE_DISC, NTILE, PERCENTILE_CONT,
+                 PERCENTILE_DISC, SDT, UNIFORM -> false;
         };
     }
 
@@ -163,8 +166,10 @@ public final class BatchWindowCompiler {
         final WindowLowering.Family family = call.getOverload().getWindowLowering();
         assert family != null;
         return switch (family) {
-            case FIRST_VALUE, LAG, LAST_VALUE, LEAD, MAX, MIN, NTH_VALUE -> index == 0 ? call.getDataType() : ColumnType.UNDEFINED;
-            case AVG, SUM -> index > 0 ? ColumnType.UNDEFINED : isDecimal(call) ? call.argumentAt(0).getDataType() : ColumnType.DOUBLE;
+            case FIRST_VALUE, LAG, LAST_VALUE, LEAD, MAX, MIN, NTH_VALUE ->
+                    index == 0 ? call.getDataType() : ColumnType.UNDEFINED;
+            case AVG, SUM ->
+                    index > 0 ? ColumnType.UNDEFINED : isDecimal(call) ? call.argumentAt(0).getDataType() : ColumnType.DOUBLE;
             case EMA, KSUM, MULTI_PERCENTILE_CONT, MULTI_PERCENTILE_DISC, STDDEV_POP, STDDEV_SAMP, VAR_POP, VAR_SAMP ->
                     index == 0 ? ColumnType.DOUBLE : ColumnType.UNDEFINED;
             case LTTB, M4, MINMAX, SDT -> switch (index) {
@@ -173,11 +178,13 @@ public final class BatchWindowCompiler {
                     final int type = ColumnType.getTimestampType(call.argumentAt(0).getDataType());
                     yield type == ColumnType.UNDEFINED ? ColumnType.TIMESTAMP : type;
                 }
-                case 1 -> family != WindowLowering.Family.SDT && BatchRuntime.isIntegral(call.argumentAt(1).getDataType()) ? ColumnType.LONG : ColumnType.DOUBLE;
+                case 1 ->
+                        family != WindowLowering.Family.SDT && BatchRuntime.isIntegral(call.argumentAt(1).getDataType()) ? ColumnType.LONG : ColumnType.DOUBLE;
                 default -> ColumnType.UNDEFINED;
             };
             case CORR, COVAR_POP, COVAR_SAMP, VWEMA -> ColumnType.DOUBLE;
-            case PERCENTILE_CONT, PERCENTILE_DISC -> index == 0 ? call.getOverload().getArgType(0) : ColumnType.UNDEFINED;
+            case PERCENTILE_CONT, PERCENTILE_DISC ->
+                    index == 0 ? call.getOverload().getArgType(0) : ColumnType.UNDEFINED;
             case COUNT -> index > 0 || call.getArgumentCount() == 0 ? ColumnType.UNDEFINED
                     : call.getOverload().getArgType(0) == ColumnType.DECIMAL ? call.argumentAt(0).getDataType() : call.getOverload().getArgType(0);
             case CADENCE, CUME_DIST, DENSE_RANK, NTILE, PERCENT_RANK, RANK, ROW_NUMBER, UNIFORM -> ColumnType.UNDEFINED;
@@ -199,8 +206,10 @@ public final class BatchWindowCompiler {
         return switch (call.getOverload().getWindowLowering()) {
             case null -> false;
             case LAG, LEAD -> true;
-            case AVG, CADENCE, CORR, COUNT, COVAR_POP, COVAR_SAMP, CUME_DIST, DENSE_RANK, EMA, FIRST_VALUE, KSUM, LAST_VALUE, LTTB, M4, MAX, MIN,
-                 MINMAX, MULTI_PERCENTILE_CONT, MULTI_PERCENTILE_DISC, NTH_VALUE, NTILE, PERCENTILE_CONT, PERCENTILE_DISC, PERCENT_RANK, RANK, ROW_NUMBER,
+            case AVG, CADENCE, CORR, COUNT, COVAR_POP, COVAR_SAMP, CUME_DIST, DENSE_RANK, EMA, FIRST_VALUE, KSUM,
+                 LAST_VALUE, LTTB, M4, MAX, MIN,
+                 MINMAX, MULTI_PERCENTILE_CONT, MULTI_PERCENTILE_DISC, NTH_VALUE, NTILE, PERCENTILE_CONT,
+                 PERCENTILE_DISC, PERCENT_RANK, RANK, ROW_NUMBER,
                  SDT, STDDEV_POP, STDDEV_SAMP, SUM, UNIFORM, VAR_POP, VAR_SAMP, VWEMA -> false;
         };
     }
@@ -343,8 +352,10 @@ public final class BatchWindowCompiler {
                     throw th;
                 }
             }
-            case LTTB, M4, MINMAX -> SubsampleParameters.ofTarget(constantFunction(call, 2, schema, base, scope), call.argumentAt(2).getPosition());
-            case UNIFORM -> SubsampleParameters.ofTarget(constantFunction(call, 0, schema, base, scope), call.argumentAt(0).getPosition());
+            case LTTB, M4, MINMAX ->
+                    SubsampleParameters.ofTarget(constantFunction(call, 2, schema, base, scope), call.argumentAt(2).getPosition());
+            case UNIFORM ->
+                    SubsampleParameters.ofTarget(constantFunction(call, 0, schema, base, scope), call.argumentAt(0).getPosition());
             case null, default -> null;
         };
     }

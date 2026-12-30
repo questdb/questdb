@@ -212,8 +212,10 @@ final class BatchJoinPlanner {
                 joined = null;
                 // each step takes the rows of the steps before it, on success or failure
                 joined = switch (choice.algorithm()) {
-                    case RELATIONAL -> driverJoins.joinRelational(previous, join, position, choice, isCounted && position == n - 1, numbers);
-                    case SERIAL -> generator.timeSteps.sweep(join, position, previous != null ? inOrder(previous) : generator.subplan(steps.getQuick(0).getInput()), choice.stage());
+                    case RELATIONAL ->
+                            driverJoins.joinRelational(previous, join, position, choice, isCounted && position == n - 1, numbers);
+                    case SERIAL ->
+                            generator.timeSteps.sweep(join, position, previous != null ? inOrder(previous) : generator.subplan(steps.getQuick(0).getInput()), choice.stage());
                     case TIME_RANGES -> driverJoins.splice(previous, join, position, choice);
                     case FRAME_LOOKUP, ORDERED_BUILD, UNNEST -> {
                         final DriverRows rows = previous != null ? DriverRows.of(generator, previous, join, choice.stage().workers())

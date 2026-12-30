@@ -81,7 +81,9 @@ final class ServerColumns implements QuietCloseable {
         }
     }
 
-    /** The type of the column of an expression of {@code type}: that of its text for a SYMBOL. */
+    /**
+     * The type of the column of an expression of {@code type}: that of its text for a SYMBOL.
+     */
     static int typeOf(int type) {
         return ColumnType.isSymbol(type) ? ColumnType.STRING : NativeExpressionLowering.valueType(type);
     }
@@ -138,17 +140,23 @@ final class ServerColumns implements QuietCloseable {
         return computed;
     }
 
-    /** The column of expression {@code index} for the last batch. */
+    /**
+     * The column of expression {@code index} for the last batch.
+     */
     ColumnView getColumn(int index) {
         return columns.getQuick(index);
     }
 
-    /** The failure of the last row that the last batch computed, when it is not that of a value. */
+    /**
+     * The failure of the last row that the last batch computed, when it is not that of a value.
+     */
     @Nullable RuntimeException getFailure() {
         return failure;
     }
 
-    /** Starts an execution: the functions check the permissions of its principal. */
+    /**
+     * Starts an execution: the functions check the permissions of its principal.
+     */
     void open(SymbolTableSource source, SqlExecutionContext context) throws SqlException {
         this.context = context;
         while (startedCount < functions.size()) {

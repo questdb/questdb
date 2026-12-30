@@ -46,21 +46,28 @@ import org.jetbrains.annotations.Nullable;
  * {@code isChecked}: a slot of an enclosing call checks the arrays of the calls as the execution opens, see
  * {@link NativeSlot#check}.
  */
-public record NativeLoweringScope(OutputSchema input, NativeProgramWriter writer, NativeBindings bindings, @Nullable FunctionInstantiator instantiator,
+public record NativeLoweringScope(OutputSchema input, NativeProgramWriter writer, NativeBindings bindings,
+                                  @Nullable FunctionInstantiator instantiator,
                                   @Nullable SqlExecutionContext context, boolean isChecked) {
 
-    /** The scope of a whole expression. */
+    /**
+     * The scope of a whole expression.
+     */
     public NativeLoweringScope(OutputSchema input, NativeProgramWriter writer, NativeBindings bindings, @Nullable FunctionInstantiator instantiator,
                                @Nullable SqlExecutionContext context) {
         this(input, writer, bindings, instantiator, context, false);
     }
 
-    /** The flags of {@code call}, with the negation its overload declares. */
+    /**
+     * The flags of {@code call}, with the negation its overload declares.
+     */
     static int flagsOf(FunctionExpression call, int flags) {
         return flags | (call.getOverload().isNegated() ? NativeExpressions.FLAG_NEGATED : 0);
     }
 
-    /** The value of {@code instruction}, a set that {@code call} looks a key up in, negated as the overload declares. */
+    /**
+     * The value of {@code instruction}, a set that {@code call} looks a key up in, negated as the overload declares.
+     */
     int negated(FunctionExpression call, int flags, int instruction) {
         if (!call.getOverload().isNegated()) {
             return instruction;
@@ -69,27 +76,37 @@ public record NativeLoweringScope(OutputSchema input, NativeProgramWriter writer
         return writer.call(ScalarLowering.Operation.NOT.name(), flags, ColumnType.BOOLEAN, 1);
     }
 
-    /** Lowers {@code expression} as the next argument of the next call, declared as {@code declaredType}. */
+    /**
+     * Lowers {@code expression} as the next argument of the next call, declared as {@code declaredType}.
+     */
     void argument(BoundExpression expression, int declaredType) throws SqlException {
         writer.argument(lower(expression), declaredType);
     }
 
-    /** Adds the value {@code instruction} as the next argument of the next call, in its own type. */
+    /**
+     * Adds the value {@code instruction} as the next argument of the next call, in its own type.
+     */
     void argument(int instruction) {
         writer.argument(instruction, writer.typeOf(instruction));
     }
 
-    /** The constant {@code value} as the next argument of the next call. */
+    /**
+     * The constant {@code value} as the next argument of the next call.
+     */
     void argument(double value) {
         argument(writer.constant(ColumnType.DOUBLE, Double.doubleToRawLongBits(value), BoundExpression.CONSTANT));
     }
 
-    /** The constant {@code value} of {@code type} as the next argument of the next call. */
+    /**
+     * The constant {@code value} of {@code type} as the next argument of the next call.
+     */
     void argument(int type, long value) {
         argument(writer.constant(type, value, BoundExpression.CONSTANT));
     }
 
-    /** Lowers argument {@code index} of {@code call} as the next argument of the next call, as its overload declares it. */
+    /**
+     * Lowers argument {@code index} of {@code call} as the next argument of the next call, as its overload declares it.
+     */
     void argumentOf(FunctionExpression call, int index) throws SqlException {
         final FunctionFactoryDescriptor overload = call.getOverload();
         argument(call.argumentAt(index), NativeExpressionLowering.declaredType(overload, index));
@@ -104,13 +121,17 @@ public record NativeLoweringScope(OutputSchema input, NativeProgramWriter writer
                 ? input.getColumnIndexById(column.getColumnId()) : -1;
     }
 
-    /** Has the keys of the values of {@code lookup} looked up for the next call, which compares them, and returns its flag. */
+    /**
+     * Has the keys of the values of {@code lookup} looked up for the next call, which compares them, and returns its flag.
+     */
     int lookUp(SymbolLookup lookup) {
         writer.immediate(bindings.lookUp(lookup));
         return NativeExpressions.FLAG_LOOKED_UP;
     }
 
-    /** This scope for the arguments of a call whose slot checks their arrays. */
+    /**
+     * This scope for the arguments of a call whose slot checks their arrays.
+     */
     NativeLoweringScope checked() {
         return new NativeLoweringScope(input, writer, bindings, instantiator, context, true);
     }
@@ -119,12 +140,16 @@ public record NativeLoweringScope(OutputSchema input, NativeProgramWriter writer
         return NativeExpressionLowering.lower(expression, this);
     }
 
-    /** The configuration that sets the limits of the results of {@code call}. */
+    /**
+     * The configuration that sets the limits of the results of {@code call}.
+     */
     CairoConfiguration requireConfiguration(FunctionExpression call) throws SqlException {
         return requireContext(call).getCairoEngine().getConfiguration();
     }
 
-    /** The context of the compile, which {@code call} needs. */
+    /**
+     * The context of the compile, which {@code call} needs.
+     */
     SqlExecutionContext requireContext(FunctionExpression call) throws SqlException {
         if (context == null) {
             throw NativeExpressionLowering.unsupported(call);
@@ -132,7 +157,9 @@ public record NativeLoweringScope(OutputSchema input, NativeProgramWriter writer
         return context;
     }
 
-    /** The compiler of functions, which {@code expression} needs. */
+    /**
+     * The compiler of functions, which {@code expression} needs.
+     */
     FunctionInstantiator requireInstantiator(BoundExpression expression) throws SqlException {
         if (instantiator == null) {
             throw NativeExpressionLowering.unsupported(expression);

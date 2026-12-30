@@ -650,7 +650,9 @@ public abstract class AbstractCairoTest extends AbstractTest {
         assertBatchMemoryLimit(engine, sqlExecutionContext, sql, limitBytes);
     }
 
-    /** As {@link #assertBatchMemoryLimit(CharSequence, long)}, on an engine of the test's configuration. */
+    /**
+     * As {@link #assertBatchMemoryLimit(CharSequence, long)}, on an engine of the test's configuration.
+     */
     protected static void assertBatchMemoryLimit(
             CairoEngine engine,
             SqlExecutionContext sqlExecutionContext,

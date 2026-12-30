@@ -1079,11 +1079,14 @@ public class CoveringCompressor {
         final int headerSize = switch (tag) {
             case ColumnType.DOUBLE -> DOUBLE_HEADER_SIZE;
             case ColumnType.FLOAT -> FLOAT_ALP_HEADER_SIZE;
-            case ColumnType.LONG, ColumnType.TIMESTAMP, ColumnType.DATE, ColumnType.GEOLONG, ColumnType.DECIMAL64 -> LONG_HEADER_SIZE;
-            case ColumnType.INT, ColumnType.IPv4, ColumnType.GEOINT, ColumnType.SYMBOL, ColumnType.DECIMAL32 -> INT_HEADER_SIZE;
+            case ColumnType.LONG, ColumnType.TIMESTAMP, ColumnType.DATE, ColumnType.GEOLONG, ColumnType.DECIMAL64 ->
+                    LONG_HEADER_SIZE;
+            case ColumnType.INT, ColumnType.IPv4, ColumnType.GEOINT, ColumnType.SYMBOL, ColumnType.DECIMAL32 ->
+                    INT_HEADER_SIZE;
             case ColumnType.SHORT, ColumnType.CHAR, ColumnType.GEOSHORT, ColumnType.DECIMAL16 -> SHORT_HEADER_SIZE;
             case ColumnType.BYTE, ColumnType.BOOLEAN, ColumnType.GEOBYTE, ColumnType.DECIMAL8 -> BYTE_HEADER_SIZE;
-            case ColumnType.LONG128, ColumnType.UUID, ColumnType.DECIMAL128, ColumnType.LONG256, ColumnType.DECIMAL256 -> Integer.BYTES;
+            case ColumnType.LONG128, ColumnType.UUID, ColumnType.DECIMAL128, ColumnType.LONG256,
+                 ColumnType.DECIMAL256 -> Integer.BYTES;
             default -> -1;
         };
         if (headerSize < 0 || size < Integer.BYTES) {

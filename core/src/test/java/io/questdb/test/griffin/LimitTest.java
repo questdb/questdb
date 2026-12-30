@@ -130,9 +130,9 @@ public class LimitTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |  1 | └─Table Scan | y     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: -6, -2
-
+                        
                         Note
                           - output ordered by timestamp
                         """)
@@ -166,9 +166,9 @@ public class LimitTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |  1 | └─Table Scan | y     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: -33, -31
-
+                        
                         Note
                           - output ordered by timestamp
                         """)
@@ -632,7 +632,7 @@ public class LimitTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | sp    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: 3
                               1 - columns: [a.ts, a.l, b.v]
                               2 - condition: a.l = b.l
@@ -726,13 +726,13 @@ public class LimitTest extends AbstractCairoTest {
                             |  5 |       └─Hash Build   |       |       1 |
                             |  6 |         └─Table Scan | sp    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - limit: 2
                               1 - columns: [a.ts, a.l, b.v]
                               2 - filter: coalesce(b.v, 104) > 102
                               3 - condition: a.l = b.l
                               4 - filter: a.i > 5
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -774,7 +774,7 @@ public class LimitTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |* 5 |       └─Table Scan | sp    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: 2
                               1 - columns: [a.ts, a.l, b.v]
                               2 - condition: a.l = b.l
@@ -823,13 +823,13 @@ public class LimitTest extends AbstractCairoTest {
                             |* 4 |       ├─Table Scan           | t     |       1 |
                             |  5 |       └─Table Scan           | sp    |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - limit: 3
                               1 - columns: [a.ts, a.l, b.v]
                               2 - filter: b.v > 101
                               3 - condition: a.l = b.l
                               4 - filter: a.i > 5
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -885,7 +885,7 @@ public class LimitTest extends AbstractCairoTest {
                             |  3 |     └─Stream Group By |        |       1 |
                             |  4 |       └─Table Scan    | table1 |       1 |
                             -------------------------------------------------
-
+                            
                               0 - limit: 1
                               1 - columns: [ts, v_max]
                               2 - limit: -2
@@ -1018,7 +1018,7 @@ public class LimitTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - limit: 30
                               1 - keys: [k + k AS kk]
                                   values: []
@@ -1077,7 +1077,7 @@ public class LimitTest extends AbstractCairoTest {
                             |  2 |   └─Group By     |       |       1 |
                             |* 3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - limit: 30
                               1 - columns: [kk, DECIMAL(38,5) constant AS lit, a0]
                               2 - keys: [k + k AS kk]
@@ -1210,7 +1210,7 @@ public class LimitTest extends AbstractCairoTest {
                             |  2 |   └─Window       |       |       1 |
                             |* 3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - limit: 30
                               1 - columns: [k, rn]
                               2 - functions: [row_number() AS rn]
@@ -1269,9 +1269,9 @@ public class LimitTest extends AbstractCairoTest {
                             |  0 | Limit        |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - limit: $1, $2
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -1290,9 +1290,9 @@ public class LimitTest extends AbstractCairoTest {
                             |  0 | Limit        |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - limit: -2
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -1322,9 +1322,9 @@ public class LimitTest extends AbstractCairoTest {
                             |  0 | Limit        |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - limit: $1, $2
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -1370,12 +1370,12 @@ public class LimitTest extends AbstractCairoTest {
                             |* 3 |     ├─Table Scan           | t     |       1 |
                             |  4 |     └─Table Scan           | sp    |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - limit: -3
                               1 - columns: [a.ts, a.l, b.v]
                               2 - condition: a.l = b.l
                               3 - filter: a.i > 5
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1414,12 +1414,12 @@ public class LimitTest extends AbstractCairoTest {
                             |* 3 |     ├─Table Scan           | t     |       1 |
                             |  4 |     └─Table Scan           | sp    |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - limit: 3
                               1 - columns: [a.ts, a.l, b.v]
                               2 - condition: a.l = b.l
                               3 - filter: a.i > 5
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1456,11 +1456,11 @@ public class LimitTest extends AbstractCairoTest {
                             |  3 |     ├─Table Scan           | t     |       1 |
                             |  4 |     └─Table Scan           | sp    |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - limit: -3
                               1 - columns: [a.ts, a.l, b.v]
                               2 - condition: a.l = b.l
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1510,12 +1510,12 @@ public class LimitTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | sp    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: -3
                               1 - columns: [a.ts, a.l, b.v]
                               2 - condition: a.l = b.l
                               3 - filter: a.i > 5
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1556,12 +1556,12 @@ public class LimitTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | sp    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: 3
                               1 - columns: [a.ts, a.l, b.v]
                               2 - condition: a.l = b.l
                               3 - filter: a.i > 5
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1602,11 +1602,11 @@ public class LimitTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | sp    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: -3
                               1 - columns: [a.ts, a.l, b.v]
                               2 - condition: a.l = b.l
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1653,12 +1653,12 @@ public class LimitTest extends AbstractCairoTest {
                             |* 3 |     ├─Table Scan         | t     |       1 |
                             |  4 |     └─Table Scan         | sp    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - limit: -3
                               1 - columns: [a.ts, a.l, b.v]
                               2 - condition: a.l = b.l
                               3 - filter: a.i > 5
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1697,12 +1697,12 @@ public class LimitTest extends AbstractCairoTest {
                             |* 3 |     ├─Table Scan         | t     |       1 |
                             |  4 |     └─Table Scan         | sp    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - limit: 3
                               1 - columns: [a.ts, a.l, b.v]
                               2 - condition: a.l = b.l
                               3 - filter: a.i > 5
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1791,12 +1791,12 @@ public class LimitTest extends AbstractCairoTest {
                             |  1 | └─Top K        |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [ts, v]
                               1 - keys: [ts desc, v desc]
                                   limit: 3
                               2 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1821,10 +1821,10 @@ public class LimitTest extends AbstractCairoTest {
                             |  0 | Top K        |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [ts, v]
                                   limit: null
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1847,10 +1847,10 @@ public class LimitTest extends AbstractCairoTest {
                             |  0 | Top K        |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [ts, v]
                                   limit: null
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1882,12 +1882,12 @@ public class LimitTest extends AbstractCairoTest {
                                 |  1 | └─Top K        |       |       1 |
                                 |  2 |   └─Table Scan | t     |       1 |
                                 -----------------------------------------
-
+                                
                                   0 - keys: [ts, v]
                                   1 - keys: [ts desc, v desc]
                                       limit: $1
                                   2 - order: ts desc
-
+                                
                                 Note
                                   - output ordered by ts
                                 """)
@@ -2004,7 +2004,7 @@ public class LimitTest extends AbstractCairoTest {
                             |  2 |   └─Top K        |       |       1 |
                             |  3 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [v]
                               1 - keys: [ts, v]
                               2 - keys: [ts desc, v desc]
@@ -2040,13 +2040,13 @@ public class LimitTest extends AbstractCairoTest {
                             |  2 |   └─Top K        |       |       1 |
                             |  3 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [ts]
                               1 - keys: [ts, v]
                               2 - keys: [ts desc, v desc]
                                   limit: 3
                               3 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2222,7 +2222,7 @@ public class LimitTest extends AbstractCairoTest {
                                     |  6 |     └─Top K        |       |       1 |
                                     |  7 |       └─Table Scan | x     |       1 |
                                     ---------------------------------------------
-
+                                    
                                       0 - columns: [y.a, y.ts, cte.a AS a1, cte.ts AS ts1]
                                       2 - keys: [ts, a]
                                       3 - keys: [ts desc, a desc]
@@ -2232,7 +2232,7 @@ public class LimitTest extends AbstractCairoTest {
                                       6 - keys: [ts desc, a]
                                           limit: 4
                                       7 - order: ts desc
-
+                                    
                                     Note
                                       - output ordered by ts
                                     """)
@@ -2274,7 +2274,7 @@ public class LimitTest extends AbstractCairoTest {
                                     |  6 |     └─Top K        |       |       1 |
                                     |  7 |       └─Table Scan | x     |       1 |
                                     ---------------------------------------------
-
+                                    
                                       0 - columns: [y.a, y.ts, cte.a AS a1, cte.ts AS ts1]
                                       2 - keys: [ts, a]
                                       3 - keys: [ts desc, a desc]
@@ -2284,7 +2284,7 @@ public class LimitTest extends AbstractCairoTest {
                                       6 - keys: [ts desc, a]
                                           limit: 4
                                       7 - order: ts desc
-
+                                    
                                     Note
                                       - output ordered by ts
                                     """)
@@ -2327,7 +2327,7 @@ public class LimitTest extends AbstractCairoTest {
                                     |  6 |     └─Top K        |       |       1 |
                                     |  7 |       └─Table Scan | x     |       1 |
                                     ---------------------------------------------
-
+                                    
                                       0 - columns: [y.a, y.ts, cte.a AS a1, cte.ts AS ts1]
                                       2 - keys: [ts, a]
                                       3 - keys: [ts desc, a desc]
@@ -2337,7 +2337,7 @@ public class LimitTest extends AbstractCairoTest {
                                       6 - keys: [ts desc, a]
                                           limit: 4
                                       7 - order: ts desc
-
+                                    
                                     Note
                                       - output ordered by ts
                                     """)
@@ -2411,7 +2411,7 @@ public class LimitTest extends AbstractCairoTest {
                                     |  5 |   └─Top K        |       |       1 |
                                     |  6 |     └─Table Scan | y     |       1 |
                                     -------------------------------------------
-
+                                    
                                       1 - keys: [ts, a desc]
                                       2 - keys: [ts desc, a]
                                           limit: 4
@@ -2540,21 +2540,21 @@ public class LimitTest extends AbstractCairoTest {
             // the scan of the interval tells the join no row count, so the join hashes s, which holds fewer rows than the
             // table of m, and the LIMIT reads the last rows of the interval first
             assertQuery(query).noLeakCheck().noRandomAccess().expectSize().withPlan("""
-                    Limit value: -2 skip-rows: baseRows-2 take-rows-max: 2
-                        SelectedRecord
-                            Hash Join Light
-                              condition: s.k=m.i
-                                Last Rows
-                                  limit: 2
-                                    PageFrame
-                                        Row backward scan
-                                        Interval backward scan on: m
-                                          intervals: [("1970-01-02T00:00:00.000000Z","1970-01-02T23:59:59.999999Z")]
-                                Hash
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: s
-                    """)
+                            Limit value: -2 skip-rows: baseRows-2 take-rows-max: 2
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: s.k=m.i
+                                        Last Rows
+                                          limit: 2
+                                            PageFrame
+                                                Row backward scan
+                                                Interval backward scan on: m
+                                                  intervals: [("1970-01-02T00:00:00.000000Z","1970-01-02T23:59:59.999999Z")]
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: s
+                            """)
                     .withBatchPlan("""
                             ----------------------------------------------
                             | Id | Operation           | Table | Workers |
@@ -2566,7 +2566,7 @@ public class LimitTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build    |       |       1 |
                             |  5 |       └─Table Scan  | s     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - limit: -2
                               1 - columns: [m.i, s.k]
                               2 - condition: m.i = s.k
@@ -2588,19 +2588,19 @@ public class LimitTest extends AbstractCairoTest {
             }
             // compiled again, the join hashes the interval of m, as the table of m holds fewer rows than s
             assertQuery(query).noLeakCheck().noRandomAccess().expectSize().withPlan("""
-                    Limit value: -2 skip-rows: baseRows-2 take-rows-max: 2
-                        SelectedRecord
-                            Hash Join Light
-                              condition: s.k=m.i
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: s
-                                Hash
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: m
-                                          intervals: [("1970-01-02T00:00:00.000000Z","1970-01-02T23:59:59.999999Z")]
-                    """)
+                            Limit value: -2 skip-rows: baseRows-2 take-rows-max: 2
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: s.k=m.i
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: s
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: m
+                                                  intervals: [("1970-01-02T00:00:00.000000Z","1970-01-02T23:59:59.999999Z")]
+                            """)
                     .withBatchPlan("""
                             ------------------------------------------------
                             | Id | Operation             | Table | Workers |
@@ -2612,7 +2612,7 @@ public class LimitTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build      |       |       1 |
                             |* 5 |       └─Interval Scan | m     |       1 |
                             ------------------------------------------------
-
+                            
                               0 - limit: -2
                               1 - columns: [m.i, s.k]
                               2 - condition: m.i = s.k
@@ -2738,7 +2738,7 @@ public class LimitTest extends AbstractCairoTest {
                             |* 5 |       └─Filter       |       |       1 |
                             |  6 |         └─Table Scan | s     |       1 |
                             -----------------------------------------------
-
+                            
                               0 - limit: -2
                               1 - columns: [m.i, s.k]
                               2 - condition: m.i = s.k
@@ -3123,7 +3123,7 @@ public class LimitTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | s     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: -2
                               1 - columns: [m.i, s.v]
                               2 - condition: m.i = s.k
@@ -3355,13 +3355,13 @@ public class LimitTest extends AbstractCairoTest {
                             |* 4 |       ├─Table Scan           | t     |       1 |
                             |  5 |       └─Table Scan           | sp    |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - limit: -3
                               1 - columns: [a.ts, a.l, b.v]
                               2 - filter: b.v > 100
                               3 - condition: a.l = b.l
                               4 - filter: a.i > 5
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3404,13 +3404,13 @@ public class LimitTest extends AbstractCairoTest {
                             |* 4 |       ├─Table Scan         | t     |       1 |
                             |  5 |       └─Table Scan         | sp    |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - limit: -3
                               1 - columns: [a.ts, a.l, b.v]
                               2 - filter: b.v > 100
                               3 - condition: a.l = b.l
                               4 - filter: a.i > 5
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3460,12 +3460,12 @@ public class LimitTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | sp    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: -3
                               1 - columns: [a.ts, a.l, b.v]
                               2 - condition: a.l = b.l
                               3 - filter: a.i > 5
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3640,7 +3640,7 @@ public class LimitTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | k     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: -2
                               1 - columns: [m.i, k.v]
                               2 - condition: m.i = k.ki
@@ -3703,7 +3703,7 @@ public class LimitTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | sp    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: -5
                               1 - columns: [a.ts, a.l, b.v]
                               2 - condition: a.l = b.l
@@ -3759,13 +3759,13 @@ public class LimitTest extends AbstractCairoTest {
                             |  5 |       └─Hash Build   |       |       1 |
                             |  6 |         └─Table Scan | sp    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - limit: -3
                               1 - columns: [a.ts, a.l, b.v]
                               2 - filter: coalesce(b.v, 101) > 100
                               3 - condition: a.l = b.l
                               4 - filter: a.i > 5
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3818,13 +3818,13 @@ public class LimitTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |* 5 |       └─Table Scan | sp    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: -3
                               1 - columns: [a.ts, a.l, b.v]
                               2 - condition: a.l = b.l
                               3 - filter: a.i > 5
                               5 - filter: b.v > 100
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3951,7 +3951,7 @@ public class LimitTest extends AbstractCairoTest {
                             |  0 | Limit        |       |       1 |
                             |* 1 | └─Table Scan | tango |       1 |
                             ---------------------------------------
-
+                            
                               0 - limit: 2, -3
                               1 - filter: name != 'a'
                             """)
@@ -3973,7 +3973,7 @@ public class LimitTest extends AbstractCairoTest {
                             |  1 | └─Limit        |       |       1 |
                             |* 2 |   └─Table Scan | tango |       1 |
                             -----------------------------------------
-
+                            
                               0 - limit: 2, -3
                               1 - limit: 2, -3
                               2 - filter: name != 'a'
@@ -4022,7 +4022,7 @@ public class LimitTest extends AbstractCairoTest {
                             |  0 | Limit        |       |       1 |
                             |* 1 | └─Table Scan | tango |       1 |
                             ---------------------------------------
-
+                            
                               0 - limit: 2, 2
                               1 - filter: name != 'a'
                             """)
@@ -4148,11 +4148,11 @@ public class LimitTest extends AbstractCairoTest {
                             |  0 | Limit           |              |       1 |
                             |* 1 | └─Interval Scan | intervaltest |       1 |
                             -------------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - intervals: ts in [2023-04-06T00:09:59.000001Z, +inf)
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -4223,10 +4223,10 @@ public class LimitTest extends AbstractCairoTest {
                             |  0 | Top K        |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [timestamp desc, c]
                                   limit: $1, $2
-
+                            
                             Note
                               - output ordered by timestamp desc
                             """)
@@ -4258,10 +4258,10 @@ public class LimitTest extends AbstractCairoTest {
                             |  0 | Top K        |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [timestamp desc, c]
                                   limit: $1, $2
-
+                            
                             Note
                               - output ordered by timestamp desc
                             """)
@@ -4293,10 +4293,10 @@ public class LimitTest extends AbstractCairoTest {
                             |  0 | Top K        |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [timestamp desc, c]
                                   limit: -10, -3
-
+                            
                             Note
                               - output ordered by timestamp desc
                             """)
@@ -4332,10 +4332,10 @@ public class LimitTest extends AbstractCairoTest {
                             |  0 | Top K        |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [timestamp desc, c]
                                   limit: $1, $2
-
+                            
                             Note
                               - output ordered by timestamp desc
                             """)
@@ -4382,10 +4382,10 @@ public class LimitTest extends AbstractCairoTest {
                             |  0 | Top K        |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [timestamp, c]
                                   limit: :lo, :hi
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -4417,10 +4417,10 @@ public class LimitTest extends AbstractCairoTest {
                             |  0 | Top K        |       |       1 |
                             |  1 | └─Table Scan | y     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [timestamp, c]
                                   limit: :lo, :hi
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -4838,7 +4838,7 @@ public class LimitTest extends AbstractCairoTest {
                             |  7 |     └─Build          |       |       1 |
                             |* 8 |       └─Table Scan   | a     |       1 |
                             -----------------------------------------------
-
+                            
                               0 - limit: -5
                               1 - columns: [a.aid, b.bid]
                               3 - condition: b.bid = c.cid
@@ -4890,7 +4890,7 @@ public class LimitTest extends AbstractCairoTest {
                             |  7 |     └─Build          |       |       1 |
                             |* 8 |       └─Table Scan   | a     |       1 |
                             -----------------------------------------------
-
+                            
                               0 - limit: 5
                               1 - columns: [a.aid, b.bid]
                               3 - condition: b.bid = c.cid
@@ -4936,7 +4936,7 @@ public class LimitTest extends AbstractCairoTest {
                             |  4 |     └─Build        |       |       1 |
                             |* 5 |       └─Table Scan | a     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: -5
                               1 - columns: [b.bid, a.aid]
                               5 - filter: a.aid > 1
@@ -4989,7 +4989,7 @@ public class LimitTest extends AbstractCairoTest {
                             |  5 |       └─Build        |       |       1 |
                             |  6 |         └─Table Scan | a     |       1 |
                             -----------------------------------------------
-
+                            
                               0 - limit: -5
                               1 - columns: [b.bid, a.aid]
                               2 - filter: a.aid > b.bid * 6
@@ -5041,7 +5041,7 @@ public class LimitTest extends AbstractCairoTest {
                             |  7 |     └─Build          |       |       1 |
                             |  8 |       └─Table Scan   | c     |       1 |
                             -----------------------------------------------
-
+                            
                               0 - limit: -5
                               1 - columns: [b.bid, a.aid, c.cid]
                               6 - filter: a.aid > 1

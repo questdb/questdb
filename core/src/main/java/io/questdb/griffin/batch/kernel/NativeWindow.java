@@ -562,6 +562,7 @@ public final class NativeWindow {
             throw NativeCalls.rethrow(th);
         }
     }
+
     /**
      * Computes what {@code driver} can: the results of the batches it kept while its morsel has the turn, and after the end
      * of that also those of the next morsels. Returns the number of a driver that waits, and has the turn or its results

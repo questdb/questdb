@@ -729,6 +729,7 @@ final class JoinBinder implements Mutable {
         addLateralDependencies(join, index, query);
         addEnclosingOuterColumns(query);
     }
+
     /**
      * Binds the inputs of the later comma group from {@code lo} to {@code hi}, which has a RIGHT, FULL or SPLICE
      * join, then nests the group as one CROSS input of the join, since a comma binds looser than JOIN, unless an ON

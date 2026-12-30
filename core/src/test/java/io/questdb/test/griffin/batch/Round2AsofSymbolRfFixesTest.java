@@ -195,29 +195,29 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
             final int rows = 48_000;
             engine.execute(
                     """
-                    CREATE TABLE asof_l AS (
-                        SELECT
-                            timestamp_sequence('2024-01-01', 2_000_000L) ts,
-                            CASE WHEN x % 37 = 0 THEN NULL::INT ELSE (x % 4_000)::INT END ki,
-                            CASE WHEN x % 41 = 0 THEN NULL::LONG ELSE (x % 4_000)::LONG END kl,
-                            CASE WHEN x % 43 = 0 THEN NULL::SYMBOL ELSE ('s_' || (x % 4_000))::SYMBOL END ks,
-                            x lv
-                        FROM long_sequence(48_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY""",
+                            CREATE TABLE asof_l AS (
+                                SELECT
+                                    timestamp_sequence('2024-01-01', 2_000_000L) ts,
+                                    CASE WHEN x % 37 = 0 THEN NULL::INT ELSE (x % 4_000)::INT END ki,
+                                    CASE WHEN x % 41 = 0 THEN NULL::LONG ELSE (x % 4_000)::LONG END kl,
+                                    CASE WHEN x % 43 = 0 THEN NULL::SYMBOL ELSE ('s_' || (x % 4_000))::SYMBOL END ks,
+                                    x lv
+                                FROM long_sequence(48_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY""",
                     context
             );
             // Include duplicate timestamps (ties) and missing keys (modulo 4_500).
             engine.execute(
                     """
-                    CREATE TABLE asof_r AS (
-                        SELECT
-                            (timestamp_sequence('2024-01-01', 2_000_000L) - ((x % 3) * 1_000_000L))::TIMESTAMP ts,
-                            CASE WHEN x % 53 = 0 THEN NULL::INT ELSE (x % 4_500)::INT END ki,
-                            CASE WHEN x % 59 = 0 THEN NULL::LONG ELSE (x % 4_500)::LONG END kl,
-                            CASE WHEN x % 61 = 0 THEN NULL::SYMBOL ELSE ('s_' || (x % 4_500))::SYMBOL END ks,
-                            x * 10L rv
-                        FROM long_sequence(48_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY""",
+                            CREATE TABLE asof_r AS (
+                                SELECT
+                                    (timestamp_sequence('2024-01-01', 2_000_000L) - ((x % 3) * 1_000_000L))::TIMESTAMP ts,
+                                    CASE WHEN x % 53 = 0 THEN NULL::INT ELSE (x % 4_500)::INT END ki,
+                                    CASE WHEN x % 59 = 0 THEN NULL::LONG ELSE (x % 4_500)::LONG END kl,
+                                    CASE WHEN x % 61 = 0 THEN NULL::SYMBOL ELSE ('s_' || (x % 4_500))::SYMBOL END ks,
+                                    x * 10L rv
+                                FROM long_sequence(48_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY""",
                     context
             );
             engine.execute("INSERT INTO asof_r VALUES ('2024-01-05T00:00:00.000000Z', 0, 0, 's_0', 0)", context);
@@ -262,24 +262,24 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
         runParallel(4, (engine, compiler, context) -> {
             engine.execute(
                     """
-                    CREATE TABLE asof_f_l AS (
-                        SELECT
-                            timestamp_sequence('2024-01-01', 1_000_000L) ts,
-                            (x % 3_000)::INT k,
-                            x lv
-                        FROM long_sequence(24_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY""",
+                            CREATE TABLE asof_f_l AS (
+                                SELECT
+                                    timestamp_sequence('2024-01-01', 1_000_000L) ts,
+                                    (x % 3_000)::INT k,
+                                    x lv
+                                FROM long_sequence(24_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY""",
                     context
             );
             engine.execute(
                     """
-                    CREATE TABLE asof_f_r AS (
-                        SELECT
-                            timestamp_sequence('2024-01-01', 1_000_000L) ts,
-                            (x % 3_000)::INT k,
-                            x * 3L rv
-                        FROM long_sequence(24_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY""",
+                            CREATE TABLE asof_f_r AS (
+                                SELECT
+                                    timestamp_sequence('2024-01-01', 1_000_000L) ts,
+                                    (x % 3_000)::INT k,
+                                    x * 3L rv
+                                FROM long_sequence(24_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY""",
                     context
             );
             final String sql = "SELECT count(), sum(l.lv + coalesce(r.rv, 0)) FROM asof_f_l l ASOF JOIN asof_f_r r ON (k)";
@@ -320,9 +320,9 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
     /**
      * L3 adversarial regression tests for ASOF morsel-slice:
      * - HIGH-1: mixed TIMESTAMP (micro) / TIMESTAMP_NS (nano) ASOF join keys in both directions,
-     *   including exact microsecond multiples, sub-microsecond remainders, pre-1970 values, NULLs.
+     * including exact microsecond multiples, sub-microsecond remainders, pre-1970 values, NULLs.
      * - CRITICAL-1/2b + MEDIUM-2: wide VARCHAR deferred left payload + repeated right row under
-     *   a tight query memory limit (4 MiB) falls back cleanly and matches LEGACY with zero leaks.
+     * a tight query memory limit (4 MiB) falls back cleanly and matches LEGACY with zero leaks.
      * - MEDIUM-1: sparse/empty right partitions interleaved between morsels avoid spurious abort.
      */
     @Test
@@ -333,33 +333,33 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
             // 1. HIGH-1: Mixed TIMESTAMP (micro) and TIMESTAMP_NS (nano) join keys (both directions).
             engine.execute(
                     """
-                    CREATE TABLE asof_ts_micro AS (
-                        SELECT
-                            timestamp_sequence('2024-01-01', 1_000_000L) ts,
-                            CASE
-                                WHEN x % 23 = 0 THEN NULL::TIMESTAMP
-                                WHEN x % 7 = 0 THEN ('1969-12-31T23:59:59.000000Z'::TIMESTAMP - ((x % 50) * 1_000L))::TIMESTAMP
-                                ELSE ('2020-01-01T00:00:00.000000Z'::TIMESTAMP + ((x % 200) * 1_000L))::TIMESTAMP
-                            END k_us,
-                            x v
-                        FROM long_sequence(12_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY""",
+                            CREATE TABLE asof_ts_micro AS (
+                                SELECT
+                                    timestamp_sequence('2024-01-01', 1_000_000L) ts,
+                                    CASE
+                                        WHEN x % 23 = 0 THEN NULL::TIMESTAMP
+                                        WHEN x % 7 = 0 THEN ('1969-12-31T23:59:59.000000Z'::TIMESTAMP - ((x % 50) * 1_000L))::TIMESTAMP
+                                        ELSE ('2020-01-01T00:00:00.000000Z'::TIMESTAMP + ((x % 200) * 1_000L))::TIMESTAMP
+                                    END k_us,
+                                    x v
+                                FROM long_sequence(12_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY""",
                     context
             );
             engine.execute(
                     """
-                    CREATE TABLE asof_ts_nano AS (
-                        SELECT
-                            timestamp_sequence('2024-01-01', 1_000_000L) ts,
-                            CASE
-                                WHEN x % 29 = 0 THEN NULL::TIMESTAMP_NS
-                                WHEN x % 5 = 0 THEN ('2020-01-01T00:00:00.000000000Z'::TIMESTAMP_NS + ((x % 200) * 1_000_000L) + 123L)::TIMESTAMP_NS
-                                WHEN x % 7 = 0 THEN ('1969-12-31T23:59:59.000000000Z'::TIMESTAMP_NS - ((x % 50) * 1_000_000L))::TIMESTAMP_NS
-                                ELSE ('2020-01-01T00:00:00.000000000Z'::TIMESTAMP_NS + ((x % 200) * 1_000_000L))::TIMESTAMP_NS
-                            END k_ns,
-                            x * 7L v
-                        FROM long_sequence(12_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY""",
+                            CREATE TABLE asof_ts_nano AS (
+                                SELECT
+                                    timestamp_sequence('2024-01-01', 1_000_000L) ts,
+                                    CASE
+                                        WHEN x % 29 = 0 THEN NULL::TIMESTAMP_NS
+                                        WHEN x % 5 = 0 THEN ('2020-01-01T00:00:00.000000000Z'::TIMESTAMP_NS + ((x % 200) * 1_000_000L) + 123L)::TIMESTAMP_NS
+                                        WHEN x % 7 = 0 THEN ('1969-12-31T23:59:59.000000000Z'::TIMESTAMP_NS - ((x % 50) * 1_000_000L))::TIMESTAMP_NS
+                                        ELSE ('2020-01-01T00:00:00.000000000Z'::TIMESTAMP_NS + ((x % 200) * 1_000_000L))::TIMESTAMP_NS
+                                    END k_ns,
+                                    x * 7L v
+                                FROM long_sequence(12_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY""",
                     context
             );
             assertParallelBatchMatchesLegacy(
@@ -377,26 +377,26 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
             //    with heavy right-row fan-out (dedup in emit_chunk).
             engine.execute(
                     """
-                    CREATE TABLE asof_wide_l AS (
-                        SELECT
-                            timestamp_sequence('2024-01-01', 1_000_000L) ts,
-                            (x % 64)::INT k,
-                            rpad('L' || x, 4_000, 'x')::VARCHAR payload,
-                            x lv
-                        FROM long_sequence(8_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY""",
+                            CREATE TABLE asof_wide_l AS (
+                                SELECT
+                                    timestamp_sequence('2024-01-01', 1_000_000L) ts,
+                                    (x % 64)::INT k,
+                                    rpad('L' || x, 4_000, 'x')::VARCHAR payload,
+                                    x lv
+                                FROM long_sequence(8_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY""",
                     context
             );
             engine.execute(
                     """
-                    CREATE TABLE asof_wide_r AS (
-                        SELECT
-                            timestamp_sequence('2024-01-01', 50_000_000L) ts,
-                            (x % 64)::INT k,
-                            rpad('R' || x, 4_000, 'y')::VARCHAR rpayload,
-                            x * 5L rv
-                        FROM long_sequence(200)
-                    ) TIMESTAMP(ts) PARTITION BY DAY""",
+                            CREATE TABLE asof_wide_r AS (
+                                SELECT
+                                    timestamp_sequence('2024-01-01', 50_000_000L) ts,
+                                    (x % 64)::INT k,
+                                    rpad('R' || x, 4_000, 'y')::VARCHAR rpayload,
+                                    x * 5L rv
+                                FROM long_sequence(200)
+                            ) TIMESTAMP(ts) PARTITION BY DAY""",
                     context
             );
             final String wideSql =
@@ -414,39 +414,39 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
             //    must keep morsel-slice active (no spurious abort).
             engine.execute(
                     """
-                    CREATE TABLE asof_gap_l AS (
-                        SELECT
-                            timestamp_sequence('2024-01-01', 30_000_000L) ts,
-                            (x % 500)::INT k,
-                            x lv
-                        FROM long_sequence(12_000)
-                    ) TIMESTAMP(ts) PARTITION BY DAY""",
+                            CREATE TABLE asof_gap_l AS (
+                                SELECT
+                                    timestamp_sequence('2024-01-01', 30_000_000L) ts,
+                                    (x % 500)::INT k,
+                                    x lv
+                                FROM long_sequence(12_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY""",
                     context
             );
             engine.execute(
                     """
-                    CREATE TABLE asof_gap_r (ts TIMESTAMP, k INT, rv LONG) TIMESTAMP(ts) PARTITION BY DAY""",
+                            CREATE TABLE asof_gap_r (ts TIMESTAMP, k INT, rv LONG) TIMESTAMP(ts) PARTITION BY DAY""",
                     context
             );
             engine.execute(
                     """
-                    INSERT INTO asof_gap_r
-                    SELECT timestamp_sequence('2024-01-01', 20_000_000L), (x % 500)::INT, x * 2L
-                    FROM long_sequence(4_000)""",
+                            INSERT INTO asof_gap_r
+                            SELECT timestamp_sequence('2024-01-01', 20_000_000L), (x % 500)::INT, x * 2L
+                            FROM long_sequence(4_000)""",
                     context
             );
             engine.execute(
                     """
-                    INSERT INTO asof_gap_r
-                    SELECT timestamp_sequence('2024-01-03', 20_000_000L), (x % 500)::INT, x * 3L
-                    FROM long_sequence(4_000)""",
+                            INSERT INTO asof_gap_r
+                            SELECT timestamp_sequence('2024-01-03', 20_000_000L), (x % 500)::INT, x * 3L
+                            FROM long_sequence(4_000)""",
                     context
             );
             engine.execute(
                     """
-                    INSERT INTO asof_gap_r
-                    SELECT timestamp_sequence('2024-01-05', 20_000_000L), (x % 500)::INT, x * 4L
-                    FROM long_sequence(4_000)""",
+                            INSERT INTO asof_gap_r
+                            SELECT timestamp_sequence('2024-01-05', 20_000_000L), (x % 500)::INT, x * 4L
+                            FROM long_sequence(4_000)""",
                     context
             );
             final String gapSql = "SELECT count(), sum(l.lv + coalesce(r.rv, -1)) FROM asof_gap_l l ASOF JOIN asof_gap_r r ON (k)";
@@ -472,18 +472,18 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
             // 1. P1-8: 9-row probe against 2,000-symbol build and 20,000-symbol probe dictionary.
             engine.execute(
                     """
-                    CREATE TABLE sym_b_small AS (
-                        SELECT ('sym_' || (x * 5))::SYMBOL s, x bv
-                        FROM long_sequence(2_000)
-                    )""",
+                            CREATE TABLE sym_b_small AS (
+                                SELECT ('sym_' || (x * 5))::SYMBOL s, x bv
+                                FROM long_sequence(2_000)
+                            )""",
                     context
             );
             engine.execute(
                     """
-                    CREATE TABLE sym_p_large AS (
-                        SELECT x id, ('sym_' || x)::SYMBOL s, x pv
-                        FROM long_sequence(20_000)
-                    )""",
+                            CREATE TABLE sym_p_large AS (
+                                SELECT x id, ('sym_' || x)::SYMBOL s, x pv
+                                FROM long_sequence(20_000)
+                            )""",
                     context
             );
             assertParallelBatchMatchesLegacy(
@@ -496,22 +496,22 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
             //    (4 * build < probe -> ReverseState::Populated cooperative parallel build on 4 threads).
             engine.execute(
                     """
-                    CREATE TABLE sym_b_pop AS (
-                        SELECT
-                            CASE WHEN x = 34_000 THEN NULL::SYMBOL ELSE ('pk_' || (x * 4))::SYMBOL END s,
-                            x bv
-                        FROM long_sequence(34_000)
-                    )""",
+                            CREATE TABLE sym_b_pop AS (
+                                SELECT
+                                    CASE WHEN x = 34_000 THEN NULL::SYMBOL ELSE ('pk_' || (x * 4))::SYMBOL END s,
+                                    x bv
+                                FROM long_sequence(34_000)
+                            )""",
                     context
             );
             engine.execute(
                     """
-                    CREATE TABLE sym_p_pop AS (
-                        SELECT
-                            CASE WHEN x = 145_000 THEN NULL::SYMBOL ELSE ('pk_' || x)::SYMBOL END s,
-                            x pv
-                        FROM long_sequence(145_000)
-                    )""",
+                            CREATE TABLE sym_p_pop AS (
+                                SELECT
+                                    CASE WHEN x = 145_000 THEN NULL::SYMBOL ELSE ('pk_' || x)::SYMBOL END s,
+                                    x pv
+                                FROM long_sequence(145_000)
+                            )""",
                     context
             );
             assertParallelBatchMatchesLegacy(
@@ -523,23 +523,23 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
             // 3. P1-7: growing probe dictionary via UNION ALL across disjoint symbol sets.
             engine.execute(
                     """
-                    CREATE TABLE sym_u1 AS (
-                        SELECT ('u1_' || (x % 5_000))::SYMBOL s, x v FROM long_sequence(10_000)
-                    )""",
+                            CREATE TABLE sym_u1 AS (
+                                SELECT ('u1_' || (x % 5_000))::SYMBOL s, x v FROM long_sequence(10_000)
+                            )""",
                     context
             );
             engine.execute(
                     """
-                    CREATE TABLE sym_u2 AS (
-                        SELECT ('u2_' || (x % 5_000))::SYMBOL s, x v FROM long_sequence(10_000)
-                    )""",
+                            CREATE TABLE sym_u2 AS (
+                                SELECT ('u2_' || (x % 5_000))::SYMBOL s, x v FROM long_sequence(10_000)
+                            )""",
                     context
             );
             engine.execute(
                     """
-                    CREATE TABLE sym_ud AS (
-                        SELECT ('u2_' || (x * 10))::SYMBOL s, x dv FROM long_sequence(400)
-                    )""",
+                            CREATE TABLE sym_ud AS (
+                                SELECT ('u2_' || (x * 10))::SYMBOL s, x dv FROM long_sequence(400)
+                            )""",
                     context
             );
             assertParallelBatchMatchesLegacy(
@@ -565,16 +565,16 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
             // Ordered Parquet fact tables spanning 20,000 rows in a closed 2024 partition (10 row groups of 2,000 rows).
             engine.execute(
                     """
-                    CREATE TABLE pq_f1 AS (
-                        SELECT
-                            x id,
-                            x::LONG k,
-                            (x::DOUBLE) kd,
-                            ('s_' || CASE WHEN x < 10_000 THEN '0' ELSE '1' END || (x / 100))::SYMBOL ks,
-                            (x % 50)::LONG k2,
-                            timestamp_sequence('2024-01-01', 1_000_000L) ts
-                        FROM long_sequence(20_000)
-                    ) TIMESTAMP(ts) PARTITION BY YEAR""",
+                            CREATE TABLE pq_f1 AS (
+                                SELECT
+                                    x id,
+                                    x::LONG k,
+                                    (x::DOUBLE) kd,
+                                    ('s_' || CASE WHEN x < 10_000 THEN '0' ELSE '1' END || (x / 100))::SYMBOL ks,
+                                    (x % 50)::LONG k2,
+                                    timestamp_sequence('2024-01-01', 1_000_000L) ts
+                                FROM long_sequence(20_000)
+                            ) TIMESTAMP(ts) PARTITION BY YEAR""",
                     context
             );
             engine.execute("INSERT INTO pq_f1 VALUES (20001, 20001, 20001.0, 's_999', 1, '2025-01-01T00:00:00.000000Z')", context);
@@ -582,14 +582,14 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
 
             engine.execute(
                     """
-                    CREATE TABLE pq_f2 AS (
-                        SELECT
-                            x id,
-                            x::LONG k,
-                            x * 2L v2,
-                            timestamp_sequence('2024-01-01', 1_000_000L) ts
-                        FROM long_sequence(20_000)
-                    ) TIMESTAMP(ts) PARTITION BY YEAR""",
+                            CREATE TABLE pq_f2 AS (
+                                SELECT
+                                    x id,
+                                    x::LONG k,
+                                    x * 2L v2,
+                                    timestamp_sequence('2024-01-01', 1_000_000L) ts
+                                FROM long_sequence(20_000)
+                            ) TIMESTAMP(ts) PARTITION BY YEAR""",
                     context
             );
             engine.execute("INSERT INTO pq_f2 VALUES (20_001, 20_001, 40_002, '2025-01-01T00:00:00.000000Z')", context);
@@ -599,13 +599,13 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
             //    on DOUBLE and SYMBOL keys MUST still preserve Min/Max and prune Parquet row groups!
             engine.execute(
                     """
-                    CREATE TABLE rf_big_dim AS (
-                        SELECT
-                            (100 + (x % 500))::DOUBLE kd,
-                            ('s_0' || (10 + (x % 70)))::SYMBOL ks,
-                            x dv
-                        FROM long_sequence(70_000)
-                    )""",
+                            CREATE TABLE rf_big_dim AS (
+                                SELECT
+                                    (100 + (x % 500))::DOUBLE kd,
+                                    ('s_0' || (10 + (x % 70)))::SYMBOL ks,
+                                    x dv
+                                FROM long_sequence(70_000)
+                            )""",
                     context
             );
             final String dblSql = "SELECT /*+ leading(f d) runtime_filter */ count(), sum(f.id) FROM pq_f1 f JOIN rf_big_dim d ON f.kd = d.kd";
@@ -626,10 +626,10 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
             //    zero Bloom overhead) while still pruning Parquet row groups!
             engine.execute(
                     """
-                    CREATE TABLE rf_comp_dim AS (
-                        SELECT (5_000 + x)::LONG k, (x % 5)::LONG k2, x dv
-                        FROM long_sequence(200)
-                    )""",
+                            CREATE TABLE rf_comp_dim AS (
+                                SELECT (5_000 + x)::LONG k, (x % 5)::LONG k2, x dv
+                                FROM long_sequence(200)
+                            )""",
                     context
             );
             final String compSql = "SELECT /*+ leading(f d) runtime_filter */ count(), sum(f.id + d.dv) FROM pq_f1 f JOIN rf_comp_dim d ON f.k = d.k AND f.k2 = d.k2";
@@ -649,9 +649,9 @@ public class Round2AsofSymbolRfFixesTest extends AbstractBatchEngineTest {
             //    one selective dim filters BOTH pq_f1 and pq_f2 Parquet scans!
             engine.execute(
                     """
-                    CREATE TABLE rf_hop_dim AS (
-                        SELECT (200 + x)::LONG k, x dv FROM long_sequence(50)
-                    )""",
+                            CREATE TABLE rf_hop_dim AS (
+                                SELECT (200 + x)::LONG k, x dv FROM long_sequence(50)
+                            )""",
                     context
             );
             final String multiHopSql =

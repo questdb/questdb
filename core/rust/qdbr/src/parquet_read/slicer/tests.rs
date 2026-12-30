@@ -1383,7 +1383,6 @@ fn test_delta_byte_array_aux_only_resume_does_not_poison_full_decoders() {
                 assert!(!saved.has_last_value);
                 assert_eq!(saved.last_is_ascii, is_ascii_col);
             }
-            drop(aux_dec);
 
             // Window 2a: full VarcharSlice decoder MUST NOT accept the aux-only empty `last_value`;
             // it must fall back cleanly to skip() and reconstruct exact bytes and ASCII flags.
@@ -1452,7 +1451,6 @@ fn test_delta_byte_array_aux_only_resume_does_not_poison_full_decoders() {
             .unwrap();
             aux_dec2.resume(pos).unwrap();
             aux_dec2.push_slice(rem).unwrap();
-            drop(aux_dec2);
             for (j, entry) in aux_bufs2.aux_vec.as_chunks::<16>().0.iter().enumerate() {
                 let hdr = u64::from_le_bytes(entry[..8].try_into().unwrap());
                 let len = (hdr >> 4) as usize;

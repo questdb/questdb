@@ -195,7 +195,7 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
         if (active.timeout == Long.MAX_VALUE) {
             return Long.MAX_VALUE;
         }
-        if (isCancelled() || isSourceCancelled()) {
+        if (isCancelled() || isSourceCancelled() || active.timeout == TIMEOUT_FAIL_ON_FIRST_CHECK || active.timeout < 0) {
             return 0;
         }
         if (start == Long.MIN_VALUE || start == Long.MAX_VALUE) {
@@ -450,7 +450,23 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
     }
 
     private static boolean isTimedOut(long now, long start, long timeout) {
-        return start != Long.MIN_VALUE && start < Long.MAX_VALUE && timeout < Long.MAX_VALUE && now - timeout > start;
+        if (start == Long.MIN_VALUE || start == Long.MAX_VALUE || timeout == Long.MAX_VALUE) {
+            return false;
+        }
+        if (timeout == TIMEOUT_FAIL_ON_FIRST_CHECK) {
+            return true;
+        }
+        if (now >= start) {
+            final long elapsed = now - start;
+            // Negative elapsed means signed overflow (true elapsed > Long.MAX_VALUE > timeout).
+            return elapsed < 0 || elapsed > timeout;
+        }
+        if (timeout >= 0) {
+            return false;
+        }
+        // now < start and Long.MIN_VALUE < timeout < 0: true elapsed -(start - now) > timeout iff (start - now) < -timeout.
+        final long skew = start - now;
+        return skew > 0 && skew < -timeout;
     }
 
     private void testTimeout(long now, NetworkSqlExecutionCircuitBreaker active) {

@@ -686,13 +686,13 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                             |  0 | Top K           |                 |       1 |
                             |  1 | └─Function Scan | generate_series |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - keys: [generate_series]
                                   limit: 2
                               1 - start: '2025-01-01'
                                   end: '2025-01-05'
                                   step: '-1d'
-
+                            
                             Note
                               - output ordered by generate_series
                             """)
@@ -718,14 +718,14 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                             |  1 | └─Projection      |                 |       1 |
                             |  2 |   └─Function Scan | generate_series |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - keys: [ts, x]
                                   limit: 2
                               1 - columns: [generate_series AS ts, 0 AS x]
                               2 - start: '2025-01-01'
                                   end: '2025-01-05'
                                   step: '1d'
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -756,7 +756,7 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                             --------------------------------------------------
                             |  0 | Function Scan | generate_series |       1 |
                             --------------------------------------------------
-
+                            
                               0 - start: 1
                                   end: 5
                                   step: 2
@@ -777,7 +777,7 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                             --------------------------------------------------
                             |  0 | Function Scan | generate_series |       1 |
                             --------------------------------------------------
-
+                            
                               0 - start: 1
                                   end: 5
                                   step: -2
@@ -799,7 +799,7 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                             |  0 | Sort            |                 |       1 |
                             |  1 | └─Function Scan | generate_series |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - keys: [generate_series]
                               1 - start: 1
                                   end: 5
@@ -825,7 +825,7 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                             --------------------------------------------------
                             |  0 | Function Scan | generate_series |       1 |
                             --------------------------------------------------
-
+                            
                               0 - start: 1.0
                                   end: 2.0
                                   step: 0.5
@@ -846,7 +846,7 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                             --------------------------------------------------
                             |  0 | Function Scan | generate_series |       1 |
                             --------------------------------------------------
-
+                            
                               0 - start: 1.0
                                   end: 2.0
                                   step: -0.5
@@ -868,11 +868,11 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                             --------------------------------------------------
                             |  0 | Function Scan | generate_series |       1 |
                             --------------------------------------------------
-
+                            
                               0 - start: '2025-01-01'::timestamp
                                   end: '2025-01-03'::timestamp
                                   step: 86_400_000_000
-
+                            
                             Note
                               - output ordered by generate_series
                             """)
@@ -893,11 +893,11 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                             --------------------------------------------------
                             |  0 | Function Scan | generate_series |       1 |
                             --------------------------------------------------
-
+                            
                               0 - start: '2025-01-01'::timestamp
                                   end: '2025-01-03'::timestamp
                                   step: -86_400_000_000
-
+                            
                             Note
                               - output ordered by generate_series desc
                             """)
@@ -918,11 +918,11 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                             --------------------------------------------------
                             |  0 | Function Scan | generate_series |       1 |
                             --------------------------------------------------
-
+                            
                               0 - start: '2025-01-01'
                                   end: '2025-01-03'
                                   step: '1d'
-
+                            
                             Note
                               - output ordered by generate_series
                             """)
@@ -943,11 +943,11 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                             --------------------------------------------------
                             |  0 | Function Scan | generate_series |       1 |
                             --------------------------------------------------
-
+                            
                               0 - start: '2025-01-01'
                                   end: '2025-01-03'
                                   step: '-1d'
-
+                            
                             Note
                               - output ordered by generate_series desc
                             """)
@@ -969,7 +969,7 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                             |  0 | Sort            |                 |       1 |
                             |  1 | └─Function Scan | generate_series |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - keys: [generate_series]
                               1 - start: 1
                                   end: 5

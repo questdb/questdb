@@ -156,8 +156,7 @@ final class ConstantGroupKeyElimination implements OptimiserPass {
         return switch (expression) {
             case ConstantExpression constant ->
                     constant.getAdministrativeFact() == null ? KIND_CONSTANT : KIND_NOT_CONSTANT;
-            case BindVariableExpression bind ->
-                    !bind.isDynamicType() ? KIND_BIND_CONSTANT : KIND_NOT_CONSTANT;
+            case BindVariableExpression bind -> !bind.isDynamicType() ? KIND_BIND_CONSTANT : KIND_NOT_CONSTANT;
             case FunctionExpression call -> {
                 final FunctionFactoryDescriptor overload = call.getOverload();
                 final FunctionFactory factory = overload.getFactory();

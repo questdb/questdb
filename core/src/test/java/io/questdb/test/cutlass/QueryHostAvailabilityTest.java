@@ -234,7 +234,8 @@ public class QueryHostAvailabilityTest extends AbstractBootstrapTest {
                                     Assert.assertFalse(rs.next());
                                 }
                             }
-                            case "qwp" -> Assert.assertEquals("10000\n20000\n30000\n40000\n", qwpLongOutcome(qwp, parallelHintScan));
+                            case "qwp" ->
+                                    Assert.assertEquals("10000\n20000\n30000\n40000\n", qwpLongOutcome(qwp, parallelHintScan));
                             default -> throw new AssertionError(channel);
                         }
                         Assert.assertFalse(channel + ": batch hint did not execute in parallel", isPeerLate.get());
@@ -481,9 +482,9 @@ public class QueryHostAvailabilityTest extends AbstractBootstrapTest {
                         rawHttp.setSoTimeout(15_000);
                         final String req1 = "GET " + path + "?query="
                                 + URLEncoder.encode(
-                                        "SELECT x FROM long_sequence(1) WHERE test_latched_counter() AND '" + path + "' = '" + path + "'",
-                                        StandardCharsets.UTF_8
-                                )
+                                "SELECT x FROM long_sequence(1) WHERE test_latched_counter() AND '" + path + "' = '" + path + "'",
+                                StandardCharsets.UTF_8
+                        )
                                 + "&query_engine=batch HTTP/1.1\r\nHost: localhost\r\n\r\n";
                         final String req2 = "GET " + path + "?query="
                                 + URLEncoder.encode(asyncGroupBySql, StandardCharsets.UTF_8)
@@ -1369,7 +1370,9 @@ public class QueryHostAvailabilityTest extends AbstractBootstrapTest {
         return outcome.toString();
     }
 
-    /** The rows of a single-column INT result, one per line, or the error the client reports. */
+    /**
+     * The rows of a single-column INT result, one per line, or the error the client reports.
+     */
     private static String qwpOutcome(QwpQueryClient client, String sql) {
         final StringBuilder outcome = new StringBuilder();
         client.execute(sql, new QwpColumnBatchHandler() {

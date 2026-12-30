@@ -291,7 +291,8 @@ final class CorrelationKeys implements Mutable {
             case CROSS -> input.getPostJoinFilter() != null && LogicalPlans.hasOuterColumn(input.getPostJoinFilter());
             case INNER -> input.getOnResidual() != null && LogicalPlans.hasOuterColumn(input.getOnResidual())
                     || input.getPostJoinFilter() != null && LogicalPlans.hasOuterColumn(input.getPostJoinFilter());
-            case LEFT_OUTER, SEMI, ANTI -> input.getOnResidual() != null && LogicalPlans.hasOuterColumn(input.getOnResidual());
+            case LEFT_OUTER, SEMI, ANTI ->
+                    input.getOnResidual() != null && LogicalPlans.hasOuterColumn(input.getOnResidual());
             default -> false;
         };
     }

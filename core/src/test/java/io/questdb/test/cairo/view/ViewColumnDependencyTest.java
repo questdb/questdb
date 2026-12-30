@@ -1095,7 +1095,7 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                                 |  0 | Projection   |       |       1 |
                                 |  1 | └─Table Scan | x     |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - columns: [k, a AS v]
                                 """)
                         .returns("""

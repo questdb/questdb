@@ -1042,7 +1042,7 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
                                     -------------------------------------
                                     |* 0 | Table Scan | t     |       1 |
                                     -------------------------------------
-
+                                    
                                       0 - filter: -1438038338 * bigv > 0
                                     """)
                             .assertsPlanContaining("Async");
@@ -1149,7 +1149,7 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
                                     |  1 | └─Group By     |       |       1 |
                                     |  2 |   └─Table Scan | t     |       1 |
                                     -----------------------------------------
-
+                                    
                                       0 - keys: [k]
                                       1 - keys: [k]
                                           values: [mode(l > 2000000000) AS m]
@@ -1997,7 +1997,7 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
                                     -------------------------------------
                                     |* 0 | Table Scan | t     |       1 |
                                     -------------------------------------
-
+                                    
                                       0 - filter: v < 0 AND v < 1 + $1
                                     """)
                             .withPlanContaining("Async")
@@ -2015,7 +2015,7 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
                                     |  1 | └─Group By     |       |       1 |
                                     |  2 |   └─Table Scan | t     |       1 |
                                     -----------------------------------------
-
+                                    
                                       0 - keys: [k]
                                       1 - keys: [k]
                                           values: [sum(case(v > 0, v, 1 + $1)) AS s]

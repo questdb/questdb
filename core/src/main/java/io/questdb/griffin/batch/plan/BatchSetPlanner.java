@@ -617,7 +617,7 @@ final class BatchSetPlanner {
         final SetOperationPlan opDictOwner = opExistingDicts != null
                 ? null
                 : (inheritedDictOwner != null ? inheritedDictOwner
-                : (op.isSymbolRestorationRequired() && op.getSymbolColumns().size() > 0 ? op : null));
+                   : (op.isSymbolRestorationRequired() && op.getSymbolColumns().size() > 0 ? op : null));
         final boolean opHasDicts = opExistingDicts != null || opDictOwner != null;
 
         final boolean flattenLeft = canFlattenChild(left, expectedOrderIndex, expectedDescending);
@@ -999,7 +999,8 @@ final class BatchSetPlanner {
     }
 
     private record CastExplain(PhysicalCast cast, OutputSchema sourceOutput, RecordMetadata fromMeta,
-                               RecordMetadata targetMeta, @Nullable ObjList<Handle<SharedDictionaries.Common>> missing) {
+                               RecordMetadata targetMeta,
+                               @Nullable ObjList<Handle<SharedDictionaries.Common>> missing) {
     }
 
     private static final class CompiledBranch {

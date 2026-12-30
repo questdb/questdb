@@ -105,7 +105,7 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | c     |       1 |
                             -------------------------------------
-
+                            
                               0 - keys: sym = 'a'
                                   covering index: sym
                                   filter: price > 1
@@ -142,9 +142,9 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | t     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: x > 2
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -414,13 +414,13 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | s     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [price, ts]
                               1 - filter: __keep_subsample
                               2 - functions: [lttb(ts, price, 2) AS __keep_subsample]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -437,13 +437,13 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | s     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [price, ts]
                               1 - filter: keep
                               2 - functions: [lttb(ts, price, 2) AS keep]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -690,7 +690,7 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             |  4 |     └─Projection   |       |       1 |
                             |  5 |       └─Table Scan | t     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a.ts, a.x, b.v]
                               1 - condition: a.x = b.x
                               4 - columns: [x, x + 1 AS v]
@@ -731,11 +731,11 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             |  4 |     └─Projection   |       |       1 |
                             |  5 |       └─Table Scan | t     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a.ts, a.x, b.v]
                               1 - condition: a.x = b.x
                               4 - columns: [x, timestamp_sequence(0, 1) AS v]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -775,11 +775,11 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             |  1 | └─Top K        |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [x, x + 1 AS r]
                               1 - keys: [x desc]
                                   limit: 1, 3
-
+                            
                             Note
                               - operation 0 computes the rows the sort below it emits
                             """)
@@ -797,7 +797,7 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x desc]
                                   limit: 1, 3
                               1 - columns: [x, rnd_int() AS r]
@@ -830,7 +830,7 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x desc]
                                   limit: 1, 3
                               1 - columns: [x, timestamp_sequence(0, 1) AS r]
@@ -893,126 +893,126 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
         ParanoiaState.PLAN_PARANOIA_MODE = true;
         try {
             assertMemoryLeak(() -> {
-            execute("CREATE TABLE metrics (ts TIMESTAMP, k INT, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO metrics VALUES
-                        ('2024-01-01T00:00:00.000000Z', 1, 10.0),
-                        ('2024-01-01T00:30:00.000000Z', 2, 20.0),
-                        ('2024-01-01T01:00:00.000000Z', 1, 30.0),
-                        ('2024-01-01T02:00:00.000000Z', 2, 40.0),
-                        ('2024-01-01T02:15:00.000000Z', 3, 50.0)
-                    """);
+                execute("CREATE TABLE metrics (ts TIMESTAMP, k INT, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO metrics VALUES
+                            ('2024-01-01T00:00:00.000000Z', 1, 10.0),
+                            ('2024-01-01T00:30:00.000000Z', 2, 20.0),
+                            ('2024-01-01T01:00:00.000000Z', 1, 30.0),
+                            ('2024-01-01T02:00:00.000000Z', 2, 40.0),
+                            ('2024-01-01T02:15:00.000000Z', 3, 50.0)
+                        """);
 
-            final String latestOverSampleBy = """
-                    SELECT ts, k, s
-                    FROM (SELECT ts, k, sum(v) s FROM metrics SAMPLE BY 1h)
-                    LATEST ON ts PARTITION BY k
-                    """;
-            // reading an input again that draws random values would give the winners other values than those that chose them
-            final String latestOverRandom = "SELECT * FROM (SELECT ts, rnd_int(0, 5, 0) k, v FROM metrics) LATEST ON ts PARTITION BY k";
-            final PlanShape.PlanAssertion<LatestByPlan> isCopied = latestBy -> {
-                Assert.assertEquals(LatestByPlan.Algorithm.COPY, latestBy.getAlgorithm());
-                Assert.assertNull(PhysicalProperties.randomAccessInput(latestBy));
-                Assert.assertEquals(PhysicalProperties.Capability.NO, PhysicalProperties.supportsRandomAccess(latestBy));
-                Assert.assertEquals(PlanToFactoryRules.InputAccess.ONCE, PlanToFactoryRules.inputAccess(latestBy, 0));
-                Assert.assertTrue(PlanToFactoryRules.isInputRowCopied(latestBy, 0));
-                Assert.assertFalse(PlanToFactoryRules.isRewoundInput(latestBy, 0));
-                Assert.assertNull(latestBy.getChild().getOutputCopy());
-            };
-            final QueryEngine saved = sqlExecutionContext.getQueryEngine();
-            try {
-                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-                assertPlanned(engine, sqlExecutionContext, latestOverSampleBy, LatestByPlan.class, isCopied);
-                assertPlanned(engine, sqlExecutionContext, latestOverRandom, LatestByPlan.class, isCopied);
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
-                assertPlanned(engine, sqlExecutionContext, latestOverRandom, LatestByPlan.class, isCopied);
-                assertPlanned(engine, sqlExecutionContext, latestOverSampleBy, LatestByPlan.class, latestBy -> {
-                    Assert.assertEquals(LatestByPlan.Algorithm.MATERIALIZED, latestBy.getAlgorithm());
-                    Assert.assertSame(PlanToFactoryRules.latestByBase(latestBy), PhysicalProperties.randomAccessInput(latestBy));
-                    Assert.assertEquals(PlanToFactoryRules.InputAccess.REREAD, PlanToFactoryRules.inputAccess(latestBy, 0));
-                    Assert.assertFalse(PlanToFactoryRules.isInputRowCopied(latestBy, 0));
-                    Assert.assertTrue(PlanToFactoryRules.isRewoundInput(latestBy, 0));
-                });
+                final String latestOverSampleBy = """
+                        SELECT ts, k, s
+                        FROM (SELECT ts, k, sum(v) s FROM metrics SAMPLE BY 1h)
+                        LATEST ON ts PARTITION BY k
+                        """;
+                // reading an input again that draws random values would give the winners other values than those that chose them
+                final String latestOverRandom = "SELECT * FROM (SELECT ts, rnd_int(0, 5, 0) k, v FROM metrics) LATEST ON ts PARTITION BY k";
+                final PlanShape.PlanAssertion<LatestByPlan> isCopied = latestBy -> {
+                    Assert.assertEquals(LatestByPlan.Algorithm.COPY, latestBy.getAlgorithm());
+                    Assert.assertNull(PhysicalProperties.randomAccessInput(latestBy));
+                    Assert.assertEquals(PhysicalProperties.Capability.NO, PhysicalProperties.supportsRandomAccess(latestBy));
+                    Assert.assertEquals(PlanToFactoryRules.InputAccess.ONCE, PlanToFactoryRules.inputAccess(latestBy, 0));
+                    Assert.assertTrue(PlanToFactoryRules.isInputRowCopied(latestBy, 0));
+                    Assert.assertFalse(PlanToFactoryRules.isRewoundInput(latestBy, 0));
+                    Assert.assertNull(latestBy.getChild().getOutputCopy());
+                };
+                final QueryEngine saved = sqlExecutionContext.getQueryEngine();
+                try {
+                    sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                    assertPlanned(engine, sqlExecutionContext, latestOverSampleBy, LatestByPlan.class, isCopied);
+                    assertPlanned(engine, sqlExecutionContext, latestOverRandom, LatestByPlan.class, isCopied);
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    assertPlanned(engine, sqlExecutionContext, latestOverRandom, LatestByPlan.class, isCopied);
+                    assertPlanned(engine, sqlExecutionContext, latestOverSampleBy, LatestByPlan.class, latestBy -> {
+                        Assert.assertEquals(LatestByPlan.Algorithm.MATERIALIZED, latestBy.getAlgorithm());
+                        Assert.assertSame(PlanToFactoryRules.latestByBase(latestBy), PhysicalProperties.randomAccessInput(latestBy));
+                        Assert.assertEquals(PlanToFactoryRules.InputAccess.REREAD, PlanToFactoryRules.inputAccess(latestBy, 0));
+                        Assert.assertFalse(PlanToFactoryRules.isInputRowCopied(latestBy, 0));
+                        Assert.assertTrue(PlanToFactoryRules.isRewoundInput(latestBy, 0));
+                    });
 
-                // the cursor of LEGACY does not compute the buckets again on a rewind
-                try (RecordCursorFactory factory = select(latestOverSampleBy)) {
-                    Assert.assertFalse(factory.isRewindRecomputing());
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        int firstPass = 0;
-                        while (cursor.hasNext()) {
-                            firstPass++;
+                    // the cursor of LEGACY does not compute the buckets again on a rewind
+                    try (RecordCursorFactory factory = select(latestOverSampleBy)) {
+                        Assert.assertFalse(factory.isRewindRecomputing());
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            int firstPass = 0;
+                            while (cursor.hasNext()) {
+                                firstPass++;
+                            }
+                            Assert.assertEquals(3, firstPass);
+                            cursor.toTop();
+                            int secondPass = 0;
+                            while (cursor.hasNext()) {
+                                secondPass++;
+                            }
+                            Assert.assertEquals(3, secondPass);
                         }
-                        Assert.assertEquals(3, firstPass);
-                        cursor.toTop();
-                        int secondPass = 0;
-                        while (cursor.hasNext()) {
-                            secondPass++;
-                        }
-                        Assert.assertEquals(3, secondPass);
                     }
-                }
 
-                for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
-                    sqlExecutionContext.setQueryEngine(mode);
-                    assertQuery(latestOverSampleBy + " ORDER BY k")
-                            .noLeakCheck()
-                            .inferRandomAccess()
-                            .sizeMayVary()
-                            .returns("""
-                                    ts\tk\ts
-                                    2024-01-01T01:00:00.000000Z\t1\t30.0
-                                    2024-01-01T02:00:00.000000Z\t2\t40.0
-                                    2024-01-01T02:00:00.000000Z\t3\t50.0
-                                    """);
-                    assertQuery("SELECT ts, k, s FROM (" + latestOverSampleBy + ") LIMIT -2")
-                            .noLeakCheck()
-                            .inferRandomAccess()
-                            .sizeMayVary()
-                            .timestamp("ts")
-                            .returns("""
-                                    ts\tk\ts
-                                    2024-01-01T02:00:00.000000Z\t2\t40.0
-                                    2024-01-01T02:00:00.000000Z\t3\t50.0
-                                    """);
-                    assertQuery("SELECT ts, sum(v) s FROM metrics GROUP BY ts ORDER BY ts DESC")
-                            .noLeakCheck()
-                            .inferRandomAccess()
-                            .sizeMayVary()
-                            .timestampDesc("ts")
-                            .returns("""
-                                    ts\ts
-                                    2024-01-01T02:15:00.000000Z\t50.0
-                                    2024-01-01T02:00:00.000000Z\t40.0
-                                    2024-01-01T01:00:00.000000Z\t30.0
-                                    2024-01-01T00:30:00.000000Z\t20.0
-                                    2024-01-01T00:00:00.000000Z\t10.0
-                                    """);
-                    assertQuery("SELECT ts, sum(v) s FROM metrics WHERE k = 1 SAMPLE BY 1h FILL(LINEAR) ORDER BY ts")
-                            .noLeakCheck()
-                            .inferRandomAccess()
-                            .sizeMayVary()
-                            .timestamp("ts")
-                            .returns("""
-                                    ts\ts
-                                    2024-01-01T00:00:00.000000Z\t10.0
-                                    2024-01-01T01:00:00.000000Z\t30.0
-                                    """);
-                    assertQuery("SELECT ts, sum(v) s FROM metrics WHERE k = 2 SAMPLE BY 1h FILL(PREV) ORDER BY ts")
-                            .noLeakCheck()
-                            .inferRandomAccess()
-                            .sizeMayVary()
-                            .timestamp("ts")
-                            .returns("""
-                                    ts\ts
-                                    2024-01-01T00:00:00.000000Z\t20.0
-                                    2024-01-01T01:00:00.000000Z\t20.0
-                                    2024-01-01T02:00:00.000000Z\t40.0
-                                    """);
+                    for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                        sqlExecutionContext.setQueryEngine(mode);
+                        assertQuery(latestOverSampleBy + " ORDER BY k")
+                                .noLeakCheck()
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .returns("""
+                                        ts\tk\ts
+                                        2024-01-01T01:00:00.000000Z\t1\t30.0
+                                        2024-01-01T02:00:00.000000Z\t2\t40.0
+                                        2024-01-01T02:00:00.000000Z\t3\t50.0
+                                        """);
+                        assertQuery("SELECT ts, k, s FROM (" + latestOverSampleBy + ") LIMIT -2")
+                                .noLeakCheck()
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .timestamp("ts")
+                                .returns("""
+                                        ts\tk\ts
+                                        2024-01-01T02:00:00.000000Z\t2\t40.0
+                                        2024-01-01T02:00:00.000000Z\t3\t50.0
+                                        """);
+                        assertQuery("SELECT ts, sum(v) s FROM metrics GROUP BY ts ORDER BY ts DESC")
+                                .noLeakCheck()
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .timestampDesc("ts")
+                                .returns("""
+                                        ts\ts
+                                        2024-01-01T02:15:00.000000Z\t50.0
+                                        2024-01-01T02:00:00.000000Z\t40.0
+                                        2024-01-01T01:00:00.000000Z\t30.0
+                                        2024-01-01T00:30:00.000000Z\t20.0
+                                        2024-01-01T00:00:00.000000Z\t10.0
+                                        """);
+                        assertQuery("SELECT ts, sum(v) s FROM metrics WHERE k = 1 SAMPLE BY 1h FILL(LINEAR) ORDER BY ts")
+                                .noLeakCheck()
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .timestamp("ts")
+                                .returns("""
+                                        ts\ts
+                                        2024-01-01T00:00:00.000000Z\t10.0
+                                        2024-01-01T01:00:00.000000Z\t30.0
+                                        """);
+                        assertQuery("SELECT ts, sum(v) s FROM metrics WHERE k = 2 SAMPLE BY 1h FILL(PREV) ORDER BY ts")
+                                .noLeakCheck()
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .timestamp("ts")
+                                .returns("""
+                                        ts\ts
+                                        2024-01-01T00:00:00.000000Z\t20.0
+                                        2024-01-01T01:00:00.000000Z\t20.0
+                                        2024-01-01T02:00:00.000000Z\t40.0
+                                        """);
+                    }
+                } finally {
+                    sqlExecutionContext.setQueryEngine(saved);
                 }
-            } finally {
-                sqlExecutionContext.setQueryEngine(saved);
-            }
-        });
+            });
         } finally {
             ParanoiaState.PLAN_PARANOIA_MODE = savedParanoia;
         }
@@ -1216,7 +1216,7 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - keys: [x]
                                   values: [count() AS c]
@@ -1239,7 +1239,7 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - keys: [x]
                                   values: [string_agg(x::STRING, ',') AS s]
@@ -1275,7 +1275,7 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [k]
                               1 - keys: [l256::SYMBOL AS k]
                                   values: [count() AS c]
@@ -1296,7 +1296,7 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [k]
                               1 - keys: [length(l256::SYMBOL) AS k]
                                   values: [count() AS c]
@@ -1316,7 +1316,7 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [k]
                               1 - keys: [l256::STRING AS k]
                                   values: [count() AS c]
@@ -1397,9 +1397,9 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             |  2 |   ├─Table Scan           | t     |       1 |
                             |  3 |   └─Table Scan           | s     |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [t.ts, t.x, s.sym]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1458,12 +1458,12 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             |  2 |   ├─Table Scan | m     |       1 |
                             |  3 |   └─Table Scan | sl    |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, s]
                               1 - range: between 1h preceding and current row
                                   prevailing: include
                                   values: [sum(y) AS s]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1497,12 +1497,12 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             |  2 |   ├─Table Scan | m     |       1 |
                             |  3 |   └─Table Scan | sl    |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, s]
                               1 - range: between 1h preceding and current row
                                   prevailing: include
                                   values: [string_agg(y::STRING, ',') AS s]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1541,7 +1541,7 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | t     |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [x desc]
                                   limit: 1, 3
                               1 - columns: [ts, x, s]
@@ -1573,7 +1573,7 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                             |  2 |   └─Window       |       |       1 |
                             |  3 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [x desc]
                                   limit: 1, 3
                               1 - columns: [ts, x, s]

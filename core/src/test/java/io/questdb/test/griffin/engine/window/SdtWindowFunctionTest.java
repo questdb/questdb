@@ -659,13 +659,13 @@ public class SdtWindowFunctionTest extends AbstractCairoTest {
                         |  1 | └─Cached Window |       |       1 |
                         |  2 |   └─Table Scan  | tab   |       1 |
                         ------------------------------------------
-
+                        
                           0 - columns: [ts, sym, sdt]
                           1 - functions: [sdt(ts, val, 0.5)]
                               partition by: [sym]
                               order by: [ts]
                               frame: range between unbounded preceding and current row
-
+                        
                         Note
                           - output ordered by ts
                         """)

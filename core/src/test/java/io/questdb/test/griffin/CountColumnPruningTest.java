@@ -61,7 +61,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
             |  0 | Group By     |       |       1 |
             |  1 | └─Table Scan | t     |       1 |
             ---------------------------------------
-
+            
               0 - values: [count()]
             """;
     private static final String SCAN_PLAN = """
@@ -98,7 +98,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - filter: y + 1 > 2
                             """,
@@ -126,7 +126,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  2 |   └─Projection   |       |       1 |
                             |  3 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - keys: [z]
                                   limit: 3
@@ -154,7 +154,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count()]
                                   keys: [x % 3 AS k]
                             """,
@@ -180,7 +180,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count()]
                                   keys: [x % 3 AS k, y + 1 AS z]
                             """,
@@ -207,7 +207,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  2 |   └─Projection   |       |       1 |
                             |  3 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - keys: [k]
                                   timestamp: ts
@@ -243,11 +243,11 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build   |       |       1 |
                             |  5 |     └─Table Scan | u     |       1 |
                             -------------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - condition: a.k = u.x
                               2 - columns: [x + 1 AS k]
-
+                            
                             Note
                               - operation 4 counts matches per key
                             """,
@@ -309,7 +309,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  10 |             └─Projection   |       |       1 |
                             |  11 |               └─Table Scan | t     |       1 |
                             ------------------------------------------------------
-
+                            
                                0 - values: [count()]
                                1 - condition: m.a = l.__qdb_outer_ref__0_a
                                2 - columns: [x + 1 AS a]
@@ -319,7 +319,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                9 - keys: [a AS __qdb_outer_ref__0_a]
                                    values: []
                               10 - columns: [x + 1 AS a]
-
+                            
                             Note
                               - operation 4 counts matches per key
                               - operation 7 builds the input that reports fewer rows when it executes and probes the other
@@ -364,7 +364,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  7 |         └─Projection   |       |       1 |
                             |  8 |           └─Table Scan | u     |       1 |
                             -------------------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - condition: m.a = l.__qdb_outer_ref__0_a
                               2 - columns: [x + 1 AS a]
@@ -373,7 +373,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                   partition by: [l.__qdb_outer_ref__0_a]
                                   frame: range between unbounded preceding and unbounded following
                               7 - columns: [x AS __qdb_outer_ref__0_a]
-
+                            
                             Note
                               - operation 4 counts matches per key
                             """,
@@ -436,7 +436,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  11 |           └─Group By         |       |       1 |
                             |  12 |             └─Shared Read #1 |       |       1 |
                             --------------------------------------------------------
-
+                            
                                0 - values: [count()]
                                1 - condition: m.sx = l.__qdb_outer_ref__0_sx
                                2 - rows: stored for 2 readers
@@ -448,7 +448,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                                8 - filter: x > __qdb_outer_ref__0.__qdb_outer_ref__0_sx
                               11 - keys: [sx AS __qdb_outer_ref__0_sx]
                                    values: []
-
+                            
                             Note
                               - operation 6 counts matches per key
                               - operation 9 builds the input that reports fewer rows when it executes and probes the other
@@ -508,7 +508,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  13 |                   └─Projection   |       |       1 |
                             |  14 |                     └─Table Scan | t     |       1 |
                             ------------------------------------------------------------
-
+                            
                                0 - values: [count()]
                                1 - condition: m.a = l.__qdb_outer_ref__0_a
                                    filter: true
@@ -554,7 +554,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  2 |   ├─Table Scan | t     |       1 |
                             |  3 |   └─Table Scan | u     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [count()]
                             """,
                     20
@@ -589,7 +589,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  4 |   └─Projection   |       |       1 |
                             |  5 |     └─Table Scan | u     |       1 |
                             -------------------------------------------
-
+                            
                               0 - values: [count()]
                                   keys: [x, z]
                               2 - columns: [x, y + 1 AS z]
@@ -626,13 +626,13 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  5 |     └─Projection   |       |       1 |
                             |  6 |       └─Table Scan | u     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - values: [count()]
                                   keys: [x, z]
                               1 - condition: x = right.x AND z = right.column
                               2 - columns: [x, y + 1 AS z]
                               5 - columns: [x, 2 * x + 1 AS column]
-
+                            
                             Note
                               - operation 4 keeps the keys of its rows
                             """,
@@ -667,13 +667,13 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  5 |     └─Projection   |       |       1 |
                             |  6 |       └─Table Scan | u     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - values: [count()]
                                   keys: [x, z]
                               1 - condition: x = right.x AND z = right.column
                               2 - columns: [x, y + 1 AS z]
                               5 - columns: [x, 2 * x + 1 AS column]
-
+                            
                             Note
                               - operation 4 keeps the keys of its rows
                             """,
@@ -719,7 +719,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count() AS c]
                             """)
                     .returns("""
@@ -745,7 +745,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - limit: 1
                               1 - values: [count()]
                             """)
@@ -771,7 +771,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | e     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count()]
                             """)
                     .returns("""
@@ -802,7 +802,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - filter: x > 2
                             """,
@@ -828,7 +828,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - filter: x > $2
                             """,
@@ -852,7 +852,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - limit: 3
                             """,
@@ -877,7 +877,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  1 | └─Top K        |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - keys: [x desc]
                                   limit: 3
@@ -902,7 +902,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - limit: 4
                               2 - order: ts desc
@@ -926,7 +926,7 @@ public class CountColumnPruningTest extends AbstractCairoTest {
                             |  0 | Group By        |       |       1 |
                             |* 1 | └─Interval Scan | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - intervals: ts in [1970-01-01T00:00:03.000001Z, +inf)
                             """,

@@ -470,8 +470,10 @@ final class SubplanSharing implements OptimiserPass {
             sharedReads.add(read);
         }
         final boolean isInputHandedOut = switch (plan) {
-            case AggregatePlan aggregate -> isSharedGrouping(aggregate) && LogicalPlans.isAggregateOrderIndependent(aggregate);
-            case FilterPlan filter -> isHandedOut && filter.getLimitCount() == null && !LogicalPlans.hasSubquery(filter.getPredicate());
+            case AggregatePlan aggregate ->
+                    isSharedGrouping(aggregate) && LogicalPlans.isAggregateOrderIndependent(aggregate);
+            case FilterPlan filter ->
+                    isHandedOut && filter.getLimitCount() == null && !LogicalPlans.hasSubquery(filter.getPredicate());
             case ProjectPlan project -> isHandedOut && !project.hasTimestampDeclaration();
             default -> false;
         };
@@ -484,7 +486,7 @@ final class SubplanSharing implements OptimiserPass {
             final LogicalPlan child = plan.inputAt(i);
             final boolean isChildKeyedJoin = plan instanceof JoinPlan join
                     ? isKeyedRelationalJoinInput(join, child)
-                    || isKeyedJoinInput && join.getOrderedInputs().size() > 0 && child == join.getOrderedInputs().getQuick(0).getInput()
+                      || isKeyedJoinInput && join.getOrderedInputs().size() > 0 && child == join.getOrderedInputs().getQuick(0).getInput()
                     : isChildKeyedJoinFromUnary;
             final boolean isChildTimestampRequired = LogicalPlans.isChildTimestampRequired(plan, child, isTimestampRequired);
             signature = 31 * signature + collect(child, owner, isInputHandedOut, isChildKeyedJoin, isChildTimestampRequired);

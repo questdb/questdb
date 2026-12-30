@@ -78,10 +78,10 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |  1 | └─Subquery #1  |       |       1 |
                             |  2 |   └─Table Scan | b     |       1 |
                             -----------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -104,11 +104,11 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
                               2 - values: [max(lo)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -131,12 +131,12 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
                               2 - columns: [rnd_timestamp(1590969600000000::TIMESTAMP, 1591142400000000::TIMESTAMP, 0)]
                               3 - count: 1
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -159,12 +159,12 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |  2 |   └─Group By        |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
                               2 - values: [max(rnd_timestamp(1590969600000000::TIMESTAMP, 1591142400000000::TIMESTAMP, 0))]
                               3 - count: 5
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -187,11 +187,11 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
                               2 - values: [max(rnd_timestamp(1590969600000000::TIMESTAMP, 1591142400000000::TIMESTAMP, 0))]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -222,13 +222,13 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |  6 |       │   └─Table Scan   | b     |       1 |
                             |  7 |       └─Shared Read #1   |       |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
                               2 - limit: 1
                               4 - rows: stored for 2 readers
                               5 - values: [max(lo)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -258,7 +258,7 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |  6 |       └─Group By        |               |       1 |
                             |  7 |         └─Function Scan | long_sequence |       1 |
                             ----------------------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
                               2 - limit: 1
@@ -266,7 +266,7 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                               5 - count: 5
                               6 - values: [max(rnd_timestamp(1590969600000000::TIMESTAMP, 1591142400000000::TIMESTAMP, 0))]
                               7 - count: 5
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -288,12 +288,12 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
                               2 - columns: [systimestamp()]
                               3 - count: 1
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -317,12 +317,12 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) BETWEEN (subquery #1) AND '2020-06-03T00:00:00.000000Z'::TIMESTAMP
                                   filter: dateadd('h', 1, ts) BETWEEN (subquery #1) AND '2020-06-03T00:00:00.000000Z'::TIMESTAMP
                               2 - columns: [rnd_timestamp(1590969600000000::TIMESTAMP, 1591142400000000::TIMESTAMP, 0)]
                               3 - count: 1
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -345,12 +345,12 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) <= (subquery #1)
                                   filter: dateadd('h', 1, ts) <= (subquery #1)
                               2 - columns: [rnd_timestamp(1590969600000000::TIMESTAMP, 1591142400000000::TIMESTAMP, 0)]
                               3 - count: 1
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -378,12 +378,12 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
                               2 - columns: [dateadd('h', -1, $1)]
                               3 - count: 1
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -410,12 +410,12 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) <= (subquery #1)
                                   filter: dateadd('h', 1, ts) <= (subquery #1)
                               2 - columns: [dateadd('h', 1, now())]
                               3 - count: 1
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -446,7 +446,7 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |  8 |         └─Projection      |               |       1 |
                             |  9 |           └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #3)
                                   filter: dateadd('h', 1, ts) >= (subquery #3)
                               2 - values: [max(lo)]
@@ -455,7 +455,7 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                               6 - count: 1
                               8 - columns: [rnd_timestamp(1591315200000000::TIMESTAMP, 1591574400000000::TIMESTAMP, 0)]
                               9 - count: 1
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -484,14 +484,14 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |  5 |         ├─Table Scan | b     |       1 |
                             |  6 |         └─Table Scan | b     |       1 |
                             -----------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
                               2 - limit: 1
                               3 - keys: [dateadd('h', 0, lo) AS k]
                                   values: []
                                   limit: 1
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -518,14 +518,14 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |  5 |         ├─Table Scan | b     |       1 |
                             |  6 |         └─Table Scan | b     |       1 |
                             -----------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
                               2 - limit: 1
                               3 - keys: [rnd_timestamp(1590969600000000::TIMESTAMP, 1591142400000000::TIMESTAMP, 0) AS k]
                                   values: []
                                   limit: 1
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -554,14 +554,14 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |  3 |     └─Projection   |       |       1 |
                             |* 4 |       └─Frame Scan | bi    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
                               2 - limit: 1
                               3 - columns: [lo]
                               4 - filter: sym = 'X'
                                   selectivity: at least 1 of 2 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -591,14 +591,14 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |  3 |     └─Projection   |       |       1 |
                             |* 4 |       └─Frame Scan | bi    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
                               2 - limit: 1
                               3 - columns: [lo]
                               4 - filter: sym = $1
                                   selectivity: at least 1 of 2 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -625,13 +625,13 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |  2 |   └─Group By     |       |       1 |
                             |* 3 |     └─Frame Scan | bi    |       1 |
                             -------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
                               2 - values: [max(lo)]
                               3 - filter: sym = 'X'
                                   selectivity: at least 1 of 2 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -665,7 +665,7 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |  7 |     └─Projection   |       |       1 |
                             |* 8 |       └─Frame Scan | bi    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) BETWEEN (subquery #1) AND (subquery #2)
                                   filter: dateadd('h', 1, ts) BETWEEN (subquery #1) AND (subquery #2)
                               2 - limit: 1
@@ -676,7 +676,7 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                               7 - columns: [lo]
                               8 - filter: sym = 'Y'
                                   selectivity: at least 1 of 2 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -704,7 +704,7 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |  3 |     └─Projection   |       |       1 |
                             |* 4 |       └─Frame Scan | bi    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
                               2 - limit: 1
@@ -712,7 +712,7 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                               4 - key filter: sym = 'X'
                                   filter: k >= 0
                                   selectivity: at least 1 of 2 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -738,13 +738,13 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |* 4 |       └─Filter       |       |       1 |
                             |  5 |         └─Table Scan | bi    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
                               2 - limit: 1
                               3 - columns: [lo]
                               4 - filter: sym = rnd_symbol('X', 'Y')
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -769,7 +769,7 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                             |* 4 |       └─Filter       |       |       1 |
                             |* 5 |         └─Frame Scan | bi    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
                               2 - limit: 1
@@ -777,7 +777,7 @@ public class ScalarSubqueryNonDeterministicPruningTest extends AbstractCairoTest
                               4 - filter: k >= rnd_int(0, 5, 0)
                               5 - filter: sym = 'X'
                                   selectivity: at least 1 of 2 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by ts
                             """)

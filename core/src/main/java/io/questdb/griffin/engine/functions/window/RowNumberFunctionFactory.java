@@ -151,7 +151,9 @@ public class RowNumberFunctionFactory implements FunctionFactory {
         return new SequenceRowNumberFunction();
     }
 
-    /** The scalar and kernel plans keep the partition expressions in their own input record. */
+    /**
+     * The scalar and kernel plans keep the partition expressions in their own input record.
+     */
     public static void toPlan(PlanSink sink, @Nullable ObjList<? extends Function> partitionBy) {
         sink.val(SIGNATURE);
         if (partitionBy != null && partitionBy.size() > 0) {

@@ -177,10 +177,10 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                             -----------------------------------------
                             |* 0 | Interval Scan | trades |       1 |
                             -----------------------------------------
-
+                            
                               0 - intervals: timestamp + 9000000000000000000 >= $1
                                   filter: timestamp + 9000000000000000000 >= $1
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -217,10 +217,10 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                             -----------------------------------------
                             |* 0 | Interval Scan | trades |       1 |
                             -----------------------------------------
-
+                            
                               0 - intervals: date_trunc('day', timestamp) BETWEEN $1 AND $2
                                   filter: date_trunc('day', timestamp) BETWEEN $1 AND $2
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -742,9 +742,9 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | tn    |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts in [-inf, +inf)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -772,7 +772,7 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                             --------------------------------------
                             |  0 | Empty Scan | trades |       1 |
                             --------------------------------------
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -799,9 +799,9 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                             -----------------------------------------
                             |* 0 | Interval Scan | trades |       1 |
                             -----------------------------------------
-
+                            
                               0 - intervals: timestamp in [-inf, +inf)
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -833,9 +833,9 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                             -----------------------------------------
                             |* 0 | Interval Scan | trades |       1 |
                             -----------------------------------------
-
+                            
                               0 - intervals: timestamp in [-inf, +inf)
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -2002,9 +2002,9 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                             -----------------------------------------
                             |* 0 | Interval Scan | trades |       1 |
                             -----------------------------------------
-
+                            
                               0 - intervals: timestamp in [-inf, 294247-01-10T00:00:00Z)
-
+                            
                             Note
                               - output ordered by timestamp
                             """)

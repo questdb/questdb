@@ -466,24 +466,32 @@ public final class GroupByClause {
             case 5 -> Aggregate.withArg("count_distinct", gen.generateAnyKind());
             case 6 -> Aggregate.withArg("approx_count_distinct", gen.generateAnyKind());
             // the floating families with their own summation orders
-            case 7 -> Aggregate.withArg(FLOATING_AGGREGATES[rnd.nextInt(FLOATING_AGGREGATES.length)], gen.generateOfKind(ColumnKind.NUMERIC));
+            case 7 ->
+                    Aggregate.withArg(FLOATING_AGGREGATES[rnd.nextInt(FLOATING_AGGREGATES.length)], gen.generateOfKind(ColumnKind.NUMERIC));
             // the bitwise families read an integer of each width
-            case 8 -> Aggregate.withCast(BIT_AGGREGATES[rnd.nextInt(BIT_AGGREGATES.length)], gen.generateOfKind(ColumnKind.NUMERIC),
-                    INTEGER_TYPES[rnd.nextInt(INTEGER_TYPES.length)]);
-            case 9 -> Aggregate.withArg(NOT_NULL_AGGREGATES[rnd.nextInt(NOT_NULL_AGGREGATES.length)], gen.generateAnyKind());
+            case 8 ->
+                    Aggregate.withCast(BIT_AGGREGATES[rnd.nextInt(BIT_AGGREGATES.length)], gen.generateOfKind(ColumnKind.NUMERIC),
+                            INTEGER_TYPES[rnd.nextInt(INTEGER_TYPES.length)]);
+            case 9 ->
+                    Aggregate.withArg(NOT_NULL_AGGREGATES[rnd.nextInt(NOT_NULL_AGGREGATES.length)], gen.generateAnyKind());
             // the value is a function of the key, so that rows whose keys tie give the same value, whichever of them the
             // order of legacy's parallel merge keeps
-            case 10 -> Aggregate.withKeyedValue(ARG_EXTREMES[rnd.nextInt(ARG_EXTREMES.length)], gen.generateOfKind(ColumnKind.NUMERIC),
-                    ARG_VALUE_TYPES[rnd.nextInt(ARG_VALUE_TYPES.length)]);
-            case 11 -> Aggregate.withArg(BOOL_AGGREGATES[rnd.nextInt(BOOL_AGGREGATES.length)], gen.generateOfKind(ColumnKind.BOOLEAN));
+            case 10 ->
+                    Aggregate.withKeyedValue(ARG_EXTREMES[rnd.nextInt(ARG_EXTREMES.length)], gen.generateOfKind(ColumnKind.NUMERIC),
+                            ARG_VALUE_TYPES[rnd.nextInt(ARG_VALUE_TYPES.length)]);
+            case 11 ->
+                    Aggregate.withArg(BOOL_AGGREGATES[rnd.nextInt(BOOL_AGGREGATES.length)], gen.generateOfKind(ColumnKind.BOOLEAN));
             case 12 -> Aggregate.withArg("mode", gen.generateOfKind(MODE_KINDS[rnd.nextInt(MODE_KINDS.length)]));
-            case 13 -> Aggregate.withConstants(rnd.nextBoolean() ? "string_distinct_agg" : "string_agg", gen.generateOfKind(ColumnKind.STRING_LIKE),
-                    rnd.nextBoolean() ? "','" : "'|'");
+            case 13 ->
+                    Aggregate.withConstants(rnd.nextBoolean() ? "string_distinct_agg" : "string_agg", gen.generateOfKind(ColumnKind.STRING_LIKE),
+                            rnd.nextBoolean() ? "','" : "'|'");
             // one percentile: legacy's parallel merge picks -0.0 or 0.0 by the order its workers finish in, which only the
             // floating-point tolerance of a DOUBLE result absorbs
-            case 14 -> Aggregate.withConstants(rnd.nextBoolean() ? "percentile_cont" : "percentile_disc", gen.generateOfKind(ColumnKind.NUMERIC),
-                    rnd.nextBoolean() ? "0.5" : "0.25");
-            case 15 -> Aggregate.withArg(rnd.nextBoolean() ? "array_agg" : "sparkline", gen.generateOfKind(ColumnKind.NUMERIC));
+            case 14 ->
+                    Aggregate.withConstants(rnd.nextBoolean() ? "percentile_cont" : "percentile_disc", gen.generateOfKind(ColumnKind.NUMERIC),
+                            rnd.nextBoolean() ? "0.5" : "0.25");
+            case 15 ->
+                    Aggregate.withArg(rnd.nextBoolean() ? "array_agg" : "sparkline", gen.generateOfKind(ColumnKind.NUMERIC));
             case 16 -> Aggregate.histogram(rnd, gen.generateOfKind(ColumnKind.NUMERIC));
             // the statistical families: the moments of one value, and the families of two values or of a path
             case 17 -> {
@@ -502,8 +510,9 @@ public final class GroupByClause {
                         : Aggregate.withArgs(PAIR_AGGREGATES[rnd.nextInt(PAIR_AGGREGATES.length)], first, second);
             }
             // the elements of arrays at each position, or the array a row's place takes
-            case 19 -> Aggregate.withArg(rnd.nextBoolean() ? SEQUENCE_ARRAY_AGGREGATES[rnd.nextInt(SEQUENCE_ARRAY_AGGREGATES.length)]
-                    : ORDERED_AGGREGATES[rnd.nextInt(ORDERED_AGGREGATES.length)], gen.generateOfKind(ColumnKind.ARRAY));
+            case 19 ->
+                    Aggregate.withArg(rnd.nextBoolean() ? SEQUENCE_ARRAY_AGGREGATES[rnd.nextInt(SEQUENCE_ARRAY_AGGREGATES.length)]
+                            : ORDERED_AGGREGATES[rnd.nextInt(ORDERED_AGGREGATES.length)], gen.generateOfKind(ColumnKind.ARRAY));
             // mode() picks among equally frequent values by hash order, which differs between serial
             // and parallel runs, so the query reads only whether the mode is NULL. A guarded argument
             // is NULL wherever its guard is false, which leaves groups whose values are all NULL in
@@ -512,8 +521,9 @@ public final class GroupByClause {
                     ? Aggregate.modeIsNull(gen.generateAnyKind(), null)
                     : Aggregate.modeIsNull(gen.generateAnyKind(), gen.generateOfKind(ColumnKind.BOOLEAN));
             // a narrower or another argument type than the overload declares, which converts as the overload reads it
-            default -> Aggregate.withCast(CONVERTING_AGGREGATES[rnd.nextInt(CONVERTING_AGGREGATES.length)], gen.generateOfKind(ColumnKind.NUMERIC),
-                    CONVERTED_TYPES[rnd.nextInt(CONVERTED_TYPES.length)]);
+            default ->
+                    Aggregate.withCast(CONVERTING_AGGREGATES[rnd.nextInt(CONVERTING_AGGREGATES.length)], gen.generateOfKind(ColumnKind.NUMERIC),
+                            CONVERTED_TYPES[rnd.nextInt(CONVERTED_TYPES.length)]);
         };
     }
 
@@ -698,7 +708,8 @@ public final class GroupByClause {
          */
         boolean isOrderDependent() {
             return switch (name) {
-                case "first", "last", "first_not_null", "last_not_null", "ksum", "nsum", "geomean", "haversine_dist_deg", "string_distinct_agg",
+                case "first", "last", "first_not_null", "last_not_null", "ksum", "nsum", "geomean",
+                     "haversine_dist_deg", "string_distinct_agg",
                      "string_agg", "array_agg", "sparkline" -> true;
                 default -> "DOUBLE".equals(histogramType) || isStatistical();
             };

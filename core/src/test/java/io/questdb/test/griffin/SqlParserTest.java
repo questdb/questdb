@@ -74,7 +74,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [t]
                               1 - filter: t BETWEEN '2020-01-01'::TIMESTAMP AND '2021-01-02'::TIMESTAMP AND tt BETWEEN '2021-01-02'::TIMESTAMP AND '2021-01-31'::TIMESTAMP
                             """)
@@ -113,7 +113,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | xyz   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [a, b, avg]
                               1 - functions: [avg(c)]
                                   frame: rows between current row and current row
@@ -138,7 +138,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | xyz   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [a, b, avg]
                               1 - functions: [avg(c)]
                                   partition by: [b]
@@ -326,7 +326,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | xyz   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [a, b, avg]
                               1 - functions: [avg(c)]
                                   partition by: [b]
@@ -353,7 +353,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | xyz   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [a, b, avg]
                               1 - functions: [avg(c)]
                                   partition by: [b]
@@ -456,7 +456,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | xyz   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [a, b, avg]
                               1 - functions: [avg(c)]
                                   partition by: [b]
@@ -483,7 +483,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | xyz   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [a, b, avg]
                               1 - functions: [avg(c)]
                                   partition by: [b]
@@ -514,7 +514,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | xyz   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [a, b, avg]
                               1 - functions: [avg(c)]
                                   partition by: [b]
@@ -541,7 +541,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | xyz   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [a, b, avg]
                               1 - functions: [avg(c)]
                                   partition by: [b]
@@ -571,7 +571,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | xyz   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [a, b, NaN AS avg]
                             """)
                     .assertsPlan("""
@@ -593,7 +593,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | xyz   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [a, b, NaN AS avg]
                             """)
                     .assertsPlan("""
@@ -622,7 +622,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 | └─Projection   |       |       1 |
                             |  4 |   └─Table Scan | xyz   |       1 |
                             -----------------------------------------
-
+                            
                               1 - columns: [a, b, c::DOUBLE]
                               3 - columns: [a, b, NaN AS avg]
                             """)
@@ -652,7 +652,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 | └─Projection   |       |       1 |
                             |  4 |   └─Table Scan | xyz   |       1 |
                             -----------------------------------------
-
+                            
                               1 - columns: [a, b, c::DOUBLE]
                               3 - columns: [a, b, NaN AS avg]
                             """)
@@ -876,7 +876,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                 |  1 | └─Window       |       |       1 |
                                 |  2 |   └─Table Scan | xyz   |       1 |
                                 -----------------------------------------
-
+                                
                                   0 - columns: [a, b, avg]
                                   1 - functions: [avg(c)]
                                       partition by: [b]
@@ -999,7 +999,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | xyz   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [a, b, avg]
                               1 - functions: [avg(c)]
                                   frame: rows between current row and current row
@@ -1024,7 +1024,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | xyz   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [a, b, avg]
                               1 - functions: [avg(c)]
                                   partition by: [b]
@@ -1069,7 +1069,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | xyz   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [a, b, avg]
                               1 - functions: [avg(c)]
                                   partition by: [b]
@@ -1096,7 +1096,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | xyz   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [a, b, avg]
                               1 - functions: [avg(c)]
                                   partition by: [b]
@@ -1139,7 +1139,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | xyz   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [a, b, avg]
                               1 - functions: [avg(c)]
                                   partition by: [b]
@@ -1164,7 +1164,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | xyz   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [a, b, avg]
                               1 - functions: [avg(c)]
                                   partition by: [b]
@@ -1208,7 +1208,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | xyz   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [a, b, avg]
                               1 - functions: [avg(c)]
                                   partition by: [b]
@@ -1233,7 +1233,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | xyz   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [a, b, avg]
                               1 - functions: [avg(c)]
                                   partition by: [b]
@@ -1282,7 +1282,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | xyz   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [a, b, avg]
                               1 - functions: [avg(c)]
                                   partition by: [b]
@@ -1309,7 +1309,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | xyz   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [a, b, avg]
                               1 - functions: [avg(c)]
                                   partition by: [b]
@@ -1384,7 +1384,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Hash Build   |           |       1 |
                             |* 5 |       └─Table Scan | telemetry |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [count]
                               1 - keys: [a.event + b.event AS column]
                                   values: [count(a.event)]
@@ -1441,7 +1441,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |           |       1 |
                             |* 4 |     └─Table Scan | telemetry |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [a.event + b.event AS column]
                                   values: [count(a.event)]
                               1 - condition: a.created = b.created
@@ -1487,7 +1487,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |* 4 |     └─Table Scan | y     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [tx.a, tx.b]
                               1 - condition: tx.xid = ty.yid
                               4 - filter: ty.a = 1 OR ty.b = 2
@@ -1519,7 +1519,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build    |       |       1 |
                             |* 4 |     └─Table Scan  | y     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [tx.a, tx.b]
                               1 - condition: tx.xid = ty.yid
                               4 - filter: ty.a = 1 OR ty.b = 2
@@ -1551,7 +1551,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build    |       |       1 |
                             |* 4 |     └─Table Scan  | y     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [tx.a, tx.b]
                               1 - condition: tx.xid = ty.yid
                               4 - filter: ty.a = 1 OR ty.b = 2
@@ -1591,7 +1591,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | y     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [tx.a, tx.b]
                               1 - condition: tx.xid = ty.yid
                               2 - filter: tx.a = 1 OR tx.b = 2
@@ -1623,7 +1623,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | y     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [tx.a, tx.b]
                               1 - condition: tx.xid = ty.yid
                               2 - filter: tx.a = 1 OR tx.b = 2
@@ -1655,7 +1655,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | y     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [tx.a, tx.b]
                               1 - condition: tx.xid = ty.yid
                               2 - filter: tx.a = 1 OR tx.b = 2
@@ -1690,7 +1690,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: x > 1
                             """)
                     .assertsPlan("""
@@ -1716,7 +1716,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: x > 1
                             """)
                     .assertsPlan("""
@@ -1748,7 +1748,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [a AS a1, a, b]
                             """)
                     .assertsPlan("""
@@ -1774,7 +1774,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [a::LONG AS a1, a, b]
                             """)
                     .assertsPlan("""
@@ -1801,7 +1801,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [a::LONG AS a1, a, b]
                             """)
                     .assertsPlan("""
@@ -1828,7 +1828,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [a, b, a::LONG AS a1]
                             """)
                     .assertsPlan("""
@@ -1915,10 +1915,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |* 2 |   ├─Table Scan           | trades |       1 |
                             |  3 |   └─Table Scan           | quotes |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - columns: [t.timestamp, t.tag, q.timestamp AS timestamp1]
                               2 - filter: t.tag IS NULL
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -1956,7 +1956,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |       ├─Table Scan           | customers |       1 |
                             |  5 |       └─Table Scan           | orders    |       1 |
                             -----------------------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - keys: [c.customerId, o.customerId AS kk]
                                   values: [count()]
@@ -2002,11 +2002,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |   └─Hash Build             |           |       1 |
                             |  6 |     └─Table Scan           | orders    |       1 |
                             ---------------------------------------------------------
-
+                            
                               0 - columns: [c.customerId, c.ts, e.employeeId, e.ts AS ts1, o.customerId AS customerId1, o.ts AS ts2]
                               1 - condition: c.customerId = o.customerId
                               2 - condition: c.customerId = e.employeeId
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2065,11 +2065,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |       ├─Table Scan           | trade |       1 |
                             |  5 |       └─Table Scan           | book  |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - columns: [trade.ts AS trade_time, book.ts AS quote_time, trade.price AS trade_price, trade.size AS trade_size, book.price AS quote_price, book.size AS quote_size]
                               1 - filter: book.price IS NOT NULL
                               2 - filter: trade.sym = book.sym
-
+                            
                             Note
                               - output ordered by trade_time
                             """)
@@ -2110,13 +2110,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  7 |   └─Hash Build        |           |       1 |
                             |  8 |     └─Table Scan      | orders    |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - columns: [c.customerId, c.ts, e.blah, e.lastName, e.employeeId, e.timestamp, o.customerId AS customerId1, o.ts AS ts1]
                               1 - condition: c.customerId = o.customerId
                               2 - filter: e.lastName = 'x' AND e.blah = 'y'
                               3 - condition: c.customerId = e.employeeId
                               5 - columns: ['1' AS blah, lastName, employeeId, timestamp]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2167,13 +2167,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  7 |   └─Hash Build        |           |       1 |
                             |  8 |     └─Table Scan      | orders    |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - columns: [c.customerId, c.ts, e.blah, e.lastName, e.employeeId, e.timestamp, o.customerId AS customerId1, o.ts AS ts1]
                               1 - condition: c.customerId = o.customerId
                               2 - filter: e.lastName = 'x' AND e.blah = 'y'
                               3 - condition: c.customerId = e.employeeId
                               5 - columns: ['1' AS blah, lastName, employeeId, timestamp]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2219,11 +2219,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Projection    |           |       1 |
                             |  4 |     └─Table Scan  | employees |       1 |
                             ------------------------------------------------
-
+                            
                               0 - columns: [c.customerId, c.ts, a.blah, a.lastName, a.customerId AS customerId1, a.timestamp]
                               1 - condition: c.customerId = a.customerId
                               3 - columns: ['1' AS blah, lastName, employeeId AS customerId, timestamp]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2261,11 +2261,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Projection    |           |       1 |
                             |  4 |     └─Table Scan  | employees |       1 |
                             ------------------------------------------------
-
+                            
                               0 - columns: [c.customerId, c.ts, _xQdbA0.blah, _xQdbA0.lastName, _xQdbA0.customerId AS customerId1, _xQdbA0.timestamp]
                               1 - condition: c.customerId = _xQdbA0.customerId
                               3 - columns: ['1' AS blah, lastName, employeeId AS customerId, timestamp]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2303,12 +2303,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     ├─Table Scan           | trades |       1 |
                             |  4 |     └─Table Scan           | quotes |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - columns: [t.timestamp, t.tag, q.timestamp AS timestamp1, q.tag AS tag1]
                               1 - filter: q.tag IS NULL
                               2 - condition: t.tag = q.tag
                                   tolerance: 10m
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -2424,7 +2424,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |        |       1 |
                             |  1 | └─Table Scan | testat |       1 |
                             ----------------------------------------
-
+                            
                               0 - columns: [l AS at]
                             """)
                     .assertsPlan("""
@@ -2471,7 +2471,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             --------------------------------------
                             |  0 | Table Scan | testat |       1 |
                             --------------------------------------
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2500,7 +2500,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |        |       1 |
                             |  4 |     └─Table Scan | testat |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [at.l, at.ts, at2.l AS l1, at2.ts AS ts1]
                               1 - condition: at.l = at2.l
                             """)
@@ -2554,7 +2554,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             --------------------------------------
                             |  0 | Table Scan | testat |       1 |
                             --------------------------------------
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2602,7 +2602,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | at    |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [at + at AS column]
                             """)
                     .assertsPlan("""
@@ -2628,7 +2628,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             --------------------------------------
                             |  0 | Table Scan | testat |       1 |
                             --------------------------------------
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2724,7 +2724,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: t BETWEEN '2020-01-01'::TIMESTAMP AND '2021-01-02'::TIMESTAMP
                             """)
                     .assertsPlan("""
@@ -2751,7 +2751,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [(t BETWEEN 1577836800000000::TIMESTAMP AND '2021-01-02'::TIMESTAMP)::INT + 1 AS column]
                             """)
                     .assertsPlan("""
@@ -2788,7 +2788,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [case(t BETWEEN 1577836800000000::TIMESTAMP AND '2021-01-02'::TIMESTAMP, 'a', 'b')]
                             """)
                     .assertsPlan("""
@@ -2814,7 +2814,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: t BETWEEN 1577836800000000::TIMESTAMP AND '2021-01-02'::TIMESTAMP
                             """)
                     .assertsPlan("""
@@ -2841,7 +2841,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [tt]
                               1 - filter: t BETWEEN '2020-01-01'::TIMESTAMP AND now() + null
                             """)
@@ -2870,7 +2870,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [tt]
                               1 - filter: t BETWEEN now() + null AND '2020-01-01'::TIMESTAMP
                             """)
@@ -2914,7 +2914,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a > 1 AND x > 1
                             """)
                     .assertsPlan("""
@@ -2940,7 +2940,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a > 1 AND x > 1
                             """)
                     .assertsPlan("""
@@ -2966,7 +2966,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a > 1 AND x > 1
                             """)
                     .assertsPlan("""
@@ -2992,7 +2992,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |               |       1 |
                             |  1 | └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [(500000000000 + case(x > 400, x - 1, x))::TIMESTAMP AS ts]
                               1 - count: 1000
                             """)
@@ -3011,7 +3011,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |               |       1 |
                             |  1 | └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [(500000000000 + case(x > 400, (x - 1) / 4 * 1000 + (4 - (x - 1) % 4) * 89, x))::TIMESTAMP AS ts]
                               1 - count: 1000
                             """)
@@ -3030,7 +3030,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |               |       1 |
                             |  1 | └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [x - (1 - x) AS t1]
                               1 - count: 1000
                             """)
@@ -3056,9 +3056,9 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tango |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [ts]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3108,7 +3108,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [case(a = 1, 'A', 2 = b, 'B', 'C') + 1 AS column, b]
                             """)
                     .assertsPlan("""
@@ -3135,7 +3135,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [case(a = 1, 'A', 2 + b = a, 'B', 'C') + 1 AS column, b]
                             """)
                     .assertsPlan("""
@@ -3162,7 +3162,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [case(a = 1, 'A', 2 = b, 'B') + 1 AS column, b]
                             """)
                     .assertsPlan("""
@@ -3189,7 +3189,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [switch(a, 1, 'A', 2, 'B', 'C') + 1 AS column, b]
                             """)
                     .assertsPlan("""
@@ -3216,7 +3216,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [switch(a, 1, 'A', 2, 'B', 'C') + 1 AS column, b]
                             """)
                     .assertsPlan("""
@@ -3243,7 +3243,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [switch(a, 10, '2', 20, '3', null) AS k]
                             """)
                     .assertsPlan("""
@@ -3270,7 +3270,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [x AS aaaasssss]
                               1 - filter: x > 1
                             """)
@@ -3303,7 +3303,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     ├─Table Scan | x     |       1 |
                             |  4 |     └─Table Scan | y     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [x.i, x.sym, x.amt, y.price, x.timestamp, y.timestamp AS timestamp1]
                               1 - filter: y.trader = 'ABC'
                               2 - condition: x.sym = y.sym2
@@ -3343,7 +3343,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [1 AS 1, x, concat('2', x, '3')]
                             """)
                     .assertsPlan("""
@@ -3370,7 +3370,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [1 AS 1, x, concat('2', x)]
                             """)
                     .assertsPlan("""
@@ -3402,7 +3402,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |   │ └─Table Scan | quotes |       1 |
                             |  5 |   └─Table Scan   | quotes |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [sum, sum1]
                               1 - range: between 2 preceding and current row
                                   prevailing: include
@@ -3448,7 +3448,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |   │ └─Table Scan           | quotes |       1 |
                             |  5 |   └─Table Scan             | quotes |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - columns: [case(count > 0, (t.price + q.price) * count::DOUBLE) AS sum]
                               1 - range: between 2 preceding and current row
                                   prevailing: include
@@ -3495,7 +3495,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |               |       1 |
                             |  1 | └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [rnd_int(), rnd_int(0, 30, 2) AS rnd_int1, rnd_boolean(), rnd_str(3, 3, 2), rnd_double(2), rnd_float(2), rnd_short(10, 1024), rnd_short() AS rnd_short1, rnd_date(1420070400000, 1451606400000, 2), rnd_timestamp(1420070400000000::TIMESTAMP, 1451606400000000::TIMESTAMP, 2), rnd_symbol(4, 4, 4, 2), rnd_long(100, 200, 2), rnd_long() AS rnd_long1, timestamp_sequence(0, 1000000000) AS ts, rnd_byte(2, 50), rnd_bin(10, 20, 2)]
                               1 - count: 20
                             """)
@@ -3544,7 +3544,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       1 |
                             |  1 | └─Empty Scan |       1 |
                             -------------------------------
-
+                            
                               0 - columns: [tab1.ts, tab1.x, tab2.y]
                             """)
                     .assertsPlan("""
@@ -3564,7 +3564,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | tab2  |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [tab1.ts, tab1.x, tab2.y]
                               1 - condition: tab1.x = tab2.y
                             """)
@@ -3601,7 +3601,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | tab2  |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [tab1.ts, tab1.x, tab2.y]
                               1 - condition: tab1.x = tab2.y
                             """)
@@ -3627,7 +3627,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       1 |
                             |  1 | └─Empty Scan |       1 |
                             -------------------------------
-
+                            
                               0 - columns: [tab1.ts, tab1.x, tab2.y]
                             """)
                     .assertsPlan("""
@@ -3668,7 +3668,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Hash Build   |           |       1 |
                             |  5 |       └─Table Scan | orders    |       1 |
                             -------------------------------------------------
-
+                            
                               0 - keys: [c.customerId]
                                   values: [count()]
                               1 - filter: o.customerId IS NULL
@@ -3707,7 +3707,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build    |           |       1 |
                             |* 4 |     └─Table Scan  | orders    |       1 |
                             ------------------------------------------------
-
+                            
                               0 - keys: [c.customerId]
                                   values: [count()]
                               1 - condition: c.customerId = o.customerId
@@ -3742,13 +3742,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     ├─Table Scan   | customers |       1 |
                             |  4 |     └─Table Scan   | orders    |       1 |
                             -------------------------------------------------
-
+                            
                               0 - keys: [c.customerId]
                                   values: [count()]
                                   groups: by build row where join keys are unique and far apart
                               1 - filter: o.customerId IS NULL
                               2 - condition: c.customerId = o.customerId
-
+                            
                             Note
                               - operation 2 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -3784,7 +3784,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |               |       1 |
                             |  2 |   └─Function Scan | long_sequence |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - columns: [count, x]
                               1 - keys: [x]
                                   values: [count()]
@@ -3813,7 +3813,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Stream Group By |               |       1 |
                             |  1 | └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------
-
+                            
                               0 - keys: [x]
                                   values: [count(2 * x)]
                               1 - count: 10
@@ -6912,7 +6912,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Build        |       |       1 |
                             |  4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.x]
                             """)
                     .assertsPlan("""
@@ -6950,7 +6950,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  6 |   └─Build          |       |       1 |
                             |  7 |     └─Table Scan   | b     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a.x]
                               2 - condition: a.x = c.x
                             """)
@@ -6995,7 +6995,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  6 |   └─Build          |       |       1 |
                             |  7 |     └─Table Scan   | b     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a.x]
                               2 - condition: a.x = c.x
                             """)
@@ -7036,7 +7036,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | tab2  |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [tab1.x, tab1.y, tab2.x AS x1, tab2.z]
                               1 - condition: tab1.x = tab2.x
                             """)
@@ -7074,7 +7074,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Build        |           |       1 |
                             |* 5 |       └─Table Scan | customers |       1 |
                             -------------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - columns: [c.customerId, c.name, c.age, c1.customerId AS customerId1, c1.name AS name1, c1.age AS age1]
                               3 - filter: name ~ 'X'
@@ -7116,7 +7116,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |        |       1 |
                             |* 2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - stride: 1d
                                   keys: [ts]
                                   values: [sum(amount)]
@@ -7125,7 +7125,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                   offset: '00:00'
                               1 - columns: [timestamp AS ts, amount]
                               2 - filter: timestamp IN ('2024-03-08') OR timestamp BETWEEN '2024-03-10T08:00:00Z'::TIMESTAMP AND '2024-03-12'::TIMESTAMP
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -7160,7 +7160,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Record Projection |               |       1 |
                             |  5 |       └─Function Scan   | pg_class      |       1 |
                             ----------------------------------------------------------
-
+                            
                               0 - columns: [_xQdbA1.x1]
                               2 - count: 2
                             """)
@@ -7191,7 +7191,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Record Projection |               |       1 |
                             |  5 |       └─Function Scan   | pg_class      |       1 |
                             ----------------------------------------------------------
-
+                            
                               0 - columns: [_xQdbA1.z]
                               2 - count: 2
                             """)
@@ -7222,7 +7222,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Record Projection |               |       1 |
                             |  5 |       └─Function Scan   | pg_class      |       1 |
                             ----------------------------------------------------------
-
+                            
                               0 - columns: [_xQdbA1.x1, _xQdbA1.x1 . 'oid' AS column]
                               2 - count: 2
                             """)
@@ -7260,7 +7260,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Record Projection |               |       1 |
                             |  5 |       └─Function Scan   | pg_class      |       1 |
                             ----------------------------------------------------------
-
+                            
                               0 - columns: [_xQdbA1.pg_class . 'oid' AS column, _xQdbA1.pg_class AS x]
                               2 - count: 2
                             """)
@@ -7292,7 +7292,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Record Projection |               |       1 |
                             |  5 |       └─Function Scan   | pg_class      |       1 |
                             ----------------------------------------------------------
-
+                            
                               0 - columns: [_xQdbA1.pg_class, _xQdbA1.pg_class . 'oid' AS column]
                               2 - count: 2
                             """)
@@ -7324,7 +7324,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Record Projection |               |       1 |
                             |  5 |       └─Function Scan   | pg_class      |       1 |
                             ----------------------------------------------------------
-
+                            
                               0 - columns: [_xQdbA1.x1]
                               2 - count: 2
                             """)
@@ -7355,7 +7355,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Record Projection |               |       1 |
                             |  5 |       └─Function Scan   | pg_class      |       1 |
                             ----------------------------------------------------------
-
+                            
                               0 - columns: [_xQdbA1.pg_class]
                               2 - count: 2
                             """)
@@ -7386,7 +7386,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Record Projection |               |       1 |
                             |  5 |       └─Function Scan   | pg_class      |       1 |
                             ----------------------------------------------------------
-
+                            
                               0 - columns: [_xQdbA1.pg_class . 'oid' AS column, _xQdbA1.pg_class AS x]
                               2 - count: 2
                             """)
@@ -7418,7 +7418,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Record Projection |               |       1 |
                             |  5 |       └─Function Scan   | pg_class      |       1 |
                             ----------------------------------------------------------
-
+                            
                               0 - columns: [_xQdbA1.pg_class . 'oid' AS column, _xQdbA1.pg_class]
                               2 - count: 2
                             """)
@@ -7478,7 +7478,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  8 |     └─Record Projection   |                |       1 |
                             |  9 |       └─Function Scan     | pg_description |       1 |
                             -------------------------------------------------------------
-
+                            
                               0 - columns: [_xQdbA1.pg_class, _xQdbA2.pg_description]
                               3 - count: 2
                             """)
@@ -7527,11 +7527,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('d', -1, timestamp) AS ts, price]
                               1 - intervals: dateadd('d', -1, timestamp) > dateadd('d', -7, now())
                                   filter: dateadd('d', -1, timestamp) > dateadd('d', -7, now())
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -7570,7 +7570,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab1  |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [x + z AS column, x - z AS column1, x * z AS column2, x / z AS column3, x % z AS column4, x ^ z AS column5]
                             """)
                     .assertsPlan("""
@@ -7883,7 +7883,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Sample By    |       |       1 |
                             |  2 |   └─Table Scan | x     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [b, sum, k1, k1 AS k]
                               1 - stride: 3h
                                   keys: [b, k AS k1]
@@ -7917,7 +7917,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [b, a, k AS k1, k]
                             """)
                     .withPlan("""
@@ -7954,7 +7954,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [b + a AS column, k AS k1, k]
                             """)
                     .withPlan("""
@@ -7987,7 +7987,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Build        |           |       1 |
                             |  4 |     └─Table Scan | customers |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [customers.customerId, customers.customerName, cust.customerId AS customerId1, cust.customerName AS customerName1]
                             """)
                     .withPlan("""
@@ -8069,7 +8069,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |           |       1 |
                             |* 4 |     └─Table Scan | orders    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [c.customerId, o.customerId AS customerId1]
                               1 - condition: c.customerId = o.customerId
                               2 - filter: 100 = c.customerId
@@ -8105,7 +8105,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |           |       1 |
                             |* 4 |     └─Table Scan | orders    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [c.customerId, o.customerId AS customerId1]
                               1 - condition: c.customerId = o.customerId
                               2 - filter: 100 = c.customerId
@@ -8141,7 +8141,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |           |       1 |
                             |* 4 |     └─Table Scan | orders    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [c.customerId, o.customerId AS customerId1]
                               1 - condition: c.customerId = o.customerId
                               2 - filter: 100 = c.customerId
@@ -8188,7 +8188,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |           |       1 |
                             |* 4 |     └─Table Scan | orders    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [c.customerId, o.customerId AS customerId1]
                               1 - condition: c.customerId = o.customerId
                               2 - filter: c.customerId = 100
@@ -8224,7 +8224,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |           |       1 |
                             |* 4 |     └─Table Scan | orders    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [c.customerId, o.customerId AS customerId1]
                               1 - condition: c.customerId = o.customerId
                               2 - filter: c.customerId = 100
@@ -8260,7 +8260,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |           |       1 |
                             |* 4 |     └─Table Scan | orders    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [c.customerId, o.customerId AS customerId1]
                               1 - condition: c.customerId = o.customerId
                               2 - filter: c.customerId = 100
@@ -8298,7 +8298,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | cust  |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: name ~ 'x'
                             """)
                     .withPlan("""
@@ -8333,7 +8333,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |           |       1 |
                             |* 4 |     └─Table Scan | orders    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [c.customerId, o.customerId AS customerId1, o.x]
                               1 - condition: c.customerId = o.customerId
                               2 - filter: c.customerId = 100
@@ -8369,7 +8369,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |           |       1 |
                             |* 4 |     └─Table Scan | orders    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [c.customerId, o.customerId AS customerId1, o.x]
                               1 - condition: c.customerId = o.customerId
                               2 - filter: c.customerId = 100
@@ -8405,7 +8405,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |           |       1 |
                             |* 4 |     └─Table Scan | orders    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [c.customerId, o.customerId AS customerId1, o.x]
                               1 - condition: c.customerId = o.customerId
                               2 - filter: c.customerId = 100
@@ -8455,7 +8455,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |* 6 |         ├─Table Scan | orders    |       1 |
                             |* 7 |         └─Table Scan | orders    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [c.customerId, o.customerId AS customerId1, o.x]
                               1 - condition: c.customerId = o.customerId
                               2 - filter: c.customerId = 100
@@ -8500,7 +8500,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |* 6 |         ├─Table Scan | orders    |       1 |
                             |* 7 |         └─Table Scan | orders    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [c.customerId, o.customerId AS customerId1, o.x]
                               1 - condition: c.customerId = o.customerId
                               2 - filter: c.customerId = 100
@@ -8545,7 +8545,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |* 6 |         ├─Table Scan | orders    |       1 |
                             |* 7 |         └─Table Scan | orders    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [c.customerId, o.customerId AS customerId1, o.x]
                               1 - condition: c.customerId = o.customerId
                               2 - filter: c.customerId = 100
@@ -8611,7 +8611,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  10 |     └─Hash Build     |           |       1 |
                             |* 11 |       └─Table Scan   | orders    |       1 |
                             ----------------------------------------------------
-
+                            
                                1 - columns: [c.customerId]
                                2 - condition: c.customerId = o.customerId
                                3 - filter: c.customerId = 100
@@ -8675,7 +8675,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  10 |     └─Hash Build     |           |       1 |
                             |* 11 |       └─Table Scan   | orders    |       1 |
                             ----------------------------------------------------
-
+                            
                                1 - columns: [c.customerId]
                                2 - condition: c.customerId = o.customerId
                                3 - filter: c.customerId = 100
@@ -8739,7 +8739,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  10 |     └─Hash Build     |           |       1 |
                             |* 11 |       └─Table Scan   | orders    |       1 |
                             ----------------------------------------------------
-
+                            
                                1 - columns: [c.customerId]
                                2 - condition: c.customerId = o.customerId
                                3 - filter: c.customerId = 100
@@ -8850,7 +8850,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         |  22 |     └─Hash Build                  |              |       1 |
                         |  23 |       └─Function Scan             | pg_class     |       1 |
                         --------------------------------------------------------------------
-
+                        
                            0 - keys: [attnum]
                            1 - columns: [ta.attname, ia.attnum, ic.relname, n.nspname, tc.relname AS relname1]
                            2 - condition: i.indexrelid = ic.oid
@@ -8957,7 +8957,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         |* 18 |       └─Filter                |              |       1 |
                         |  19 |         └─Function Scan       | pg_namespace |       1 |
                         ----------------------------------------------------------------
-
+                        
                            0 - keys: [attnum]
                            1 - columns: [ta.attname, ia.attnum, ic.relname, n.nspname, null AS NULL]
                            2 - condition: ic.relnamespace = n.oid
@@ -9018,11 +9018,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | t2    |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [ts, x]
                                   values: []
                               1 - condition: ts = right.ts AND x = right.x
-
+                            
                             Note
                               - operation 3 keeps the keys of its rows
                             """)
@@ -9202,7 +9202,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | xyz   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [trim(a) AS trim(a), floor(b) AS floor(b)]
                             """)
                     .withPlan("""
@@ -9231,7 +9231,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | xyz   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [a * 2 + b / (d - c) AS a * 2 + b / (d - c)]
                             """)
                     .withPlan("""
@@ -9260,7 +9260,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | xyz   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [trim(a), 2 AS column]
                             """)
                     .withPlan("""
@@ -9292,7 +9292,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | tab2  |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [tab1.ts, tab1.x, tab2.y]
                               1 - condition: tab1.x = tab2.y
                               2 - filter: coalesce(tab1.x, 42) IS NOT NULL
@@ -9333,7 +9333,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | tab2  |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [tab1.ts, tab1.x, tab2.y]
                               1 - condition: tab1.x = tab2.y
                               2 - filter: coalesce(tab1.x, 42) IS NULL
@@ -9443,12 +9443,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         |  2 |   └─Projection      |               |       1 |
                         |  3 |     └─Function Scan | long_sequence |       1 |
                         ------------------------------------------------------
-
+                        
                           0 - columns: [x, (x + 10)::TIMESTAMP]
                           1 - filter: rnd < 0.9999
                           2 - columns: [x, rnd_double() AS rnd]
                           3 - count: 100000
-
+                        
                         Note
                           - operation 2 computes each value when an operation above it first reads it
                         """)
@@ -9477,7 +9477,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |           |       1 |
                             |* 2 |   └─Table Scan | customers |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [customerId + 1 AS column, name, count]
                               1 - keys: [customerId, customerName AS name]
                                   values: [count()]
@@ -9512,7 +9512,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |                  |       1 |
                             |  2 |   └─Table Scan | transactions.csv |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - filter: count > 1
                               1 - keys: [hash]
                                   values: [count()]
@@ -9555,7 +9555,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  7 |       └─Hash Build     |           |       1 |
                             |  8 |         └─Table Scan   | orders    |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - keys: [customerId]
                               1 - columns: [c.customerId, c.customerName, c.count, o.orderId, o.customerId AS customerId1]
                               2 - filter: o.orderId IS NULL
@@ -9601,7 +9601,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  6 |     └─Hash Build     |           |       1 |
                             |* 7 |       └─Table Scan   | orders    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - keys: [customerId]
                               1 - columns: [c.customerId, c.customerName, c.count, o.orderId, o.customerId AS customerId1]
                               2 - condition: c.customerId = o.customerId
@@ -9649,7 +9649,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  7 |       └─Hash Build     |           |       1 |
                             |  8 |         └─Table Scan   | orders    |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - keys: [customerId]
                               1 - columns: [c.customerId, c.customerName, c.count, o.orderId, o.customerId AS customerId1]
                               2 - filter: o.orderId IS NULL
@@ -9700,7 +9700,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     ├─Table Scan           | tab   |       1 |
                             |  4 |     └─Table Scan           | tab   |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - columns: [a.tag, a.seq AS hi, b.seq AS lo]
                               1 - filter: b.seq < a.seq
                               2 - condition: a.tag = b.tag
@@ -9738,7 +9738,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     ├─Table Scan           | tab   |       1 |
                             |  4 |     └─Table Scan           | tab   |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - columns: [a.tag, a.seq AS hi, b.seq AS lo]
                               1 - filter: a.seq > b.seq + 1
                               2 - condition: a.tag = b.tag
@@ -9774,7 +9774,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Sort         |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [y]
                               1 - keys: [x]
                             """)
@@ -9806,11 +9806,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Sort         |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [column]
                               1 - columns: [2 * y + x AS column, x]
                               2 - keys: [x]
-
+                            
                             Note
                               - operation 1 computes the rows the sort below it emits
                             """)
@@ -9844,11 +9844,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Sort         |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [column, column1]
                               1 - columns: [2 * y + x AS column, 3 / x AS column1, x]
                               2 - keys: [x]
-
+                            
                             Note
                               - operation 1 computes the rows the sort below it emits
                             """)
@@ -9879,7 +9879,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [abs(x), x]
                               1 - filter: x > 1
                             """)
@@ -9917,7 +9917,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |           |       1 |
                             |* 4 |     └─Table Scan | orders    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [customers.customerName, orders.orderId, orders.productId]
                               1 - condition: customers.customerId = orders.customerId
                               2 - filter: customers.customerName ~ 'WTBHZVPVZZ'
@@ -9994,7 +9994,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  7 |         └─Projection      |               |       1 |
                             |  8 |           └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------------
-
+                            
                               0 - keys: [tsXYZ]
                               1 - columns: [orders.symbol, orders.side, orders.price, orders.amount, orders.timestamp, offsets.usec_offs * 0.001 AS msec_offs, offsets.offs, orders.timestamp + offsets.usec_offs AS tsXYZ]
                               3 - limit: 10
@@ -10002,7 +10002,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                               6 - columns: [offs * 100000 AS usec_offs, offs]
                               7 - columns: [x - 51 AS offs]
                               8 - count: 101
-
+                            
                             Note
                               - output ordered by tsXYZ
                             """)
@@ -10041,7 +10041,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | tt    |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: ['nts' AS nts, now(), min]
                               1 - values: [min(nts)]
                               2 - filter: nts > '2020-01-01T00:00:00.000000Z'::TIMESTAMP
@@ -10076,7 +10076,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | tt    |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [min, 'a' AS a]
                               1 - values: [min(nts)]
                               2 - filter: nts > '2020-01-01T00:00:00.000000Z'::TIMESTAMP
@@ -10115,7 +10115,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | tt    |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [2 AS column, min]
                               1 - values: [min(nts)]
                               2 - filter: nts > '2020-01-01T00:00:00.000000Z'::TIMESTAMP
@@ -10154,7 +10154,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | tt    |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [min, 7 AS column]
                               1 - values: [min(nts)]
                               2 - filter: nts > '2020-01-01T00:00:00.000000Z'::TIMESTAMP
@@ -10191,7 +10191,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | tt    |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [min, 1 + now() * 3 AS column]
                               1 - values: [min(nts)]
                               2 - filter: nts > '2020-01-01T00:00:00.000000Z'::TIMESTAMP
@@ -10224,7 +10224,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | tt    |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [now() + now() AS column, min]
                               1 - values: [min(nts)]
                               2 - filter: nts > '2020-01-01T00:00:00.000000Z'::TIMESTAMP
@@ -10257,7 +10257,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | tt    |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [now(), min]
                               1 - values: [min(nts)]
                               2 - filter: nts > '2020-01-01T00:00:00.000000Z'::TIMESTAMP
@@ -10292,7 +10292,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | tt    |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: ['nts' AS nts, min]
                               1 - values: [min(nts)]
                               2 - filter: nts > '2020-01-01T00:00:00.000000Z'::TIMESTAMP
@@ -10358,7 +10358,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  8 |           └─Projection      |               |       1 |
                             |  9 |             └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------------------
-
+                            
                               0 - columns: [symbol, side, price, amount, timestamp, msec_offs, offs, tsXYZ]
                               1 - keys: [column]
                               2 - columns: [orders.symbol, orders.side, orders.price, orders.amount, orders.timestamp, offsets.usec_offs * 0.001 AS msec_offs, offsets.offs, orders.timestamp + offsets.usec_offs AS tsXYZ, orders.timestamp + offsets.offs AS column]
@@ -10433,7 +10433,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  7 |         └─Projection      |               |       1 |
                             |  8 |           └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------------
-
+                            
                               0 - keys: [tsXYZ]
                               1 - columns: [orders.symbol, orders.side, orders.price, orders.amount, orders.timestamp, offsets.usec_offs * 0.001 AS msec_offs, offsets.offs, orders.timestamp + offsets.usec_offs AS tsXYZ]
                               3 - limit: 10
@@ -10441,7 +10441,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                               6 - columns: [offs * 100000 AS usec_offs, offs]
                               7 - columns: [x - 51 AS offs]
                               8 - count: 101
-
+                            
                             Note
                               - output ordered by tsXYZ
                             """)
@@ -10480,7 +10480,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | tt    |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [min, column]
                               1 - keys: [1 + day(nts) * 3 AS column]
                                   values: [min(nts)]
@@ -10527,7 +10527,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |         |       1 |
                             |  2 |   └─Table Scan    | erdem_x |       1 |
                             ----------------------------------------------
-
+                            
                               0 - values: [min(s), max(s), avg(s)]
                               1 - keys: [ts]
                                   values: [sum(value) AS s]
@@ -10563,7 +10563,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |                  |       1 |
                             |  2 |   └─Table Scan | transactions.csv |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - limit: 10000
                               1 - keys: [fromAddress, toAddress]
                                   values: [count()]
@@ -10596,7 +10596,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |                  |       1 |
                             |  2 |   └─Table Scan | transactions.csv |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - keys: [fromAddress, toAddress]
                                   values: [count()]
                               1 - limit: 10000
@@ -10699,7 +10699,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | xyz   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a = 1
                             """)
                     .withPlan("""
@@ -10719,7 +10719,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | xyz   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a = 1
                             """)
                     .withPlan("""
@@ -10739,7 +10739,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | xyz   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a = 1
                             """)
                     .withPlan("""
@@ -10759,7 +10759,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | xyz   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a = 1
                             """)
                     .withPlan("""
@@ -10779,7 +10779,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | xyz   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a = 1
                             """)
                     .withPlan("""
@@ -10799,7 +10799,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | xyz   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a = 1
                             """)
                     .withPlan("""
@@ -10819,7 +10819,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | xyz   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a = 1
                             """)
                     .withPlan("""
@@ -10839,7 +10839,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | xyz   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a = 1
                             """)
                     .withPlan("""
@@ -10859,7 +10859,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | xyz   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a = 1
                             """)
                     .withPlan("""
@@ -10879,7 +10879,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | xyz   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a = 1
                             """)
                     .withPlan("""
@@ -10899,7 +10899,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | xyz   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a = 1
                             """)
                     .withPlan("""
@@ -10919,7 +10919,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | xyz   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a = 1
                             """)
                     .withPlan("""
@@ -10939,7 +10939,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | xyz   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a = 1
                             """)
                     .withPlan("""
@@ -10959,7 +10959,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | xyz   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a = 1
                             """)
                     .withPlan("""
@@ -10979,7 +10979,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | xyz   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a = 1
                             """)
                     .withPlan("""
@@ -10999,7 +10999,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | xyz   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a = 1
                             """)
                     .withPlan("""
@@ -11019,7 +11019,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | xyz   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a = 1
                             """)
                     .withPlan("""
@@ -11039,7 +11039,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | xyz   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a = 1
                             """)
                     .withPlan("""
@@ -11066,10 +11066,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |* 2 |   ├─Table Scan           | trades |       1 |
                             |  3 |   └─Table Scan           | quotes |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - columns: [t.timestamp, t.tag, q.timestamp AS timestamp1]
                               2 - filter: t.tag IS NULL
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -11098,10 +11098,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Stream Group By |        |       1 |
                             |  1 | └─Table Scan    | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('1d', timestamp, null, '00:00', null) AS timestamp]
                                   values: [count()]
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -11128,7 +11128,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |  2 |   └─Table Scan    | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [tag, count]
                               1 - keys: [tag, timestamp_floor_utc('1d', timestamp, null, '00:00', null) AS timestamp]
                                   values: [count()]
@@ -11160,7 +11160,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |   └─Projection   |       |       1 |
                             |* 5 |     └─Table Scan | xyz   |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [a, b, c]
                                   values: []
                               2 - columns: [a::SYMBOL, b, c]
@@ -11240,13 +11240,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan          | trades |       1 |
                             |  3 |   └─Table Scan          | prices |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - values: [avg(p.price)]
                                   fused: FusedHorizonAggregate (mode=direct-single)
                               1 - mode: direct-single
                                   offsets: [0s, 1s, 2s]
                                   condition: t.sym = p.sym
-
+                            
                             Note
                               - operation 0 merges the partial states of the morsels in scan order
                               - operation 1 fuses Horizon Join into Group By
@@ -11286,13 +11286,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan          | trades |       1 |
                             |  3 |   └─Table Scan          | prices |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - values: [avg(p.price)]
                                   fused: FusedHorizonAggregate (mode=direct-single)
                               1 - mode: direct-single
                                   offsets: [-2s, -1s, 0s]
                                   condition: t.sym = p.sym
-
+                            
                             Note
                               - operation 0 merges the partial states of the morsels in scan order
                               - operation 1 fuses Horizon Join into Group By
@@ -11332,13 +11332,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan          | trades |       1 |
                             |  3 |   └─Table Scan          | prices |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - values: [avg(p.price)]
                                   fused: FusedHorizonAggregate (mode=direct-single)
                               1 - mode: direct-single
                                   offsets: [0s, 1s]
                                   condition: t.sym = p.sym
-
+                            
                             Note
                               - operation 0 merges the partial states of the morsels in scan order
                               - operation 1 fuses Horizon Join into Group By
@@ -11378,13 +11378,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan          | trades |       1 |
                             |  3 |   └─Table Scan          | prices |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - values: [avg(p.price)]
                                   fused: FusedHorizonAggregate (mode=direct-single)
                               1 - mode: direct-single
                                   offsets: [100T, 1s, 1m, 1h, 1d]
                                   condition: t.sym = p.sym
-
+                            
                             Note
                               - operation 0 merges the partial states of the morsels in scan order
                               - operation 1 fuses Horizon Join into Group By
@@ -11424,13 +11424,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan          | trades |       1 |
                             |  3 |   └─Table Scan          | prices |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - values: [avg(p.price)]
                                   fused: FusedHorizonAggregate (mode=direct-single)
                               1 - mode: direct-single
                                   offsets: [0s, 500n, 1U, 100U]
                                   condition: t.sym = p.sym
-
+                            
                             Note
                               - operation 0 merges the partial states of the morsels in scan order
                               - operation 1 fuses Horizon Join into Group By
@@ -11509,7 +11509,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |   ├─Table Scan          | asks   |       1 |
                             |  5 |   └─Table Scan          | mids   |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - values: [avg(b.bid) AS avg_bid, avg(a.ask) AS avg_ask, avg(m.mid) AS avg_mid]
                                   fused: FusedHorizonAggregate (mode=direct-single)
                               1 - mode: direct-single
@@ -11517,7 +11517,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                   condition: t.sym = b.sym
                                   condition: t.sym = a.sym
                                   condition: t.sym = m.sym
-
+                            
                             Note
                               - operation 0 merges the partial states of the morsels in scan order
                               - operation 1 fuses Horizon Join into Group By
@@ -11565,14 +11565,14 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   ├─Table Scan          | bids   |       1 |
                             |  4 |   └─Table Scan          | asks   |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - values: [avg(b.bid) AS avg_bid, avg(a.ask) AS avg_ask]
                                   fused: FusedHorizonAggregate (mode=direct-single)
                               1 - mode: direct-single
                                   offsets: [-1s, 0s, 1s]
                                   condition: t.sym = b.sym
                                   condition: t.sym = a.sym
-
+                            
                             Note
                               - operation 0 merges the partial states of the morsels in scan order
                               - operation 1 fuses Horizon Join into Group By
@@ -11617,12 +11617,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   ├─Table Scan          | bids   |       1 |
                             |  4 |   └─Table Scan          | asks   |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - values: [avg(b.bid) AS avg_bid, avg(a.ask) AS avg_ask]
                                   fused: FusedHorizonAggregate (mode=direct-single)
                               1 - mode: direct-single
                                   offsets: [0s]
-
+                            
                             Note
                               - operation 0 merges the partial states of the morsels in scan order
                               - operation 1 fuses Horizon Join into Group By
@@ -11667,14 +11667,14 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   ├─Table Scan          | bids   |       1 |
                             |  4 |   └─Table Scan          | asks   |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - values: [avg(b.bid) AS avg_bid, avg(a.ask) AS avg_ask]
                                   fused: FusedHorizonAggregate (mode=direct-single)
                               1 - mode: direct-single
                                   offsets: [-1s, 0s, 1s]
                                   condition: t.sym = b.sym
                                   condition: t.sym = a.sym
-
+                            
                             Note
                               - operation 0 merges the partial states of the morsels in scan order
                               - operation 1 fuses Horizon Join into Group By
@@ -11717,13 +11717,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan          | trades |       1 |
                             |  3 |   └─Table Scan          | prices |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - values: [avg(p.price)]
                                   fused: FusedHorizonAggregate (mode=direct-single)
                               1 - mode: direct-single
                                   offsets: [0s, 1s, 2s]
                                   condition: t.sym = p.sym
-
+                            
                             Note
                               - operation 0 merges the partial states of the morsels in scan order
                               - operation 1 fuses Horizon Join into Group By
@@ -11763,13 +11763,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan          | trades |       1 |
                             |  3 |   └─Table Scan          | prices |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - values: [avg(p.price)]
                                   fused: FusedHorizonAggregate (mode=direct-single)
                               1 - mode: direct-single
                                   offsets: [-1s, 0s, 1s]
                                   condition: t.sym = p.sym
-
+                            
                             Note
                               - operation 0 merges the partial states of the morsels in scan order
                               - operation 1 fuses Horizon Join into Group By
@@ -11809,13 +11809,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan          | trades |       1 |
                             |  3 |   └─Table Scan          | prices |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - values: [avg(p.price)]
                                   fused: FusedHorizonAggregate (mode=direct-single)
                               1 - mode: direct-single
                                   offsets: [0s, 1s, 2s]
                                   condition: t.sym = p.sym
-
+                            
                             Note
                               - operation 0 merges the partial states of the morsels in scan order
                               - operation 1 fuses Horizon Join into Group By
@@ -11855,13 +11855,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan          | trades |       1 |
                             |  3 |   └─Table Scan          | prices |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - values: [avg(p.price)]
                                   fused: FusedHorizonAggregate (mode=direct-single)
                               1 - mode: direct-single
                                   offsets: [0s, 1h, 2h, 3h, 4h, 5h, 6h, 7h, 8h, 9h, 10h, 11h, 12h, 13h, 14h, 15h, 16h, 17h, 18h, 19h, 20h, 21h, 22h, 23h, 1d, 25h, 26h, 27h, 28h, 29h, 30h, 31h, 32h, 33h, 34h, 35h, 36h, 37h, 38h, 39h, 40h, 41h, 42h, 43h, 44h, 45h, 46h, 47h, 2d, 49h, 50h, 51h, 52h, 53h, 54h, 55h, 56h, 57h, 58h, 59h, 60h, 61h, 62h, 63h, 64h, 65h, 66h, 67h, 68h, 69h, 70h, 71h, 3d]
                                   condition: t.sym = p.sym
-
+                            
                             Note
                               - operation 0 merges the partial states of the morsels in scan order
                               - operation 1 fuses Horizon Join into Group By
@@ -11901,7 +11901,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.x]
                               1 - condition: a.x = b.x
                             """)
@@ -11939,7 +11939,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |           |       1 |
                             |  4 |     └─Table Scan | orders    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [customers.customerId, customers.customerName, orders.customerId AS customerId1]
                               1 - condition: customers.customerId = orders.customerId
                               2 - filter: customers.customerName ~ 'WTBHZVPVZZ'
@@ -11985,7 +11985,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Hash Build   |           |       1 |
                             |* 5 |       └─Table Scan | orders    |       1 |
                             -------------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - keys: [c.customerId, o.customerId AS kk]
                                   values: [count()]
@@ -12036,7 +12036,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |           |       1 |
                             |* 4 |     └─Table Scan | orders    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [customers.customerId, orders.customerId AS customerId1, orders.productName]
                               1 - condition: customers.customerId = orders.customerId
                               4 - filter: orders.productName = 'WTBHZVPVZZ'
@@ -12077,7 +12077,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |           |       1 |
                             |* 4 |     └─Table Scan | orders    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [customers.customerId, orders.customerId AS customerId1, orders.productName]
                               1 - condition: customers.customerId = orders.customerId
                               4 - filter: 'WTBHZVPVZZ' = orders.productName
@@ -12122,7 +12122,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  6 |   └─Hash Build     |       |       1 |
                             |  7 |     └─Table Scan   | z     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [z.c, x.a, y.b, z.d, z.d - y.b AS column]
                               1 - condition: x.c = z.c
                               2 - condition: x.c = y.m
@@ -12182,7 +12182,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  7 |   └─Hash Build       |           |       1 |
                             |  8 |     └─Table Scan     | products  |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [x.customerName, x.productName, x.orderId]
                               1 - condition: x.productId = p.productId
                               2 - columns: [customers.customerName, orders.orderId, orders.productId, orders.productName]
@@ -12232,7 +12232,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  6 |   └─Hash Build     |           |       1 |
                             |  7 |     └─Table Scan   | products  |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [customers.customerName, o.productName, o.orderId]
                               1 - condition: o.productId = p.productId
                               2 - condition: customers.customerId = o.customerId
@@ -12832,7 +12832,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  14 |     └─Build                |       |       1 |
                             |  15 |       └─Table Scan         | tab3  |       1 |
                             ------------------------------------------------------
-
+                            
                                0 - columns: [t1.x, x4.y]
                                1 - filter: xx2.x > tab3.b
                                3 - condition: t1.x = x4.x
@@ -12904,7 +12904,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  7 |     └─Build          |       |       1 |
                             |  8 |       └─Table Scan   | tab3  |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [tab2.x]
                               1 - filter: greatest(tab3.x, tab2.x) = tab.x
                               3 - condition: tab.x = tab2.x
@@ -13026,7 +13026,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |* 18 |       └─Filter                |                |       1 |
                             |  19 |         └─Function Scan       | pg_namespace   |       1 |
                             ------------------------------------------------------------------
-
+                            
                                0 - keys: [TABLE_TYPE, TABLE_SCHEM, TABLE_NAME]
                                1 - columns: [null AS TABLE_CAT, n.nspname AS TABLE_SCHEM, c.relname AS TABLE_NAME, switch(n.nspname ~ '^pg_' OR n.nspname = 'information_schema', true, case(n.nspname IN ('pg_catalog', 'information_schema'), switch(c.relkind, 'r', 'SYSTEM TABLE', 'v', 'SYSTEM VIEW', 'i', 'SYSTEM INDEX', null), n.nspname = 'pg_toast', switch(c.relkind, 'r', 'SYSTEM TOAST TABLE', 'i', 'SYSTEM TOAST INDEX', null), switch(c.relkind, 'r', 'TEMPORARY TABLE', 'p', 'TEMPORARY TABLE', 'i', 'TEMPORARY INDEX', 'S', 'TEMPORARY SEQUENCE', 'v', 'TEMPORARY VIEW', null)), false, switch(c.relkind, 'r', 'TABLE', 'p', 'PARTITIONED TABLE', 'i', 'INDEX', 'S', 'SEQUENCE', 'v', 'VIEW', 'c', 'TYPE', 'f', 'FOREIGN TABLE', 'm', 'MATERIALIZED VIEW', null), null) AS TABLE_TYPE, d.description AS REMARKS, '' AS TYPE_CAT, '' AS TYPE_SCHEM, '' AS TYPE_NAME, '' AS SELF_REFERENCING_COL_NAME, '' AS REF_GENERATION]
                                2 - condition: dc.relnamespace = dn.oid
@@ -13097,7 +13097,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |* 18 |           └─Filter              |                |       1 |
                             |  19 |             └─Function Scan     | pg_namespace   |       1 |
                             --------------------------------------------------------------------
-
+                            
                                0 - keys: [TABLE_TYPE, TABLE_SCHEM, TABLE_NAME]
                                1 - columns: [null AS TABLE_CAT, n.nspname AS TABLE_SCHEM, c.relname AS TABLE_NAME, switch(n.nspname ~ '^pg_' OR n.nspname = 'information_schema', true, case(n.nspname IN ('pg_catalog', 'information_schema'), switch(c.relkind, 'r', 'SYSTEM TABLE', 'v', 'SYSTEM VIEW', 'i', 'SYSTEM INDEX', null), n.nspname = 'pg_toast', switch(c.relkind, 'r', 'SYSTEM TOAST TABLE', 'i', 'SYSTEM TOAST INDEX', null), switch(c.relkind, 'r', 'TEMPORARY TABLE', 'p', 'TEMPORARY TABLE', 'i', 'TEMPORARY INDEX', 'S', 'TEMPORARY SEQUENCE', 'v', 'TEMPORARY VIEW', null)), false, switch(c.relkind, 'r', 'TABLE', 'p', 'PARTITIONED TABLE', 'i', 'INDEX', 'S', 'SEQUENCE', 'v', 'VIEW', 'c', 'TYPE', 'f', 'FOREIGN TABLE', 'm', 'MATERIALIZED VIEW', null), null) AS TABLE_TYPE, d.description AS REMARKS, '' AS TYPE_CAT, '' AS TYPE_SCHEM, '' AS TYPE_NAME, '' AS SELF_REFERENCING_COL_NAME, '' AS REF_GENERATION]
                                2 - condition: n.oid = relnamespace
@@ -13166,7 +13166,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |* 18 |           └─Filter              |                |       1 |
                             |  19 |             └─Function Scan     | pg_namespace   |       1 |
                             --------------------------------------------------------------------
-
+                            
                                0 - keys: [TABLE_TYPE, TABLE_SCHEM, TABLE_NAME]
                                1 - columns: [null AS TABLE_CAT, n.nspname AS TABLE_SCHEM, c.relname AS TABLE_NAME, switch(n.nspname ~ '^pg_' OR n.nspname = 'information_schema', true, case(n.nspname IN ('pg_catalog', 'information_schema'), switch(c.relkind, 'r', 'SYSTEM TABLE', 'v', 'SYSTEM VIEW', 'i', 'SYSTEM INDEX', null), n.nspname = 'pg_toast', switch(c.relkind, 'r', 'SYSTEM TOAST TABLE', 'i', 'SYSTEM TOAST INDEX', null), switch(c.relkind, 'r', 'TEMPORARY TABLE', 'p', 'TEMPORARY TABLE', 'i', 'TEMPORARY INDEX', 'S', 'TEMPORARY SEQUENCE', 'v', 'TEMPORARY VIEW', null)), false, switch(c.relkind, 'r', 'TABLE', 'p', 'PARTITIONED TABLE', 'i', 'INDEX', 'S', 'SEQUENCE', 'v', 'VIEW', 'c', 'TYPE', 'f', 'FOREIGN TABLE', 'm', 'MATERIALIZED VIEW', null), null) AS TABLE_TYPE, d.description AS REMARKS, '' AS TYPE_CAT, '' AS TYPE_SCHEM, '' AS TYPE_NAME, '' AS SELF_REFERENCING_COL_NAME, '' AS REF_GENERATION]
                                2 - condition: n.oid = relnamespace
@@ -13237,7 +13237,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Projection   |          |       1 |
                             |  5 |       └─Table Scan | sensors  |       1 |
                             ------------------------------------------------
-
+                            
                               0 - keys: [_xQdbA1.city]
                                   values: [max(readings.temp)]
                               1 - condition: readings.sensorId = _xQdbA1.sensId
@@ -13280,9 +13280,9 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan | y     |       1 |
                             |  3 |   └─Table Scan | x     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [sum(_xQdbA1.timestamp)]
-
+                            
                             Note
                               - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -13323,7 +13323,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | x     |       1 |
                             -------------------------------------------
-
+                            
                               0 - values: [sum(_xQdbA1.timestamp)]
                               1 - condition: _xQdbA1.sym = _xQdbA2.sym AND _xQdbA1.ccy = _xQdbA2.ccy
                             """)
@@ -13366,9 +13366,9 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan | y     |       1 |
                             |  3 |   └─Table Scan | x     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [sum(_xQdbA1.timestamp)]
-
+                            
                             Note
                               - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -13427,7 +13427,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  12 |   └─Hash Build         |              |       1 |
                             |  13 |     └─Table Scan       | products     |       1 |
                             ---------------------------------------------------------
-
+                            
                                0 - columns: [orders.customerId, orders.orderId, customers.customerId AS customerId1, d.orderId AS orderId1, d.productId, suppliers.supplier, products.productId AS productId1, products.supplier AS supplier1]
                                1 - condition: suppliers.supplier = products.supplier AND orders.orderId = products.productId
                                2 - condition: orders.orderId = suppliers.supplier
@@ -13508,7 +13508,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  12 |   └─Hash Build         |              |       1 |
                             |  13 |     └─Table Scan       | products     |       1 |
                             ---------------------------------------------------------
-
+                            
                                0 - columns: [orders.customerId, orders.orderId, customers.customerId AS customerId1, d.orderId AS orderId1, d.productId, suppliers.supplier, suppliers.x, products.productId AS productId1, products.supplier AS supplier1]
                                1 - condition: suppliers.supplier = products.supplier AND orders.orderId = products.productId
                                2 - condition: orders.orderId = suppliers.supplier AND d.orderId = suppliers.x
@@ -13583,7 +13583,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  8 |   └─Hash Build       |       |       1 |
                             |  9 |     └─Table Scan     | t1    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [tab.x, t.y, t1.z]
                               1 - condition: abs(tab.x) = t1.z
                               2 - condition: abs(tab.x) = abs(t.y)
@@ -13636,7 +13636,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  6 |   └─Hash Build     |              |       1 |
                             |  7 |     └─Table Scan   | orderDetails |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - keys: [c.country]
                                   values: [sum(d.quantity)]
                               1 - condition: o.orderId = d.orderId
@@ -13697,7 +13697,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  7 |     └─Hash Build     |              |       1 |
                             |  8 |       └─Table Scan   | orderDetails |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - filter: sum > 2
                               1 - keys: [c.country]
                                   values: [sum(o.quantity)]
@@ -13768,7 +13768,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  12 |   └─Build              |              |       1 |
                             |  13 |     └─Table Scan       | orderDetails |       1 |
                             ---------------------------------------------------------
-
+                            
                                0 - columns: [orders.customerId, orders.orderId, customers.customerId AS customerId1, d.orderId AS orderId1, d.productId, products.productId AS productId1, products.supplier, suppliers.supplier AS supplier1]
                                4 - condition: products.supplier = suppliers.supplier
                             """)
@@ -13838,7 +13838,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  12 |   └─Hash Build         |              |       1 |
                             |  13 |     └─Table Scan       | suppliers    |       1 |
                             ---------------------------------------------------------
-
+                            
                                0 - columns: [orders.customerId, orders.orderId, customers.customerId AS customerId1, d.orderId AS orderId1, d.productId, products.productId AS productId1, products.supplier, suppliers.supplier AS supplier1]
                                1 - condition: products.supplier = suppliers.supplier
                                2 - condition: d.productId = products.productId
@@ -13906,7 +13906,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  7 |   └─Hash Build       |       |       1 |
                             |  8 |     └─Table Scan     | tab2  |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [tt.x, tt.y, tt.x1, tt.z, tab2.z AS z1, tab2.k]
                               1 - condition: tt.z = tab2.z
                               2 - columns: [tab.x, tab.y, tab1.x AS x1, tab1.z]
@@ -13975,7 +13975,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | tab2  |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.x, b.y]
                               1 - condition: a.z = b.z
                             """)
@@ -14014,7 +14014,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |* 4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.id, b.id AS id1, b.c, b.m]
                               1 - condition: a.id = b.id
                               4 - filter: b.c = 2 AND b.m > 20
@@ -14047,7 +14047,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build    |       |       1 |
                             |* 4 |     └─Table Scan  | b     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [a.id, b.id AS id1, b.c, b.m]
                               1 - condition: a.id = b.id
                                   filter: b.c = 2
@@ -14082,7 +14082,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build    |       |       1 |
                             |* 4 |     └─Table Scan  | b     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [a.id, b.id AS id1, b.c, b.m]
                               1 - condition: a.id = b.id
                                   filter: b.c = 2
@@ -14148,7 +14148,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |* 4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.id, b.id AS id1, b.c, b.m]
                               1 - condition: a.id = b.id
                               4 - filter: b.c IN (2, 10) AND b.m > 20
@@ -14181,7 +14181,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build    |       |       1 |
                             |* 4 |     └─Table Scan  | b     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [a.id, b.id AS id1, b.c, b.m]
                               1 - condition: a.id = b.id
                                   filter: b.c IN (2, 10)
@@ -14216,7 +14216,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build    |       |       1 |
                             |* 4 |     └─Table Scan  | b     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [a.id, b.id AS id1, b.c, b.m]
                               1 - condition: a.id = b.id
                                   filter: b.c IN (2, 10)
@@ -14260,7 +14260,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |* 4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.id, b.id AS id1, b.c, b.m]
                               1 - condition: a.id = b.id
                               4 - filter: b.c > 0 AND b.m > 20
@@ -14293,7 +14293,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build    |       |       1 |
                             |* 4 |     └─Table Scan  | b     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [a.id, b.id AS id1, b.c, b.m]
                               1 - condition: a.id = b.id
                                   filter: b.c > 0
@@ -14328,7 +14328,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build    |       |       1 |
                             |* 4 |     └─Table Scan  | b     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [a.id, b.id AS id1, b.c, b.m]
                               1 - condition: a.id = b.id
                                   filter: b.c > 0
@@ -14390,7 +14390,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  12 |   └─Hash Build         |              |       1 |
                             |  13 |     └─Table Scan       | suppliers    |       1 |
                             ---------------------------------------------------------
-
+                            
                                0 - columns: [orders.orderId, orders.customerId, customers.customerId AS customerId1, d.orderId AS orderId1, d.productId, products.productId AS productId1, products.supplier, suppliers.supplier AS supplier1]
                                1 - condition: products.supplier = suppliers.supplier
                                2 - condition: d.productId = products.productId
@@ -14474,7 +14474,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  12 |   └─Hash Build         |              |       1 |
                             |  13 |     └─Table Scan       | suppliers    |       1 |
                             ---------------------------------------------------------
-
+                            
                                0 - columns: [orders.orderId, orders.customerId, d.orderId AS orderId1, d.productId, customers.customerId AS customerId1, products.productId AS productId1, products.supplier, suppliers.supplier AS supplier1]
                                1 - condition: products.supplier = suppliers.supplier
                                2 - condition: d.productId = products.productId
@@ -14555,10 +14555,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  11 |   └─Build                      |       |       1 |
                             |  12 |     └─Table Scan               | c     |       1 |
                             ----------------------------------------------------------
-
+                            
                                0 - columns: [a.o, a.ts, b.id, c.x, d.y, d.ts AS ts1, e.id AS id1]
                                2 - condition: b.id = e.id
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -14627,7 +14627,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  12 |   └─Hash Build         |              |       1 |
                             |  13 |     └─Table Scan       | suppliers    |       1 |
                             ---------------------------------------------------------
-
+                            
                                0 - columns: [orders.orderId, customers.customerId, d.orderId AS orderId1, d.productId, products.productId AS productId1, products.supplier, suppliers.supplier AS supplier1]
                                1 - condition: products.supplier = suppliers.supplier
                                2 - condition: d.productId = products.productId
@@ -14712,7 +14712,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  15 |   └─Build                |              |       1 |
                             |  16 |     └─Table Scan         | customers    |       1 |
                             -----------------------------------------------------------
-
+                            
                                0 - columns: [orders.orderId, customers.customerId, shippers.shipper, d.orderId AS orderId1, d.productId, suppliers.supplier, products.productId AS productId1, products.supplier AS supplier1]
                                1 - filter: true
                                2 - condition: products.supplier = suppliers.supplier
@@ -14784,7 +14784,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  15 |   └─Hash Build                  |              |       1 |
                             |  16 |     └─Table Scan                | suppliers    |       1 |
                             ------------------------------------------------------------------
-
+                            
                                0 - columns: [orders.orderId, customers.customerId, shippers.shipper, d.orderId AS orderId1, d.productId, suppliers.supplier, products.productId AS productId1, products.supplier AS supplier1]
                                1 - condition: products.supplier = suppliers.supplier
                                2 - condition: d.productId = products.productId
@@ -14856,7 +14856,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  15 |   └─Hash Build                  |              |       1 |
                             |  16 |     └─Table Scan                | suppliers    |       1 |
                             ------------------------------------------------------------------
-
+                            
                                0 - columns: [orders.orderId, customers.customerId, shippers.shipper, d.orderId AS orderId1, d.productId, suppliers.supplier, products.productId AS productId1, products.supplier AS supplier1]
                                1 - condition: products.supplier = suppliers.supplier
                                2 - condition: d.productId = products.productId
@@ -14943,7 +14943,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  12 |   └─Hash Build         |              |       1 |
                             |  13 |     └─Table Scan       | suppliers    |       1 |
                             ---------------------------------------------------------
-
+                            
                                0 - columns: [customers.customerId, orders.orderId, d.orderId AS orderId1, d.productId, products.productId AS productId1, products.supplier, suppliers.supplier AS supplier1]
                                1 - condition: products.supplier = suppliers.supplier
                                2 - condition: d.productId = products.productId
@@ -15028,7 +15028,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  15 |   └─Build                |              |       1 |
                             |  16 |     └─Table Scan         | customers    |       1 |
                             -----------------------------------------------------------
-
+                            
                                0 - columns: [orders.orderId, customers.customerId, shippers.shipper, d.orderId AS orderId1, d.productId, products.productId AS productId1, products.supplier, suppliers.supplier AS supplier1]
                                1 - filter: true
                                2 - condition: products.supplier = suppliers.supplier
@@ -15100,7 +15100,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  15 |   └─Hash Build                  |              |       1 |
                             |  16 |     └─Table Scan                | suppliers    |       1 |
                             ------------------------------------------------------------------
-
+                            
                                0 - columns: [orders.orderId, customers.customerId, shippers.shipper, d.orderId AS orderId1, d.productId, products.productId AS productId1, products.supplier, suppliers.supplier AS supplier1]
                                1 - condition: products.supplier = suppliers.supplier
                                2 - condition: d.productId = products.productId
@@ -15172,7 +15172,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  15 |   └─Hash Build                  |              |       1 |
                             |  16 |     └─Table Scan                | suppliers    |       1 |
                             ------------------------------------------------------------------
-
+                            
                                0 - columns: [orders.orderId, customers.customerId, shippers.shipper, d.orderId AS orderId1, d.productId, products.productId AS productId1, products.supplier, suppliers.supplier AS supplier1]
                                1 - condition: products.supplier = suppliers.supplier
                                2 - condition: d.productId = products.productId
@@ -15240,7 +15240,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | t2    |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [t1.ts, t1.x, t2.ts AS ts1, t2.x AS x1]
                               1 - condition: t1.x = t2.x
                             """)
@@ -15282,7 +15282,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |           |       1 |
                             |* 4 |     └─Table Scan | customers |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [orders.orderId, _xQdbA1.customerId, _xQdbA1.customerName]
                               1 - condition: orders.orderId = _xQdbA1.customerName
                               4 - filter: customerName ~ 'X'
@@ -15323,7 +15323,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       1 |
                             |  1 | └─Empty Scan |       1 |
                             -------------------------------
-
+                            
                               0 - columns: [o.customerId]
                             """)
                     .withPlan("""
@@ -15341,7 +15341,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       1 |
                             |  1 | └─Empty Scan |       1 |
                             -------------------------------
-
+                            
                               0 - columns: [o.customerId]
                             """)
                     .withPlan("""
@@ -15359,7 +15359,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       1 |
                             |  1 | └─Empty Scan |       1 |
                             -------------------------------
-
+                            
                               0 - columns: [o.customerId]
                             """)
                     .withPlan("""
@@ -15392,7 +15392,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |   └─Hash Build   |           |       1 |
                             |* 5 |     └─Table Scan | orders    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [o.customerId]
                               1 - condition: c.cid = o.customerId
                               2 - columns: [customerId AS cid]
@@ -15431,7 +15431,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |   └─Hash Build   |           |       1 |
                             |* 5 |     └─Table Scan | orders    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [o.customerId]
                               1 - condition: c.cid = o.customerId
                               2 - columns: [customerId AS cid]
@@ -15470,7 +15470,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |   └─Hash Build   |           |       1 |
                             |* 5 |     └─Table Scan | orders    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [o.customerId]
                               1 - condition: c.cid = o.customerId
                               2 - columns: [customerId AS cid]
@@ -15548,7 +15548,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  7 |       └─Projection   |                 |       1 |
                             |* 8 |         └─Table Scan | telemetry_users |       1 |
                             ---------------------------------------------------------
-
+                            
                               0 - columns: [a.created AS ts_stop, a.id, b.created AS ts_start, b.id AS id1]
                               1 - filter: a.created - b.created > 10000000000
                               2 - condition: a.id = b.id
@@ -15558,7 +15558,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                               6 - keys: [created]
                               7 - columns: [id, created]
                               8 - filter: event = 100
-
+                            
                             Note
                               - output ordered by ts_stop
                             """)
@@ -15620,7 +15620,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  7 |       └─Projection   |                 |       1 |
                             |* 8 |         └─Table Scan | telemetry_users |       1 |
                             ---------------------------------------------------------
-
+                            
                               0 - keys: [a.id]
                                   values: []
                               1 - filter: a.created - b.created > 10000000000
@@ -15686,7 +15686,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  6 |   └─Hash Build     |              |       1 |
                             |  7 |     └─Table Scan   | orderDetails |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - columns: [o.a, o.b, o.c, c.c AS c1, c.d, c.e, d.b AS b1, d.d AS d1, d.quantity]
                               1 - condition: o.b = d.b AND c.d = d.d
                               2 - condition: o.c = c.c
@@ -15734,7 +15734,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  6 |   └─Build          |       |       1 |
                             |  7 |     └─Table Scan   | tab   |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [x.y, x1.y AS y1, x2.y AS y2]
                             """)
                     .withPlan("""
@@ -15781,7 +15781,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |       └─Projection   |           |       1 |
                             |* 6 |         └─Table Scan | orders    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - columns: [cust.customerId, cust.name, ord.customerId AS customerId1]
                               2 - condition: cust.customerId = ord.customerId
@@ -15823,7 +15823,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |       └─Projection   |           |       1 |
                             |* 6 |         └─Table Scan | orders    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - columns: [cust.customerId, cust.name, ord.customerId AS customerId1]
                               2 - condition: cust.customerId = ord.customerId
@@ -15865,7 +15865,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |       └─Projection   |           |       1 |
                             |* 6 |         └─Table Scan | orders    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - columns: [cust.customerId, cust.name, ord.customerId AS customerId1]
                               2 - condition: cust.customerId = ord.customerId
@@ -15921,7 +15921,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |       └─Projection   |           |       1 |
                             |* 6 |         └─Table Scan | orders    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - columns: [c.customerId, c.name, o.customerId AS customerId1]
                               2 - condition: c.customerId = o.customerId
@@ -15963,7 +15963,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |       └─Projection   |           |       1 |
                             |* 6 |         └─Table Scan | orders    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - columns: [c.customerId, c.name, o.customerId AS customerId1]
                               2 - condition: c.customerId = o.customerId
@@ -16005,7 +16005,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |       └─Projection   |           |       1 |
                             |* 6 |         └─Table Scan | orders    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - columns: [c.customerId, c.name, o.customerId AS customerId1]
                               2 - condition: c.customerId = o.customerId
@@ -16075,7 +16075,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  14 |   └─Hash Build             |              |       1 |
                             |  15 |     └─Table Scan           | suppliers    |       1 |
                             -------------------------------------------------------------
-
+                            
                                0 - columns: [customers.customerId, orders.orderId, d.orderId AS orderId1, d.productId, d.quantity, products.productId AS productId1, products.supplier, products.price, suppliers.supplier AS supplier1]
                                1 - condition: products.supplier = suppliers.supplier
                                2 - filter: products.price > d.quantity OR d.orderId = orders.orderId
@@ -16141,7 +16141,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         |  5 |     └─Projection      |               |       1 |
                         |  6 |       └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------------
-
+                        
                           0 - columns: [x1.a, x1.s, x2.a AS a1, x2.s AS s1]
                           1 - condition: x1.s = x2.s
                           2 - columns: [rnd_int() AS a, rnd_symbol(4, 4, 4, 2) AS s]
@@ -16191,7 +16191,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Projection   |       |       1 |
                             |  5 |       └─Table Scan | tab2  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [t1.x, t.y]
                               1 - condition: t1.x = t.__qdb_outer_ref__0_x
                               4 - columns: [y, x AS __qdb_outer_ref__0_x]
@@ -16232,7 +16232,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Projection   |       |       1 |
                             |* 5 |       └─Table Scan | tab2  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [t1.x, t.y]
                               1 - condition: t1.x = t.y
                               4 - columns: [y]
@@ -16276,7 +16276,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Projection   |       |       1 |
                             |* 5 |       └─Table Scan | tab2  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [t1.x, t.y]
                               1 - condition: t1.x = t.y
                               4 - columns: [y]
@@ -16331,7 +16331,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Projection   |       |       1 |
                             |  5 |       └─Table Scan | tab2  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [t1.x, t.y]
                               1 - condition: t1.x = t.__qdb_outer_ref__0_x
                               4 - columns: [y, x AS __qdb_outer_ref__0_x]
@@ -16377,7 +16377,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Latest By    |       |       1 |
                             |* 1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [b]
                               1 - filter: b = 'PEHN' AND a < 22 AND test_match()
                                   order: backward
@@ -16408,7 +16408,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Latest By    |                |       1 |
                             |  2 |   └─Table Scan | market_updates |       1 |
                             --------------------------------------------------
-
+                            
                               0 - stride: 1s
                                   keys: [ts, market_type]
                                   values: [avg(bid_price)]
@@ -16416,7 +16416,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                               1 - keys: [ts, market_type]
                                   timestamp: ts
                               2 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -16447,7 +16447,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Latest By    |       |       1 |
                             |* 3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [x, y]
                               1 - filter: y > 0
                               2 - keys: [z]
@@ -16508,13 +16508,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |* 0 | Latest By       |           |       1 |
                             |* 1 | └─Interval Scan | positions |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [uuid]
                                   timestamp: time
                                   filter: uuid IN ('006cb7c6-e0d5-3fea-87f2-83cf4a75bc28')
                               1 - intervals: time in [-inf, 2021-05-11T14:00:00Z)
                                   order: time desc
-
+                            
                             Note
                               - output ordered by time
                             """)
@@ -16544,7 +16544,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Latest By    |                |       1 |
                             |  2 |   └─Table Scan | market_updates |       1 |
                             --------------------------------------------------
-
+                            
                               0 - stride: 1s
                                   keys: [ts, market_type]
                                   values: [avg(bid_price)]
@@ -16552,7 +16552,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                               1 - keys: [market_type, country]
                                   timestamp: ts
                               2 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -16584,11 +16584,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Latest By    |       |       1 |
                             |  1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [a]
                                   timestamp: ts
                               1 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -16616,7 +16616,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Latest By    |       |       1 |
                             |* 3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [x, y]
                               1 - filter: y > 0
                               2 - keys: [z]
@@ -16650,7 +16650,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Latest By    |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [z]
                                   timestamp: ts
                             """)
@@ -16678,7 +16678,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Sort         |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [z]
                                   timestamp: another_ts
                               1 - keys: [another_ts]
@@ -16708,7 +16708,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Latest By    |       |       1 |
                             |  1 | └─Table Scan | t1    |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - order: backward
                             """)
@@ -16816,12 +16816,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Latest By    |       |       1 |
                             |* 1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [b]
                                   timestamp: ts
                               1 - filter: b = 'PEHN' AND a < 22 AND test_match()
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -16849,7 +16849,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Latest By    |       |       1 |
                             |* 2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [x, ts]
                               1 - keys: [z]
                                   timestamp: ts
@@ -16882,13 +16882,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |* 0 | Latest By       |           |       1 |
                             |* 1 | └─Interval Scan | positions |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [uuid]
                                   timestamp: time
                                   filter: uuid IN ('006cb7c6-e0d5-3fea-87f2-83cf4a75bc28')
                               1 - intervals: time in [-inf, 2021-05-11T14:00:00Z)
                                   order: time desc
-
+                            
                             Note
                               - output ordered by time
                             """)
@@ -16921,7 +16921,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.x]
                               1 - condition: a.x = b.x
                             """)
@@ -16951,7 +16951,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build    |       |       1 |
                             |  4 |     └─Table Scan  | b     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [a.x]
                               1 - condition: a.x = b.x
                             """)
@@ -16980,10 +16980,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan   | a     |       1 |
                             |  3 |   └─Table Scan   | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.x]
                               1 - condition: a.x = b.x
-
+                            
                             Note
                               - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -17064,7 +17064,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Limit        |       |       1 |
                             |  1 | └─Table Scan | t1    |       1 |
                             ---------------------------------------
-
+                            
                               0 - limit: 5
                             """)
                     .withPlan("""
@@ -17089,7 +17089,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a > 1 AND x > 1
                             """)
                     .withPlan("""
@@ -17120,7 +17120,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a > 1 AND x > 1
                             """)
                     .withPlan("""
@@ -17146,7 +17146,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a > 1 AND x > 1
                             """)
                     .withPlan("""
@@ -17178,7 +17178,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | tab2  |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [tab1.ts, tab1.x, tab2.y]
                               1 - condition: tab1.x = tab2.y
                               2 - filter: tab1.x IS NOT NULL
@@ -17219,7 +17219,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | tab2  |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [tab1.ts, tab1.x, tab2.y]
                               1 - condition: tab1.x = tab2.y
                               2 - filter: tab1.x IS NULL
@@ -17393,7 +17393,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Latest By    |       |       1 |
                             |* 3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [x, z + x AS y]
                               1 - filter: z + x > 0
                               2 - keys: [x]
@@ -17430,7 +17430,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Latest By    |       |       1 |
                             |* 3 |     └─Table Scan | zyzy  |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [x, sum + 25 AS ohoh]
                               1 - keys: [a + b * c AS x]
                                   values: [sum(z)]
@@ -17475,7 +17475,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         |* 3 |     └─Filter          |          |       1 |
                         |  4 |       └─Function Scan | pg_locks |       1 |
                         ---------------------------------------------------
-
+                        
                           0 - columns: [transaction_id]
                           1 - keys: [age desc]
                               limit: 1
@@ -17518,7 +17518,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         |* 5 |       └─Filter          |          |       1 |
                         |  6 |         └─Function Scan | pg_locks |       1 |
                         -----------------------------------------------------
-
+                        
                           0 - columns: [locktype, database, relation, page, tuple, virtualxid, transactionid, classid, objid, objsubid, virtualtransaction, pid, mode, granted, fastpath, waitstart]
                           1 - keys: [age desc]
                               limit: 1
@@ -17559,7 +17559,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         |* 3 |     └─Filter          |          |       1 |
                         |  4 |       └─Function Scan | pg_locks |       1 |
                         ---------------------------------------------------
-
+                        
                           0 - columns: [locktype, database, relation, page, tuple, virtualxid, transactionid, classid, objid, objsubid, virtualtransaction, pid, mode, granted, fastpath, waitstart]
                           1 - keys: [age desc]
                               limit: 1
@@ -17598,7 +17598,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         |* 3 |     └─Filter          |          |       1 |
                         |  4 |       └─Function Scan | pg_locks |       1 |
                         ---------------------------------------------------
-
+                        
                           0 - columns: [transaction_id + 1 AS column]
                           1 - keys: [age desc]
                               limit: 1
@@ -17633,7 +17633,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | zyzy  |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [x, sum + 25 AS ohoh]
                               1 - keys: [a + b * c AS x]
                                   values: [sum(z)]
@@ -17667,7 +17667,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |               |       1 |
                             |  1 | └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [((1 + x) / 2)::INT::TIMESTAMP AS ts]
                               1 - count: 1000
                             """)
@@ -17743,7 +17743,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  29 |         └─Hash Build         |              |       1 |
                             |  30 |           └─Table Scan       | products     |       1 |
                             ---------------------------------------------------------------
-
+                            
                                0 - columns: [x.orderId, x.productId, y.orderId AS orderId1, y.customerId, y.customerId1, y.orderId1 AS orderId11, y.productId AS productId1, y.supplier, y.productId1 AS productId11, y.supplier1]
                                2 - columns: [orders.orderId, products.productId]
                                3 - condition: products.supplier = suppliers.supplier
@@ -17879,7 +17879,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Sample By    |       |       1 |
                             |* 2 |   └─Table Scan | xetra |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [day(ts), isin, last]
                               1 - stride: 1d
                                   keys: [ts, isin]
@@ -17912,7 +17912,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |* 3 |     └─Table Scan    | xetra |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [day, isin, last]
                               1 - columns: [day(ts), isin, last, ts]
                               2 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts, isin]
@@ -17946,7 +17946,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |* 3 |     └─Table Scan    | xetra |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [day, isin, last]
                               1 - columns: [day(ts), isin, last, ts]
                               2 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts, isin]
@@ -17996,7 +17996,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [sym]
                                   values: [avg(bid) AS avgBid]
                               1 - filter: sym IN ('AA', 'BB')
@@ -18027,7 +18027,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [sym]
                                   values: [avg(bid) AS avgBid]
                             """)
@@ -18072,7 +18072,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             --------------------------------------
                             |* 0 | Table Scan | trades |       1 |
                             --------------------------------------
-
+                            
                               0 - filter: timestamp NOT IN ('2015-01-02')
                             """)
                     .withPlan("""
@@ -18091,7 +18091,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             --------------------------------------
                             |* 0 | Table Scan | trades |       1 |
                             --------------------------------------
-
+                            
                               0 - filter: timestamp NOT IN ('2015-01-02')
                             """)
                     .withPlan("""
@@ -18118,7 +18118,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [a]
                                   values: []
                               1 - filter: a = 10
@@ -18169,7 +18169,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Sort         |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [y AS z]
                               1 - keys: [y desc, x]
                             """)
@@ -18201,7 +18201,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | xyz   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [a, b, sum]
                               1 - functions: [sum(c)]
                                   partition by: [b]
@@ -18236,7 +18236,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Window       |       |       1 |
                             |  3 |     └─Table Scan | xyz   |       1 |
                             -------------------------------------------
-
+                            
                               0 - limit: 200
                               1 - columns: [a, b, sum]
                               2 - functions: [sum(c)]
@@ -18273,7 +18273,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | xyz   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [a, b, row_number]
                               1 - functions: [row_number()]
                                   partition by: [b]
@@ -18303,7 +18303,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | tab   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a != b OR b != a
                             """)
                     .withPlan("""
@@ -18329,7 +18329,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | tab   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a != b
                             """)
                     .withPlan("""
@@ -18355,7 +18355,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | tab   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: NOT a > b
                             """)
                     .withPlan("""
@@ -18381,7 +18381,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | tab   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: NOT a >= b
                             """)
                     .withPlan("""
@@ -18417,7 +18417,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |* 1 | ├─Table Scan | t1    |       1 |
                             |* 2 | └─Table Scan | t2    |       1 |
                             ---------------------------------------
-
+                            
                               1 - filter: a != b
                               2 - filter: a != b
                             """)
@@ -18450,7 +18450,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | tab   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: NOT a < b
                             """)
                     .withPlan("""
@@ -18476,7 +18476,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | tab   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: NOT a <= b
                             """)
                     .withPlan("""
@@ -18502,7 +18502,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | tab   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: NOT a
                             """)
                     .withPlan("""
@@ -18528,7 +18528,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | tab   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: NOT a AND b != a
                             """)
                     .withPlan("""
@@ -18554,7 +18554,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | tab   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a = b
                             """)
                     .withPlan("""
@@ -18580,7 +18580,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | tab   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a != b
                             """)
                     .withPlan("""
@@ -18606,7 +18606,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | tab   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a != b AND b != a
                             """)
                     .withPlan("""
@@ -18632,7 +18632,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | tab   |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: NOT a AND NOT b
                             """)
                     .withPlan("""
@@ -18660,12 +18660,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Latest By    |       |       1 |
                             |* 1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [x]
                                   timestamp: ts
                               1 - filter: x > 100
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -18695,7 +18695,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Sort         |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [x, y]
                               1 - keys: [x, y, z]
                             """)
@@ -18736,7 +18736,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [b]
                               1 - keys: [a]
                                   values: [sum(b) AS b]
@@ -18769,7 +18769,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - keys: [a]
                                   values: [sum(b) AS b]
@@ -18802,7 +18802,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - keys: [a]
                                   values: [sum(b) AS b]
@@ -18835,7 +18835,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - keys: [a]
                                   values: [max(b) AS x]
@@ -18878,7 +18878,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Sort         |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [y]
                             """)
                     .withPlan("""
@@ -18907,7 +18907,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [z]
                               1 - columns: [y + x AS z]
                             """)
@@ -18942,7 +18942,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |* 5 |       └─Table Scan | tab2  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [s]
                               1 - columns: [a.x, b.y, b.s]
                               2 - condition: a.z = b.z
@@ -18987,7 +18987,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  6 |     └─Projection   |       |       1 |
                             |* 7 |       └─Table Scan | tab2  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a.x, b.y]
                               1 - condition: a.z = b.z
                               2 - columns: [x, z]
@@ -19048,7 +19048,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | tab2  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [s]
                               1 - columns: [a.x, b.y, b.s]
                               2 - condition: a.z = b.z
@@ -19088,7 +19088,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Sort         |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [y AS z, x]
                               1 - keys: [y desc, x]
                             """)
@@ -19118,7 +19118,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Sort         |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [y AS z, x]
                               1 - keys: [y desc nulls first, x nulls last]
                             """)
@@ -19155,7 +19155,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Sort         |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [y AS z, x]
                               1 - keys: [y desc, x]
                             """)
@@ -19186,7 +19186,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Sort         |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [y]
                               1 - keys: [x]
                             """)
@@ -19217,7 +19217,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [xx]
                               1 - columns: [2 * y + x AS column, 3 / x AS xx]
                             """)
@@ -19249,7 +19249,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [z]
                               1 - columns: [x, sum1 + sum AS z]
                               2 - keys: [x]
@@ -19287,7 +19287,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Sort         |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [y AS z]
                               1 - keys: [y]
                             """)
@@ -19317,7 +19317,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Sort         |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [y, x]
                             """)
                     .withPlan("""
@@ -19346,7 +19346,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Sort         |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [x AS c1, y AS c2]
                               1 - keys: [y, x]
                             """)
@@ -19389,7 +19389,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Sort         |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [z desc, x]
                             """)
                     .withPlan("""
@@ -19445,7 +19445,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [count, y, x]
                               1 - keys: [x, y]
                                   values: [count()]
@@ -19479,7 +19479,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [c3, c2, c1]
                               1 - keys: [x AS c1, y AS c2]
                                   values: [count() AS c3]
@@ -19514,7 +19514,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [c3, c2, c1]
                               1 - columns: [x AS c1, y AS c2, x + y AS c3]
                             """)
@@ -19546,7 +19546,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [column, y, x]
                               1 - columns: [x, y, x + y AS column]
                             """)
@@ -19622,7 +19622,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  17 |         └─Latest By            |                |       1 |
                             |  18 |           └─Table Scan         | contacts       |       1 |
                             -------------------------------------------------------------------
-
+                            
                                0 - columns: [id, customName, name, email, country_name, country_code, city, region, emoji_flag, latitude, longitude, isNotReal, notRealType]
                                1 - keys: [timestamp desc]
                                2 - columns: [C.contactId AS id, contactlist.customName, contactlist.name, contactlist.email, contactlist.country_name, contactlist.country_code, contactlist.city, contactlist.region, contactlist.emoji_flag, contactlist.latitude, contactlist.longitude, contactlist.isNotReal, contactlist.notRealType, contactlist.timestamp]
@@ -19644,7 +19644,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                               17 - keys: [_id]
                                    timestamp: timestamp
                               18 - order: timestamp desc
-
+                            
                             Note
                               - operation 10 keeps the keys of its rows
                             """)
@@ -19689,7 +19689,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [c3, c2, c1]
                               1 - keys: [x AS c1, y AS c2]
                                   values: [count() AS c3]
@@ -19724,7 +19724,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [c3, c2, c1]
                               1 - columns: [x AS c1, y AS c2, x + y AS c3]
                             """)
@@ -19761,12 +19761,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Latest By       |       |       1 |
                             |* 1 | └─Interval Scan | trips |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [vendor_id]
                                   timestamp: pickup_datetime
                               1 - intervals: pickup_datetime in [-inf, 2009-01-01T00:02:19Z)
                                   order: pickup_datetime desc
-
+                            
                             Note
                               - output ordered by pickup_datetime
                             """)
@@ -19799,12 +19799,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Latest By       |       |       1 |
                             |* 1 | └─Interval Scan | trips |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [vendor_id]
                                   timestamp: pickup_datetime
                               1 - intervals: pickup_datetime in [-inf, 2009-01-01T00:02:19Z)
                                   order: pickup_datetime desc
-
+                            
                             Note
                               - output ordered by pickup_datetime
                             """)
@@ -19832,7 +19832,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Sort         |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - stride: 2m
                                   keys: [a]
@@ -19865,7 +19865,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Sort          |       |       1 |
                             |  4 |       └─Table Scan  | tab   |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - columns: [a, sum]
                               2 - keys: [a, timestamp_floor_utc('2m', t, null, '00:00', null) AS t]
@@ -19900,7 +19900,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Sort          |       |       1 |
                             |  4 |       └─Table Scan  | tab   |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - columns: [a, sum]
                               2 - keys: [a, timestamp_floor_utc('2m', t, null, '00:00', null) AS t]
@@ -19935,7 +19935,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Sort          |       |       1 |
                             |  4 |       └─Table Scan  | tab   |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - columns: [a, sum]
                               2 - keys: [a, timestamp_floor_utc('2m', t, null, '00:00', 'Europe/Paris') AS t]
@@ -19970,7 +19970,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Sort          |       |       1 |
                             |  4 |       └─Table Scan  | tab   |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [a desc]
                               1 - columns: [a, sum]
                               2 - keys: [a, timestamp_floor_utc('2m', t, null, '00:00', 'Europe/Paris') AS t]
@@ -20005,7 +20005,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Sort          |       |       1 |
                             |  4 |       └─Table Scan  | tab   |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [a10]
                               1 - columns: [a10, sum]
                               2 - keys: [10 * a AS a10, timestamp_floor_utc('2m', t, null, '00:00', 'Europe/Paris') AS t]
@@ -20040,7 +20040,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Sort          |       |       1 |
                             |  4 |       └─Table Scan  | tab   |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [a0, sum]
                               1 - keys: [column desc, a0]
                               2 - keys: [a AS a0, timestamp_floor_utc('2m', t, null, '00:00', 'Europe/Paris') AS t, 10 * a AS column]
@@ -20082,7 +20082,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Sort         |       |       1 |
                             |  4 |       └─Table Scan | tab   |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - keys: [a]
                                   values: [sum(b)]
@@ -20120,7 +20120,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Sort          |       |       1 |
                             |  4 |       └─Table Scan  | tab   |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - keys: [a]
                                   values: [sum(b)]
@@ -20158,7 +20158,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Sort          |       |       1 |
                             |  4 |       └─Table Scan  | tab   |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - keys: [a]
                                   values: [sum(b)]
@@ -20202,7 +20202,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Sample By    |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - keys: [a]
                                   values: [sum(b)]
@@ -20236,7 +20236,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Sample By    |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - keys: [a]
                                   values: [sum(b)]
@@ -20271,7 +20271,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Sample By    |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - keys: [a]
                                   values: [sum(b)]
@@ -20313,7 +20313,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [c3, y, x]
                               1 - columns: [x, y, x + y AS c3]
                             """)
@@ -20349,7 +20349,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.x]
                               1 - condition: a.x = b.x
                             """)
@@ -20379,7 +20379,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build    |       |       1 |
                             |  4 |     └─Table Scan  | b     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [a.x]
                               1 - condition: a.x = b.x
                             """)
@@ -20408,10 +20408,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan   | a     |       1 |
                             |  3 |   └─Table Scan   | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.x]
                               1 - condition: a.x = b.x
-
+                            
                             Note
                               - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -20453,7 +20453,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |       └─Hash Build   |           |       1 |
                             |  6 |         └─Table Scan | orders    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - keys: [c.customerId, o.customerId AS kk]
                                   values: [count()]
@@ -20495,7 +20495,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Hash Build    |           |       1 |
                             |* 5 |       └─Table Scan  | orders    |       1 |
                             --------------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - keys: [c.customerId, o.customerId AS kk]
                                   values: [count()]
@@ -20533,13 +20533,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |       ├─Table Scan   | customers |       1 |
                             |  5 |       └─Table Scan   | orders    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - keys: [c.customerId, o.customerId AS kk]
                                   values: [count()]
                               2 - filter: o.customerId IS NULL
                               3 - condition: c.customerId = o.customerId
-
+                            
                             Note
                               - operation 3 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -20586,7 +20586,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Hash Build   |           |       1 |
                             |* 5 |       └─Table Scan | orders    |       1 |
                             -------------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - keys: [c.customerId, o.customerId AS kk]
                                   values: [count()]
@@ -20631,7 +20631,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Hash Build    |           |       1 |
                             |* 5 |       └─Table Scan  | orders    |       1 |
                             --------------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - keys: [c.customerId, o.customerId AS kk]
                                   values: [count()]
@@ -20669,7 +20669,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Hash Build    |           |       1 |
                             |* 5 |       └─Table Scan  | orders    |       1 |
                             --------------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - keys: [c.customerId, o.customerId AS kk]
                                   values: [count()]
@@ -20719,7 +20719,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |       └─Hash Build   |           |       1 |
                             |  6 |         └─Table Scan | orders    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - keys: [c.customerId, o.customerId AS kk]
                                   values: [count()]
@@ -20761,7 +20761,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Hash Build    |           |       1 |
                             |* 5 |       └─Table Scan  | orders    |       1 |
                             --------------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - keys: [c.customerId, o.customerId AS kk]
                                   values: [count()]
@@ -20799,13 +20799,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |       ├─Table Scan   | customers |       1 |
                             |  5 |       └─Table Scan   | orders    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - keys: [c.customerId, o.customerId AS kk]
                                   values: [count()]
                               2 - filter: o.customerId IS NULL
                               3 - condition: c.customerId = o.customerId
-
+                            
                             Note
                               - operation 3 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -20851,7 +20851,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |* 4 |     └─Table Scan | r     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [l.x, r.y]
                               1 - condition: l.x = r.y
                               4 - filter: r.y > 0
@@ -20884,7 +20884,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build    |       |       1 |
                             |* 4 |     └─Table Scan  | r     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [l.x, r.y]
                               1 - condition: l.x = r.y
                               4 - filter: r.y > 0
@@ -20917,7 +20917,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build    |       |       1 |
                             |* 4 |     └─Table Scan  | r     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [l.x, r.y]
                               1 - condition: l.x = r.y
                               4 - filter: r.y > 0
@@ -20962,7 +20962,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |* 4 |     └─Table Scan | r     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [l.x, r.y]
                               1 - condition: l.x = r.y
                               4 - filter: r.y > 0 OR r.y > 10
@@ -20995,7 +20995,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build    |       |       1 |
                             |* 4 |     └─Table Scan  | r     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [l.x, r.y]
                               1 - condition: l.x = r.y
                               4 - filter: r.y > 0 OR r.y > 10
@@ -21028,7 +21028,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build    |       |       1 |
                             |* 4 |     └─Table Scan  | r     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [l.x, r.y]
                               1 - condition: l.x = r.y
                               4 - filter: r.y > 0 OR r.y > 10
@@ -21134,7 +21134,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  6 |       └─Hash Build      |              |       1 |
                             |  7 |         └─Function Scan | pg_namespace |       1 |
                             ---------------------------------------------------------
-
+                            
                               0 - keys: [Schema, Name]
                               1 - columns: [n.nspname AS Schema, c.relname AS Name, switch(c.relkind, 'r', 'table', 'v', 'view', 'm', 'materialized view', 'i', 'index', 'S', 'sequence', 's', 'special', 'f', 'foreign table', 'p', 'table', 'I', 'index') AS Type, 'public' AS Owner]
                               2 - filter: n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
@@ -21170,7 +21170,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |* 6 |         └─Filter          |              |       1 |
                             |  7 |           └─Function Scan | pg_namespace |       1 |
                             -----------------------------------------------------------
-
+                            
                               0 - keys: [Schema, Name]
                               1 - columns: [n.nspname AS Schema, c.relname AS Name, switch(c.relkind, 'r', 'table', 'v', 'view', 'm', 'materialized view', 'i', 'index', 'S', 'sequence', 's', 'special', 'f', 'foreign table', 'p', 'table', 'I', 'index') AS Type, 'public' AS Owner]
                               2 - filter: c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f', '')
@@ -21208,7 +21208,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |       └─Hash Build      |              |       1 |
                             |  6 |         └─Function Scan | pg_namespace |       1 |
                             ---------------------------------------------------------
-
+                            
                               0 - keys: [Schema, Name]
                               1 - columns: [n.nspname AS Schema, c.relname AS Name, switch(c.relkind, 'r', 'table', 'v', 'view', 'm', 'materialized view', 'i', 'index', 'S', 'sequence', 's', 'special', 'f', 'foreign table', 'p', 'table', 'I', 'index') AS Type, 'public' AS Owner]
                               2 - filter: c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f', '') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
@@ -21261,7 +21261,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Cached Window |         |       1 |
                             |  4 |       └─Table Scan  | weather |       1 |
                             ------------------------------------------------
-
+                            
                               0 - keys: [ts]
                               1 - columns: [ts, temperature]
                               2 - filter: rid = 0
@@ -21269,7 +21269,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                   partition by: [timestamp_floor('y', ts)]
                                   order by: [temperature]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -21316,7 +21316,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Cached Window |         |       1 |
                             |  4 |       └─Table Scan  | weather |       1 |
                             ------------------------------------------------
-
+                            
                               0 - keys: [ts]
                               1 - columns: [ts, temperature]
                               2 - filter: rid = 0
@@ -21324,7 +21324,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                   partition by: [timestamp_floor('y', ts)]
                                   order by: [temperature]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -21371,7 +21371,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Cached Window |         |       1 |
                             |  4 |       └─Table Scan  | weather |       1 |
                             ------------------------------------------------
-
+                            
                               0 - keys: [ts]
                               1 - columns: [ts, temperature]
                               2 - filter: rid = 0
@@ -21379,7 +21379,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                   partition by: [timestamp_floor('y', ts)]
                                   order by: [temperature desc]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -21412,7 +21412,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [t::VARCHAR]
                             """)
                     .withPlan("""
@@ -21495,7 +21495,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |     └─Projection   |       |       1 |
                             |  6 |       └─Table Scan | bap   |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [1 AS 1, tab.x]
                               1 - condition: concat(tab.x, '1') = concat('2', substring(bap.y, 0, 5))
                               2 - columns: [tab.x, concat(tab.x, '1') AS key]
@@ -21530,7 +21530,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [1 AS 1, x]
                               1 - filter: concat(x, '-', y) = z
                             """)
@@ -21561,7 +21561,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [1 AS 1, x, concat('2', x, '3')]
                             """)
                     .withPlan("""
@@ -21589,7 +21589,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [1 AS 1, x, concat('2', x, '3', y)]
                             """)
                     .withPlan("""
@@ -21617,7 +21617,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [1 AS 1, x, concat('2', (x + 1)::STRING, '3')]
                             """)
                     .withPlan("""
@@ -21645,7 +21645,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [1 AS 1, x, concat('2', (x + 1)::STRING, '3')]
                             """)
                     .withPlan("""
@@ -21673,7 +21673,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [1 AS 1, x, concat('2', (x + 1)::STRING, '3')]
                             """)
                     .withPlan("""
@@ -21701,7 +21701,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [1 AS 1, x, concat((x + 1)::STRING, '3')]
                             """)
                     .withPlan("""
@@ -21729,7 +21729,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [1 AS 1, x, concat('2', (x + 1)::STRING)]
                             """)
                     .withPlan("""
@@ -21757,7 +21757,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [1 AS 1, x, concat('2', (x + 1)::STRING, '3')]
                             """)
                     .withPlan("""
@@ -21802,7 +21802,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |        |       1 |
                             |* 3 |     └─Table Scan | cities |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [2001 AS column]
                               1 - values: []
                               2 - keys: [year]
@@ -21905,7 +21905,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |        |       1 |
                             |* 2 |   └─Table Scan | cities |       1 |
                             ------------------------------------------
-
+                            
                               0 - values: [first_not_null(switch(year, 2000, sum(population), null)) AS 2000, first_not_null(switch(year, 2010, sum(population), null)) AS 2010]
                               1 - keys: [year]
                                   values: [sum(population) AS sum(population)]
@@ -22062,7 +22062,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |        |       1 |
                             |* 2 |   └─Table Scan | cities |       1 |
                             ------------------------------------------
-
+                            
                               0 - values: [first_not_null(switch(year, 2000, sum, null)) AS 2000_sum, first_not_null(switch(year, 2000, avg, NaN)) AS 2000_avg, first_not_null(switch(year, 2010, sum, null)) AS 2010_sum, first_not_null(switch(year, 2010, avg, NaN)) AS 2010_avg]
                               1 - keys: [year]
                                   values: [sum(population), avg(population)]
@@ -22097,7 +22097,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |        |       1 |
                             |* 3 |     └─Table Scan | cities |       1 |
                             --------------------------------------------
-
+                            
                               0 - values: [first_not_null(case(cse AND country = 'NL', sum(population), null)) AS 2000_NL, first_not_null(case(cse AND country = 'US', sum(population), null)) AS 2000_US, first_not_null(case(cse1 AND country = 'NL', sum(population), null)) AS 2010_NL, first_not_null(case(cse1 AND country = 'US', sum(population), null)) AS 2010_US]
                               1 - columns: [country, sum(population), year = 2000 AS cse, year = 2010 AS cse1]
                               2 - keys: [year, country]
@@ -22174,7 +22174,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |        |       1 |
                             |* 2 |   └─Table Scan | cities |       1 |
                             ------------------------------------------
-
+                            
                               0 - values: [first_not_null(switch(year, 2000, sum(population), null)) AS y2000, first_not_null(switch(year, 2010, sum(population), null)) AS y2010]
                               1 - keys: [year]
                                   values: [sum(population) AS sum(population)]
@@ -22208,7 +22208,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |        |       1 |
                             |* 2 |   └─Table Scan | cities |       1 |
                             ------------------------------------------
-
+                            
                               0 - values: [first_not_null(switch(year, 2000, sum(population), null)) AS y2000, first_not_null(switch(year, 2010, sum(population), null)) AS y2010]
                               1 - keys: [year]
                                   values: [sum(population) AS sum(population)]
@@ -22242,7 +22242,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |        |       1 |
                             |* 2 |   └─Table Scan | cities |       1 |
                             ------------------------------------------
-
+                            
                               0 - values: [first_not_null(switch(year, 2000, sum(population), null)) AS 2000, first_not_null(switch(year, 2010, sum(population), null)) AS 2010]
                               1 - keys: [year]
                                   values: [sum(population) AS sum(population)]
@@ -22276,7 +22276,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |        |       1 |
                             |* 2 |   └─Table Scan | cities |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [country]
                                   values: [first_not_null(switch(year, 2000, sum(population), null)) AS 2000, first_not_null(switch(year, 2010, sum(population), null)) AS 2010]
                               1 - keys: [country, year]
@@ -22312,7 +22312,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |        |       1 |
                             |* 2 |   └─Table Scan | cities |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [concat(country, name)]
                                   values: [first_not_null(switch(year, 2000, sum(population), null)) AS 2000, first_not_null(switch(year, 2010, sum(population), null)) AS 2010]
                               1 - keys: [concat(country, name) AS concat(country, name), year]
@@ -22349,7 +22349,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |        |       1 |
                             |* 2 |   └─Table Scan | cities |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [country, name]
                                   values: [first_not_null(switch(year, 2000, sum(population), null)) AS 2000, first_not_null(switch(year, 2010, sum(population), null)) AS 2010]
                               1 - keys: [country, name, year]
@@ -22399,7 +22399,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |        |       1 |
                             |* 2 |   └─Table Scan | cities |       1 |
                             ------------------------------------------
-
+                            
                               0 - values: [first_not_null(switch(year, 2000, sum(population), null)) AS 2000, first_not_null(switch(year, 2010, sum(population), null)) AS 2010]
                               1 - keys: [year]
                                   values: [sum(population) AS sum(population)]
@@ -22436,7 +22436,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [rnd_double_array(2, 0, 0, 2, 10) AS a]
                           1 - count: 100
                         """)
@@ -22481,7 +22481,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - keys: [k AS a, k + 1 AS c]
                                   values: [sum(v)]
@@ -22516,7 +22516,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By        |               |       1 |
                             |  2 |   └─Function Scan | long_sequence |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - keys: [x % 2 AS a]
                                   values: [sum(x)]
@@ -22569,7 +22569,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection      |               |       1 |
                             |  2 |   └─Function Scan | long_sequence |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - keys: [c]
                               1 - columns: [rnd_double_array(2, 0, 0, 2, 10) AS a, []([](a, 1), 1) AS c]
                               2 - count: 100
@@ -22594,7 +22594,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection      |               |       1 |
                             |  2 |   └─Function Scan | long_sequence |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - keys: [c desc, a]
                               1 - columns: [x * 2 AS a, a + 3 AS c]
                               2 - count: 3
@@ -22643,7 +22643,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | tab   |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [c desc]
                               1 - columns: [c, sum, ts]
                               2 - keys: [[]([](a, 1), 1) AS c, timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
@@ -22681,7 +22681,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Projection   |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - stride: 1h
                                   keys: [c, d]
                                   values: [sum(b)]
@@ -22720,7 +22720,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [rnd_double_array(2, 0, 0, 2, 10) AS a, []([](a, 0), 0) AS c]
                           1 - count: 100
                         """)
@@ -22747,7 +22747,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Projection   |       |       1 |
                             |  4 |       └─Table Scan | tab   |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [c]
                               1 - columns: [c, lag]
                               2 - functions: [lag(c)]
@@ -22784,9 +22784,9 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |        |       1 |
                             |  1 | └─Table Scan | trades |       1 |
                             ----------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts, timestamp, price]
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -22814,9 +22814,9 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |        |       1 |
                             |  1 | └─Table Scan | trades |       1 |
                             ----------------------------------------
-
+                            
                               0 - columns: [timestamp, dateadd('h', -1, timestamp) AS ts, price]
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -22845,9 +22845,9 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |        |       1 |
                             |  1 | └─Table Scan | trades |       1 |
                             ----------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -23146,13 +23146,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |     └─Projection      |       |       1 |
                             |* 6 |       └─Interval Scan | t2    |       1 |
                             ------------------------------------------------
-
+                            
                               1 - condition: ts = right.ts
                               2 - columns: [ts1 AS ts]
                               3 - intervals: ts1 in [2025-12-01T01:00:00Z, 2025-12-01T03:00:00Z)
                               5 - columns: [ts2 AS ts]
                               6 - intervals: ts2 in [2025-12-01T01:00:00Z, 2025-12-01T03:00:00Z)
-
+                            
                             Note
                               - operation 4 keeps the keys of its rows
                               - output ordered by ts
@@ -23193,13 +23193,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |     └─Projection      |       |       1 |
                             |* 6 |       └─Interval Scan | t2    |       1 |
                             ------------------------------------------------
-
+                            
                               1 - condition: ts = right.ts
                               2 - columns: [ts1 AS ts]
                               3 - intervals: ts1 in [2025-12-01T01:00:00Z, 2025-12-01T03:00:00Z)
                               5 - columns: [ts2 AS ts]
                               6 - intervals: ts2 in [2025-12-01T01:00:00Z, 2025-12-01T03:00:00Z)
-
+                            
                             Note
                               - operation 4 keeps the keys of its rows
                               - output ordered by ts
@@ -23238,7 +23238,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     ├─Table Scan | t1    |       1 |
                             |  4 |     └─Table Scan | t2    |       1 |
                             -------------------------------------------
-
+                            
                               0 - filter: sm = 1
                               1 - values: [sum(x) AS sm]
                             """)
@@ -23274,11 +23274,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | y     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [a, b, c, x, y, z]
                                   values: []
                               1 - condition: a = right.a AND b = right.b AND c = right.c AND x = right.x AND y = right.y AND z = right.z
-
+                            
                             Note
                               - operation 3 keeps the keys of its rows
                             """)
@@ -23312,11 +23312,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | y     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [a, b, c, x, y, z]
                                   values: []
                               1 - condition: a = right.a AND b = right.b AND c = right.c AND x = right.x AND y = right.y AND z = right.z
-
+                            
                             Note
                               - operation 3 keeps the keys of its rows
                             """)
@@ -23559,11 +23559,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         |  1 | └─Projection      |               |       1 |
                         |  2 |   └─Function Scan | long_sequence |       1 |
                         ----------------------------------------------------
-
+                        
                           0 - filter: a ~ '^W'
                           1 - columns: [rnd_str() AS a]
                           2 - count: 100
-
+                        
                         Note
                           - operation 1 computes each value when an operation above it first reads it
                         """)
@@ -23593,7 +23593,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [DECIMAL(16,5) constant AS cast]
                           1 - count: 1
                         """)
@@ -23633,7 +23633,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Sample By    |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - stride: 2m
                                   keys: [x]
                                   values: [sum(y)]
@@ -23657,7 +23657,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | tab   |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [x, sum]
                               1 - keys: [x, timestamp_floor_utc('2m', timestamp, null, '00:00', null) AS timestamp]
                                   values: [sum(y)]
@@ -23683,7 +23683,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | tab   |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [x, sum]
                               1 - keys: [x, timestamp_floor_utc('2m', timestamp, null, '00:00', null) AS timestamp]
                                   values: [sum(y)]
@@ -23715,7 +23715,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Sample By    |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - stride: 2U
                                   keys: [x]
                                   values: [sum(y)]
@@ -23739,7 +23739,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | tab   |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [x, sum]
                               1 - keys: [x, timestamp_floor_utc('2U', timestamp, null, '00:00', null) AS timestamp]
                                   values: [sum(y)]
@@ -23765,7 +23765,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | tab   |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [x, sum]
                               1 - keys: [x, timestamp_floor_utc('2U', timestamp, null, '00:00', null) AS timestamp]
                                   values: [sum(y)]
@@ -23798,7 +23798,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Sample By    |       |       1 |
                             |  2 |   └─Table Scan | x     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [b, sum, k, k AS k1]
                               1 - stride: 3h
                                   keys: [b, k]
@@ -23825,7 +23825,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [b, sum, k, k1]
                               1 - columns: [b, sum, k, k AS k1, timestamp]
                               2 - keys: [b, k, timestamp_floor_utc('3h', timestamp, null, '00:00', null) AS timestamp]
@@ -23854,7 +23854,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [b, sum, k, k1]
                               1 - columns: [b, sum, k, k AS k1, timestamp]
                               2 - keys: [b, k, timestamp_floor_utc('3h', timestamp, null, '00:00', null) AS timestamp]
@@ -23889,13 +23889,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Sort         |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - stride: 2m
                                   keys: [x]
                                   values: [sum(y)]
                                   align: first observation
                               1 - keys: [x]
-
+                            
                             Note
                               - output ordered by x
                             """)
@@ -23917,11 +23917,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - keys: [timestamp_floor_utc('2m', x, null, '00:00', null) AS x]
                                   values: [sum(y)]
-
+                            
                             Note
                               - output ordered by x
                             """)
@@ -23947,11 +23947,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - keys: [timestamp_floor_utc('2m', x, null, '00:00', null) AS x]
                                   values: [sum(y)]
-
+                            
                             Note
                               - output ordered by x
                             """)
@@ -23984,7 +23984,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Sort         |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - stride: 2m
                                   keys: [x]
                                   values: [sum(y)]
@@ -24010,7 +24010,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [x, sum]
                               1 - keys: [t]
                               2 - keys: [x, timestamp_floor_utc('2m', t, null, '00:00', null) AS t]
@@ -24040,7 +24040,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [x, sum]
                               1 - keys: [t]
                               2 - keys: [x, timestamp_floor_utc('2m', t, null, '00:00', null) AS t]
@@ -24075,7 +24075,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Sample By    |       |       1 |
                             |  1 | └─Table Scan | t1    |       1 |
                             ---------------------------------------
-
+                            
                               0 - stride: 15m
                                   keys: []
                                   values: [first(ts)]
@@ -24099,7 +24099,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | t1    |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [first]
                               1 - keys: [timestamp_floor_utc('15m', ts, null, '00:00', null) AS ts]
                                   values: [first(ts)]
@@ -24124,7 +24124,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | t1    |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [first]
                               1 - keys: [timestamp_floor_utc('15m', ts, null, '00:00', null) AS ts]
                                   values: [first(ts)]
@@ -24155,7 +24155,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Sample By    |       |       1 |
                             |  1 | └─Table Scan | t1    |       1 |
                             ---------------------------------------
-
+                            
                               0 - stride: 15m
                                   keys: []
                                   values: [first(ts)]
@@ -24179,7 +24179,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | t1    |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [first]
                               1 - keys: [timestamp_floor_utc('15m', ts, null, '00:00', null) AS ts]
                                   values: [first(ts)]
@@ -24204,7 +24204,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | t1    |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [first]
                               1 - keys: [timestamp_floor_utc('15m', ts, null, '00:00', null) AS ts]
                                   values: [first(ts)]
@@ -24238,7 +24238,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Sort         |       |       1 |
                             |  4 |       └─Table Scan | tab   |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a, b]
                               1 - stride: 10m
                                   fill: [21.1]
@@ -24271,7 +24271,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a, b]
                               1 - stride: 10m
                                   fill: [21.1]
@@ -24305,7 +24305,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a, b]
                               1 - stride: 10m
                                   fill: [21.1]
@@ -24346,7 +24346,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Sort         |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - fill: [LINEAR]
                               1 - stride: 10m
                                   keys: [a]
@@ -24374,7 +24374,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Sort         |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - fill: [LINEAR]
                               1 - stride: 10m
                                   keys: [a]
@@ -24403,7 +24403,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Sort         |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - fill: [LINEAR]
                               1 - stride: 10m
                                   keys: [a]
@@ -24439,7 +24439,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Sort         |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - fill: [LINEAR]
                               1 - stride: 10m
                                   keys: [a]
@@ -24467,7 +24467,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Sort         |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - fill: [LINEAR]
                               1 - stride: 10m
                                   keys: [a]
@@ -24496,7 +24496,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Sort         |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - fill: [LINEAR]
                               1 - stride: 10m
                                   keys: [a]
@@ -24615,7 +24615,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Sort         |       |       1 |
                             |  4 |       └─Table Scan | tab   |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a, b]
                               1 - stride: 10m
                                   fill: [21231.2344]
@@ -24648,7 +24648,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a, b]
                               1 - stride: 10m
                                   fill: [21231.2344]
@@ -24682,7 +24682,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a, b]
                               1 - stride: 10m
                                   fill: [21231.2344]
@@ -24721,11 +24721,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Interval Scan | tbl   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('5m', ts, '2018-01-01'::TIMESTAMP, '10:00', null) AS ts]
                                   values: [avg(price)]
                               1 - intervals: ts in [2018-01-01, 2019-01-01)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -24755,11 +24755,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Interval Scan | tbl   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('5m', ts, '2018-01-01'::TIMESTAMP, '00:00', null) AS ts]
                                   values: [avg(price)]
                               1 - intervals: ts in [2018-01-01, 2019-01-01)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -24789,11 +24789,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Interval Scan | tbl   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('5m', ts, '2018-01-01'::TIMESTAMP, '10:00', null) AS ts]
                                   values: [avg(price)]
                               1 - intervals: ts in [2018-01-01, +inf)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -24823,11 +24823,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Interval Scan | tbl   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('5m', ts, '2018'::TIMESTAMP, '00:00', null) AS ts]
                                   values: [avg(price)]
                               1 - intervals: ts in [2018-01-01, +inf)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -24960,7 +24960,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | tbl   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - keys: [ts]
                               2 - keys: [timestamp_floor_utc('5m', ts, null, coalesce($1, '00:00'), null) AS ts]
@@ -24996,7 +24996,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | tbl   |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - keys: [timestamp_floor_utc('5m', ts, null, '01:15', null) AS ts]
                                   values: [avg(price)]
@@ -25029,7 +25029,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | tbl   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - keys: [ts]
                               2 - keys: [timestamp_floor_utc('5m', ts, null, '01:15', 'Europe/Berlin') AS ts]
@@ -25066,7 +25066,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | tbl   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - keys: [ts]
                               2 - keys: [timestamp_floor_utc('5m', ts, null, '00:00', $1) AS ts]
@@ -25102,7 +25102,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | tbl   |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - keys: [timestamp_floor_utc('5m', ts, null, '00:00', 'Europe/Berlin') AS ts]
                                   values: [avg(price)]
@@ -25138,7 +25138,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         |  5 |         └─Projection      |               |       1 |
                         |  6 |           └─Function Scan | long_sequence |       1 |
                         ------------------------------------------------------------
-
+                        
                           0 - columns: [sum, t]
                           1 - stride: 1s
                               fill: [NULL]
@@ -25148,7 +25148,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                           4 - columns: [x, t]
                           5 - columns: [x, timestamp_sequence(0, 2000000) AS t]
                           6 - count: 10
-
+                        
                         Note
                           - operation 5 computes each value when an operation above it first reads it
                           - output ordered by t
@@ -25238,7 +25238,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         |  2 |   └─Stream Group By |       |       1 |
                         |  3 |     └─Table Scan    | cpu   |       1 |
                         ----------------------------------------------
-
+                        
                           0 - columns: [column]
                           1 - columns: [avg * 10 AS column, timestamp]
                           2 - keys: [timestamp_floor_utc('1d', timestamp, null, '00:00', null) AS timestamp]
@@ -25273,11 +25273,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tbl   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [ts]
                               1 - keys: [timestamp_floor_utc('5m', ts, null, '00:00', $1) AS ts]
                                   values: [avg(price)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -25309,10 +25309,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Stream Group By |       |       1 |
                             |  1 | └─Table Scan    | tbl   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('5m', ts, null, '00:00', 'Europe/Berlin') AS ts]
                                   values: [avg(price)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -25341,7 +25341,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Sample By    |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - stride: 2m
                                   keys: [x]
                                   values: [sum(y)]
@@ -25364,7 +25364,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Sample By    |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - stride: 2m
                                   keys: [x]
                                   values: [sum(y)]
@@ -25388,7 +25388,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Sample By    |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - stride: 2m
                                   keys: [x]
                                   values: [sum(y)]
@@ -25424,7 +25424,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | tab2  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - stride: 2m
                                   keys: [tab.x]
                                   values: [sum(tab.y)]
@@ -25460,7 +25460,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | tab2  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - stride: 2m
                                   keys: [tab.x]
                                   values: [sum(tab.y)]
@@ -25608,11 +25608,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Interval Scan | tbl   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('5m', ts, null, '10:00', null) AS ts]
                                   values: [avg(price)]
                               1 - intervals: ts in [-inf, 2019-01-01)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -25642,11 +25642,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Interval Scan | tbl   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('5m', ts, null, '00:00', null) AS ts]
                                   values: [avg(price)]
                               1 - intervals: ts in [-inf, 2019-01-01)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -25786,7 +25786,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |   9 |       └─Stream Group By |       |       1 |
                             |  10 |         └─Table Scan    | x     |       1 |
                             ---------------------------------------------------
-
+                            
                                1 - columns: [b::SYMBOL, sum, k1, k]
                                2 - columns: [b, sum, k1, k]
                                3 - columns: [b, sum, k1, k1 AS k, timestamp]
@@ -25843,7 +25843,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |   9 |       └─Stream Group By |       |       1 |
                             |  10 |         └─Table Scan    | x     |       1 |
                             ---------------------------------------------------
-
+                            
                                1 - columns: [b::SYMBOL, sum, k1, k]
                                2 - columns: [b, sum, k1, k]
                                3 - columns: [b, sum, k1, k1 AS k, timestamp]
@@ -25898,7 +25898,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  7 |     └─Sample By    |       |       1 |
                             |  8 |       └─Table Scan | x     |       1 |
                             ---------------------------------------------
-
+                            
                               1 - columns: [b::SYMBOL, sum, k1, k]
                               2 - columns: [b, sum, k1, k1 AS k]
                               3 - stride: 3h
@@ -25948,10 +25948,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Stream Group By |       |       1 |
                             |  1 | └─Table Scan    | tbl   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('5m', ts, null, '00:00', null) AS ts]
                                   values: [avg(price)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -26010,7 +26010,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  7 |         └─Hash Build      |              |       1 |
                             |  8 |           └─Function Scan | pg_namespace |       1 |
                             -----------------------------------------------------------
-
+                            
                               0 - keys: [Schema]
                                   values: []
                               1 - keys: [Schema, Name]
@@ -26049,7 +26049,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |* 7 |           └─Filter          |              |       1 |
                             |  8 |             └─Function Scan | pg_namespace |       1 |
                             -------------------------------------------------------------
-
+                            
                               0 - keys: [Schema]
                                   values: []
                               1 - keys: [Schema, Name]
@@ -26087,7 +26087,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  6 |         └─Hash Build      |              |       1 |
                             |  7 |           └─Function Scan | pg_namespace |       1 |
                             -----------------------------------------------------------
-
+                            
                               0 - keys: [Schema]
                                   values: []
                               1 - keys: [Schema, Name]
@@ -26151,7 +26151,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [3 AS x]
                           1 - count: 2
                         """)
@@ -26183,7 +26183,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [a AS y y]
                             """)
                     .assertsPlan("""
@@ -26205,7 +26205,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [x AS a, rnd_int() AS c]
                           1 - count: 5
                         """)
@@ -26238,7 +26238,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |     └─Group By     |                  |       1 |
                             |  6 |       └─Table Scan | transactions.csv |       1 |
                             --------------------------------------------------------
-
+                            
                               0 - columns: [a.addr, a.sum_out - b.sum_in AS total]
                               1 - condition: a.addr = b.toAddress
                               2 - keys: [fromAddress AS addr]
@@ -26293,7 +26293,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |     └─Group By     |                  |       1 |
                             |  6 |       └─Table Scan | transactions.csv |       1 |
                             --------------------------------------------------------
-
+                            
                               0 - columns: [a.addr, a.count, a.sum_out, b.toAddress, b.count AS count1, b.sum_in]
                               1 - condition: a.addr = b.toAddress
                               2 - keys: [fromAddress AS addr]
@@ -26345,7 +26345,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |     └─Group By     |                  |       1 |
                             |  6 |       └─Table Scan | transactions.csv |       1 |
                             --------------------------------------------------------
-
+                            
                               0 - columns: [a.addr, a.count, a.sum_out, b.toAddress, b.count AS count1, b.sum_in]
                               1 - condition: a.addr = b.toAddress
                               2 - keys: [fromAddress AS addr]
@@ -26460,7 +26460,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [a, b]
                                   values: []
                             """)
@@ -26488,7 +26488,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [a + b AS column]
                                   values: []
                             """)
@@ -26517,7 +26517,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [a]
                                   values: [sum(b) AS bb]
                             """)
@@ -26549,7 +26549,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [a, sum1 + sum AS bb]
                               1 - keys: [a]
                                   values: [sum(c), sum(b) AS sum1]
@@ -26583,7 +26583,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - columns: [a, sum1 + sum AS bb]
                               2 - keys: [a]
@@ -26619,13 +26619,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a, sum1 + sum AS bb]
                               1 - keys: [a]
                                   limit: 10
                               2 - keys: [a]
                                   values: [sum(c), sum(b) AS sum1]
-
+                            
                             Note
                               - operation 0 computes the rows the sort below it emits
                             """)
@@ -26663,7 +26663,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |   └─Group By     |       |       1 |
                             |  6 |     └─Table Scan | trips |       1 |
                             -------------------------------------------
-
+                            
                               1 - columns: [c]
                               2 - keys: [a AS c, b]
                                   values: []
@@ -26778,7 +26778,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | tab2  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [column + x AS column]
                               1 - columns: [tab1.x, tab1.x + tab1.y AS column]
                               2 - condition: tab1.x = tab2.x
@@ -26814,7 +26814,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [x]
                               1 - filter: y > 10
                             """)
@@ -26853,7 +26853,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum + 10 AS column, sum1 AS sum]
                               1 - values: [sum(x), sum(y) AS sum1]
                             """)
@@ -26886,7 +26886,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - limit: 200
                               1 - columns: [sum + 10 AS column, sum1 AS sum]
                               2 - values: [sum(x), sum(y) AS sum1]
@@ -26925,7 +26925,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  6 |   └─Group By       |       |       1 |
                             |  7 |     └─Table Scan   | trips |       1 |
                             ---------------------------------------------
-
+                            
                               1 - columns: [b::DOUBLE]
                               2 - columns: [b]
                               3 - keys: [a]
@@ -26972,7 +26972,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |   └─Latest By    |       |       1 |
                             |  6 |     └─Table Scan | trips |       1 |
                             -------------------------------------------
-
+                            
                               1 - columns: [b]
                               2 - keys: [c]
                               3 - order: backward
@@ -27012,7 +27012,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |   └─Latest By    |       |       1 |
                             |  6 |     └─Table Scan | trips |       1 |
                             -------------------------------------------
-
+                            
                               1 - columns: [b]
                               2 - keys: [c]
                                   timestamp: ts
@@ -27064,7 +27064,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         |  4 |   └─Projection      |               |       1 |
                         |  5 |     └─Function Scan | long_sequence |       1 |
                         ------------------------------------------------------
-
+                        
                           0 - keys: [a]
                               values: [sum(b)]
                           2 - columns: [1 AS a, 1 AS b]
@@ -27114,7 +27114,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - filter: c > 0
                               2 - keys: [a]
@@ -27186,7 +27186,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [a + b * c AS x]
                             """)
                     .assertsPlan("""
@@ -27212,9 +27212,9 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Limit        |       |       1 |
                             |  1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - limit: -1
-
+                            
                             Note
                               - output ordered by t3
                             """)
@@ -27241,7 +27241,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Limit        |       |       1 |
                             |  2 |   └─Table Scan | trips |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [sum(tip_amount)]
                               1 - limit: 100000000
                             """)
@@ -27303,7 +27303,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [x + x AS x, x AS x1]
                           1 - count: 1
                         """)
@@ -27328,7 +27328,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - filter: c > 0
                               1 - keys: [a]
                                   values: [count() AS c]
@@ -27362,7 +27362,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | tab2  |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [tab1.x, tab1.y, tab2.x AS x1, tab2.z]
                               1 - condition: tab1.x = tab2.x
                             """)
@@ -27409,7 +27409,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | tab2  |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [tab1.x, tab1.y, tab2.x AS x1, tab2.z, tab1.x + tab1.y AS column]
                               1 - condition: tab1.x = tab2.x
                             """)
@@ -27452,9 +27452,9 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab1  |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [x, y]
-
+                            
                             Note
                               - output ordered by y
                             """)
@@ -27484,7 +27484,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | tab2  |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [tab2.x, tab2.z, a.x AS x1, a.y]
                               1 - condition: a.x = tab2.x
                             """)
@@ -27517,7 +27517,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab1  |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [2 AS x, x AS x1, y]
                             """)
                     .assertsPlan("""
@@ -27576,7 +27576,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | tab2  |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [tab2.x, tab2.z, tab1.x AS x1, tab1.y]
                               1 - condition: tab1.x = tab2.x
                             """)
@@ -27612,7 +27612,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | tab2  |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [tab2.x, tab2.z, a.x AS x1, a.y]
                               1 - condition: a.x = tab2.x
                             """)
@@ -27673,7 +27673,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [switch(a, 1, 'A', 2, 'B', 'C') + 1 AS column, b]
                             """)
                     .assertsPlan("""
@@ -27699,7 +27699,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [11 AS column, b]
                             """)
                     .assertsPlan("""
@@ -27724,7 +27724,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: y > 1
                             """)
                     .assertsPlan("""
@@ -27751,7 +27751,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |       |       1 |
                             |* 2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - limit: 100
                               1 - columns: [x, y]
                               2 - filter: x > z
@@ -27782,7 +27782,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |       |       1 |
                             |* 2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - limit: 100, 200
                               1 - columns: [x, y]
                               2 - filter: x > z
@@ -27817,7 +27817,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Limit        |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - limit: 100
                             """)
                     .assertsPlan("""
@@ -27846,7 +27846,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     ├─Table Scan | trades |       1 |
                             |  4 |     └─Table Scan | quotes |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [t.timestamp, t.tag, q.timestamp AS timestamp1]
                               1 - filter: t.tag IS NULL
                             """)
@@ -27884,7 +27884,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |       ├─Table Scan | customers |       1 |
                             |  5 |       └─Table Scan | orders    |       1 |
                             -------------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - keys: [c.customerId, o.customerId AS kk]
                                   values: [count()]
@@ -27926,7 +27926,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     ├─Table Scan | trades |       1 |
                             |  4 |     └─Table Scan | quotes |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [t.timestamp, t.tag, q.x, q.timestamp AS timestamp1]
                               1 - filter: q.x IS NULL
                             """)
@@ -27966,7 +27966,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |   └─Hash Build   |           |       1 |
                             |  6 |     └─Table Scan | orders    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [c.customerId, c.ts, e.employeeId, e.ts AS ts1, o.customerId AS customerId1, o.ts AS ts2]
                               1 - condition: c.customerId = o.customerId
                               2 - condition: c.customerId = e.employeeId
@@ -28030,7 +28030,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  7 |   └─Hash Build       |           |       1 |
                             |  8 |     └─Table Scan     | orders    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [c.customerId, c.ts, e.blah, e.lastName, e.employeeId, e.timestamp, o.customerId AS customerId1, o.ts AS ts1]
                               1 - condition: c.customerId = o.customerId
                               2 - filter: e.lastName = 'x' AND e.blah = 'y'
@@ -28079,7 +28079,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Projection   |           |       1 |
                             |  4 |     └─Table Scan | employees |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [c.customerId, c.ts, a.blah, a.lastName, a.customerId AS customerId1, a.timestamp]
                               1 - condition: c.customerId = a.customerId
                               3 - columns: ['1' AS blah, lastName, employeeId AS customerId, timestamp]
@@ -28118,7 +28118,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Projection   |           |       1 |
                             |  4 |     └─Table Scan | employees |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [c.customerId, c.ts, _xQdbA0.blah, _xQdbA0.lastName, _xQdbA0.customerId AS customerId1, _xQdbA0.timestamp]
                               1 - condition: c.customerId = _xQdbA0.customerId
                               3 - columns: ['1' AS blah, lastName, employeeId AS customerId, timestamp]
@@ -28165,7 +28165,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Latest By    |       |       1 |
                             |* 2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - filter: y > 0
                               1 - keys: [x]
                                   timestamp: ts
@@ -28195,7 +28195,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: a > 1 AND x > 1
                             """)
                     .assertsPlan("""
@@ -28223,7 +28223,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Subquery #1  |           |       1 |
                             |  2 |   └─Table Scan | orders    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - filter: (subquery #1) > 1
                             """)
                     .assertsPlan("""
@@ -28310,9 +28310,9 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 | └─Subquery #1  |        |       1 |
                             |  3 |   └─Table Scan | lookup |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, s IN (subquery #1) AS matched]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -28357,7 +28357,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Sort         |       |       1 |
                             |  1 | └─Table Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [x]
                             """)
                     .assertsPlan("""
@@ -28386,7 +28386,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Projection   |       |       1 |
                             |* 4 |       └─Table Scan | tab   |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: 150
                               1 - filter: x = y
                               2 - limit: 100, 200
@@ -28533,7 +28533,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | c     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.x]
                               1 - condition: a.x = c.x
                             """)
@@ -28710,9 +28710,9 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |        |       1 |
                             |  1 | └─Table Scan | trades |       1 |
                             ----------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts, price, amount]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -28740,11 +28740,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |       |       1 |
                             |* 2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [x]
                               1 - columns: [x]
                               2 - filter: x > y
-
+                            
                             Note
                               - output ordered by x
                             """)
@@ -28773,10 +28773,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Table Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [x]
                               1 - filter: x > y
-
+                            
                             Note
                               - output ordered by x
                             """)
@@ -28806,10 +28806,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2022-12-31T01:00:00.000001Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -28845,10 +28845,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2022-01-01T00:00:00.000001Z, 2022-12-31T01:00:00Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -28879,11 +28879,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
                                   filter: price > 100
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -28915,10 +28915,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts1, dateadd('d', -1, timestamp) AS ts2, price]
                               1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
-
+                            
                             Note
                               - output ordered by ts1
                             """)
@@ -28948,10 +28948,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2022-01-01T01:00:00.000001Z, 2022-12-31T01:00:00Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -28982,11 +28982,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection      |        |       1 |
                             |* 2 |   └─Interval Scan | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [ts, price]
                               1 - columns: [dateadd('h', -1, dateadd('d', -1, timestamp)) AS ts, price]
                               2 - intervals: timestamp in [2022-01-02T01:00:00Z, 2023-01-02T01:00:00Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -29020,10 +29020,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [dateadd('d', -1, ts1) AS ts2, price]
                               1 - columns: [dateadd('h', -1, timestamp) AS ts1, price]
-
+                            
                             Note
                               - output ordered by ts2
                             """)
@@ -29056,11 +29056,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection      |        |       1 |
                             |* 2 |   └─Interval Scan | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [dateadd('d', -1, ts1) AS ts2, price]
                               1 - columns: [dateadd('h', -1, timestamp) AS ts1, price]
                               2 - intervals: timestamp in [2022-01-02T01:00:00Z, 2023-01-02T01:00:00Z)
-
+                            
                             Note
                               - output ordered by ts2
                             """)
@@ -29093,11 +29093,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |        |       1 |
                             |* 2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, price]
                               1 - columns: [dateadd('h', offset_val, timestamp) AS ts, price]
                               2 - filter: dateadd('h', offset_val, timestamp) IN ('2022')
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -29129,11 +29129,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection   |        |       1 |
                             |* 2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, price]
                               1 - columns: [dateadd('h', -1, other_ts) AS ts, price]
                               2 - filter: dateadd('h', -1, other_ts) IN ('2022')
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -29165,10 +29165,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [timestamp AS ts, price]
                               1 - intervals: timestamp in [2022-01-01, 2023-01-01)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -29196,10 +29196,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts, price, amount]
                               1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -29228,10 +29228,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('d', -3, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2022-01-04, +inf)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -29260,10 +29260,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', 1, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2021-12-31T23:00:00Z, +inf)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -29293,10 +29293,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('s', -30, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2022-01-01T00:00:30Z, 2023-01-01T00:00:30Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -29325,10 +29325,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('d', -365, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2023-01-01, 2024-01-01)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -29357,10 +29357,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('m', -15, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2022-01-01T00:15:00Z, 2023-01-01T00:15:00Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -29390,12 +29390,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Projection      |        |       1 |
                             |* 2 |   └─Interval Scan | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [ts, price]
                               1 - columns: [dateadd('M', -1, timestamp) AS ts, price]
                               2 - intervals: timestamp in [2022-02-01, 2023-02-04)
                                   filter: dateadd('M', -1, timestamp) IN ('2022')
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -29428,10 +29428,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', 0, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2022-01-01, 2023-01-01)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -29459,7 +29459,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [t AS cast]
                             """)
                     .assertsPlan("""
@@ -29485,7 +29485,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [1112468400000000::TIMESTAMP AS col]
                             """)
                     .assertsPlan("""
@@ -29510,7 +29510,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: t > 1112468400000000::TIMESTAMP
                             """)
                     .assertsPlan("""
@@ -29542,7 +29542,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [1112468400000000::TIMESTAMP AS alias]
                             """)
                     .assertsPlan("""
@@ -29567,7 +29567,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: t > 1112468400000000::TIMESTAMP
                             """)
                     .assertsPlan("""
@@ -29652,7 +29652,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | xyz   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [a, b, my, max]
                               1 - functions: [lag(c) AS my]
                                   partition by: [b]
@@ -29731,7 +29731,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [$1 + 1 AS column, $2 AS $2, $3 AS $3]
                           1 - count: 10
                         """)
@@ -29802,7 +29802,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |   │ └─Table Scan | b     |       1 |
                             |  5 |   └─Table Scan   | c     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [x]
                                   values: []
                             """)
@@ -29841,7 +29841,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 | │   └─Table Scan | b     |       1 |
                             |  5 | └─Table Scan     | c     |       1 |
                             -------------------------------------------
-
+                            
                               1 - keys: [x]
                                   values: []
                             """)
@@ -29894,7 +29894,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |   └─Sample By    |                |       1 |
                             |* 6 |     └─Table Scan | market_updates |       1 |
                             ----------------------------------------------------
-
+                            
                               1 - columns: [ts, futures_price, 0.0 AS spot_price]
                               2 - stride: 1m
                                   keys: [ts]
@@ -29965,7 +29965,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  4 |   │ └─Table Scan | b     |       1 |
                             |  5 |   └─Table Scan   | c     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [x]
                                   values: []
                             """)
@@ -30022,7 +30022,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  19 |       └─Build                |               |       1 |
                             |  20 |         └─Table Scan         | customers     |       1 |
                             ----------------------------------------------------------------
-
+                            
                                0 - keys: [1, 2, 3, 4, 5, 6, 7, 8]
                                    values: []
                                2 - columns: [1 AS 1, 2 AS 2, 3 AS 3, 4 AS 4, 5 AS 5, 6 AS 6, 7 AS 7, 8 AS 8]
@@ -30103,7 +30103,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  18 |       └─Hash Build                   |               |       1 |
                             |  19 |         └─Table Scan                 | suppliers     |       1 |
                             ------------------------------------------------------------------------
-
+                            
                                0 - keys: [1, 2, 3, 4, 5, 6, 7, 8]
                                    values: []
                                2 - columns: [1 AS 1, 2 AS 2, 3 AS 3, 4 AS 4, 5 AS 5, 6 AS 6, 7 AS 7, 8 AS 8]
@@ -30115,7 +30115,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                8 - condition: orders.orderId = shippers.shipper
                                9 - filter: true
                               15 - filter: d.productId = d.orderId
-
+                            
                             Note
                               - operation 9 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -30187,7 +30187,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  18 |       └─Hash Build                  |               |       1 |
                             |  19 |         └─Table Scan                | suppliers     |       1 |
                             -----------------------------------------------------------------------
-
+                            
                                0 - keys: [1, 2, 3, 4, 5, 6, 7, 8]
                                    values: []
                                2 - columns: [1 AS 1, 2 AS 2, 3 AS 3, 4 AS 4, 5 AS 5, 6 AS 6, 7 AS 7, 8 AS 8]
@@ -30199,7 +30199,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                8 - condition: orders.orderId = shippers.shipper
                                9 - filter: true
                               15 - filter: d.productId = d.orderId
-
+                            
                             Note
                               - operation 9 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -30268,7 +30268,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  6 |     │   └─Table Scan | b     |       1 |
                             |  7 |     └─Table Scan     | c     |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [x]
                               1 - keys: [z]
                               3 - keys: [x, z]
@@ -30313,7 +30313,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  5 |   │   └─Table Scan | b     |       1 |
                             |  6 |   └─Table Scan     | c     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [x]
                               2 - keys: [x]
                                   values: []
@@ -30367,7 +30367,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  10 |         └─Sort         |       |       1 |
                             |  11 |           └─Table Scan | c     |       1 |
                             --------------------------------------------------
-
+                            
                                0 - keys: [x]
                                2 - columns: [x]
                                3 - keys: [x, t]
@@ -30428,7 +30428,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  10 |         └─Sort          |       |       1 |
                             |  11 |           └─Table Scan  | c     |       1 |
                             ---------------------------------------------------
-
+                            
                                0 - keys: [x]
                                2 - columns: [x]
                                3 - keys: [x, t]
@@ -30487,7 +30487,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  7 |       └─Hash Build   |               |       1 |
                             |* 8 |         └─Table Scan | orders        |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - keys: [1, 2, 3]
                                   values: []
                               2 - columns: [1 AS 1, 2 AS 2, 3 AS 3]
@@ -30533,7 +30533,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  7 |       └─Hash Build   |               |       1 |
                             |* 8 |         └─Table Scan | orders        |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - keys: [1, 2, 3]
                                   values: []
                               2 - columns: [1 AS 1, 2 AS 2, 3 AS 3]
@@ -30579,7 +30579,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  7 |       └─Hash Build   |               |       1 |
                             |* 8 |         └─Table Scan | orders        |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - keys: [1, 2, 3]
                                   values: []
                               2 - columns: [1 AS 1, 2 AS 2, 3 AS 3]
@@ -30633,7 +30633,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  6 |     │   └─Table Scan | b     |       1 |
                             |  7 |     └─Table Scan     | c     |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [x]
                               3 - keys: [x, z]
@@ -30682,7 +30682,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |   9 |       └─Sort         |       |       1 |
                             |  10 |         └─Table Scan | c     |       1 |
                             ------------------------------------------------
-
+                            
                                0 - keys: [x]
                                2 - columns: [x]
                                3 - keys: [x, t]
@@ -30762,7 +30762,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Unnest       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [u.val]
                               1 - expressions: [t.arr]
                                   columns: [val]
@@ -30862,7 +30862,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Unnest       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [u.price, u.name]
                               1 - expressions: [t.payload]
                                   columns: [price, name]
@@ -30892,7 +30892,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Unnest       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [_xQdbA1.val]
                               1 - expressions: [t.payload]
                                   columns: [val]
@@ -30922,7 +30922,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Unnest       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [u.val]
                               1 - expressions: [t.payload]
                                   columns: [val]
@@ -30952,7 +30952,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Unnest       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [u.tag, u.score]
                               1 - expressions: [t.tags, t.scores]
                                   columns: [tag, score]
@@ -30982,7 +30982,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Unnest       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [_xQdbA1.val]
                               1 - expressions: [t.arr]
                                   columns: [val]
@@ -31013,7 +31013,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Unnest       |       |       1 |
                             |  3 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [_xQdbA1.val]
                               1 - filter: _xQdbA1.val > 1.0
                               2 - expressions: [t.arr]
@@ -31046,7 +31046,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Unnest       |       |       1 |
                             |  3 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [value]
                               1 - columns: [_xQdbA1.value]
                               2 - expressions: [t.arr]
@@ -31079,7 +31079,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Unnest       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [u.val]
                               1 - expressions: [t.arr]
                                   columns: [val]
@@ -31109,7 +31109,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Unnest       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [u.val, u.ord]
                               1 - expressions: [t.arr]
                                   columns: [val, ord]
@@ -31141,7 +31141,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Unnest       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [u.val, u.ord]
                               1 - expressions: [t.arr]
                                   columns: [val, ord]
@@ -31173,7 +31173,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Unnest       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [u.val, u.ord]
                               1 - expressions: [t.arr]
                                   columns: [val, ord]
@@ -31215,7 +31215,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Unnest       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [u.val, u.ord]
                               1 - expressions: [t.arr]
                                   columns: [val, ord]
@@ -31273,7 +31273,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [rnd_str('Raphaël', 'Léo')]
                           1 - count: 200
                         """)
@@ -31312,14 +31312,14 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window          |        |       1 |
                             |* 2 |   └─Interval Scan | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [timestamp, symbol, sum / sum1 AS vwap_daily]
                               1 - functions: [sum(price * volume), sum(volume) AS sum1]
                                   partition by: [symbol, timestamp]
                                   order by: [timestamp]
                                   frame: range between unbounded preceding and current row
                               2 - intervals: timestamp in [2024-01-01T00:00:00.000001Z, +inf)
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -31350,7 +31350,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | zyzy  |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [x, sum + 25 AS ohoh]
                               1 - keys: [a + b * c AS x]
                                   values: [sum(z)]
@@ -31387,12 +31387,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Projection   |         |       1 |
                             |* 3 |     └─Table Scan | symbols |       1 |
                             ---------------------------------------------
-
+                            
                               0 - intervals: ts in 2010-01-04T00:00:00Z
                                   filter: sym IN (subquery #1)
                               2 - columns: [sym]
                               3 - filter: NOT isNewSymbol
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -31425,10 +31425,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: sym IN ('AA', 'BB')
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -31459,7 +31459,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |           |       1 |
                             |* 4 |     └─Table Scan | orders    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [c.customerId, c.weight, o.customerId AS customerId1, o.x]
                               1 - condition: c.customerId = o.customerId
                               2 - filter: c.weight = 100
@@ -31493,7 +31493,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |           |       1 |
                             |* 4 |     └─Table Scan | orders    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [c.customerId, c.weight, o.customerId AS customerId1, o.x]
                               1 - condition: c.customerId = o.customerId
                               2 - filter: c.weight = 100
@@ -31527,7 +31527,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |           |       1 |
                             |* 4 |     └─Table Scan | orders    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [c.customerId, c.weight, o.customerId AS customerId1, o.x]
                               1 - condition: c.customerId = o.customerId
                               2 - filter: c.weight = 100
@@ -31569,13 +31569,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Cached Window |        |       1 |
                             |* 3 |     └─Table Scan  | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - limit: 100000
                               1 - columns: [symbol, amount, ts, abs(ksum - sum)]
                               2 - functions: [ksum(amount), sum(amount)]
                                   frame: range between unbounded preceding and current row
                               3 - filter: symbol = 'sym1'
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -31610,7 +31610,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | x     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum - lag AS id_diff]
                               1 - functions: [sum(id), lag(id)]
                                   order by: [ts]
@@ -31648,7 +31648,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Window       |       |       1 |
                             |  3 |     └─Table Scan | x     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(row_number)]
                                   frame: range between unbounded preceding and current row
@@ -31683,7 +31683,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | x     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [row_number::STRING]
                               1 - functions: [row_number()]
                                   order by: [ts]
@@ -31716,7 +31716,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | x     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [row_number::STRING]
                               1 - functions: [row_number()]
                                   order by: [ts]
@@ -31750,7 +31750,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | x     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ROW_NUMBER, ROW_NUMBER AS row_number1]
                               1 - functions: [row_number() AS ROW_NUMBER]
                                   frame: range between unbounded preceding and current row
@@ -31782,7 +31782,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [SUM, SUM AS sum1]
                               1 - functions: [sum(x) AS SUM]
                                   partition by: [y]
@@ -31815,7 +31815,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | x     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [row_number + row_number1 AS column]
                               1 - functions: [row_number()]
                                   order by: [ts]
@@ -31854,7 +31854,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [row_number, row_number AS row_number1]
                               1 - functions: [row_number()]
                                   partition by: [symbol]
@@ -31889,7 +31889,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Window       |       |       1 |
                             |  3 |     └─Table Scan | x     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(row_number + row_number)]
                                   frame: range between unbounded preceding and current row
@@ -31929,7 +31929,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | x     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [case(row_number = 1, 'first', row_number = 3, 'last', 'middle') AS category]
                               1 - functions: [row_number()]
                                   order by: [ts]
@@ -31986,7 +31986,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Window       |       |       1 |
                             |  3 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [rn]
                               1 - columns: [x, rn]
                               2 - functions: [row_number() AS rn]
@@ -32031,7 +32031,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - filter: rn = 1
                               1 - functions: [row_number() AS rn]
                                   frame: range between unbounded preceding and current row
@@ -32087,7 +32087,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Window       |       |       1 |
                             |  4 |       └─Table Scan | x     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(row_number + rank)]
                                   frame: range between unbounded preceding and current row
@@ -32130,7 +32130,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Cached Window |       |       1 |
                             |  4 |       └─Table Scan  | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [x AS a, sum1 + sum3 AS column]
                               1 - functions: [sum(sum) AS sum1, sum(sum2) AS sum3]
                                   frame: range between unbounded preceding and current row
@@ -32175,7 +32175,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [x AS a, x AS b, sum1 AS sum]
                               1 - functions: [sum(sum) AS sum1]
                                   frame: range between unbounded preceding and current row
@@ -32213,7 +32213,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [x AS a, x AS b, sum1 AS sum, row_number]
                               1 - functions: [sum(sum) AS sum1, row_number()]
                                   frame: range between unbounded preceding and current row
@@ -32252,7 +32252,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [x AS a, a AS b, sum1 AS sum]
                               1 - functions: [sum(sum) AS sum1]
                                   frame: range between unbounded preceding and current row
@@ -32291,7 +32291,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Cached Window |       |       1 |
                             |  4 |       └─Table Scan  | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [x AS a, x AS b, x AS c, sum2 AS sum]
                               1 - functions: [sum(sum1) AS sum2]
                                   frame: range between unbounded preceding and current row
@@ -32335,7 +32335,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [x AS a, x AS b, sum2 AS sum]
                               1 - functions: [sum(sum + sum1) AS sum2]
                                   frame: range between unbounded preceding and current row
@@ -32435,12 +32435,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, price, row_number]
                               1 - functions: [row_number()]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -32469,7 +32469,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Projection   |       |       1 |
                             |  3 |     └─Table Scan | xyz   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a, b1, lag]
                               1 - functions: [lag(c)]
                                   partition by: [b]
@@ -32506,7 +32506,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Window       |       |       1 |
                             |  3 |     └─Table Scan | x     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [sum, avg]
                               1 - functions: [sum(row_number), avg(row_number)]
                                   frame: range between unbounded preceding and current row
@@ -32540,7 +32540,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | x     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [row_number]
                               1 - functions: [row_number()]
                                   order by: [ts]
@@ -32578,7 +32578,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Window       |       |       1 |
                             |  4 |       └─Table Scan | x     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [sum1 AS sum]
                               1 - functions: [sum(sum) AS sum1]
                                   frame: range between unbounded preceding and current row
@@ -32618,13 +32618,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Projection   |        |       1 |
                             |  3 |     └─Table Scan | trades |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts, price, row_number]
                               1 - functions: [row_number()]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
                               2 - columns: [dateadd('h', -1, timestamp) AS ts, price]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -32658,13 +32658,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Projection   |        |       1 |
                             |  3 |     └─Table Scan | trades |       1 |
                             --------------------------------------------
-
+                            
                               0 - filter: ts IN ('2022')
                               1 - functions: [row_number()]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
                               2 - columns: [dateadd('h', -1, timestamp) AS ts, price]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -32697,7 +32697,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | x     |       1 |
                             ------------------------------------------
-
+                            
                               0 - values: [sum(row_number)]
                               1 - functions: [row_number()]
                                   order by: [x]
@@ -32732,7 +32732,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan | trades |       1 |
                             |  3 |   └─Table Scan | quotes |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [price * count::DOUBLE + sum AS sum]
                               1 - range: between 2 preceding and current row
                                   prevailing: include
@@ -32765,7 +32765,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan | trades |       1 |
                             |  3 |   └─Table Scan | quotes |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [price + 1 AS column, sum]
                               1 - range: between 2s preceding and current row
                                   prevailing: include
@@ -32798,7 +32798,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan | trades |       1 |
                             |  3 |   └─Table Scan | quotes |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [price + 1 AS column, sum + 10 AS column1]
                               1 - range: between 1s preceding and current row
                                   prevailing: exclude
@@ -32831,7 +32831,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan | trades |       1 |
                             |  3 |   └─Table Scan | quotes |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [price + 1 AS column, sum + 10 AS column1]
                               1 - range: between 1s preceding and 2m following
                                   prevailing: include
@@ -32863,7 +32863,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     ├─Table Scan | trades |       1 |
                             |  4 |     └─Table Scan | quotes |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [column, column1]
                               1 - columns: [price + 1 AS column, sum + 10 AS column1, timestamp]
                               2 - range: between 1s preceding and 2m following
@@ -32896,12 +32896,12 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan | trades |       1 |
                             |  3 |   └─Table Scan | quotes |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [timestamp, tag, price]
                               1 - range: between 2s preceding and 1s preceding
                                   prevailing: include
                                   values: []
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -32928,7 +32928,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan | trades |       1 |
                             |  3 |   └─Table Scan | quotes |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [sum + 1 AS column, max, avg, min]
                               1 - range: between 2s preceding and 1s preceding
                                   prevailing: include
@@ -32960,7 +32960,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     ├─Table Scan | trades |       1 |
                             |  4 |     └─Table Scan | quotes |       1 |
                             --------------------------------------------
-
+                            
                               0 - values: [sum(sum), avg(avg)]
                               1 - columns: [sum + 1 AS sum, avg]
                               2 - range: between 2s preceding and 1s preceding
@@ -32997,7 +32997,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan | trades |       1 |
                             |  3 |   └─Table Scan | quotes |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [price * count::DOUBLE + sum AS sum]
                               1 - range: between 2 preceding and current row
                                   prevailing: include
@@ -33052,7 +33052,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |* 3 |     ├─Table Scan | fx_trades |       1 |
                             |  4 |     └─Table Scan | fx_trades |       1 |
                             -----------------------------------------------
-
+                            
                               0 - limit: 100
                               1 - columns: [timestamp, order_id, symbol, side, price AS fill_price, sum1 / sum AS vwap_5m, (price - sum1 / sum) / (sum1 / sum) * 10000 AS slippage_bps]
                               2 - range: between 5m preceding and 1u preceding
@@ -33060,7 +33060,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                   condition: symbol = symbol
                                   values: [sum(quantity), sum(price * quantity) AS sum1]
                               3 - filter: symbol = 'EURUSD'
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -33099,7 +33099,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   └─Projection   |       |       1 |
                             |  3 |     └─Table Scan | xyz   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a, b1, lag, b]
                               1 - functions: [lag(c)]
                                   partition by: [b]
@@ -33188,7 +33188,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | xyz   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [a, b, my]
                               1 - functions: [lag(c) AS my]
                                   partition by: [b]
@@ -33219,7 +33219,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | xyz   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [a, b, my, max]
                               1 - functions: [lag(c) AS my]
                                   partition by: [b, a]
@@ -33342,7 +33342,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Build        |       |       1 |
                             |  4 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [1 AS 1]
                             """)
                     .assertsPlan("""
@@ -33389,11 +33389,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [a]
                                   values: []
                               1 - condition: a = right.a
-
+                            
                             Note
                               - operation 3 keeps the keys of its rows
                             """)
@@ -33428,11 +33428,11 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [a]
                                   values: []
                               1 - condition: a = right.a
-
+                            
                             Note
                               - operation 3 keeps the keys of its rows
                             """)
@@ -33466,7 +33466,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan | tab   |       1 |
                             |  3 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [a]
                                   values: []
                             """)
@@ -33498,7 +33498,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  2 |   ├─Table Scan | tab   |       1 |
                             |  3 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [a]
                                   values: []
                             """)
@@ -33536,7 +33536,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Group By     |        |       1 |
                             |* 4 |       └─Table Scan | trades |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [rank1]
                               1 - columns: [symbol, price, count, 100 * rank AS rank1]
                               2 - functions: [rank()]
@@ -33588,7 +33588,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             |  3 |     └─Group By     |        |       1 |
                             |* 4 |       └─Table Scan | trades |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [rank1]
                               1 - columns: [symbol, price, count, 100 * rank AS rank1]
                               2 - functions: [rank()]

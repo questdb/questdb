@@ -306,12 +306,16 @@ public class BatchExtensionResultTest extends AbstractCairoTest {
         };
     }
 
-    /** The function of the call over its argument. */
+    /**
+     * The function of the call over its argument.
+     */
     private interface Construct {
         Function build(Function arg);
     }
 
-    /** The DECIMAL(20,2) x + 0.25, or NULL for each fifth x. */
+    /**
+     * The DECIMAL(20,2) x + 0.25, or NULL for each fifth x.
+     */
     private static final class AmountFunction extends Decimal128Function implements UnaryFunction {
         private final Function arg;
         private final Runnable onRead;
@@ -339,7 +343,9 @@ public class BatchExtensionResultTest extends AbstractCairoTest {
         }
     }
 
-    /** The bytes x and x + 1, in a view that the next call moves, or NULL for each fifth x. */
+    /**
+     * The bytes x and x + 1, in a view that the next call moves, or NULL for each fifth x.
+     */
     private static final class BytesFunction extends BinFunction implements BinarySequence, UnaryFunction {
         private final Function arg;
         private long x;
@@ -375,7 +381,9 @@ public class BatchExtensionResultTest extends AbstractCairoTest {
         }
     }
 
-    /** The array [x], in a view that the next call moves. */
+    /**
+     * The array [x], in a view that the next call moves.
+     */
     private static final class ElementFunction extends ArrayFunction implements UnaryFunction {
         private final Function arg;
         private final Runnable onRead;
@@ -417,7 +425,9 @@ public class BatchExtensionResultTest extends AbstractCairoTest {
         }
     }
 
-    /** The low half of a UUID less the high one. */
+    /**
+     * The low half of a UUID less the high one.
+     */
     private static final class HalvesFunction extends LongFunction implements UnaryFunction {
         private final Function arg;
 
@@ -436,7 +446,9 @@ public class BatchExtensionResultTest extends AbstractCairoTest {
         }
     }
 
-    /** The UUID of the halves -x and x, or NULL for each fifth x. */
+    /**
+     * The UUID of the halves -x and x, or NULL for each fifth x.
+     */
     private static final class PairFunction extends UuidFunction implements UnaryFunction {
         private final Function arg;
         private final Runnable onRead;
@@ -465,7 +477,9 @@ public class BatchExtensionResultTest extends AbstractCairoTest {
         }
     }
 
-    /** The second that starts x seconds after the epoch, in a view that the next call moves. */
+    /**
+     * The second that starts x seconds after the epoch, in a view that the next call moves.
+     */
     private static final class SecondFunction extends IntervalFunction implements UnaryFunction {
         private final Function arg;
         private final Runnable onRead;
@@ -490,7 +504,9 @@ public class BatchExtensionResultTest extends AbstractCairoTest {
         }
     }
 
-    /** The text of x after an accent, in a sink that the next call of the getter rewrites, or NULL for each fifth x. */
+    /**
+     * The text of x after an accent, in a sink that the next call of the getter rewrites, or NULL for each fifth x.
+     */
     private static final class TextFunction extends VarcharFunction implements UnaryFunction {
         private final Function arg;
         private final Utf8StringSink sinkA = new Utf8StringSink();
@@ -528,7 +544,9 @@ public class BatchExtensionResultTest extends AbstractCairoTest {
         }
     }
 
-    /** The LONG256 of the words x, 2 * x, 3 * x and -x, or NULL for each fifth x. */
+    /**
+     * The LONG256 of the words x, 2 * x, 3 * x and -x, or NULL for each fifth x.
+     */
     private static final class WordsFunction extends Long256Function implements UnaryFunction {
         private final Function arg;
         private final Runnable onRead;

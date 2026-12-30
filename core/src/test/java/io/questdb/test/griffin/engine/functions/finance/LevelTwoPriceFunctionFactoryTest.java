@@ -287,7 +287,7 @@ public class LevelTwoPriceFunctionFactoryTest extends AbstractFunctionFactoryTes
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | x     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [avg1 - avg AS spread]
                               1 - values: [avg(l2price(14, bid_size, bid_value)), avg(l2price(14, ask_size, ask_value)) AS avg1]
                             """)
@@ -312,7 +312,7 @@ public class LevelTwoPriceFunctionFactoryTest extends AbstractFunctionFactoryTes
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [l2price(14, ask_size, ask_value) - l2price(14, bid_size, bid_value) AS spread]
                             """)
                     .assertsPlan("VirtualRecord\n" +

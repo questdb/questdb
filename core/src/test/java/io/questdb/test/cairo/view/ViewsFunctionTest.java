@@ -36,7 +36,7 @@ public class ViewsFunctionTest extends AbstractViewTest {
             |  0 | Sort            |       |       1 |
             |  1 | └─Function Scan | views |       1 |
             ------------------------------------------
-
+            
               0 - keys: [view_name]
             """;
 
@@ -292,7 +292,7 @@ public class ViewsFunctionTest extends AbstractViewTest {
                             |  0 | Sort            |                    |       1 |
                             |  1 | └─Function Scan | materialized_views |       1 |
                             -------------------------------------------------------
-
+                            
                               0 - keys: [view_name]
                             """
             );
@@ -325,7 +325,7 @@ public class ViewsFunctionTest extends AbstractViewTest {
                             |  0 | Sort            |        |       1 |
                             |  1 | └─Function Scan | tables |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [id]
                             """
             );
@@ -359,7 +359,7 @@ public class ViewsFunctionTest extends AbstractViewTest {
                             |  0 | Sort            |            |       1 |
                             |  1 | └─Function Scan | wal_tables |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [name]
                             """
             );
@@ -391,7 +391,7 @@ public class ViewsFunctionTest extends AbstractViewTest {
                             |  0 | Sort            |            |       1 |
                             |  1 | └─Function Scan | all_tables |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [table_name]
                             """
             );

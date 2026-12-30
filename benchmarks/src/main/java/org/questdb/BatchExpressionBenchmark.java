@@ -156,8 +156,9 @@ public class BatchExpressionBenchmark {
             case "SYMBOL" -> "SELECT (k = 'k1')::LONG a, (k IN ('k2', 'k3'))::LONG b FROM t";
             case "CASE" -> "SELECT (CASE x % 3 WHEN 0 THEN 10 WHEN 1 THEN 20 ELSE 30 END)::LONG a FROM t";
             case "FUNCTION" -> "SELECT length(concat(u, '-'))::LONG a FROM t";
-            case "MIXED" -> "SELECT x * $1 a, length(s)::LONG b, (k = 'k1')::LONG c, (CASE x % 3 WHEN 0 THEN 10 WHEN 1 THEN 20 ELSE 30 END)::LONG d,"
-                    + " length(concat(u, '-'))::LONG e FROM t";
+            case "MIXED" ->
+                    "SELECT x * $1 a, length(s)::LONG b, (k = 'k1')::LONG c, (CASE x % 3 WHEN 0 THEN 10 WHEN 1 THEN 20 ELSE 30 END)::LONG d,"
+                            + " length(concat(u, '-'))::LONG e FROM t";
             case "NESTED" -> "SELECT (x * 3 + 1) * (x - 7) a FROM t";
             case "NESTED_FILTER" -> "SELECT x FROM t WHERE (x * 3 + 1) % 7 = 0";
             case "NESTED_SUM" -> "SELECT sum((x * 3 + 1) * (x - 7)) a FROM t";

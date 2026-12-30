@@ -206,7 +206,8 @@ public class BatchCachedPlanBenchmark {
                             case ColumnType.SYMBOL -> bh.consume(record.getSymA(i));
                             case ColumnType.STRING -> bh.consume(record.getStrA(i));
                             case ColumnType.VARCHAR -> bh.consume(record.getVarcharA(i));
-                            default -> throw new IllegalStateException("unexpected cached benchmark column type " + metadata.getColumnType(i));
+                            default ->
+                                    throw new IllegalStateException("unexpected cached benchmark column type " + metadata.getColumnType(i));
                         }
                     }
                 }

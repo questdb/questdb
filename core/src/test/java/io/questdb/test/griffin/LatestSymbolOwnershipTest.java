@@ -38,6 +38,7 @@ public class LatestSymbolOwnershipTest extends AbstractCairoTest {
         super.setUp();
         Overrides.assumeLegacyEngine("Tests legacy LatestBy symbol index ownership via legacy-only lp_index_filter UDF");
     }
+
     @Test
     public void testDeferredKeyCursorFailureClosesEveryInputOnce() throws Exception {
         assertMemoryLeak(() -> {

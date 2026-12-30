@@ -106,7 +106,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  2 |   ├─Table Scan           | t     |       1 |
                         |* 3 |   └─Table Scan           | t     |       1 |
                         ---------------------------------------------------
-
+                        
                           0 - columns: [a.s, b.s AS s1, b.v, b.ts]
                           3 - filter: json_extract(v, '$.p') = 'abc'
                         """)
@@ -133,7 +133,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  2 |   ├─Table Scan           | t     |       1 |
                         |* 3 |   └─Table Scan           | t     |       1 |
                         ---------------------------------------------------
-
+                        
                           0 - columns: [a.s, b.s AS s1, b.v, b.ts]
                           1 - condition: a.s = b.s
                           3 - filter: json_extract(v, '$.p') = 'abc'
@@ -156,7 +156,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  0 | Latest By    |       |       1 |
                         |* 1 | └─Index Scan | ti    |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [sc]
                               timestamp: ts
                           1 - keys: sc IN ('zabcz', 'xyz')
@@ -282,7 +282,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  1 | └─Projection   |       |       1 |
                         |* 2 |   └─Table Scan | t     |       1 |
                         -----------------------------------------
-
+                        
                           0 - limit: length(json_extract($1, '$.p'))
                           1 - columns: [s]
                           2 - filter: json_extract(v, '$.p') IS NULL
@@ -335,7 +335,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  0 | Projection   |       |       1 |
                         |* 1 | └─Frame Scan | ti    |       1 |
                         ---------------------------------------
-
+                        
                           0 - columns: [si]
                           1 - key filter: si != 'xyz'
                               filter: json_extract(v, '$.p') = 'abc'
@@ -373,7 +373,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  3 |     └─Projection   |       |       1 |
                         |* 4 |       └─Table Scan | ti    |       1 |
                         ---------------------------------------------
-
+                        
                           0 - columns: [si]
                           1 - keys: si IN (subquery #1)
                               filter: json_extract(v, '$.p') = 'abc'
@@ -397,7 +397,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         -------------------------------------
                         |* 0 | Frame Scan | ti    |       1 |
                         -------------------------------------
-
+                        
                           0 - key filter: si IN ('abc', 'zabcz')
                               filter: json_extract(v, '$.p') = 'abc'
                               selectivity: at least 1 of 2 sampled rows, threshold 1/20
@@ -541,7 +541,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  0 | Group By     |       |       1 |
                         |* 1 | └─Table Scan | t     |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [count(v) AS c]
                           1 - filter: json_extract(v, '$.p') = 'abc'
                         """)
@@ -587,7 +587,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |  2 |   └─Table Scan | t     |       1 |
                         -----------------------------------------
-
+                        
                           0 - keys: [k, s, c]
                           1 - keys: [json_extract(v, '$.p') AS k, s]
                               grouping sets: [(k, s), (k)]
@@ -620,12 +620,12 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  3 |     ├─Table Scan   | t     |       1 |
                         |  4 |     └─Table Scan   | t     |       1 |
                         ---------------------------------------------
-
+                        
                           0 - keys: [s, s1]
                           1 - columns: [a.s, b.s AS s1]
                           2 - condition: a.s = b.s
                               filter: json_extract(b.v, '$.p') = 'abc'
-
+                        
                         Note
                           - operation 2 builds the input that reports fewer rows when it executes and probes the other
                         """)
@@ -671,7 +671,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  3 |   └─Hash Build   |       |       1 |
                         |* 4 |     └─Table Scan | t     |       1 |
                         -------------------------------------------
-
+                        
                           0 - columns: [a.s, b.s AS s1]
                           1 - condition: a.s = b.s
                           4 - filter: json_extract(b.v, '$.p') = 'abc'
@@ -716,7 +716,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  4 |     └─Hash Build    |       |       1 |
                         |  5 |       └─Table Scan  | t     |       1 |
                         ----------------------------------------------
-
+                        
                           0 - keys: [s1]
                           1 - columns: [a.s, b.s AS s1]
                           2 - condition: a.s = b.s
@@ -810,7 +810,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  1 | └─Projection   |       |       1 |
                         |* 2 |   └─Frame Scan | ti    |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [si]
                           1 - columns: [si, ts]
                           2 - key filter: si = 'zabcz'
@@ -836,7 +836,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  0 | Projection   |       |       1 |
                         |* 1 | └─Index Scan | ti    |       1 |
                         ---------------------------------------
-
+                        
                           0 - columns: [si]
                           1 - keys: si = 'zabcz'
                               filter: json_extract(v, '$.p') = 'abc'
@@ -860,7 +860,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  1 | └─Latest By    |       |       1 |
                         |* 2 |   └─Index Scan | ti    |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [si]
                           1 - keys: [si]
                               timestamp: ts
@@ -901,7 +901,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                             |  0 | Sample By    |       |       1 |
                             |* 1 | └─Frame Scan | tsfl  |       1 |
                             ---------------------------------------
-
+                            
                               0 - stride: 1h
                                   keys: [ts, si]
                                   values: [first(x) AS f, last(x) AS l]
@@ -910,7 +910,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                                   offset: coalesce(json_extract($1, '$.off'), '00:00')
                               1 - filter: si = 'abc'
                                   selectivity: at least 2 of 3 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -968,7 +968,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  0 | Projection      |       |       1 |
                         |* 1 | └─Interval Scan | t     |       1 |
                         ------------------------------------------
-
+                        
                           0 - columns: [s]
                           1 - intervals: ts >= to_timestamp(json_extract($1, '$.d'), 'yyyy-MM-dd')
                         """)
@@ -994,7 +994,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                                 |  0 | Limit        |       |       1 |
                                 |* 1 | └─Table Scan | t     |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - limit: length(json_extract($1, '$.p'))
                                   1 - filter: s IN ('abc', 'xyz')
                                 """)
@@ -1031,7 +1031,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |  1 | └─Table Scan | t     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: length(json_extract($1, '$.n'))
                         """,
                 """
@@ -1066,7 +1066,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                                 |  0 | Limit        |       |       1 |
                                 |  1 | └─Table Scan | t     |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - limit: nullif(length(json_extract($1, '$.n')), -1)
                                 """)
         );
@@ -1084,7 +1084,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |  1 | └─Table Scan | t     |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: length(json_extract($1, '$.lo')), length(json_extract($1, '$.hi'))
                         """,
                 """
@@ -1225,13 +1225,13 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  5 |     └─Projection   |       |       1 |
                         |  6 |       └─Table Scan | t     |       1 |
                         ---------------------------------------------
-
+                        
                           0 - keys: [s, s1]
                           1 - columns: [a.s, b.s AS s1]
                           2 - condition: json_extract(a.v, '$.p') = json_extract(b.v, '$.p')
                           3 - columns: [a.s, json_extract(a.v, '$.p') AS key]
                           5 - columns: [b.s, json_extract(b.v, '$.p') AS key]
-
+                        
                         Note
                           - operation 2 builds the input that reports fewer rows when it executes and probes the other
                         """)
@@ -1265,7 +1265,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  5 |     └─Projection   |       |       1 |
                         |  6 |       └─Table Scan | t     |       1 |
                         ---------------------------------------------
-
+                        
                           0 - columns: [a.s, b.s AS s1]
                           1 - condition: json_extract(a.v, '$.p') = json_extract(b.v, '$.p')
                           2 - columns: [a.s, json_extract(a.v, '$.p') AS key]
@@ -1315,7 +1315,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  6 |       └─Projection   |       |       1 |
                         |  7 |         └─Table Scan | t     |       1 |
                         -----------------------------------------------
-
+                        
                           0 - keys: [s, s1]
                           1 - columns: [a.s, b.s AS s1]
                           2 - condition: json_extract(a.v, '$.p') = json_extract(b.v, '$.p')
@@ -1352,7 +1352,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  0 | Top K        |       |       1 |
                         |  1 | └─Table Scan | t     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s desc]
                               limit: length(json_extract($1, '$.n'))
                         """,
@@ -1380,7 +1380,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  4 |   └─Projection   |       |       1 |
                         |  5 |     └─Table Scan | t     |       1 |
                         -------------------------------------------
-
+                        
                           0 - keys: [s desc]
                               limit: length(json_extract($1, '$.n'))
                           2 - columns: [s::SYMBOL]
@@ -1413,7 +1413,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  4 |   └─Projection   |       |       1 |
                         |  5 |     └─Table Scan | t     |       1 |
                         -------------------------------------------
-
+                        
                           0 - keys: [s desc]
                               limit: length(json_extract($1, '$.n'))
                           2 - columns: [s::SYMBOL]
@@ -1440,7 +1440,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  0 | Top K        |       |       1 |
                         |  1 | └─Table Scan | t     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s desc]
                               limit: length(json_extract($1, '$.n'))
                         """,
@@ -1464,7 +1464,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  0 | Top K        |       |       1 |
                         |  1 | └─Table Scan | t     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s desc]
                               limit: length(json_extract($1, '$.lo')), length(json_extract($1, '$.hi'))
                         """,
@@ -1489,7 +1489,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  0 | Top K        |       |       1 |
                         |  1 | └─Table Scan | t     |       1 |
                         ---------------------------------------
-
+                        
                           0 - keys: [s desc]
                               limit: length(json_extract($1, '$.lo')), length(json_extract($1, '$.hi'))
                         """,
@@ -1753,7 +1753,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  1 | └─Unnest       |       |       1 |
                         |  2 |   └─Table Scan | t     |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [t.s, u.x]
                           1 - expressions: [json_extract(t.v, '$.a')]
                               columns: [x]
@@ -1800,7 +1800,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |  2 |   ├─Table Scan | t     |       1 |
                         |  3 |   └─Table Scan | t     |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [s, c]
                           1 - range: between length(json_extract($1, '$.p'))h preceding and current row
                               prevailing: include
@@ -1846,7 +1846,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         |* 2 |   ├─Table Scan | t     |       1 |
                         |  3 |   └─Table Scan | t     |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [s, c]
                           1 - range: between 1h preceding and 1h following
                               prevailing: include

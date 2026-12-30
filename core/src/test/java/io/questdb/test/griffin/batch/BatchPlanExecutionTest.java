@@ -114,6 +114,7 @@ import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
 import org.junit.function.ThrowingRunnable;
+
 import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -4984,7 +4985,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
      * leaks, and the plan serves the next open with legacy's rows.
      */
     private static void assertInstantiationFailuresLeakNothing(SqlCompiler compiler, SqlExecutionContext context,
-                                                              ObjList<SqlExecutionContextImpl> contexts, String sql) throws Exception {
+                                                               ObjList<SqlExecutionContextImpl> contexts, String sql) throws Exception {
         context.getBindVariableService().setLong(0, 10);
         for (int i = 0; i < contexts.size(); i++) {
             contexts.getQuick(i).getBindVariableService().setLong(0, 10);
@@ -5143,7 +5144,7 @@ public class BatchPlanExecutionTest extends AbstractCairoTest {
      * and the column it adds.
      */
     private static void assertDescribedShapeMatchesLegacy(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context,
-                                                         ObjList<SqlExecutionContextImpl> contexts, String sql, String table, int shape) throws Exception {
+                                                          ObjList<SqlExecutionContextImpl> contexts, String sql, String table, int shape) throws Exception {
         final boolean isOrdered = hasOrder(sql);
         try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
             context.getBindVariableService().setLong(0, 10);

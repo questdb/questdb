@@ -190,15 +190,15 @@ public class SortTiesTest extends AbstractCairoTest {
             engine.execute("CREATE TABLE z (id LONG, d DOUBLE, f FLOAT, k LONG)", context);
             engine.execute(
                     """
-                    INSERT INTO z VALUES
-                        (1, 0.0, 0.0::FLOAT, 30),
-                        (2, -0.0, (-0.0)::FLOAT, 10),
-                        (3, 0.0, 0.0::FLOAT, 20),
-                        (4, -0.0, (-0.0)::FLOAT, 40),
-                        (5, -1.0, (-1.0)::FLOAT, 5),
-                        (6, 1.0, 1.0::FLOAT, 6),
-                        (7, NULL, NULL, 7)
-                    """,
+                            INSERT INTO z VALUES
+                                (1, 0.0, 0.0::FLOAT, 30),
+                                (2, -0.0, (-0.0)::FLOAT, 10),
+                                (3, 0.0, 0.0::FLOAT, 20),
+                                (4, -0.0, (-0.0)::FLOAT, 40),
+                                (5, -1.0, (-1.0)::FLOAT, 5),
+                                (6, 1.0, 1.0::FLOAT, 6),
+                                (7, NULL, NULL, 7)
+                            """,
                     context
             );
             // Verify negative zero sign bits are actually stored in z (rows 2 and 4).
@@ -234,13 +234,13 @@ public class SortTiesTest extends AbstractCairoTest {
                     TestUtils.assertEquals(
                             winAsc,
                             """
-                            5\t1\t1
-                            1\t2\t2
-                            2\t2\t2
-                            3\t2\t2
-                            4\t2\t2
-                            6\t6\t3
-                            """,
+                                    5\t1\t1
+                                    1\t2\t2
+                                    2\t2\t2
+                                    3\t2\t2
+                                    4\t2\t2
+                                    6\t6\t3
+                                    """,
                             winAscSink
                     );
                     final String winDesc = "SELECT id, rank() OVER (ORDER BY " + col + " DESC), dense_rank() OVER (ORDER BY " + col + " DESC) FROM z WHERE " + col + " IS NOT NULL ORDER BY " + col + " DESC, id ASC";
@@ -252,13 +252,13 @@ public class SortTiesTest extends AbstractCairoTest {
                     TestUtils.assertEquals(
                             winDesc,
                             """
-                            6\t1\t1
-                            1\t2\t2
-                            2\t2\t2
-                            3\t2\t2
-                            4\t2\t2
-                            5\t6\t3
-                            """,
+                                    6\t1\t1
+                                    1\t2\t2
+                                    2\t2\t2
+                                    3\t2\t2
+                                    4\t2\t2
+                                    5\t6\t3
+                                    """,
                             winDescSink
                     );
                 }
@@ -274,14 +274,14 @@ public class SortTiesTest extends AbstractCairoTest {
         assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool("sort-m12", 2, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST), (engine, compiler, context) -> {
             engine.execute(
                     """
-                    CREATE TABLE m12 AS (
-                        SELECT
-                            (x * 73) % 1000 a,
-                            'prefix_0123456789_' || lpad(((x * 37) % 500)::VARCHAR, 4, '0') || '_tail' s,
-                            x id
-                        FROM long_sequence(10_000)
-                    )
-                    """,
+                            CREATE TABLE m12 AS (
+                                SELECT
+                                    (x * 73) % 1000 a,
+                                    'prefix_0123456789_' || lpad(((x * 37) % 500)::VARCHAR, 4, '0') || '_tail' s,
+                                    x id
+                                FROM long_sequence(10_000)
+                            )
+                            """,
                     context
             );
             for (String sql : new String[]{

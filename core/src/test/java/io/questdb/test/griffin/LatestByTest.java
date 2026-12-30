@@ -175,22 +175,22 @@ public class LatestByTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [k]
                                   timestamp: ts
                               1 - columns: [ts, rnd_symbol('a', 'b', 'c', null) AS k]
-
+                            
                             Note
                               - output ordered by ts
                             """)
                     .assertsPlan("""
-                    LatestBy
-                        VirtualRecord
-                          functions: [ts,rnd_symbol([a,b,c,null])]
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: t
-                    """);
+                            LatestBy
+                                VirtualRecord
+                                  functions: [ts,rnd_symbol([a,b,c,null])]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                            """);
             try (RecordCursorFactory factory = select(sql)) {
                 for (int pass = 0; pass < 2; pass++) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -1426,13 +1426,13 @@ public class LatestByTest extends AbstractCairoTest {
                             |* 0 | Latest By    |          |       1 |
                             |* 1 | └─Index Scan | pos_test |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [device_id]
                                   timestamp: ts
                                   filter: within(g8c, GEOHASH(8c) constant)
                               1 - intervals: ts in [2021-09-02, 2021-09-03)
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2424,12 +2424,12 @@ public class LatestByTest extends AbstractCairoTest {
                 .withPlanContaining("LatestBy light order_by_timestamp: false")
                 .withBatchPlanContaining("Latest By", "Function Scan", "generate_series")
                 .returns("""
-                generate_series
-                2021-01-01T00:00:03.000000Z
-                2021-01-01T00:00:02.000000Z
-                2021-01-01T00:00:01.000000Z
-                2021-01-01T00:00:00.000000Z
-                """);
+                        generate_series
+                        2021-01-01T00:00:03.000000Z
+                        2021-01-01T00:00:02.000000Z
+                        2021-01-01T00:00:01.000000Z
+                        2021-01-01T00:00:00.000000Z
+                        """);
     }
 
     @Test
@@ -3741,7 +3741,7 @@ public class LatestByTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build   |       |       1 |
                             |  5 |     └─Table Scan | pb    |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [pa.id, pb.v]
                               1 - condition: pa.x = pb.k
                               2 - keys: [s]
@@ -3804,7 +3804,7 @@ public class LatestByTest extends AbstractCairoTest {
                             |  3 |   │ └─Table Scan         | pa    |       1 |
                             |  4 |   └─Table Scan           | pc    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [pa.id, pc.w]
                               1 - condition: pa.x = pc.k
                               2 - keys: [s]
@@ -3907,7 +3907,7 @@ public class LatestByTest extends AbstractCairoTest {
                             |  5 |   └─Hash Build     |       |       1 |
                             |  6 |     └─Table Scan   | pb    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [pa.id, pb.v]
                               1 - condition: pa.y = pb.k
                               2 - filter: pa.x = pa.y
@@ -3978,7 +3978,7 @@ public class LatestByTest extends AbstractCairoTest {
                             |  6 |     └─Hash Build     |       |       1 |
                             |  7 |       └─Table Scan   | pb    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [v]
                               1 - columns: [pa.id, pb.v]
                               2 - condition: pa.x = pb.k
@@ -4036,7 +4036,7 @@ public class LatestByTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build   |       |       1 |
                             |  5 |     └─Table Scan | pb    |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [pa.id, pb.v]
                               1 - condition: pa.y = pb.k
                               2 - keys: [s]
@@ -4112,7 +4112,7 @@ public class LatestByTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build   |       |       1 |
                             |  5 |     └─Table Scan | pb    |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [pa.id, pb.v]
                               1 - condition: pa.x = pb.k
                               2 - keys: [s]
@@ -4257,7 +4257,7 @@ public class LatestByTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build   |       |       1 |
                             |  5 |     └─Table Scan | pb    |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [pa.id, pb.v]
                               1 - condition: pa.x = pb.k
                               2 - keys: [s]
@@ -4295,7 +4295,7 @@ public class LatestByTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build   |       |       1 |
                             |* 5 |     └─Table Scan | pb    |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [pa.id, pb.v]
                               1 - condition: pa.x = pb.k
                               2 - keys: [s]
@@ -4354,7 +4354,7 @@ public class LatestByTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build   |       |       1 |
                             |  5 |     └─Table Scan | pb    |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [pa.id, pb.v]
                               1 - condition: pa.x = pb.k
                               2 - keys: [s]
@@ -4394,7 +4394,7 @@ public class LatestByTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build   |       |       1 |
                             |  5 |     └─Table Scan | pb    |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [pa.id, pb.v]
                               1 - condition: pa.x = pb.k
                               2 - keys: [s]
@@ -4505,7 +4505,7 @@ public class LatestByTest extends AbstractCairoTest {
                             |  0 | Latest By    |       |       1 |
                             |  1 | └─Table Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   timestamp: ts2
                             """)
@@ -4525,7 +4525,7 @@ public class LatestByTest extends AbstractCairoTest {
                             |  0 | Latest By    |       |       1 |
                             |  1 | └─Table Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   timestamp: ts2
                             """)
@@ -4550,7 +4550,7 @@ public class LatestByTest extends AbstractCairoTest {
                             |  0 | Latest By    |       |       1 |
                             |  1 | └─Table Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   timestamp: ts
                             """)
@@ -4570,7 +4570,7 @@ public class LatestByTest extends AbstractCairoTest {
                             |  0 | Latest By       |       |       1 |
                             |* 1 | └─Interval Scan | a     |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [s]
                                   timestamp: ts
                               1 - intervals: ts in [2024-01-01, +inf)
@@ -4593,7 +4593,7 @@ public class LatestByTest extends AbstractCairoTest {
                             |  1 | └─Latest By    |       |       1 |
                             |  2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [i desc]
                               1 - keys: [s]
                                   timestamp: ts2
@@ -4621,7 +4621,7 @@ public class LatestByTest extends AbstractCairoTest {
                             |  1 | └─Latest By    |       |       1 |
                             |  2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - limit: 1
                               1 - keys: [s]
                                   timestamp: ts2
@@ -4746,7 +4746,7 @@ public class LatestByTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build   |       |       1 |
                             |  5 |     └─Table Scan | pb    |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [pa.id, pb.v]
                               1 - condition: pa.x = pb.k
                               2 - keys: [s]
@@ -4800,7 +4800,7 @@ public class LatestByTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build    |       |       1 |
                             |  5 |     └─Table Scan  | pb    |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [pa.id, pb.v]
                               1 - condition: pa.x = pb.k
                               2 - keys: [s]
@@ -4840,7 +4840,7 @@ public class LatestByTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build   |       |       1 |
                             |  5 |     └─Table Scan | pb    |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [pa.id, pb.v]
                               1 - condition: pa.x = pb.k
                               2 - keys: [s]

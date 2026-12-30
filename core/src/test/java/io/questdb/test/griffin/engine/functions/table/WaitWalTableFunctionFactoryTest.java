@@ -589,7 +589,8 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
                     try {
                         SuspensionScope.enterSupplementalCancellationSignal(cancellation, cancellation.getGeneration());
                         Assert.assertThrows(QueryPendingException.class, cursor::hasNext);
-                        wait.get().arm(() -> {});
+                        wait.get().arm(() -> {
+                        });
                         drainWalQueue();
                         cancellation.cancel();
                         Assert.assertTrue(Assert.assertThrows(CairoException.class, cursor::hasNext).isCancellation());
@@ -836,7 +837,8 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
                             try {
                                 SuspensionScope.enterSupplementalCancellationSignal(cancellation, cancellation.getGeneration());
                                 Assert.assertThrows(QueryPendingException.class, cursor::hasNext);
-                                wait.get().arm(() -> {});
+                                wait.get().arm(() -> {
+                                });
                                 cancellation.cancel();
                                 Assert.assertTrue(Assert.assertThrows(CairoException.class, cursor::hasNext).isCancellation());
                             } finally {
@@ -881,7 +883,8 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
                                 Assert.assertTrue(cursor.hasNext());
                                 Assert.assertEquals(1, cursor.getRecord().getLong(0));
                                 Assert.assertThrows(QueryPendingException.class, cursor::hasNext);
-                                wait.get().arm(() -> {});
+                                wait.get().arm(() -> {
+                                });
                                 drainWalQueue();
                                 cancellation.cancel();
                                 Assert.assertTrue(Assert.assertThrows(CairoException.class, cursor::hasNext).isCancellation());

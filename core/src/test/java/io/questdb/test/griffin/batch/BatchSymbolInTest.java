@@ -297,7 +297,9 @@ public class BatchSymbolInTest extends AbstractCairoTest {
         }
     }
 
-    /** Expects the rows of legacy from each of {@code factories}, whose queries are {@code queries}. */
+    /**
+     * Expects the rows of legacy from each of {@code factories}, whose queries are {@code queries}.
+     */
     private static void assertLegacyRows(ObjList<String> queries, ObjList<RecordCursorFactory> factories) throws Exception {
         for (int i = 0, n = queries.size(); i < n; i++) {
             final String sql = queries.getQuick(i);

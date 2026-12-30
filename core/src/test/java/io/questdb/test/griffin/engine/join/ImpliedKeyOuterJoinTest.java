@@ -5214,9 +5214,9 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 pq300Qa.noMemoryUsageCheck();
             }
             pq300Qa.returns("""
-                            count\tcount1\tcount2
-                            0\t300\t300
-                            """);
+                    count\tcount1\tcount2
+                    0\t300\t300
+                    """);
             try (RecordCursorFactory factory = compile(pq300Sql, false)) {
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     Assert.assertTrue(cursor.hasNext());
@@ -5449,9 +5449,9 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 walPqQa.noMemoryUsageCheck();
             }
             walPqQa.returns("""
-                            count\tcount1\tcount2
-                            0\t260\t260
-                            """);
+                    count\tcount1\tcount2
+                    0\t260\t260
+                    """);
             try (RecordCursorFactory factory = compile(walPqSql, false)) {
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     Assert.assertTrue(cursor.hasNext());

@@ -40,7 +40,9 @@ import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
-/** The EXPLAIN renderer retained by a native live-view call after its scalar window function is released. */
+/**
+ * The EXPLAIN renderer retained by a native live-view call after its scalar window function is released.
+ */
 public final class LiveViewWindowFunctionPlan implements Plannable, QuietCloseable {
     private final @Nullable Function argument;
     private final @Nullable ObjList<? extends Function> keys;
@@ -49,7 +51,7 @@ public final class LiveViewWindowFunctionPlan implements Plannable, QuietCloseab
     private final @Nullable Function secondArgument;
 
     LiveViewWindowFunctionPlan(Renderer renderer, @Nullable Function argument, @Nullable ObjList<? extends Function> compiledKeys,
-                        @Nullable ObjList<? extends Function> nativeKeys) {
+                               @Nullable ObjList<? extends Function> nativeKeys) {
         this(renderer, argument, null, compiledKeys, nativeKeys);
     }
 
@@ -69,7 +71,9 @@ public final class LiveViewWindowFunctionPlan implements Plannable, QuietCloseab
         }
     }
 
-    /** A current-row kernel reads its output directly and needs only the compiler's dependency and plan. */
+    /**
+     * A current-row kernel reads its output directly and needs only the compiler's dependency and plan.
+     */
     public static @Nullable WindowFunction takeCurrentBinding(WindowFunction binding) {
         assert binding.isCheckpointStateless();
         if (binding instanceof Partitioned compiled) {
@@ -227,11 +231,15 @@ public final class LiveViewWindowFunctionPlan implements Plannable, QuietCloseab
         return false;
     }
 
-    /** The native live-view call takes the compiled plan and can take a layout-compatible partition map. */
+    /**
+     * The native live-view call takes the compiled plan and can take a layout-compatible partition map.
+     */
     public interface Binding extends WindowFunction {
         LiveViewWindowFunctionPlan takeWindowPlan(ObjList<? extends Function> nativeKeys);
 
-        /** Returns the owned closed map when its physical value slots match the native pointer and tombstone. */
+        /**
+         * Returns the owned closed map when its physical value slots match the native pointer and tombstone.
+         */
         default @Nullable Map takePartitionMap() {
             return null;
         }
@@ -279,7 +287,9 @@ public final class LiveViewWindowFunctionPlan implements Plannable, QuietCloseab
         }
     }
 
-    /** A scalar 64-bit value followed by a tombstone has the native pointer map's layout. */
+    /**
+     * A scalar 64-bit value followed by a tombstone has the native pointer map's layout.
+     */
     abstract static class PartitionedLongValue extends Partitioned {
         protected PartitionedLongValue(Map map, VirtualRecord partitionByRecord, RecordSink partitionBySink, @Nullable Function arg) {
             super(map, partitionByRecord, partitionBySink, arg);

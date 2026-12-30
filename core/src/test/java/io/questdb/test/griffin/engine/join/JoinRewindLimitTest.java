@@ -92,7 +92,7 @@ public class JoinRewindLimitTest extends AbstractCairoTest {
                             |  5 |       └─Stream Group By |        |       1 |
                             |* 6 |         └─Table Scan    | quotes |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - limit: -10
                               1 - columns: [t.ts, t.sym, t.px, q.ts AS ts1, q.sym AS sym1, q.b]
                               2 - filter: q.b < 0
@@ -101,7 +101,7 @@ public class JoinRewindLimitTest extends AbstractCairoTest {
                               5 - keys: [timestamp_floor_utc('15m', ts, null, '00:00', null) AS ts, sym]
                                   values: [avg(bid) AS b]
                               6 - filter: sym = 'RARE'
-
+                            
                             Note
                               - output ordered by ts
                             """)

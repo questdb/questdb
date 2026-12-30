@@ -584,7 +584,8 @@ public final class TestDeltaHarness {
         }
     }
 
-    private record BaseView(int colId, int colType, long dataAddr, long dataSize, long auxAddr, long auxSize, long top) {
+    private record BaseView(int colId, int colType, long dataAddr, long dataSize, long auxAddr, long auxSize,
+                            long top) {
     }
 
     private record ExtentItem(int runSlot, int colId, String filePath, long fileOffset, long readLen) {
@@ -2149,7 +2150,8 @@ public final class TestDeltaHarness {
         private void writeNullFixed(long dstAddr, int colType) {
             switch (ColumnType.tagOf(colType)) {
                 case ColumnType.INT, ColumnType.SYMBOL -> Unsafe.putInt(dstAddr, Numbers.INT_NULL);
-                case ColumnType.LONG, ColumnType.TIMESTAMP, ColumnType.DATE -> Unsafe.putLong(dstAddr, Numbers.LONG_NULL);
+                case ColumnType.LONG, ColumnType.TIMESTAMP, ColumnType.DATE ->
+                        Unsafe.putLong(dstAddr, Numbers.LONG_NULL);
                 case ColumnType.DOUBLE -> Unsafe.putDouble(dstAddr, Double.NaN);
                 case ColumnType.FLOAT -> Unsafe.putFloat(dstAddr, Float.NaN);
                 case ColumnType.UUID, ColumnType.LONG128 -> {

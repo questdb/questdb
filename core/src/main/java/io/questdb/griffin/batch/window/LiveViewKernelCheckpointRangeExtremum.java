@@ -200,8 +200,10 @@ final class LiveViewKernelCheckpointRangeExtremum implements
         restoredRows = 0;
         try {
             switch (kernel.width) {
-                case Decimal128.BYTES -> source.forEachRow((LiveViewCheckpointRingStateSource.Decimal128RowConsumer) this);
-                case Decimal256.BYTES -> source.forEachRow((LiveViewCheckpointRingStateSource.Decimal256RowConsumer) this);
+                case Decimal128.BYTES ->
+                        source.forEachRow((LiveViewCheckpointRingStateSource.Decimal128RowConsumer) this);
+                case Decimal256.BYTES ->
+                        source.forEachRow((LiveViewCheckpointRingStateSource.Decimal256RowConsumer) this);
                 default -> source.forEachRow((LiveViewCheckpointRingStateSource.RowConsumer) this);
             }
             if (restoredRows != size) {

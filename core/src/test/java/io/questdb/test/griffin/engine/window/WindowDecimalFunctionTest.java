@@ -2586,7 +2586,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(v8)]
                                   frame: range between unbounded preceding and current row
@@ -2602,7 +2602,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(v16)]
                                   frame: range between unbounded preceding and current row
@@ -2618,7 +2618,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(v32)]
                                   frame: range between unbounded preceding and current row
@@ -2634,7 +2634,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(v64)]
                                   frame: range between unbounded preceding and current row
@@ -2650,7 +2650,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(v128)]
                                   frame: range between unbounded preceding and current row
@@ -2666,7 +2666,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(v256)]
                                   frame: range between unbounded preceding and current row
@@ -2689,7 +2689,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(v8)]
                                   partition by: [grp]
@@ -2707,7 +2707,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(v16)]
                                   partition by: [grp]
@@ -2725,7 +2725,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(v32)]
                                   partition by: [grp]
@@ -2743,7 +2743,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(v64)]
                                   partition by: [grp]
@@ -2761,7 +2761,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(v128)]
                                   partition by: [grp]
@@ -2779,7 +2779,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(v256)]
                                   partition by: [grp]
@@ -2827,7 +2827,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(v128, 5)]
                                   partition by: [grp]
@@ -2858,7 +2858,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(v64)]
                                   order by: [ts]
@@ -2889,7 +2889,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [DECIMAL(18,1) constant AS sum]
                             """)
                     .assertsPlan("""
@@ -2917,7 +2917,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [DECIMAL(18,1) constant AS sum]
                             """)
                     .assertsPlan("""
@@ -2961,7 +2961,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [first_value_ignore_nulls]
                               1 - functions: [first_value(v8) ignore nulls AS first_value_ignore_nulls]
                                   partition by: [grp]
@@ -2979,7 +2979,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [first_value_ignore_nulls]
                               1 - functions: [first_value(v16) ignore nulls AS first_value_ignore_nulls]
                                   partition by: [grp]
@@ -2997,7 +2997,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [first_value_ignore_nulls]
                               1 - functions: [first_value(v32) ignore nulls AS first_value_ignore_nulls]
                                   partition by: [grp]
@@ -3015,7 +3015,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [first_value_ignore_nulls]
                               1 - functions: [first_value(v64) ignore nulls AS first_value_ignore_nulls]
                                   partition by: [grp]
@@ -3033,7 +3033,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [first_value_ignore_nulls]
                               1 - functions: [first_value(v128) ignore nulls AS first_value_ignore_nulls]
                                   partition by: [grp]
@@ -3051,7 +3051,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [first_value_ignore_nulls]
                               1 - functions: [first_value(v256) ignore nulls AS first_value_ignore_nulls]
                                   partition by: [grp]
@@ -3076,7 +3076,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [lag]
                               1 - functions: [lag(v8, 1)]
                                   partition by: [grp]
@@ -3108,7 +3108,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [lag]
                               1 - functions: [lag(v64, 0)]
                                   order by: [ts]
@@ -3131,7 +3131,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [lead]
                               1 - functions: [lead(v64, 0)]
                                   order by: [ts]
@@ -3161,7 +3161,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [last_value_ignore_nulls]
                               1 - functions: [last_value(v8) ignore nulls AS last_value_ignore_nulls]
                                   partition by: [grp]
@@ -3179,7 +3179,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [last_value_ignore_nulls]
                               1 - functions: [last_value(v16) ignore nulls AS last_value_ignore_nulls]
                                   partition by: [grp]
@@ -3197,7 +3197,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [last_value_ignore_nulls]
                               1 - functions: [last_value(v32) ignore nulls AS last_value_ignore_nulls]
                                   partition by: [grp]
@@ -3215,7 +3215,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [last_value_ignore_nulls]
                               1 - functions: [last_value(v64) ignore nulls AS last_value_ignore_nulls]
                                   partition by: [grp]
@@ -3233,7 +3233,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [last_value_ignore_nulls]
                               1 - functions: [last_value(v128) ignore nulls AS last_value_ignore_nulls]
                                   partition by: [grp]
@@ -3251,7 +3251,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [last_value_ignore_nulls]
                               1 - functions: [last_value(v256) ignore nulls AS last_value_ignore_nulls]
                                   partition by: [grp]
@@ -3276,7 +3276,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [max]
                               1 - functions: [max(v8)]
                                   partition by: [grp]
@@ -3294,7 +3294,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [max]
                               1 - functions: [max(v16)]
                                   partition by: [grp]
@@ -3312,7 +3312,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [max]
                               1 - functions: [max(v32)]
                                   partition by: [grp]
@@ -3330,7 +3330,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [max]
                               1 - functions: [max(v64)]
                                   partition by: [grp]
@@ -3348,7 +3348,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [max]
                               1 - functions: [max(v128)]
                                   partition by: [grp]
@@ -3366,7 +3366,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [max]
                               1 - functions: [max(v256)]
                                   partition by: [grp]
@@ -3391,7 +3391,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [max]
                               1 - functions: [max(v32)]
                                   partition by: [grp]
@@ -3422,7 +3422,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [min]
                               1 - functions: [min(v8)]
                                   partition by: [grp]
@@ -3440,7 +3440,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [min]
                               1 - functions: [min(v16)]
                                   partition by: [grp]
@@ -3458,7 +3458,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [min]
                               1 - functions: [min(v32)]
                                   partition by: [grp]
@@ -3476,7 +3476,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [min]
                               1 - functions: [min(v64)]
                                   partition by: [grp]
@@ -3494,7 +3494,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [min]
                               1 - functions: [min(v128)]
                                   partition by: [grp]
@@ -3512,7 +3512,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [min]
                               1 - functions: [min(v256)]
                                   partition by: [grp]
@@ -3538,7 +3538,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [nth_value]
                               1 - functions: [nth_value(v8, 1)]
                                   frame: rows between current row and current row
@@ -3560,7 +3560,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [nth_value]
                               1 - functions: [nth_value(v16, 1)]
                                   frame: rows between current row and current row
@@ -3582,7 +3582,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [nth_value]
                               1 - functions: [nth_value(v32, 1)]
                                   frame: rows between current row and current row
@@ -3604,7 +3604,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [nth_value]
                               1 - functions: [nth_value(v64, 1)]
                                   frame: rows between current row and current row
@@ -3626,7 +3626,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [nth_value]
                               1 - functions: [nth_value(v128, 1)]
                                   frame: rows between current row and current row
@@ -3648,7 +3648,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [nth_value]
                               1 - functions: [nth_value(v256, 1)]
                                   frame: rows between current row and current row
@@ -3677,7 +3677,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [nth_value]
                               1 - functions: [nth_value(v16, 2)]
                                   order by: [ts]
@@ -3707,7 +3707,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v8)]
                                   partition by: [grp]
@@ -3724,7 +3724,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v16)]
                                   partition by: [grp]
@@ -3741,7 +3741,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v32)]
                                   partition by: [grp]
@@ -3758,7 +3758,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v64)]
                                   partition by: [grp]
@@ -3775,7 +3775,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v128)]
                                   partition by: [grp]
@@ -3792,7 +3792,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v256)]
                                   partition by: [grp]
@@ -3816,7 +3816,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v8)]
                                   partition by: [grp]
@@ -3834,7 +3834,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v16)]
                                   partition by: [grp]
@@ -3852,7 +3852,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v32)]
                                   partition by: [grp]
@@ -3870,7 +3870,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v64)]
                                   partition by: [grp]
@@ -3888,7 +3888,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v128)]
                                   partition by: [grp]
@@ -3906,7 +3906,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v256)]
                                   partition by: [grp]
@@ -3931,7 +3931,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v8)]
                                   order by: [ts]
@@ -3954,7 +3954,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v16)]
                                   order by: [ts]
@@ -3977,7 +3977,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v32)]
                                   order by: [ts]
@@ -4000,7 +4000,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v64)]
                                   order by: [ts]
@@ -4023,7 +4023,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v128)]
                                   order by: [ts]
@@ -4046,7 +4046,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v256)]
                                   order by: [ts]
@@ -4076,7 +4076,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v8)]
                                   order by: [ts]
@@ -4093,7 +4093,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v16)]
                                   order by: [ts]
@@ -4110,7 +4110,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v32)]
                                   order by: [ts]
@@ -4127,7 +4127,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v64)]
                                   order by: [ts]
@@ -4144,7 +4144,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v128)]
                                   order by: [ts]
@@ -4161,7 +4161,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v256)]
                                   order by: [ts]
@@ -4185,7 +4185,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v8)]
                                   frame: range between unbounded preceding and current row
@@ -4201,7 +4201,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v16)]
                                   frame: range between unbounded preceding and current row
@@ -4217,7 +4217,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v32)]
                                   frame: range between unbounded preceding and current row
@@ -4233,7 +4233,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v64)]
                                   frame: range between unbounded preceding and current row
@@ -4249,7 +4249,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v128)]
                                   frame: range between unbounded preceding and current row
@@ -4265,7 +4265,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v256)]
                                   frame: range between unbounded preceding and current row
@@ -4288,7 +4288,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(v256)]
                                   frame: range between unbounded preceding and current row
@@ -5799,7 +5799,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, lg128, lg256, g128, g256]
                               1 - functions: [lag(v128, 2, timestamp_sequence(1, 1)::LONG::DECIMAL(38,6)) AS lg128, lag(v256, 2, timestamp_sequence(1, 1)::LONG::DECIMAL(60,0)) AS lg256]
                                   partition by: [grp]
@@ -5808,7 +5808,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                                   functions: [lag(v128, 2, timestamp_sequence(10, 1)::LONG::DECIMAL(38,6)) AS g128, lag(v256, 2, timestamp_sequence(10, 1)::LONG::DECIMAL(60,0)) AS g256]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -7138,13 +7138,13 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, grp, l256]
                               1 - functions: [lead(v256, 1) AS l256]
                                   partition by: [grp]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -7175,13 +7175,13 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, grp, l128]
                               1 - functions: [lead(v128, 1) AS l128]
                                   partition by: [grp]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -9268,9 +9268,9 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [ts, DECIMAL(18,1) constant AS s]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -12029,7 +12029,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(v8, 5)]
                                   frame: range between unbounded preceding and current row
@@ -12045,7 +12045,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(v8, 5)]
                                   partition by: [grp]
@@ -12062,7 +12062,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(v8, 5)]
                                   partition by: [grp]
@@ -12080,7 +12080,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(v8, 5)]
                                   order by: [ts]
@@ -12097,7 +12097,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [avg]
                               1 - functions: [avg(v8, 5)]
                                   frame: rows between current row and current row
@@ -12757,7 +12757,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [nth_value]
                               1 - functions: [nth_value(v8, 1)]
                                   partition by: [grp]
@@ -13144,7 +13144,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                     |  1 | └─Cached Window |       |       1 |
                     |  2 |   └─Table Scan  | t     |       1 |
                     ------------------------------------------
-
+                    
                     """);
         } else {
             sb.append("""
@@ -13155,7 +13155,7 @@ public class WindowDecimalFunctionTest extends AbstractCairoTest {
                     |  1 | └─Window       |       |       1 |
                     |  2 |   └─Table Scan | t     |       1 |
                     -----------------------------------------
-
+                    
                     """);
         }
         sb.append("  0 - columns: [").append(outputCol).append("]\n");

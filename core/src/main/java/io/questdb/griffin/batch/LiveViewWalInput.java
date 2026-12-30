@@ -33,7 +33,9 @@ import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
-/** Direct, single-worker filter and projection over the WAL pages borrowed by this opening. */
+/**
+ * Direct, single-worker filter and projection over the WAL pages borrowed by this opening.
+ */
 public final class LiveViewWalInput implements QuietCloseable {
     private final boolean filters;
     private final BatchPipeline pipeline;
@@ -128,7 +130,9 @@ public final class LiveViewWalInput implements QuietCloseable {
         CairoException.rethrowCleanupFailure(pipeline.release(null, retainFixedColumns));
     }
 
-    /** Reuses fixed-column scratch between WAL input blocks processed by the same operator. */
+    /**
+     * Reuses fixed-column scratch between WAL input blocks processed by the same operator.
+     */
     public interface ScratchRetaining {
         public @Nullable Throwable releaseScratch(@Nullable Throwable failure, boolean retainScratch);
     }

@@ -331,11 +331,11 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                                 |  1 | S1  | └─Partial Group By |       |       4 |
                                 |* 2 | S1  |   └─Table Scan     | d     |       4 |
                                 ---------------------------------------------------
-
+                                
                                   0 - values: [count(v), min(v), max(v), sum(v)]
                                   2 - filter: keep
                                       read after filter: v
-
+                                
                                 Note
                                   - operation 0 merges partial groups
                                 """), plan);
@@ -393,12 +393,12 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     |  10 | S4  |     └─Hash Build       |       |       4 |
                     |  11 | S4  |       └─Table Scan     | y     |       4 |
                     --------------------------------------------------------
-
+                    
                        1 - columns: [t.id, u.v, w.c, y.e]
                        2 - condition: w.c = y.c
                        3 - condition: t.j = w.j
                        4 - condition: t.k = u.k
-
+                    
                     Note
                       - operation 0 restores scan order for the result
                     """), explainBatch(compiler, context, sql));
@@ -424,10 +424,10 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                         |  1 | S1  | └─Partial Group By |       |       4 |
                         |  2 | S1  |   └─Table Scan     | d     |       4 |
                         ---------------------------------------------------
-
+                        
                           0 - keys: [k]
                               values: [sum(v) AS s]
-
+                        
                         Note
                           - operation 0 merges partial groups
                         """), explainBatch(compiler, context, "SELECT k, sum(v) s FROM d GROUP BY k"));
@@ -489,11 +489,11 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                         |  4 | S3  |       └─Partial Group By |       |       4 |
                         |  5 | S3  |         └─Table Scan     | d     |       4 |
                         ---------------------------------------------------------
-
+                        
                           1 - keys: [k]
                           3 - keys: [k]
                               values: [sum(v) AS s]
-
+                        
                         Note
                           - operation 0 restores sort order for the result
                           - operation 3 merges partial groups
@@ -812,11 +812,11 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     |  0 | Projection   |       |       1 |
                     |* 1 | └─Table Scan | t     |       1 |
                     ---------------------------------------
-
+                    
                       0 - columns: [ts, a + 1 AS b]
                       1 - filter: a > 0
                           read after filter: ts
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -827,11 +827,11 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     |  0 | Projection   |       |       1 |
                     |* 1 | └─Table Scan | t     |       1 |
                     ---------------------------------------
-
+                    
                       0 - columns: [ts, a + 1 AS b]
                       1 - filter: a > 0
                           read after filter: ts
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -842,13 +842,13 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     |  0 | Projection   |       |       1 |
                     |* 1 | └─Table Scan | t     |       1 |
                     ---------------------------------------
-
+                    
                       0 - columns: [ts, a + 1 AS b]
                           output: [ts TIMESTAMP, b INT]
                       1 - filter: a > 0
                           read after filter: ts
                           output: [ts TIMESTAMP, a INT]
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -945,41 +945,41 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, a INT) TIMESTAMP(ts) PARTITION BY DAY");
             assertExplain("SELECT a FROM t WHERE ts IN '2024-01-01;1d;2d;2'", """
-                            ----------------------------------------
-                            | Id | Operation     | Table | Workers |
-                            ----------------------------------------
-                            |* 0 | Interval Scan | t     |       1 |
-                            ----------------------------------------
-
-                              0 - intervals: ts in [2024-01-01, 2024-01-02), [2024-01-03, 2024-01-04)
-                            """);
+                    ----------------------------------------
+                    | Id | Operation     | Table | Workers |
+                    ----------------------------------------
+                    |* 0 | Interval Scan | t     |       1 |
+                    ----------------------------------------
+                    
+                      0 - intervals: ts in [2024-01-01, 2024-01-02), [2024-01-03, 2024-01-04)
+                    """);
             assertExplain("SELECT a FROM t WHERE ts > '2024-01-02T03'", """
-                            ----------------------------------------
-                            | Id | Operation     | Table | Workers |
-                            ----------------------------------------
-                            |* 0 | Interval Scan | t     |       1 |
-                            ----------------------------------------
-
-                              0 - intervals: ts in [2024-01-02T03:00:00.000001Z, +inf)
-                            """);
+                    ----------------------------------------
+                    | Id | Operation     | Table | Workers |
+                    ----------------------------------------
+                    |* 0 | Interval Scan | t     |       1 |
+                    ----------------------------------------
+                    
+                      0 - intervals: ts in [2024-01-02T03:00:00.000001Z, +inf)
+                    """);
             assertExplain("SELECT a FROM t WHERE ts IN ('2024-01-01', '2024-01-03')", """
-                            ----------------------------------------
-                            | Id | Operation     | Table | Workers |
-                            ----------------------------------------
-                            |* 0 | Interval Scan | t     |       1 |
-                            ----------------------------------------
-
-                              0 - intervals: ts in 2024-01-01T00:00:00Z, 2024-01-03T00:00:00Z
-                            """);
+                    ----------------------------------------
+                    | Id | Operation     | Table | Workers |
+                    ----------------------------------------
+                    |* 0 | Interval Scan | t     |       1 |
+                    ----------------------------------------
+                    
+                      0 - intervals: ts in 2024-01-01T00:00:00Z, 2024-01-03T00:00:00Z
+                    """);
             assertExplain("SELECT a FROM t WHERE ts < '2024-01-02'", """
-                            ----------------------------------------
-                            | Id | Operation     | Table | Workers |
-                            ----------------------------------------
-                            |* 0 | Interval Scan | t     |       1 |
-                            ----------------------------------------
-
-                              0 - intervals: ts in [-inf, 2024-01-02)
-                            """);
+                    ----------------------------------------
+                    | Id | Operation     | Table | Workers |
+                    ----------------------------------------
+                    |* 0 | Interval Scan | t     |       1 |
+                    ----------------------------------------
+                    
+                      0 - intervals: ts in [-inf, 2024-01-02)
+                    """);
             execute("INSERT INTO t SELECT timestamp_sequence('2023-12-31T12', 3_600_000_000), x::int FROM long_sequence(48)");
             execute("CREATE TABLE d AS (SELECT x::int n FROM long_sequence(30))");
             // decorrelation copies the scan of t, intervals included, into the domain of t.a
@@ -1014,11 +1014,11 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                 |  3 | S1  | └─Hash Build      |             |       4 |
                 |  4 | S1  |   └─Table Scan    | instruments |       4 |
                 --------------------------------------------------------
-
+                
                   0 - keys: [sym]
                   1 - filter: price > 0
                   2 - intervals: ts in [2024-01-01, 2024-02-01)
-
+                
                 Note
                   - first note
                   - second note
@@ -1038,7 +1038,7 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                 ---------------------------------------
                 |  1 | S1  | └─Projection   |      16 |
                 ---------------------------------------
-
+                
                   1 - columns: [a]
                 """, lines);
     }
@@ -1060,10 +1060,10 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     -------------------------------------
                     |* 0 | Table Scan | src   |       1 |
                     -------------------------------------
-
+                    
                       0 - filter: id > 1
                           read after filter: ts
-
+                    
                     Note
                       - output ordered by ts
                     """;
@@ -1076,10 +1076,10 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     |  0 | Insert       | tgt   |       1 |
                     |* 1 | └─Table Scan | src   |       1 |
                     ---------------------------------------
-
+                    
                       1 - filter: id > 1
                           read after filter: ts
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -1090,10 +1090,10 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     |  0 | Create Table | c     |       1 |
                     |* 1 | └─Table Scan | src   |       1 |
                     ---------------------------------------
-
+                    
                       1 - filter: id > 1
                           read after filter: ts
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -1172,7 +1172,7 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     |  8 |       └─Limit        |       |       1 |
                     |  9 |         └─Table Scan | t     |       1 |
                     -----------------------------------------------
-
+                    
                       0 - stride: 1h
                           keys: [ts]
                           values: [count()]
@@ -1185,7 +1185,7 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                       7 - values: [max(ts)]
                       8 - limit: 1
                       9 - order: ts desc
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -1201,7 +1201,7 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     |  5 |     └─Subquery #2  |       |       1 |
                     |  6 |       └─Table Scan | b     |       1 |
                     ---------------------------------------------
-
+                    
                       0 - stride: 1h
                           fill: [NULL]
                           range: [(subquery #1), (subquery #2))
@@ -1212,7 +1212,7 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                           offset: '00:00'
                           range: [(subquery #1), (subquery #2))
                       2 - intervals: ts >= (subquery #1) AND ts < (subquery #2)
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -1225,7 +1225,7 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     |  2 |   └─Subquery #1  |       |       1 |
                     |  3 |     └─Table Scan | b     |       1 |
                     -------------------------------------------
-
+                    
                       0 - stride: 1h
                           keys: [ts]
                           values: [count()]
@@ -1233,7 +1233,7 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                           offset: '00:00'
                           range: [(subquery #1), +inf)
                       1 - intervals: ts >= (subquery #1)
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -1248,14 +1248,14 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     |  3 |     └─Subquery #1  |       |       1 |
                     |  4 |       └─Table Scan | b     |       1 |
                     ---------------------------------------------
-
+                    
                       0 - stride: 1h
                           fill: [NULL]
                           range: [-inf, (subquery #1))
                       1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                           values: [count()]
                       2 - intervals: ts < (subquery #1)
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -1275,7 +1275,7 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     |  8 |   └─Subquery #3          |       |       1 |
                     |  9 |     └─Table Scan         | b     |       1 |
                     ---------------------------------------------------
-
+                    
                       0 - stride: 1h
                           keys: [ts]
                           values: [count()]
@@ -1286,7 +1286,7 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                       3 - values: [min(ts)]
                       4 - limit: 1
                       5 - intervals: ts > (subquery #1)
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -1328,11 +1328,11 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     |  1 | └─Subquery #1  |       |       1 |
                     |  2 |   └─Table Scan | b     |       1 |
                     -----------------------------------------
-
+                    
                       0 - intervals: dateadd('s', 3, ts) < (subquery #1)
                           filter: dateadd('s', 3, ts) < (subquery #1)
                           read after filter: id
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -1344,11 +1344,11 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     |  1 | └─Subquery #1  |       |       1 |
                     |  2 |   └─Table Scan | b     |       1 |
                     -----------------------------------------
-
+                    
                       0 - intervals: dateadd('s', 3, ts) > (subquery #1)
                           filter: dateadd('s', 3, ts) > (subquery #1)
                           read after filter: id
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -1362,11 +1362,11 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     |  3 | └─Subquery #2  |       |       1 |
                     |  4 |   └─Table Scan | b     |       1 |
                     -----------------------------------------
-
+                    
                       0 - intervals: dateadd('s', 3, ts) BETWEEN (subquery #1) AND (subquery #2)
                           filter: dateadd('s', 3, ts) BETWEEN (subquery #1) AND (subquery #2)
                           read after filter: id
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -1379,11 +1379,11 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     |  1 | └─Subquery #1  |       |       1 |
                     |  2 |   └─Table Scan | b     |       1 |
                     -----------------------------------------
-
+                    
                       0 - intervals: dateadd('s', 3, ts) < (subquery #1) AND ts IN ('2024-01-01')
                           filter: dateadd('s', 3, ts) < (subquery #1)
                           read after filter: id
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -1397,11 +1397,11 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     |  3 | └─Subquery #2  |       |       1 |
                     |  4 |   └─Table Scan | b     |       1 |
                     -----------------------------------------
-
+                    
                       0 - intervals: dateadd('s', 3, ts) < (subquery #1) AND ts > (subquery #2)
                           filter: dateadd('s', 3, ts) < (subquery #1)
                           read after filter: id
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -1412,11 +1412,11 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     ----------------------------------------
                     |* 0 | Interval Scan | t     |       1 |
                     ----------------------------------------
-
+                    
                       0 - intervals: dateadd('s', 3, ts) < now()
                           filter: dateadd('s', 3, ts) < now()
                           read after filter: id
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -1431,11 +1431,11 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     |  3 | └─Subquery #2  |       |       1 |
                     |  4 |   └─Table Scan | b     |       1 |
                     -----------------------------------------
-
+                    
                       0 - intervals: ts > (subquery #1)
                           filter: dateadd('s', 3, ts) != (subquery #2)
                           read after filter: id
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -1448,9 +1448,9 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     |  1 | └─Subquery #1  |       |       1 |
                     |  2 |   └─Table Scan | b     |       1 |
                     -----------------------------------------
-
+                    
                       0 - intervals: ts > (subquery #1) AND (ts IN ('2024-01-01T00') OR ts IN ('2024-01-01T02'))
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -1463,9 +1463,9 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     |  1 | └─Subquery #1  |       |       1 |
                     |  2 |   └─Table Scan | b     |       1 |
                     -----------------------------------------
-
+                    
                       0 - intervals: (ts IN ('2024-01-01T00') OR ts IN ('2024-01-01T02')) AND ts > (subquery #1)
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -1478,11 +1478,11 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     |  1 | └─Subquery #1  |       |       1 |
                     |  2 |   └─Table Scan | b     |       1 |
                     -----------------------------------------
-
+                    
                       0 - intervals: (ts IN ('2024-01-01T01') OR ts IN ('2024-01-01T02')) AND ts > (subquery #1)
                           filter: ts IN ('2024-01-01T00') OR ts IN ('2024-01-01T02')
                           read after filter: id
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -2154,7 +2154,8 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                         switch (i) {
                             case 0 -> Assert.assertEquals(4, cursor.size());
                             case 1 -> Assert.assertFalse(cursor.isUsingIndex());
-                            default -> Assert.assertNull(Objects.requireNonNull(ResultBatch.of(cursor)).getProjectionScan());
+                            default ->
+                                    Assert.assertNull(Objects.requireNonNull(ResultBatch.of(cursor)).getProjectionScan());
                         }
                         // the symbol table the first execution's consumer took reads the dictionary of this execution
                         final SymbolTable symbols = cursor.getSymbolTable(0);
@@ -3253,10 +3254,10 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                         |* 2 | S1  |   └─Filter       |       |       4 |
                         |  3 | S1  |     └─Table Scan | big   |       4 |
                         -------------------------------------------------
-
+                        
                           1 - columns: [x, x * 2 AS y]
                           2 - filter: :flag
-
+                        
                         Note
                           - operation 0 restores scan order for the result
                         """), plan);
@@ -3621,73 +3622,73 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                 final StringSink plan = new StringSink();
                 TestUtils.printSql(compiler, context, "EXPLAIN SELECT ts, a + 1 AS b FROM t WHERE a > 0", plan);
                 TestUtils.assertEquals(explicitReads("QUERY PLAN\n" + """
-                    -----------------------------------------------
-                    | Id | Seg | Operation      | Table | Workers |
-                    -----------------------------------------------
-                    |  0 | S0  | Ordered Gather |       |       1 |
-                    -----------------------------------------------
-                    |  1 | S1  | └─Projection   |       |       4 |
-                    |* 2 | S1  |   └─Table Scan | t     |       4 |
-                    -----------------------------------------------
-
-                      1 - columns: [ts, a + 1 AS b]
-                      2 - filter: a > 0
-                          read after filter: ts
-
-                    Note
-                      - operation 0 restores scan order for the result
-                      - output ordered by ts
-                    """), plan);
+                        -----------------------------------------------
+                        | Id | Seg | Operation      | Table | Workers |
+                        -----------------------------------------------
+                        |  0 | S0  | Ordered Gather |       |       1 |
+                        -----------------------------------------------
+                        |  1 | S1  | └─Projection   |       |       4 |
+                        |* 2 | S1  |   └─Table Scan | t     |       4 |
+                        -----------------------------------------------
+                        
+                          1 - columns: [ts, a + 1 AS b]
+                          2 - filter: a > 0
+                              read after filter: ts
+                        
+                        Note
+                          - operation 0 restores scan order for the result
+                          - output ordered by ts
+                        """), plan);
                 TestUtils.printSql(compiler, context, "EXPLAIN (FORMAT ALL) SELECT ts, a + 1 AS b FROM t WHERE a > 0", plan);
                 TestUtils.assertEquals(explicitReads("QUERY PLAN\n" + """
-                    -----------------------------------------------
-                    | Id | Seg | Operation      | Table | Workers |
-                    -----------------------------------------------
-                    |  0 | S0  | Ordered Gather |       |       1 |
-                    -----------------------------------------------
-                    |  1 | S1  | └─Projection   |       |       4 |
-                    |* 2 | S1  |   └─Table Scan | t     |       4 |
-                    -----------------------------------------------
-
-                      0 - output: [ts TIMESTAMP, b INT]
-                      1 - columns: [ts, a + 1 AS b]
-                          output: [ts TIMESTAMP, b INT]
-                      2 - filter: a > 0
-                          read after filter: ts
-                          output: [ts TIMESTAMP, a INT]
-
-                    Note
-                      - operation 0 restores scan order for the result
-                      - output ordered by ts
-                    """), plan);
+                        -----------------------------------------------
+                        | Id | Seg | Operation      | Table | Workers |
+                        -----------------------------------------------
+                        |  0 | S0  | Ordered Gather |       |       1 |
+                        -----------------------------------------------
+                        |  1 | S1  | └─Projection   |       |       4 |
+                        |* 2 | S1  |   └─Table Scan | t     |       4 |
+                        -----------------------------------------------
+                        
+                          0 - output: [ts TIMESTAMP, b INT]
+                          1 - columns: [ts, a + 1 AS b]
+                              output: [ts TIMESTAMP, b INT]
+                          2 - filter: a > 0
+                              read after filter: ts
+                              output: [ts TIMESTAMP, a INT]
+                        
+                        Note
+                          - operation 0 restores scan order for the result
+                          - output ordered by ts
+                        """), plan);
                 TestUtils.printSql(compiler, context, "EXPLAIN SELECT * FROM t", plan);
                 TestUtils.assertEquals(explicitReads("QUERY PLAN\n" + """
-                    -----------------------------------------------
-                    | Id | Seg | Operation      | Table | Workers |
-                    -----------------------------------------------
-                    |  0 | S0  | Ordered Gather |       |       1 |
-                    -----------------------------------------------
-                    |  1 | S1  | └─Table Scan   | t     |       4 |
-                    -----------------------------------------------
-
-                    Note
-                      - operation 0 restores scan order for the result
-                      - output ordered by ts
-                    """), plan);
+                        -----------------------------------------------
+                        | Id | Seg | Operation      | Table | Workers |
+                        -----------------------------------------------
+                        |  0 | S0  | Ordered Gather |       |       1 |
+                        -----------------------------------------------
+                        |  1 | S1  | └─Table Scan   | t     |       4 |
+                        -----------------------------------------------
+                        
+                        Note
+                          - operation 0 restores scan order for the result
+                          - output ordered by ts
+                        """), plan);
                 TestUtils.printSql(compiler, context, "EXPLAIN SELECT * FROM t ORDER BY a LIMIT 3", plan);
                 TestUtils.assertEquals(explicitReads("QUERY PLAN\n" + """
-                    ------------------------------------------------
-                    | Id | Seg | Operation       | Table | Workers |
-                    ------------------------------------------------
-                    |  0 | S0  | Top K           |       |       1 |
-                    ------------------------------------------------
-                    |  1 | S1  | └─Partial Top K |       |       4 |
-                    |  2 | S1  |   └─Table Scan  | t     |       4 |
-                    ------------------------------------------------
-
-                      0 - keys: [a]
-                          limit: 3
-                    """), plan);
+                        ------------------------------------------------
+                        | Id | Seg | Operation       | Table | Workers |
+                        ------------------------------------------------
+                        |  0 | S0  | Top K           |       |       1 |
+                        ------------------------------------------------
+                        |  1 | S1  | └─Partial Top K |       |       4 |
+                        |  2 | S1  |   └─Table Scan  | t     |       4 |
+                        ------------------------------------------------
+                        
+                          0 - keys: [a]
+                              limit: 3
+                        """), plan);
                 Assert.assertEquals(1, count(compiler, context, "SELECT ts, a + 1 AS b FROM t WHERE a > 0"));
             } finally {
                 context.setQueryEngine(previousEngine);
@@ -5405,12 +5406,12 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
                     |  1 | S1  | └─Sample By    |            |       4 |
                     |  2 | S1  |   └─Table Scan | par_sample |       4 |
                     ----------------------------------------------------
-
+                    
                       1 - stride: 1m
                           keys: [ts]
                           values: [count()]
                           align: first observation
-
+                    
                     Note
                       - operation 0 restores scan order for the result
                       - output ordered by ts
@@ -5972,47 +5973,47 @@ public class BatchEngineSchedulerAndLifecycleTest extends AbstractBatchEngineTes
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, a INT) TIMESTAMP(ts) PARTITION BY DAY");
             assertExplain("SELECT ts, a + 1 AS b FROM t WHERE a > 0", """
-                            ---------------------------------------
-                            | Id | Operation    | Table | Workers |
-                            ---------------------------------------
-                            |  0 | Projection   |       |       1 |
-                            |* 1 | └─Table Scan | t     |       1 |
-                            ---------------------------------------
-
-                              0 - columns: [ts, a + 1 AS b]
-                              1 - filter: a > 0
-                                  read after filter: ts
-
-                            Note
-                              - output ordered by ts
-                            """);
+                    ---------------------------------------
+                    | Id | Operation    | Table | Workers |
+                    ---------------------------------------
+                    |  0 | Projection   |       |       1 |
+                    |* 1 | └─Table Scan | t     |       1 |
+                    ---------------------------------------
+                    
+                      0 - columns: [ts, a + 1 AS b]
+                      1 - filter: a > 0
+                          read after filter: ts
+                    
+                    Note
+                      - output ordered by ts
+                    """);
             assertExplain("SELECT a, ts FROM t WHERE ts IN '2024-01'", """
-                            ----------------------------------------
-                            | Id | Operation     | Table | Workers |
-                            ----------------------------------------
-                            |* 0 | Interval Scan | t     |       1 |
-                            ----------------------------------------
-
-                              0 - intervals: ts in [2024-01-01, 2024-02-01)
-
-                            Note
-                              - output ordered by ts
-                            """);
+                    ----------------------------------------
+                    | Id | Operation     | Table | Workers |
+                    ----------------------------------------
+                    |* 0 | Interval Scan | t     |       1 |
+                    ----------------------------------------
+                    
+                      0 - intervals: ts in [2024-01-01, 2024-02-01)
+                    
+                    Note
+                      - output ordered by ts
+                    """);
             assertExplain("SELECT * FROM (SELECT a + 1 AS b, ts FROM t) WHERE b > 2", """
-                            ---------------------------------------
-                            | Id | Operation    | Table | Workers |
-                            ---------------------------------------
-                            |  0 | Projection   |       |       1 |
-                            |* 1 | └─Table Scan | t     |       1 |
-                            ---------------------------------------
-
-                              0 - columns: [a + 1 AS b, ts]
-                              1 - filter: a + 1 > 2
-                                  read after filter: ts
-
-                            Note
-                              - output ordered by ts
-                            """);
+                    ---------------------------------------
+                    | Id | Operation    | Table | Workers |
+                    ---------------------------------------
+                    |  0 | Projection   |       |       1 |
+                    |* 1 | └─Table Scan | t     |       1 |
+                    ---------------------------------------
+                    
+                      0 - columns: [a + 1 AS b, ts]
+                      1 - filter: a + 1 > 2
+                          read after filter: ts
+                    
+                    Note
+                      - output ordered by ts
+                    """);
         });
     }
 

@@ -91,7 +91,8 @@ public final class JoinStepRules {
             switch (node) {
                 case ProjectPlan _, SortPlan _, WindowPlan _, LimitPlan _ -> node = node.inputAt(0);
                 // the scan holds what its intervals and keys leave of the predicate
-                case FilterPlan filter when isBound || PlanRules.predicateScan(filter) != null -> node = filter.getChild();
+                case FilterPlan filter when isBound || PlanRules.predicateScan(filter) != null ->
+                        node = filter.getChild();
                 case AggregatePlan aggregate when isBound -> {
                     if (aggregate.isSingleGroup()) {
                         return true;
@@ -368,7 +369,8 @@ public final class JoinStepRules {
                 && !hasObservedDrivingPlan(steps.getQuick(0).getInput(), observedCache)
                 && !hasObservedDrivingPlan(step.getInput(), observedCache)
                 && switch (step.getJoinType()) {
-            case CROSS, FULL_OUTER, INNER, LEFT_OUTER, RIGHT_OUTER -> canReportRows(steps.getQuick(0).getInput(), true) && canProbeInParallel(stepFilter(step));
+            case CROSS, FULL_OUTER, INNER, LEFT_OUTER, RIGHT_OUTER ->
+                    canReportRows(steps.getQuick(0).getInput(), true) && canProbeInParallel(stepFilter(step));
             default -> false;
         };
     }
@@ -493,7 +495,7 @@ public final class JoinStepRules {
      * {@code TimeStepPlanner#algorithm}.
      */
     public static StepChoice choose(ObjList<JoinInput> steps, int index, Parallelism parallelism, @Nullable String chainReason,
-                             @Nullable StepAlgorithm timeAlgorithm, boolean isLimited, boolean isBrief, ObjIntHashMap<LogicalPlan> observedCache) {
+                                    @Nullable StepAlgorithm timeAlgorithm, boolean isLimited, boolean isBrief, ObjIntHashMap<LogicalPlan> observedCache) {
         final JoinInput step = steps.getQuick(index);
         final JoinKind kind = step.getJoinType();
         final boolean isTimeSeries = kind.isTemporal() || step.isMarkout();
@@ -504,11 +506,11 @@ public final class JoinStepRules {
         if (timeAlgorithm != null) {
             final String reason = chainReason != null ? chainReason
                     : hasObservedDrivingStep(steps, index, observedCache)
-                            || hasObservedDrivingPlan(step.getInput(), observedCache)
-                            ? "passes its consumer's demand to an earlier step that cannot run in parallel"
-                    : timeAlgorithm == StepAlgorithm.SERIAL
-                            ? (isBrief ? "streams rows for a small LIMIT" : "sweeps ordered inputs without materializing the right side")
-                            : null;
+                    || hasObservedDrivingPlan(step.getInput(), observedCache)
+                      ? "passes its consumer's demand to an earlier step that cannot run in parallel"
+                      : timeAlgorithm == StepAlgorithm.SERIAL
+                        ? (isBrief ? "streams rows for a small LIMIT" : "sweeps ordered inputs without materializing the right side")
+                        : null;
             return new StepChoice(timeAlgorithm, reason != null ? parallelism.serial(reason) : parallelism.parallel(null));
         }
         final StepAlgorithm algorithm = isTimeSeries ? StepAlgorithm.SERIAL
@@ -562,7 +564,8 @@ public final class JoinStepRules {
      */
     private static boolean hasExtremes(int type) {
         return switch (ColumnType.tagOf(type)) {
-            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.FLOAT,
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.DATE,
+                 ColumnType.TIMESTAMP, ColumnType.FLOAT,
                  ColumnType.DOUBLE -> true;
             default -> false;
         };

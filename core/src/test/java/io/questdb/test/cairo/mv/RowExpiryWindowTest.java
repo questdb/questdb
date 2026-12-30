@@ -371,7 +371,7 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
                             |  1 | └─Latest By       |       |       1 |
                             |* 2 |   └─Interval Scan | mv    |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [k, v]
                               1 - keys: [k]
                                   timestamp: ts

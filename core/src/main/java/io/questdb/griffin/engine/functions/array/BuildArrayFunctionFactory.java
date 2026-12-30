@@ -236,7 +236,9 @@ public class BuildArrayFunctionFactory implements FallibleFunctionFactory {
 
     public interface Inputs {
         ArrayView array(int index, Record record);
+
         long size(Record record);
+
         double value(int index, Record record);
     }
 

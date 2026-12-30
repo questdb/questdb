@@ -122,7 +122,7 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
                                 |  1 | └─Cached Window |       |       1 |
                                 |  2 |   └─Table Scan  | t     |       1 |
                                 ------------------------------------------
-
+                                
                                   0 - columns: [x, y]
                                   1 - functions: [sum(x) AS y]
                                       partition by: [x IN (1, 3, 5, 7)]
@@ -161,7 +161,7 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | t     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: x IN (1, 3, 5)
                             """)
                     .returns("x\n1\n3\n");
@@ -177,7 +177,7 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | t     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: x IN (1, 3, 5) OR x < 0
                             """)
                     .returns("x\n1\n-2\n3\n");
@@ -585,7 +585,7 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
                                 |  2 |   └─Projection   |       |       1 |
                                 |  3 |     └─Table Scan | t     |       1 |
                                 -------------------------------------------
-
+                                
                                   0 - columns: [x]
                                   1 - filter: hour(ts2)%s > %d
                                   2 - columns: [x, dateadd('h', 1, ts) AS ts2]
@@ -615,7 +615,7 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
                                 |  2 |   └─Projection   |       |       1 |
                                 |  3 |     └─Table Scan | t     |       1 |
                                 -------------------------------------------
-
+                                
                                   0 - columns: [x]
                                   1 - filter: hour(ts2)%s > %d
                                   2 - columns: [x, dateadd('h', 1, ts) AS ts2]

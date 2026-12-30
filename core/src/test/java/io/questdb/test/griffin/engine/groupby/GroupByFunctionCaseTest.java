@@ -223,13 +223,13 @@ public class GroupByFunctionCaseTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |             |       1 |
                             |* 2 |   └─Interval Scan | spot_trades |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [candle_st, venue, num_ticks, quote_volume, quote_volume / SUM AS vwap]
                               1 - keys: [timestamp_floor_utc('1h', trade_timestamp, null, '00:00', null) AS candle_st, venue]
                                   values: [count() AS num_ticks, sum(qty * price) AS quote_volume, sum(qty) AS SUM]
                               2 - intervals: trade_timestamp in [2022-01-01, +inf)
                                   filter: instrument_key LIKE 'ETH_USD_S_%' AND venue IN ('CBS', 'FUS', 'LMX', 'BTS')
-
+                            
                             Note
                               - output ordered by candle_st
                             """)
@@ -317,7 +317,7 @@ public class GroupByFunctionCaseTest extends AbstractCairoTest {
                 |  0 | Group By     |       |       1 |
                 |  1 | └─Table Scan | test  |       1 |
                 ---------------------------------------
-
+                
                 """);
         if (keys != null) {
             batchPlanSink.put("  0 - keys: [").put(keys).put("]\n");

@@ -104,6 +104,7 @@ public class DoubleArrayPositionFunctionFactory implements FunctionFactory {
         final int index = Numbers.isNull(value) ? linearSearchNaN(array) : linearSearchValue(array, value);
         return index == Numbers.INT_NULL ? Numbers.INT_NULL : index + 1;
     }
+
     private static void checkOneDimensional(ArrayView array, int position) {
         if (array.getDimCount() != 1) {
             throw CairoException.nonCritical().position(position).put("array is not one-dimensional");

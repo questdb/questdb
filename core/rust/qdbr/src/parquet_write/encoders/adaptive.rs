@@ -72,6 +72,17 @@ const DELTA_MIN_TOTAL_DELTAS: usize = 32;
 /// Approximate per-block header overhead in bits (zigzag `min_delta` varint + 1 bit-width byte).
 const DELTA_BLOCK_HEADER_BITS: usize = 32;
 
+/// Maximum average bit-width for general `Int64` (`Long` / `GeoLong`) `DELTA_BINARY_PACKED`
+/// (requires >= 50% raw byte savings over 64-bit `PLAIN` before paying delta bit-unpacking).
+const DELTA_MAX_AVG_BITS_I64: usize = 32;
+
+/// Maximum average bit-width for temporal `Int64` (`Timestamp` / `Date`) `DELTA_BINARY_PACKED`.
+/// Microsecond timestamps correlated with the designated timestamp (e.g., timezone-shifted local
+/// event times +/-12h -> ~37-38 bit deltas, or client clock skew -> ~36-41 bit deltas) exceed 32
+/// bits because 1 hour is already 3.6e9 us (~32 bits), yet still save 31-44% raw bytes with
+/// SIMD-decoded `DELTA_BINARY_PACKED`, while random 64-bit values stay around 63-64 bits.
+const DELTA_MAX_AVG_BITS_TEMPORAL_I64: usize = 44;
+
 /// Number of contiguous sample windows for the floating-point `BYTE_STREAM_SPLIT` compression probe.
 const BSS_PROBE_WINDOWS: usize = 4;
 
@@ -111,13 +122,17 @@ pub(crate) fn select_non_dict_encoding(
             PhysicalType::Int64,
             ColumnTypeTag::Long | ColumnTypeTag::Date | ColumnTypeTag::Timestamp,
         ) => {
+            let max_avg_bits = match column_tag {
+                ColumnTypeTag::Timestamp | ColumnTypeTag::Date => DELTA_MAX_AVG_BITS_TEMPORAL_I64,
+                _ => DELTA_MAX_AVG_BITS_I64,
+            };
             let tier = Tier::detect();
             should_use_delta_with::<i64>(
                 columns,
                 first_partition_start,
                 last_partition_end,
                 total_rows,
-                32,
+                max_avg_bits,
                 |slice, state, _| {
                     dispatch(
                         tier,
@@ -132,7 +147,7 @@ pub(crate) fn select_non_dict_encoding(
                 first_partition_start,
                 last_partition_end,
                 total_rows,
-                32,
+                DELTA_MAX_AVG_BITS_I64,
             )
         }
         (PhysicalType::Int32, ColumnTypeTag::Int) => {
@@ -1046,6 +1061,139 @@ mod tests {
                 0,
                 127,
                 127,
+                CompressionOptions::Lz4Raw,
+                0.0,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn delta_probe_temporal_i64_selects_timezone_and_clock_skew_and_rejects_random_hashes() {
+        let n = 4_096usize;
+        let mut rng = 0x517C_C1B7_2722_0A95u64;
+        let base_us = 1_700_000_000_000_000i64;
+
+        // 1. Timezone-shifted microsecond TIMESTAMP (LocalEventTime-like: +/-12h offset -> ~37-38
+        //    bit deltas, well above 32 bits yet <= 44-bit temporal threshold) -> DeltaBinaryPacked.
+        let mut base = base_us;
+        let tz_shifted_ts: Vec<i64> = (0..n)
+            .map(|_| {
+                base += 1_000 + (next_u64(&mut rng) % 5_000) as i64;
+                let tz_hours = ((next_u64(&mut rng) % 25) as i64) - 12; // [-12h, +12h]
+                base + tz_hours * 3_600_000_000
+            })
+            .collect();
+        let col_tz =
+            make_column_with_top("local_ts", ColumnTypeTag::Timestamp, &tz_shifted_ts, 0, 0);
+        assert_eq!(
+            select_non_dict_encoding(
+                &pt_for(ColumnTypeTag::Timestamp),
+                ColumnTypeTag::Timestamp,
+                &[col_tz],
+                0,
+                n,
+                n,
+                CompressionOptions::Lz4Raw,
+                0.0,
+            ),
+            Some(Encoding::DeltaBinaryPacked)
+        );
+
+        // 2. Client clock-skew microsecond TIMESTAMP (+/-3 days skew -> ~40-41 bit deltas) -> DeltaBinaryPacked.
+        let mut base_skew = base_us;
+        let skew_ts: Vec<i64> = (0..n)
+            .map(|_| {
+                base_skew += 500;
+                let skew_us = ((next_u64(&mut rng) % 518_400_000_000) as i64) - 259_200_000_000;
+                base_skew + skew_us
+            })
+            .collect();
+        let col_skew = make_column_with_top("client_ts", ColumnTypeTag::Timestamp, &skew_ts, 0, 0);
+        assert_eq!(
+            select_non_dict_encoding(
+                &pt_for(ColumnTypeTag::Timestamp),
+                ColumnTypeTag::Timestamp,
+                &[col_skew],
+                0,
+                n,
+                n,
+                CompressionOptions::Lz4Raw,
+                0.0,
+            ),
+            Some(Encoding::DeltaBinaryPacked)
+        );
+
+        // 3. Correlated DATE column with ~37-bit millisecond delta span -> DeltaBinaryPacked.
+        let col_date = make_column_with_top("d", ColumnTypeTag::Date, &tz_shifted_ts, 0, 0);
+        assert_eq!(
+            select_non_dict_encoding(
+                &pt_for(ColumnTypeTag::Date),
+                ColumnTypeTag::Date,
+                &[col_date],
+                0,
+                n,
+                n,
+                CompressionOptions::Lz4Raw,
+                0.0,
+            ),
+            Some(Encoding::DeltaBinaryPacked)
+        );
+
+        // 4. Same ~38-bit jitter pattern stored as general LONG stays PLAIN (32-bit threshold).
+        let col_long_jitter =
+            make_column_with_top("noisy_long", ColumnTypeTag::Long, &tz_shifted_ts, 0, 0);
+        assert_eq!(
+            select_non_dict_encoding(
+                &pt_for(ColumnTypeTag::Long),
+                ColumnTypeTag::Long,
+                &[col_long_jitter],
+                0,
+                n,
+                n,
+                CompressionOptions::Lz4Raw,
+                0.0,
+            ),
+            None
+        );
+
+        // 5. Random 64-bit hashes (URLHash / UserID -> ~63-64 bit deltas) stay PLAIN for BOTH
+        //    Long and Timestamp tags.
+        let rand_hashes: Vec<i64> = (0..n)
+            .map(|_| {
+                let v = next_u64(&mut rng) as i64;
+                if v == i64::MIN {
+                    1
+                } else {
+                    v
+                }
+            })
+            .collect();
+        let col_hash_long =
+            make_column_with_top("url_hash", ColumnTypeTag::Long, &rand_hashes, 0, 0);
+        assert_eq!(
+            select_non_dict_encoding(
+                &pt_for(ColumnTypeTag::Long),
+                ColumnTypeTag::Long,
+                &[col_hash_long],
+                0,
+                n,
+                n,
+                CompressionOptions::Lz4Raw,
+                0.0,
+            ),
+            None
+        );
+        let col_hash_ts =
+            make_column_with_top("rand_ts", ColumnTypeTag::Timestamp, &rand_hashes, 0, 0);
+        assert_eq!(
+            select_non_dict_encoding(
+                &pt_for(ColumnTypeTag::Timestamp),
+                ColumnTypeTag::Timestamp,
+                &[col_hash_ts],
+                0,
+                n,
+                n,
                 CompressionOptions::Lz4Raw,
                 0.0,
             ),

@@ -162,7 +162,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  1 | └─Subquery #1  |         |       1 |
                             |  2 |   └─Table Scan | allowed |       1 |
                             -------------------------------------------
-
+                            
                               0 - filter: symbol IN (subquery #1)
                             """)
                     .assertsPlan("""
@@ -296,7 +296,7 @@ public class ViewQueryTest extends AbstractViewTest {
                     |* 7 | │   └─Table Scan | k     |       1 |
                     |* 8 | └─Table Scan     | k     |       1 |
                     -------------------------------------------
-
+                    
                       3 - filter: l > 1
                       4 - filter: l > 1
                       6 - filter: l > 1
@@ -588,7 +588,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |* 2 |   └─Table Scan    | table1 |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [ts, k, 'hohoho' AS red, v_max]
                               1 - keys: [ts, k]
                                   values: [max(v) AS v_max]
@@ -630,13 +630,13 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  2 |   └─Stream Group By |        |       1 |
                             |* 3 |     └─Table Scan    | table1 |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [ts, 1 AS one, 2 * v_max AS column]
                               1 - filter: v_max > 6
                               2 - keys: [ts]
                                   values: [max(v) AS v_max]
                               3 - filter: v > 5
-
+                            
                             Note
                               - output ordered by ts
                             """,
@@ -894,9 +894,9 @@ public class ViewQueryTest extends AbstractViewTest {
                             --------------------------------------
                             |* 0 | Table Scan | table1 |       1 |
                             --------------------------------------
-
+                            
                               0 - filter: v = 6
-
+                            
                             Note
                               - output ordered by ts
                             """,
@@ -927,9 +927,9 @@ public class ViewQueryTest extends AbstractViewTest {
                             --------------------------------------
                             |* 0 | Table Scan | table1 |       1 |
                             --------------------------------------
-
+                            
                               0 - filter: v = 5
-
+                            
                             Note
                               - output ordered by ts
                             """,
@@ -1541,7 +1541,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  11 |           └─Stream Group By   |                   |       1 |
                             |* 12 |             └─Table Scan      | Részvény_áíóúüűöő |       1 |
                             ---------------------------------------------------------------------
-
+                            
                                0 - columns: [t1.ts, t2.v_max]
                                1 - condition: t1.v = t2.v_max
                                4 - keys: [t2.ts, t2.k2, t2.v_max]
@@ -1718,7 +1718,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  0 | Stream Group By |        |       1 |
                             |* 1 | └─Table Scan    | table1 |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [ts, k]
                                   values: [max(v) AS v_max]
                               1 - filter: v > 5
@@ -1760,7 +1760,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  2 |   └─Stream Group By |        |       1 |
                             |* 3 |     └─Table Scan    | table1 |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [ts, 1 AS one, 2 * v_max AS column]
                               1 - filter: v_max > 6
                               2 - keys: [ts, k]
@@ -1810,7 +1810,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  0 | Stream Group By |        |       1 |
                             |* 1 | └─Table Scan    | table1 |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [ts, k]
                                   values: [max(v) AS v_max]
                               1 - filter: v > 5
@@ -1850,7 +1850,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |* 2 |   └─Table Scan    | table1 |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [ts, v_max]
                               1 - keys: [ts, k]
                                   values: [max(v) AS v_max]
@@ -1902,7 +1902,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  0 | Stream Group By |        |       1 |
                             |* 1 | └─Table Scan    | taBLe1 |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [ts, k]
                                   values: [max(v) AS v_max]
                               1 - filter: v > 5
@@ -1940,7 +1940,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |* 2 |   └─Table Scan    | taBLe1 |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [ts, v_max]
                               1 - keys: [ts, k]
                                   values: [max(v) AS v_max]
@@ -2106,14 +2106,14 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  3 |     └─Stream Group By |        |       1 |
                             |* 4 |       └─Table Scan    | table1 |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [ts, v_max]
                               1 - columns: [ts, v_max]
                               2 - filter: v_max > 6
                               3 - keys: [ts, k]
                                   values: [max(v) AS v_max]
                               4 - filter: v > 5
-
+                            
                             Note
                               - output ordered by ts
                             """,
@@ -2486,7 +2486,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  0 | Stream Group By |        |       1 |
                             |* 1 | └─Table Scan    | table1 |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [ts, k]
                                   values: [max(v) AS v_max]
                               1 - filter: v > 5
@@ -2521,7 +2521,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  0 | Stream Group By |        |       1 |
                             |* 1 | └─Table Scan    | table1 |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [ts, k]
                                   values: [max(v) AS v_max]
                               1 - filter: v > 5 AND k = 'k6'
@@ -2557,7 +2557,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  0 | Stream Group By |        |       1 |
                             |* 1 | └─Table Scan    | table1 |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [ts, k]
                                   values: [max(v) AS v_max]
                               1 - filter: v > 5 AND k IN ('k6', 'k8')
@@ -2592,7 +2592,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  0 | Stream Group By |        |       1 |
                             |* 1 | └─Table Scan    | table1 |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [ts, k]
                                   values: [max(v) AS v_max]
                               1 - filter: v > 5 AND k IN ('k6', 'k8') AND k = 'k8'
@@ -2652,7 +2652,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  4 |   └─Hash Build      |        |       1 |
                             |  5 |     └─Table Scan    | table2 |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [v1.ts, v1.v_max]
                               1 - condition: v1.v_max = t2.v
                               2 - keys: [ts, k]
@@ -2706,7 +2706,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  6 |         └─Stream Group By |        |       1 |
                             |* 7 |           └─Table Scan    | table1 |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - columns: [t1.ts, t2.v_max]
                               1 - condition: t1.v = t2.v_max
                               4 - columns: [v_max]
@@ -2761,7 +2761,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  6 |         └─Stream Group By |        |       1 |
                             |* 7 |           └─Table Scan    | table1 |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - columns: [t1.ts, t2.v_max]
                               1 - condition: t1.v = t2.v_max
                               4 - columns: [v_max]
@@ -2821,7 +2821,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  6 |       └─Stream Group By |        |       1 |
                             |* 7 |         └─Table Scan    | table1 |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [v11.ts, v11.k, v11.v_max, v12.ts AS ts1, v12.k AS k1, v12.v_max AS v_max1]
                               1 - condition: v11.v_max = v12.v_max
                               2 - keys: [ts, k]
@@ -2894,7 +2894,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  10 |             └─Stream Group By |        |       1 |
                             |* 11 |               └─Table Scan    | table1 |       1 |
                             ----------------------------------------------------------
-
+                            
                                0 - columns: [t1.ts, t2.v_max]
                                1 - condition: t1.v = t2.v_max
                                4 - columns: [v11.v_max]
@@ -2906,7 +2906,7 @@ public class ViewQueryTest extends AbstractViewTest {
                               10 - keys: [ts, k]
                                    values: [max(v) AS v_max]
                               11 - filter: v > 4
-
+                            
                             Note
                               - output ordered by ts
                             """,
@@ -3265,7 +3265,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  7 |     └─Stream Group By   |        |       1 |
                             |* 8 |       └─Table Scan      | table1 |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - keys: [ts, k2, v_max]
                                   values: []
                               2 - columns: [ts, k2::SYMBOL, v_max]
@@ -3329,7 +3329,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  7 |     └─Stream Group By   |        |       1 |
                             |* 8 |       └─Table Scan      | table1 |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - keys: [ts, v_max]
                                   values: []
                               2 - columns: [ts, v_max]
@@ -3403,7 +3403,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  11 |           └─Stream Group By   |        |       1 |
                             |* 12 |             └─Table Scan      | table1 |       1 |
                             ----------------------------------------------------------
-
+                            
                                0 - columns: [t1.ts, t2.v_max]
                                1 - condition: t1.v = t2.v_max
                                4 - keys: [t2.ts, t2.k2, t2.v_max]
@@ -3463,7 +3463,7 @@ public class ViewQueryTest extends AbstractViewTest {
                             |  2 |   └─Stream Group By |        |       1 |
                             |* 3 |     └─Table Scan    | table1 |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [ts, v_max]
                               1 - filter: v_max > 6
                               2 - keys: [ts, k]

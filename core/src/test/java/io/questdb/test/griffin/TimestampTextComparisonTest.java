@@ -1483,7 +1483,7 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                 |  3 |   └─Hash Build   |       |       1 |
                                 |* 4 |     └─Table Scan | x     |       1 |
                                 -------------------------------------------
-
+                                
                                   0 - columns: [x.v, x2.v AS v2]
                                   1 - condition: x.t2 = x2.t2
                                   2 - filter: x.t2 = timestamp_text_exact(:s, TIMESTAMP)
@@ -1556,7 +1556,7 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                 |  0 | Projection   |       |       1 |
                                 |* 1 | └─Table Scan | x     |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - columns: [v]
                                   1 - filter: t2 > timestamp_text_floor(:s, TIMESTAMP)
                                 """)
@@ -1576,7 +1576,7 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                 |  0 | Projection      |       |       1 |
                                 |* 1 | └─Interval Scan | x     |       1 |
                                 ------------------------------------------
-
+                                
                                   0 - columns: [v]
                                   1 - intervals: ts > timestamp_text_floor(:s, TIMESTAMP)
                                 """)
@@ -1596,7 +1596,7 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                 |  0 | Projection      |       |       1 |
                                 |* 1 | └─Interval Scan | x     |       1 |
                                 ------------------------------------------
-
+                                
                                   0 - columns: [v]
                                   1 - intervals: ts BETWEEN timestamp_text_symmetric(:s, TIMESTAMP) AND timestamp_text_symmetric(:e, TIMESTAMP)
                                 """)
@@ -1617,7 +1617,7 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                 |  0 | Projection      |       |       1 |
                                 |* 1 | └─Interval Scan | x     |       1 |
                                 ------------------------------------------
-
+                                
                                   0 - columns: [v]
                                   1 - intervals: (ts = timestamp_text_exact(:s, TIMESTAMP) OR ts = timestamp_text_exact(:e, TIMESTAMP))
                                 """)
@@ -1640,7 +1640,7 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                 |  0 | Projection      |       |       1 |
                                 |* 1 | └─Interval Scan | x     |       1 |
                                 ------------------------------------------
-
+                                
                                   0 - columns: [v]
                                   1 - intervals: dateadd('d', 1, ts) > timestamp_text_floor(:s, TIMESTAMP)
                                       filter: dateadd('d', 1, ts) > timestamp_text_floor(:s, TIMESTAMP)
@@ -1663,7 +1663,7 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                 |  0 | Projection      |       |       1 |
                                 |* 1 | └─Interval Scan | x     |       1 |
                                 ------------------------------------------
-
+                                
                                   0 - columns: [v]
                                   1 - intervals: ts > timestamp_text_floor(:s, TIMESTAMP)
                                       filter: t2 < timestamp_text_ceil(:e, TIMESTAMP)
@@ -1687,7 +1687,7 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                 |  1 | └─Projection   |       |       1 |
                                 |  2 |   └─Table Scan | x     |       1 |
                                 -----------------------------------------
-
+                                
                                   0 - limit: 1
                                   1 - columns: [dateadd('d', 1, timestamp_text(:s, TIMESTAMP_NS)) AS d]
                                 """)
@@ -1715,7 +1715,7 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                 |  0 | Sample By       |       |       1 |
                                 |* 1 | └─Interval Scan | x     |       1 |
                                 ------------------------------------------
-
+                                
                                   0 - stride: 1d
                                       keys: [ts]
                                       values: [count() AS c]
@@ -1723,7 +1723,7 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
                                       offset: '00:00'
                                       range: [:s, :e)
                                   1 - intervals: ts >= timestamp_text_ceil(:s, TIMESTAMP) AND ts < timestamp_text_ceil(:e, TIMESTAMP)
-
+                                
                                 Note
                                   - output ordered by ts
                                 """)

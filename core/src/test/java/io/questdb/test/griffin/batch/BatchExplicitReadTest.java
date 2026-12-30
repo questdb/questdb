@@ -1905,7 +1905,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     -------------------------------------
                     |* 0 | Table Scan | t     |       1 |
                     -------------------------------------
-
+                    
                       0 - filter: k > 1
                           %s
                           read after filter: l, v
@@ -1945,7 +1945,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     -------------------------------------
                     |  0 | Table Scan | t     |       1 |
                     -------------------------------------
-
+                    
                       0 - %s
                     """.formatted(expectedReadDetail()));
             assertExplain("SELECT * FROM t WHERE ts IN '1970-01-02'", """
@@ -1954,10 +1954,10 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     ----------------------------------------
                     |* 0 | Interval Scan | t     |       1 |
                     ----------------------------------------
-
+                    
                       0 - intervals: ts in [1970-01-02, 1970-01-03)
                           %s
-
+                    
                     Note
                       - output ordered by ts
                     """.formatted(expectedReadDetail()));

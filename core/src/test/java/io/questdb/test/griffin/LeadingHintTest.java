@@ -129,7 +129,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     |  8 |   │   └─Table Scan       | tk1   |       1 |
                     |  9 |   └─Table Scan           | tq    |       1 |
                     ---------------------------------------------------
-
+                    
                       0 - columns: [t.v, q.p, k1.x, k2.y]
                       1 - condition: t.k = q.k
                       2 - condition: t.k = k1.k
@@ -161,10 +161,10 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     |  3 |   └─Hash Build   |       |       1 |
                     |  4 |     └─Table Scan | jb    |       1 |
                     -------------------------------------------
-
+                    
                       0 - columns: [a.id AS aid, b.id AS bid]
                       1 - condition: a.k = b.k
-
+                    
                     Note
                       - leading(x y) ignored: no join has a different input for each name
                     """);
@@ -204,35 +204,35 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     union,
                     "Union All\n" + indent(chain3Plan(), 4) + indent(reversedChain3Plan("a", "b", "c"), 4),
                     """
-                    ------------------------------------------------
-                    |  Id | Operation            | Table | Workers |
-                    ------------------------------------------------
-                    |   0 | Union All            |       |       1 |
-                    |   1 | ├─Projection         |       |       1 |
-                    |*  2 | │ └─Hash Join        |       |       1 |
-                    |*  3 | │   ├─Hash Join      |       |       1 |
-                    |   4 | │   │ ├─Table Scan   | ja    |       1 |
-                    |   5 | │   │ └─Hash Build   |       |       1 |
-                    |   6 | │   │   └─Table Scan | jb    |       1 |
-                    |   7 | │   └─Hash Build     |       |       1 |
-                    |   8 | │     └─Table Scan   | jc    |       1 |
-                    |   9 | └─Projection         |       |       1 |
-                    |* 10 |   └─Hash Join        |       |       1 |
-                    |* 11 |     ├─Hash Join      |       |       1 |
-                    |  12 |     │ ├─Table Scan   | jc    |       1 |
-                    |  13 |     │ └─Hash Build   |       |       1 |
-                    |  14 |     │   └─Table Scan | jb    |       1 |
-                    |  15 |     └─Hash Build     |       |       1 |
-                    |  16 |       └─Table Scan   | ja    |       1 |
-                    ------------------------------------------------
-
-                       1 - columns: [a.id AS aid, b.id AS bid, c.id AS cid]
-                       2 - condition: b.m = c.m
-                       3 - condition: a.k = b.k
-                       9 - columns: [a.id AS aid, b.id AS bid, c.id AS cid]
-                      10 - condition: b.k = a.k
-                      11 - condition: c.m = b.m
-                    """
+                            ------------------------------------------------
+                            |  Id | Operation            | Table | Workers |
+                            ------------------------------------------------
+                            |   0 | Union All            |       |       1 |
+                            |   1 | ├─Projection         |       |       1 |
+                            |*  2 | │ └─Hash Join        |       |       1 |
+                            |*  3 | │   ├─Hash Join      |       |       1 |
+                            |   4 | │   │ ├─Table Scan   | ja    |       1 |
+                            |   5 | │   │ └─Hash Build   |       |       1 |
+                            |   6 | │   │   └─Table Scan | jb    |       1 |
+                            |   7 | │   └─Hash Build     |       |       1 |
+                            |   8 | │     └─Table Scan   | jc    |       1 |
+                            |   9 | └─Projection         |       |       1 |
+                            |* 10 |   └─Hash Join        |       |       1 |
+                            |* 11 |     ├─Hash Join      |       |       1 |
+                            |  12 |     │ ├─Table Scan   | jc    |       1 |
+                            |  13 |     │ └─Hash Build   |       |       1 |
+                            |  14 |     │   └─Table Scan | jb    |       1 |
+                            |  15 |     └─Hash Build     |       |       1 |
+                            |  16 |       └─Table Scan   | ja    |       1 |
+                            ------------------------------------------------
+                            
+                               1 - columns: [a.id AS aid, b.id AS bid, c.id AS cid]
+                               2 - condition: b.m = c.m
+                               3 - condition: a.k = b.k
+                               9 - columns: [a.id AS aid, b.id AS bid, c.id AS cid]
+                              10 - condition: b.k = a.k
+                              11 - condition: c.m = b.m
+                            """
             );
             assertRows("SELECT * FROM (" + union + ") ORDER BY aid, bid, cid", """
                     aid	bid	cid
@@ -377,7 +377,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     |  7 |         └─Hash Build   |       |       1 |
                     |  8 |           └─Table Scan | jc    |       1 |
                     -------------------------------------------------
-
+                    
                       0 - columns: [a.id AS aid, s.bid, s.cid]
                       1 - condition: a.k = s.k
                       4 - columns: [b.id AS bid, b.k, c.id AS cid]
@@ -578,7 +578,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     |   9 |   └─Hash Build       |       |       1 |
                     |  10 |     └─Table Scan     | jd    |       1 |
                     ------------------------------------------------
-
+                    
                        0 - columns: [a.id AS aid, b.id AS bid, c.id AS cid, d.id AS did]
                        1 - condition: c.n = d.n
                        3 - condition: b.m = c.m
@@ -624,7 +624,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     |  6 |   └─Hash Build     |       |       1 |
                     |  7 |     └─Table Scan   | jb    |       1 |
                     ---------------------------------------------
-
+                    
                       0 - columns: [a.id AS aid, b.id AS bid, c.id AS cid]
                       1 - condition: a.k = b.k
                       2 - condition: a.m = c.m
@@ -660,7 +660,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     |  6 |   └─Hash Build     |       |       1 |
                     |  7 |     └─Table Scan   | jb    |       1 |
                     ---------------------------------------------
-
+                    
                       0 - columns: [a.id AS aid, b.id AS bid, c.id AS cid]
                       1 - condition: a.k = b.k
                       2 - condition: c.m = a.m
@@ -697,7 +697,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     |  6 |   └─Hash Build     |       |       1 |
                     |  7 |     └─Table Scan   | jb    |       1 |
                     ---------------------------------------------
-
+                    
                       0 - columns: [a.id AS aid, b.id AS bid, d.id AS did]
                       1 - condition: a.k = b.k
                     """);
@@ -761,7 +761,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     |  6 |   └─Hash Build        |              |       1 |
                     |  7 |     └─Function Scan   | read_parquet |       1 |
                     -------------------------------------------------------
-
+                    
                       0 - columns: [a.id AS aid, b.id AS bid, c.id AS cid]
                       1 - condition: b.k = a.k
                       2 - condition: c.m = b.m
@@ -864,12 +864,12 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     |   9 |   └─Hash Build         |       |       1 |
                     |  10 |     └─Table Scan       | jc    |       1 |
                     --------------------------------------------------
-
+                    
                        0 - columns: [a.id AS aid, b.id AS bid, c.id AS cid]
                        1 - condition: b.m = c.m
                        2 - condition: a.k = b.k
                        5 - condition: b.m = _xQdbA0.m
-
+                    
                     Note
                       - operation 7 keeps the keys of its rows
                     """);
@@ -956,7 +956,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     |  7 |     └─Projection   |       |       1 |
                     |  8 |       └─Table Scan | jc    |       1 |
                     ---------------------------------------------
-
+                    
                       0 - columns: [a.id AS aid, b.id AS bid, l.id AS cid]
                       1 - condition: b.m = l.__qdb_outer_ref__0_m1
                       2 - condition: b.k = a.k
@@ -1056,7 +1056,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     |  7 |   └─Hash Build       |       |       1 |
                     |  8 |     └─Table Scan     | ja    |       1 |
                     -----------------------------------------------
-
+                    
                       0 - columns: [a.id AS aid, _xQdbA0.bid, s.id AS cid]
                       1 - condition: _xQdbA0.bk = a.k
                       2 - condition: s.m = _xQdbA0.bm
@@ -1108,7 +1108,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     |  7 |         └─Hash Build   |       |       1 |
                     |  8 |           └─Table Scan | jb    |       1 |
                     -------------------------------------------------
-
+                    
                       0 - columns: [a.id AS aid, s.bid, s.cid]
                       1 - condition: a.k = s.k
                       4 - columns: [b.id AS bid, b.k, c.id AS cid]
@@ -1144,7 +1144,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     |  7 |   └─Hash Build       |       |       1 |
                     |  8 |     └─Table Scan     | ja    |       1 |
                     -----------------------------------------------
-
+                    
                       0 - columns: [a.id AS aid, s.bid, s.cid]
                       1 - condition: s.k = a.k
                       2 - columns: [b.id AS bid, b.k, c.id AS cid]
@@ -1189,7 +1189,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     |   9 |   └─Hash Build       |       |       1 |
                     |  10 |     └─Table Scan     | jd    |       1 |
                     ------------------------------------------------
-
+                    
                        0 - columns: [a.id AS aid, b.id AS bid, c.id AS cid, d.id AS did]
                        1 - condition: c.n = d.n
                        2 - condition: b.m = c.m
@@ -1225,7 +1225,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     |   9 |   └─Hash Build       |       |       1 |
                     |  10 |     └─Table Scan     | ja    |       1 |
                     ------------------------------------------------
-
+                    
                        0 - columns: [a.id AS aid, b.id AS bid, c.id AS cid, d.id AS did]
                        1 - condition: b.k = a.k
                        2 - condition: c.m = b.m
@@ -1263,7 +1263,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     |  6 |   └─Hash Build     |       |       1 |
                     |  7 |     └─Table Scan   | jc    |       1 |
                     ---------------------------------------------
-
+                    
                       0 - columns: [a.id AS aid, b.id AS bid, c.id AS cid]
                       1 - condition: b.m = c.m
                       2 - condition: a.k = b.k
@@ -1285,7 +1285,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     |  6 |   └─Hash Build     |       |       1 |
                     |  7 |     └─Table Scan   | ja    |       1 |
                     ---------------------------------------------
-
+                    
                       0 - columns: [a.id AS aid, b.id AS bid, c.id AS cid]
                       1 - condition: b.k = a.k
                       2 - condition: c.m = b.m
@@ -1329,7 +1329,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     |   9 |   └─Hash Build       |       |       1 |
                     |  10 |     └─Table Scan     | jd    |       1 |
                     ------------------------------------------------
-
+                    
                        0 - columns: [a.id AS aid, b.id AS bid, c.id AS cid, d.id AS did]
                        1 - condition: c.n = d.n
                        2 - condition: b.k = a.k
@@ -1363,7 +1363,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     |   9 |   └─Hash Build       |       |       1 |
                     |  10 |     └─Table Scan     | jc    |       1 |
                     ------------------------------------------------
-
+                    
                        0 - columns: [a.id AS aid, b.id AS bid, c.id AS cid, d.id AS did]
                        1 - condition: b.m = c.m AND d.n = c.n
                        2 - condition: b.k = a.k
@@ -1406,7 +1406,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     |  14 |     └─Projection       |       |       1 |
                     |* 15 |       └─Table Scan     | jd    |       1 |
                     --------------------------------------------------
-
+                    
                        0 - columns: [a.id AS aid, b.id AS bid, c.id AS cid]
                        1 - condition: c.n = _xQdbA1.__qdb_outer_ref__1_n
                        2 - condition: c.n = _xQdbA0.__qdb_outer_ref__0_n
@@ -1416,7 +1416,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                       11 - columns: [id, n AS __qdb_outer_ref__0_n]
                       14 - columns: [n AS __qdb_outer_ref__1_n]
                       15 - filter: id = 33
-
+                    
                     Note
                       - operation 2 decides the filter from the minimum and the maximum of _xQdbA0.id per key
                       - operation 10 keeps a summary of its rows per key
@@ -1444,7 +1444,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                     |  14 |     └─Projection       |       |       1 |
                     |* 15 |       └─Table Scan     | jd    |       1 |
                     --------------------------------------------------
-
+                    
                        0 - columns: [a.id AS aid, b.id AS bid, c.id AS cid]
                        1 - condition: c.n = _xQdbA1.__qdb_outer_ref__1_n
                        2 - condition: c.n = _xQdbA0.__qdb_outer_ref__0_n
@@ -1454,7 +1454,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                       11 - columns: [id, n AS __qdb_outer_ref__0_n]
                       14 - columns: [n AS __qdb_outer_ref__1_n]
                       15 - filter: id = 33
-
+                    
                     Note
                       - operation 2 decides the filter from the minimum and the maximum of _xQdbA0.id per key
                       - operation 10 keeps a summary of its rows per key
@@ -1576,7 +1576,7 @@ public class LeadingHintTest extends AbstractBatchPlanTest {
                 |  6 |   └─Hash Build     |       |       1 |
                 |  7 |     └─Table Scan   | ja    |       1 |
                 ---------------------------------------------
-
+                
                   0 - columns: [%s.id AS aid, %s.id AS bid, %s.id AS cid]
                   1 - condition: %s.k = %s.k
                   2 - condition: %s.m = %s.m

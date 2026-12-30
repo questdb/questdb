@@ -339,7 +339,9 @@ public class BatchWaitingPredicateTest extends AbstractCairoTest {
         });
     }
 
-    /** Asserts how often {@code test_latched_counter()} ran, with both engines, as a consumer had each row of {@code sql}. */
+    /**
+     * Asserts how often {@code test_latched_counter()} ran, with both engines, as a consumer had each row of {@code sql}.
+     */
     private static void assertCalls(String sql, String expected) throws Exception {
         for (QueryEngine queryEngine : QueryEngine.values()) {
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
@@ -352,7 +354,9 @@ public class BatchWaitingPredicateTest extends AbstractCairoTest {
         }
     }
 
-    /** Asserts that both engines fail to execute {@code sql} with {@code message} at {@code position}. */
+    /**
+     * Asserts that both engines fail to execute {@code sql} with {@code message} at {@code position}.
+     */
     private static void assertFailure(String sql, int position, String message) throws Exception {
         for (QueryEngine queryEngine : QueryEngine.values()) {
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
@@ -381,7 +385,9 @@ public class BatchWaitingPredicateTest extends AbstractCairoTest {
         }
     }
 
-    /** Runs {@code test} on an engine whose queries run on four drivers, over 512 rows of {@code seq} in as many frames. */
+    /**
+     * Runs {@code test} on an engine whose queries run on four drivers, over 512 rows of {@code seq} in as many frames.
+     */
     private static void assertParallel(ParallelTest test) throws Exception {
         final TestWorkerPool pool = new TestWorkerPool("waiting-predicate", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
         assertMemoryLeak(() -> TestUtils.execute(pool, (local, _, context) -> {
@@ -393,7 +399,9 @@ public class BatchWaitingPredicateTest extends AbstractCairoTest {
         }, new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()), LOG));
     }
 
-    /** Asserts the rows of {@code factory}, which waits for a commit to {@code foo} that applies once it waits. */
+    /**
+     * Asserts the rows of {@code factory}, which waits for a commit to {@code foo} that applies once it waits.
+     */
     private static void assertRows(CairoEngine engine, SqlExecutionContext context, RecordCursorFactory factory, String expected) throws Exception {
         engine.execute("INSERT INTO foo VALUES (42)", context);
         final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(engine.verifyTableName("foo"));
@@ -468,7 +476,9 @@ public class BatchWaitingPredicateTest extends AbstractCairoTest {
         }
     }
 
-    /** How often {@code test_latched_counter()} ran as a consumer had read each of the first {@code maxRows} rows. */
+    /**
+     * How often {@code test_latched_counter()} ran as a consumer had read each of the first {@code maxRows} rows.
+     */
     private static StringSink calls(RecordCursorFactory factory, SqlExecutionContext context, int maxRows) throws Exception {
         final StringSink calls = new StringSink();
         final StringSink row = new StringSink();

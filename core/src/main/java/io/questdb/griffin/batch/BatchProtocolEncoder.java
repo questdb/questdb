@@ -232,12 +232,16 @@ public final class BatchProtocolEncoder implements QuietCloseable {
         );
     }
 
-    /** Bytes written to {@code outBuf} by the most recent {@code encode*} call. */
+    /**
+     * Bytes written to {@code outBuf} by the most recent {@code encode*} call.
+     */
     public long getLastBytesWritten() {
         return lastBytesWritten;
     }
 
-    /** Complete rows encoded by the most recent {@code encode*} call. */
+    /**
+     * Complete rows encoded by the most recent {@code encode*} call.
+     */
     public int getLastRowsWritten() {
         return lastRowsWritten;
     }

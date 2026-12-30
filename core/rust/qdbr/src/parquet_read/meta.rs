@@ -2924,8 +2924,8 @@ mod tests {
         // 1. Via ParquetDecoder::read_from_footer
         let dec_footer = ParquetDecoder::read_from_footer(allocator.clone(), &raw_footer).unwrap();
         assert!(dec_footer.metadata.has_page_index());
-        for rg_idx in 0..rg_count - 1 {
-            assert!(!dec_footer.metadata.row_groups[rg_idx].has_page_index());
+        for rg in dec_footer.metadata.row_groups.iter().take(rg_count - 1) {
+            assert!(!rg.has_page_index());
         }
         assert!(dec_footer.metadata.row_groups[rg_count - 1].has_page_index());
         assert_eq!(dec_footer.metadata.parsed_column_chunk_count(), 0);

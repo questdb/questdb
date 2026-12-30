@@ -187,8 +187,7 @@ public class BatchExplainUpgradesTest extends AbstractCairoTest {
             Assert.assertEquals(formatTime(wallNs), top.get("wallTime"));
             Assert.assertEquals(formatBytes(peakMem), top.get("peakMemory"));
 
-            @SuppressWarnings("unchecked")
-            final Map<String, Object> planNode = (Map<String, Object>) top.get("Plan");
+            @SuppressWarnings("unchecked") final Map<String, Object> planNode = (Map<String, Object>) top.get("Plan");
             Assert.assertEquals(cpuNs, sumTreeTimeNs(planNode));
 
             // Single-thread plan: CPU Time & Wall Time present, Seg omitted
@@ -200,8 +199,7 @@ public class BatchExplainUpgradesTest extends AbstractCairoTest {
 
             final String serialJson = explainJson(compiler, context, "EXPLAIN (ANALYZE, FORMAT JSON) SELECT /*+ parallel(1) */ k, sum(v) FROM t GROUP BY k");
             final Map<String, Object> serialTop = parseTopJsonObject(serialJson);
-            @SuppressWarnings("unchecked")
-            final Map<String, Object> serialRoot = (Map<String, Object>) serialTop.get("Plan");
+            @SuppressWarnings("unchecked") final Map<String, Object> serialRoot = (Map<String, Object>) serialTop.get("Plan");
             Assert.assertFalse("single-thread JSON must omit segment", serialRoot.containsKey("segment"));
             Assert.assertEquals(getLong(serialTop, "cpuTimeNs"), sumTreeTimeNs(serialRoot));
         });
@@ -224,15 +222,13 @@ public class BatchExplainUpgradesTest extends AbstractCairoTest {
             final String escapeSql = "SELECT k AS \"col\"\"1\", s FROM t WHERE s = 'a\"b\\c' OR s = 'line1\nline2\ttab'";
             final String escapeJson = explainJson(compiler, context, "EXPLAIN (FORMAT JSON) " + escapeSql);
             final Map<String, Object> escapeTop = parseTopJsonObject(escapeJson);
-            @SuppressWarnings("unchecked")
-            final Map<String, Object> escapeRoot = (Map<String, Object>) escapeTop.get("Plan");
+            @SuppressWarnings("unchecked") final Map<String, Object> escapeRoot = (Map<String, Object>) escapeTop.get("Plan");
             Assert.assertEquals("Ordered Gather", escapeRoot.get("Node Type"));
             Assert.assertEquals("S0", escapeRoot.get("segment"));
             // Verify JSON parsed cleanly and preserved quotes, backslashes, and control chars inside predicates
             final Map<String, Object> scanNode = findNodeByType(escapeRoot, "Table Scan");
             Assert.assertNotNull(scanNode);
-            @SuppressWarnings("unchecked")
-            final Map<String, Object> scanPreds = (Map<String, Object>) scanNode.get("predicates");
+            @SuppressWarnings("unchecked") final Map<String, Object> scanPreds = (Map<String, Object>) scanNode.get("predicates");
             Assert.assertNotNull(scanPreds);
             final String filter = (String) scanPreds.get("filter");
             TestUtils.assertContains(filter, "a\"b\\c");
@@ -251,8 +247,7 @@ public class BatchExplainUpgradesTest extends AbstractCairoTest {
                 Assert.assertTrue(prefix, top.containsKey("cpuTimeNs"));
                 Assert.assertTrue(prefix, top.containsKey("wallTimeNs"));
                 Assert.assertTrue(prefix, top.containsKey("peakMemoryBytes"));
-                @SuppressWarnings("unchecked")
-                final Map<String, Object> root = (Map<String, Object>) top.get("Plan");
+                @SuppressWarnings("unchecked") final Map<String, Object> root = (Map<String, Object>) top.get("Plan");
                 Assert.assertEquals("S0", root.get("segment"));
                 final Map<String, Object> hashJoin = findNodeByType(root, "Hash Join");
                 Assert.assertNotNull(prefix, hashJoin);
@@ -359,8 +354,7 @@ public class BatchExplainUpgradesTest extends AbstractCairoTest {
             Assert.assertFalse(plainTop.containsKey("cpuTimeNs"));
             Assert.assertFalse(plainTop.containsKey("wallTimeNs"));
             Assert.assertFalse(plainTop.containsKey("peakMemoryBytes"));
-            @SuppressWarnings("unchecked")
-            final Map<String, Object> plainScan = findNodeByType((Map<String, Object>) plainTop.get("Plan"), "Table Scan");
+            @SuppressWarnings("unchecked") final Map<String, Object> plainScan = findNodeByType((Map<String, Object>) plainTop.get("Plan"), "Table Scan");
             Assert.assertNotNull(plainScan);
             Assert.assertFalse(plainScan.containsKey("readMode"));
             Assert.assertFalse(plainScan.containsKey("bytesRead"));
@@ -689,32 +683,27 @@ public class BatchExplainUpgradesTest extends AbstractCairoTest {
         final Map<String, Object> plan = planOf(top);
         Assert.assertEquals("node note with \"quote\", \\slash, \b\f\r\n\t and \uD83D\uDE80", plan.get("note"));
 
-        @SuppressWarnings("unchecked")
-        final Map<String, Object> details = (Map<String, Object>) plan.get("details");
+        @SuppressWarnings("unchecked") final Map<String, Object> details = (Map<String, Object>) plan.get("details");
         Assert.assertNotNull(details);
         Assert.assertEquals(controlsStr, details.get("controls"));
         Assert.assertEquals(surrogateStr, details.get("surrogate"));
         Assert.assertEquals("", details.get("empty"));
         Assert.assertTrue(details.containsKey("nullable"));
         Assert.assertNull(details.get("nullable"));
-        @SuppressWarnings("unchecked")
-        final List<Object> mixed = (List<Object>) details.get("mixed");
+        @SuppressWarnings("unchecked") final List<Object> mixed = (List<Object>) details.get("mixed");
         Assert.assertEquals(2, mixed.size());
         Assert.assertEquals("first", mixed.get(0));
         Assert.assertNull(mixed.get(1));
 
-        @SuppressWarnings("unchecked")
-        final Map<String, Object> preds = (Map<String, Object>) plan.get("predicates");
+        @SuppressWarnings("unchecked") final Map<String, Object> preds = (Map<String, Object>) plan.get("predicates");
         Assert.assertNotNull(preds);
-        @SuppressWarnings("unchecked")
-        final List<Object> filters = (List<Object>) preds.get("filter");
+        @SuppressWarnings("unchecked") final List<Object> filters = (List<Object>) preds.get("filter");
         Assert.assertEquals(3, filters.size());
         Assert.assertEquals("a > 1", filters.get(0));
         Assert.assertEquals("b < 2", filters.get(1));
         Assert.assertEquals("c = '" + controlsStr + "'", filters.get(2));
 
-        @SuppressWarnings("unchecked")
-        final List<Object> notes = (List<Object>) top.get("notes");
+        @SuppressWarnings("unchecked") final List<Object> notes = (List<Object>) top.get("notes");
         Assert.assertNotNull(notes);
         Assert.assertEquals(4, notes.size());
         Assert.assertEquals("plan note 1", notes.get(0));
@@ -1285,8 +1274,7 @@ public class BatchExplainUpgradesTest extends AbstractCairoTest {
 
     private static void assertNoSegmentKeys(Map<String, Object> node) {
         Assert.assertFalse("unexpected segment key on " + node.get("Node Type"), node.containsKey("segment"));
-        @SuppressWarnings("unchecked")
-        final List<Map<String, Object>> children = (List<Map<String, Object>>) node.get("Plans");
+        @SuppressWarnings("unchecked") final List<Map<String, Object>> children = (List<Map<String, Object>>) node.get("Plans");
         if (children != null) {
             for (Map<String, Object> child : children) {
                 assertNoSegmentKeys(child);
@@ -1328,8 +1316,7 @@ public class BatchExplainUpgradesTest extends AbstractCairoTest {
         final Object seg = node.get("segment");
         Assert.assertNotNull("missing segment on " + node.get("Node Type"), seg);
         out.add((String) seg);
-        @SuppressWarnings("unchecked")
-        final List<Map<String, Object>> children = (List<Map<String, Object>>) node.get("Plans");
+        @SuppressWarnings("unchecked") final List<Map<String, Object>> children = (List<Map<String, Object>>) node.get("Plans");
         if (children != null) {
             for (Map<String, Object> child : children) {
                 collectJsonSegments(child, out);

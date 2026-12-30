@@ -181,7 +181,9 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
         return true;
     }
 
-    /** Copies a published frame descriptor into a cache the consumer can read independently. */
+    /**
+     * Copies a published frame descriptor into a cache the consumer can read independently.
+     */
     public void appendFrame(PageFrameAddressCache source, int frame) {
         assert source.columnCount == columnCount;
         assert source.hasCustomFrames == hasCustomFrames;

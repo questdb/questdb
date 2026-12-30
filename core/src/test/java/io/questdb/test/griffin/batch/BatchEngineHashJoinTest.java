@@ -658,7 +658,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     |  4 |     └─Hash Build    |       |       1 |
                     |  5 |       └─Table Scan  | r     |       1 |
                     ----------------------------------------------
-
+                    
                       0 - keys: [k]
                       1 - columns: [r.k, f.k AS k1]
                       2 - condition: f.lk = r.lk
@@ -1257,7 +1257,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     |  3 |   └─Hash Build   |       |       1 |
                     |  4 |     └─Empty Scan |       |       1 |
                     -------------------------------------------
-
+                    
                       0 - columns: [r.k, l.k AS k1]
                       1 - condition: r.lk = l.lk
                           filter: false
@@ -3936,7 +3936,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     |  3 |   └─Hash Build   |       |       1 |
                     |  4 |     └─Table Scan | u     |       1 |
                     -------------------------------------------
-
+                    
                       0 - columns: [t.id, u.v]
                       1 - condition: t.k = u.k AND t.j = u.j
                     """);
@@ -3950,7 +3950,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     |  3 |   └─Hash Build   |       |       1 |
                     |* 4 |     └─Table Scan | u     |       1 |
                     -------------------------------------------
-
+                    
                       0 - columns: [t.id, u.v]
                       1 - condition: t.k = u.k
                       2 - filter: t.id > 1
@@ -3969,7 +3969,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     |  4 |     └─Build        |       |       1 |
                     |  5 |       └─Table Scan | u     |       1 |
                     ---------------------------------------------
-
+                    
                       0 - columns: [t.id, u.v]
                       1 - filter: t.id + u.v > 5
                     """);
@@ -3985,12 +3985,12 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     |  5 |   └─Hash Build     |       |       1 |
                     |  6 |     └─Table Scan   | w     |       1 |
                     ---------------------------------------------
-
+                    
                       0 - columns: [t.id, u.v, w.c]
                       1 - condition: t.j = w.j
                       2 - condition: t.k = u.k
                           filter: t.id < u.v
-
+                    
                     Note
                       - operation 2 builds the input that reports fewer rows when it executes and probes the other
                     """);
@@ -4004,7 +4004,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     |  3 |   └─Build               |       |       1 |
                     |  4 |     └─Table Scan        | t     |       1 |
                     --------------------------------------------------
-
+                    
                       0 - columns: [t.id, u.v]
                       1 - filter: t.id > u.v
                     """);
@@ -4018,10 +4018,10 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     |  3 |   └─Hash Build   |       |       1 |
                     |  4 |     └─Table Scan | u     |       1 |
                     -------------------------------------------
-
+                    
                       0 - columns: [t.ts, u.v]
                       1 - condition: t.k = u.k
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -4375,7 +4375,9 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
         });
     }
 
-    /** One driver cuts the rows of a LIMIT, and those of the plan filter and compute them for the join over it. */
+    /**
+     * One driver cuts the rows of a LIMIT, and those of the plan filter and compute them for the join over it.
+     */
     @Test
     public void testJoinSideOverALimitIsFilteredInDrivers() throws Exception {
         runParallel(4, (engine, compiler, context) -> {
@@ -4912,7 +4914,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     |  6 |   └─Build          |       |       1 |
                     |* 7 |     └─Table Scan   | c     |       1 |
                     ---------------------------------------------
-
+                    
                       0 - columns: [a.k, c.y, d.k AS dk]
                       2 - condition: a.x = d.k
                       7 - filter: c.y > 10
@@ -4931,7 +4933,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     |  7 |   └─Build                    |               |       1 |
                     |  8 |     └─Function Scan          | long_sequence |       1 |
                     ---------------------------------------------------------------
-
+                    
                       0 - columns: [a.k, d.w]
                       2 - filter: coalesce(a.k, 0) + d.w > 3
                       3 - filter: a.x < d.w
@@ -5201,7 +5203,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                     |* 10 | S4  |               └─Filter          |              |       4 |
                     |* 11 | S4  |                 └─Function Scan | read_parquet |       4 |
                     ------------------------------------------------------------------------
-
+                    
                        1 - keys: [prio]
                        3 - keys: [o.prio]
                            values: [count() AS c]
@@ -5213,7 +5215,7 @@ public class BatchEngineHashJoinTest extends AbstractBatchEngineTest {
                       10 - filter: flag > 1 AND ok > 10
                       11 - path: 'li.parquet'
                            dictionary filter: flag > 1 AND ok > 10
-
+                    
                     Note
                       - operation 0 restores sort order for the result
                       - operation 3 merges partial groups

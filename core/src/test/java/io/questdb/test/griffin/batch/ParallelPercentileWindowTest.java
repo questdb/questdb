@@ -58,64 +58,64 @@ public class ParallelPercentileWindowTest extends AbstractCairoTest {
                     engine.execute("DROP TABLE IF EXISTS r_ties", context);
                     engine.execute(
                             """
-                            CREATE TABLE r_reg AS (
-                                SELECT
-                                    x,
-                                    timestamp_sequence('2024-01-01', 1_000_000) ts_reg,
-                                    CASE
-                                        WHEN x % 5 = 0 THEN 0
-                                        WHEN x = 1 THEN 1
-                                        WHEN x BETWEEN 2 AND 11 THEN 2
-                                        ELSE 3
-                                    END::INT grp,
-                                    CASE
-                                        WHEN x BETWEEN 2 AND 11 THEN NULL
-                                        WHEN x % 17 = 0 THEN -0.0
-                                        WHEN x % 19 = 0 THEN 0.0
-                                        WHEN x % 7 = 0 THEN (x * 13 % 251) / 2.0
-                                        ELSE NULL
-                                    END d,
-                                    CASE
-                                        WHEN x BETWEEN 2 AND 11 THEN NULL
-                                        WHEN x % 9 = 0 THEN x * 3 - 500
-                                        ELSE NULL
-                                    END l,
-                                    CASE
-                                        WHEN x BETWEEN 2 AND 11 THEN NULL
-                                        WHEN x % 11 = 0 THEN (x % 97)::INT
-                                        ELSE NULL
-                                    END i,
-                                    CASE
-                                        WHEN x BETWEEN 2 AND 11 THEN NULL
-                                        WHEN x % 13 = 0 THEN (x * 1_000_000L)::TIMESTAMP
-                                        ELSE NULL
-                                    END t_val
-                                FROM long_sequence(1_500)
-                            ) TIMESTAMP(ts_reg)
-                            """,
+                                    CREATE TABLE r_reg AS (
+                                        SELECT
+                                            x,
+                                            timestamp_sequence('2024-01-01', 1_000_000) ts_reg,
+                                            CASE
+                                                WHEN x % 5 = 0 THEN 0
+                                                WHEN x = 1 THEN 1
+                                                WHEN x BETWEEN 2 AND 11 THEN 2
+                                                ELSE 3
+                                            END::INT grp,
+                                            CASE
+                                                WHEN x BETWEEN 2 AND 11 THEN NULL
+                                                WHEN x % 17 = 0 THEN -0.0
+                                                WHEN x % 19 = 0 THEN 0.0
+                                                WHEN x % 7 = 0 THEN (x * 13 % 251) / 2.0
+                                                ELSE NULL
+                                            END d,
+                                            CASE
+                                                WHEN x BETWEEN 2 AND 11 THEN NULL
+                                                WHEN x % 9 = 0 THEN x * 3 - 500
+                                                ELSE NULL
+                                            END l,
+                                            CASE
+                                                WHEN x BETWEEN 2 AND 11 THEN NULL
+                                                WHEN x % 11 = 0 THEN (x % 97)::INT
+                                                ELSE NULL
+                                            END i,
+                                            CASE
+                                                WHEN x BETWEEN 2 AND 11 THEN NULL
+                                                WHEN x % 13 = 0 THEN (x * 1_000_000L)::TIMESTAMP
+                                                ELSE NULL
+                                            END t_val
+                                        FROM long_sequence(1_500)
+                                    ) TIMESTAMP(ts_reg)
+                                    """,
                             context
                     );
                     engine.execute(
                             """
-                            CREATE TABLE r_ties AS (
-                                SELECT
-                                    x,
-                                    CASE
-                                        WHEN x <= 10 THEN 0L::TIMESTAMP
-                                        WHEN x <= 220 THEN 10_000_000L::TIMESTAMP
-                                        ELSE (((x - 220) / 4) * 5_000_000L + 20_000_000L)::TIMESTAMP
-                                    END ts_ties,
-                                    CASE
-                                        WHEN x % 7 = 0 THEN (x * 13 % 251) / 2.0
-                                        ELSE NULL
-                                    END d,
-                                    CASE
-                                        WHEN x % 11 = 0 THEN (x % 97)::INT
-                                        ELSE NULL
-                                    END i
-                                FROM long_sequence(1_500)
-                            ) TIMESTAMP(ts_ties)
-                            """,
+                                    CREATE TABLE r_ties AS (
+                                        SELECT
+                                            x,
+                                            CASE
+                                                WHEN x <= 10 THEN 0L::TIMESTAMP
+                                                WHEN x <= 220 THEN 10_000_000L::TIMESTAMP
+                                                ELSE (((x - 220) / 4) * 5_000_000L + 20_000_000L)::TIMESTAMP
+                                            END ts_ties,
+                                            CASE
+                                                WHEN x % 7 = 0 THEN (x * 13 % 251) / 2.0
+                                                ELSE NULL
+                                            END d,
+                                            CASE
+                                                WHEN x % 11 = 0 THEN (x % 97)::INT
+                                                ELSE NULL
+                                            END i
+                                        FROM long_sequence(1_500)
+                                    ) TIMESTAMP(ts_ties)
+                                    """,
                             context
                     );
 
@@ -170,15 +170,15 @@ public class ParallelPercentileWindowTest extends AbstractCairoTest {
             TestUtils.execute(pool, (engine, compiler, context) -> {
                 engine.execute(
                         """
-                        CREATE TABLE t AS (
-                            SELECT
-                                timestamp_sequence('2024-01-01', 1_000_000) ts,
-                                x v,
-                                (x * 1_000_003 % 999_983) / 100.0 d,
-                                150.0 + ((x * 7_919) % 10_007) * 1e-7 d_narrow
-                            FROM long_sequence(180_000)
-                        ) TIMESTAMP(ts) PARTITION BY DAY
-                        """,
+                                CREATE TABLE t AS (
+                                    SELECT
+                                        timestamp_sequence('2024-01-01', 1_000_000) ts,
+                                        x v,
+                                        (x * 1_000_003 % 999_983) / 100.0 d,
+                                        150.0 + ((x * 7_919) % 10_007) * 1e-7 d_narrow
+                                    FROM long_sequence(180_000)
+                                ) TIMESTAMP(ts) PARTITION BY DAY
+                                """,
                         context
                 );
                 final String sql = "SELECT min(p), max(q) FROM ("
@@ -221,42 +221,42 @@ public class ParallelPercentileWindowTest extends AbstractCairoTest {
                     // and parallel WholePartition, while 1 worker takes the zero-tax direct fast path.
                     engine.execute(
                             """
-                            CREATE TABLE t AS (
-                                SELECT
-                                    timestamp_sequence('2024-01-01', 1_000_000) ts,
-                                    x,
-                                    CASE
-                                        WHEN x <= 165_000 THEN 1
-                                        WHEN x <= 170_000 THEN 2
-                                        WHEN x = 170_001 THEN 3
-                                        WHEN x <= 170_011 THEN 4
-                                        ELSE (5 + (x % 50))::INT
-                                    END::INT grp,
-                                    CASE
-                                        WHEN x BETWEEN 170_002 AND 170_011 THEN NULL
-                                        WHEN x % 23 = 0 THEN NULL
-                                        WHEN x % 1009 = 0 THEN -0.0
-                                        WHEN x % 1013 = 0 THEN 0.0
-                                        ELSE ((x * 7_919) % 10_007) / 10.0 - 500.0
-                                    END d,
-                                    CASE
-                                        WHEN x = 1 THEN -1e12
-                                        WHEN x = 2 THEN 1e12
-                                        WHEN x % 29 = 0 THEN NULL
-                                        ELSE 100.0 + ((x * 31) % 1_000) * 1e-6
-                                    END d_narrow,
-                                    CASE
-                                        WHEN x BETWEEN 170_002 AND 170_011 THEN NULL
-                                        WHEN x % 19 = 0 THEN NULL
-                                        ELSE (x * 4_999) % 50_003 - 25_000
-                                    END l,
-                                    CASE
-                                        WHEN x % 31 = 0 THEN NULL
-                                        ELSE (x % 401)::DOUBLE
-                                    END d_ties
-                                FROM long_sequence(180_000)
-                            ) TIMESTAMP(ts) PARTITION BY DAY
-                            """,
+                                    CREATE TABLE t AS (
+                                        SELECT
+                                            timestamp_sequence('2024-01-01', 1_000_000) ts,
+                                            x,
+                                            CASE
+                                                WHEN x <= 165_000 THEN 1
+                                                WHEN x <= 170_000 THEN 2
+                                                WHEN x = 170_001 THEN 3
+                                                WHEN x <= 170_011 THEN 4
+                                                ELSE (5 + (x % 50))::INT
+                                            END::INT grp,
+                                            CASE
+                                                WHEN x BETWEEN 170_002 AND 170_011 THEN NULL
+                                                WHEN x % 23 = 0 THEN NULL
+                                                WHEN x % 1009 = 0 THEN -0.0
+                                                WHEN x % 1013 = 0 THEN 0.0
+                                                ELSE ((x * 7_919) % 10_007) / 10.0 - 500.0
+                                            END d,
+                                            CASE
+                                                WHEN x = 1 THEN -1e12
+                                                WHEN x = 2 THEN 1e12
+                                                WHEN x % 29 = 0 THEN NULL
+                                                ELSE 100.0 + ((x * 31) % 1_000) * 1e-6
+                                            END d_narrow,
+                                            CASE
+                                                WHEN x BETWEEN 170_002 AND 170_011 THEN NULL
+                                                WHEN x % 19 = 0 THEN NULL
+                                                ELSE (x * 4_999) % 50_003 - 25_000
+                                            END l,
+                                            CASE
+                                                WHEN x % 31 = 0 THEN NULL
+                                                ELSE (x % 401)::DOUBLE
+                                            END d_ties
+                                        FROM long_sequence(180_000)
+                                    ) TIMESTAMP(ts) PARTITION BY DAY
+                                    """,
                             context
                     );
 
@@ -370,17 +370,17 @@ public class ParallelPercentileWindowTest extends AbstractCairoTest {
                     // - Task 2 (131,073..150,000): non-null at 136_000 (>4,096-row gap into Task 2) and 150_000
                     engine.execute(
                             """
-                            CREATE TABLE lvl2_t AS (
-                                SELECT
-                                    x,
-                                    timestamp_sequence('2024-01-01', 1_000_000) ts,
-                                    CASE
-                                        WHEN x IN (1, 4_501, 65_536, 136_000, 150_000) THEN x * 1.5
-                                        ELSE NULL
-                                    END d
-                                FROM long_sequence(150_000)
-                            ) TIMESTAMP(ts) PARTITION BY DAY
-                            """,
+                                    CREATE TABLE lvl2_t AS (
+                                        SELECT
+                                            x,
+                                            timestamp_sequence('2024-01-01', 1_000_000) ts,
+                                            CASE
+                                                WHEN x IN (1, 4_501, 65_536, 136_000, 150_000) THEN x * 1.5
+                                                ELSE NULL
+                                            END d
+                                        FROM long_sequence(150_000)
+                                    ) TIMESTAMP(ts) PARTITION BY DAY
+                                    """,
                             context
                     );
 

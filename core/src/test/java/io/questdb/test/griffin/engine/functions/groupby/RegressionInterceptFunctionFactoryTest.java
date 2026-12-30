@@ -135,7 +135,7 @@ public class RegressionInterceptFunctionFactoryTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | tbl1  |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [regr_intercept(y, x)]
                             """)
                     .assertsPlan("""

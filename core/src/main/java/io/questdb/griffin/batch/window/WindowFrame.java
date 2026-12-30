@@ -351,8 +351,7 @@ final class WindowFrame {
         final boolean isInverted = switch (loKind) {
             case NativeWindow.BOUND_PRECEDING ->
                     hiKind == NativeWindow.BOUND_PRECEDING && Long.compareUnsigned(loL0, hiL0) < 0;
-            case NativeWindow.BOUND_CURRENT_ROW ->
-                    hiKind == NativeWindow.BOUND_PRECEDING && hiL0 != 0;
+            case NativeWindow.BOUND_CURRENT_ROW -> hiKind == NativeWindow.BOUND_PRECEDING && hiL0 != 0;
             case NativeWindow.BOUND_FOLLOWING -> switch (hiKind) {
                 case NativeWindow.BOUND_PRECEDING -> loL0 != 0 || hiL0 != 0;
                 case NativeWindow.BOUND_CURRENT_ROW -> loL0 != 0;

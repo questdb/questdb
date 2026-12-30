@@ -1961,10 +1961,9 @@ final class WindowBinder implements Mutable {
 
     private static byte toLoBoundKind(WindowExpression syntax) {
         return switch (syntax.getRowsLoKind()) {
-            case WindowExpression.PRECEDING ->
-                    syntax.getRowsLoExpr() == null || syntax.getRowsLo() == Long.MIN_VALUE
-                            ? WindowSpec.BOUND_UNBOUNDED_PRECEDING
-                            : WindowSpec.BOUND_PRECEDING;
+            case WindowExpression.PRECEDING -> syntax.getRowsLoExpr() == null || syntax.getRowsLo() == Long.MIN_VALUE
+                    ? WindowSpec.BOUND_UNBOUNDED_PRECEDING
+                    : WindowSpec.BOUND_PRECEDING;
             case WindowExpression.FOLLOWING -> WindowSpec.BOUND_FOLLOWING;
             default -> WindowSpec.BOUND_CURRENT_ROW;
         };
@@ -1978,8 +1977,9 @@ final class WindowBinder implements Mutable {
                  ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
                  ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> {
             }
-            default -> throw SqlException.$(orderPos, "RANGE with offset PRECEDING/FOLLOWING is not supported for ORDER BY type: ")
-                    .put(ColumnType.nameOf(orderType));
+            default ->
+                    throw SqlException.$(orderPos, "RANGE with offset PRECEDING/FOLLOWING is not supported for ORDER BY type: ")
+                            .put(ColumnType.nameOf(orderType));
         }
     }
 

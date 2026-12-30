@@ -4280,7 +4280,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                             |  6 |     └─Hash Build         |       |       1 |
                             |  7 |       └─Table Scan       | t     |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [a.k]
                               1 - filter: a.v1 = $1 AND a.v2 = $2
                               2 - condition: a.k = b.k

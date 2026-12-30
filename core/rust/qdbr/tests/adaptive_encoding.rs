@@ -199,7 +199,11 @@ fn adaptive_selection_matrix_all_types_v1_and_v2() {
     let mono_short: Vec<i16> = (0..n).map(|i| (i as i16).wrapping_mul(3)).collect();
     let mono_char: Vec<u16> = (0..n).map(|i| 32 + (i as u16 % 10_000)).collect();
     let mono_geoshort: Vec<i16> = (0..n).map(|i| (i % 30_000) as i16).collect();
-    // Smooth random walk for Byte / GeoByte (high distinctness > 16 so dict rejects, small step <= 3)
+    // Smooth walk for Byte / GeoByte: 1-byte native types are stored as 4-byte INT32 in Parquet
+    // and have at most 256 distinct values, so M2 raises their adaptive dictionary cap to 256
+    // (<= 8-bit keys = 1/4 of raw INT32 storage, unlocking LAYOUT_DICT + DictionaryFilter) on
+    // normal row groups (`n = 4_096`). Smaller row groups where distinctness exceeds `total_rows / 4`
+    // fall through to `DELTA_BINARY_PACKED` (verified separately below).
     let mut b_acc = 0i8;
     let mono_byte: Vec<i8> = (0..n)
         .map(|i| {
@@ -388,12 +392,22 @@ fn adaptive_selection_matrix_all_types_v1_and_v2() {
 
             let ctx = format!("v={version:?} codec={codec_name}");
 
-            // 0..=12: monotonic integer/timestamp/date/ipv4/geo -> DELTA_BINARY_PACKED
-            for col_idx in 0..=12 {
+            // 0..=10: monotonic integer/timestamp/date/ipv4/short/char/geo -> DELTA_BINARY_PACKED
+            for col_idx in 0..=10 {
                 assert!(
                     has_encoding(&pq, 0, col_idx, Pq2Encoding::DeltaBinaryPacked),
                     "{ctx} col {col_idx} expected DELTA_BINARY_PACKED, got {:?}",
                     column_encodings(&pq, 0, col_idx)
+                );
+            }
+            // 11..=12: 1-byte Byte / GeoByte at n=4_096 (<= 256 distinct values vs 4-byte INT32
+            // storage) -> RLE_DICTIONARY / PLAIN_DICTIONARY
+            for col_idx in 11..=12 {
+                let encs = column_encodings(&pq, 0, col_idx);
+                assert!(
+                    encs.contains(&Pq2Encoding::RleDictionary)
+                        || encs.contains(&Pq2Encoding::PlainDictionary),
+                    "{ctx} col {col_idx} expected dictionary encoding, got {encs:?}"
                 );
             }
             // 13..=14: random long/int -> PLAIN (not dict, not delta)
@@ -505,6 +519,12 @@ fn adaptive_selection_matrix_all_types_v1_and_v2() {
                     unsafe { std::slice::from_raw_parts(raw.as_ptr().cast(), expected.len()) };
                 assert_eq!(got, expected, "{ctx} col {idx} i32 mismatch");
             };
+            let check_i8 = |idx: usize, expected: &[i8]| {
+                let raw = &rgb.column_buffers()[idx].data_vec;
+                let got: &[i8] =
+                    unsafe { std::slice::from_raw_parts(raw.as_ptr().cast(), expected.len()) };
+                assert_eq!(got, expected, "{ctx} col {idx} i8 mismatch");
+            };
             check_i64(0, &mono_long);
             check_i64(1, &mono_ts_us);
             check_i64(2, &mono_ts_ns);
@@ -513,6 +533,8 @@ fn adaptive_selection_matrix_all_types_v1_and_v2() {
             check_i32(5, &mono_int);
             check_i32(6, &mono_ipv4);
             check_i32(7, &mono_geoint);
+            check_i8(11, &mono_byte);
+            check_i8(12, &mono_geobyte);
             check_i64(13, &rand_long);
             check_i32(14, &rand_int);
             check_i64(23, &rand_long);
@@ -580,6 +602,69 @@ fn adaptive_selection_matrix_all_types_v1_and_v2() {
             has_encoding(&pq, 0, 2, Pq2Encoding::ByteStreamSplit),
             "v={version:?}: explicit BYTE_STREAM_SPLIT on uncompressed file must be honored"
         );
+
+        // Smaller row group (256 rows): Byte/GeoByte dict cap is `total_rows / 4 = 64`, so
+        // 256/128 distinct monotonic values reject dictionary and select DELTA_BINARY_PACKED.
+        let n_small = 256usize;
+        let small_mono_byte: Vec<i8> = (0..n_small).map(|i| i as i8).collect();
+        let small_mono_geobyte: Vec<i8> = (0..n_small).map(|i| ((i / 2) as i8) & 0x7F).collect();
+        let cols_small_byte = vec![
+            make_col(
+                0,
+                "small_mono_byte",
+                ColumnTypeTag::Byte,
+                &small_mono_byte,
+                0,
+            ),
+            make_col(
+                1,
+                "small_mono_geobyte",
+                ColumnTypeTag::GeoByte,
+                &small_mono_geobyte,
+                0,
+            ),
+        ];
+        let mut buf = Cursor::new(Vec::new());
+        ParquetWriter::new(&mut buf)
+            .with_version(version)
+            .with_compression(CompressionOptions::Lz4Raw)
+            .with_row_group_size(Some(n_small))
+            .finish(Partition {
+                table: "small_byte_delta".to_string(),
+                columns: cols_small_byte,
+            })
+            .expect("write small byte delta");
+        let pq_small = buf.into_inner();
+        for (col_idx, expected) in [(0usize, &small_mono_byte), (1, &small_mono_geobyte)] {
+            assert!(
+                has_encoding(&pq_small, 0, col_idx, Pq2Encoding::DeltaBinaryPacked),
+                "v={version:?} small byte col {col_idx} expected DELTA_BINARY_PACKED, got {:?}",
+                column_encodings(&pq_small, 0, col_idx)
+            );
+            let ta = TestAlloc::new();
+            let allocator = ta.allocator();
+            let mut cursor = Cursor::new(pq_small.as_slice());
+            let decoder =
+                ParquetDecoder::read(allocator.clone(), &mut cursor, pq_small.len() as u64)
+                    .expect("QDB ParquetDecoder::read");
+            let mut rgb = RowGroupBuffers::new(allocator);
+            let mut dctx = DecodeContext::new(pq_small.as_ptr(), pq_small.len() as u64);
+            let col_type = decoder.columns[col_idx].column_type.expect("col_type");
+            decoder
+                .decode_row_group(
+                    &mut dctx,
+                    &mut rgb,
+                    &[(col_idx as i32, col_type)],
+                    0,
+                    0,
+                    n_small as u32,
+                )
+                .expect("decode small byte delta");
+            let raw = &rgb.column_buffers()[0].data_vec;
+            let got: &[i8] =
+                unsafe { std::slice::from_raw_parts(raw.as_ptr().cast(), expected.len()) };
+            assert_eq!(got, expected.as_slice());
+        }
     }
 }
 

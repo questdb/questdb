@@ -152,7 +152,8 @@ public final class LogicalPlans {
             case SortPlan sort -> canPushSetTimestampThrough(sort, columnIndex);
             case SetOperationPlan operation -> canPushSetTimestampThrough(operation, columnIndex);
             case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _, GuardedReadPlan _,
-                 HorizonJoinPlan _, JoinPlan _, LatestByPlan _, LimitPlan _, SampleByPlan _, SharedReadPlan _, SourceReadPlan _,
+                 HorizonJoinPlan _, JoinPlan _, LatestByPlan _, LimitPlan _, SampleByPlan _, SharedReadPlan _,
+                 SourceReadPlan _,
                  WindowJoinPlan _, WindowPlan _ -> false;
         };
     }
@@ -312,7 +313,8 @@ public final class LogicalPlans {
                     plan = source.getInput();
                 }
                 case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _,
-                     HorizonJoinPlan _, LatestByPlan _, LimitPlan _, SampleByPlan _, ScanPlan _, SharedReadPlan _, SourceReadPlan _,
+                     HorizonJoinPlan _, LatestByPlan _, LimitPlan _, SampleByPlan _, ScanPlan _, SharedReadPlan _,
+                     SourceReadPlan _,
                      WindowJoinPlan _, WindowPlan _ -> {
                     // LIMIT, grouping, DISTINCT and other operators define their own
                     // predicate scope. Existing timestamp provenance also stops here.
@@ -641,9 +643,8 @@ public final class LogicalPlans {
         return switch (plan) {
             case SampleByPlan _, FillPlan _, LatestByPlan _, HorizonJoinPlan _, WindowJoinPlan _,
                  GuardedReadPlan _ -> true;
-            case SetOperationPlan operation ->
-                    isTimestampRequired || operation.getOutput().getTimestampIndex() >= 0
-                            || operation.getOperation() != SetOperationKind.UNION_ALL;
+            case SetOperationPlan operation -> isTimestampRequired || operation.getOutput().getTimestampIndex() >= 0
+                    || operation.getOperation() != SetOperationKind.UNION_ALL;
             case AggregatePlan aggregate ->
                     aggregate.getTimestampColumnId() >= 0 || aggregate.getOutput().getTimestampIndex() >= 0
                             || hasTimestampAggregate(aggregate.getAggregates());
@@ -1068,7 +1069,8 @@ public final class LogicalPlans {
         for (int i = 1, n = ordered.size(); i < n; i++) {
             final JoinInput step = ordered.getQuick(i);
             final boolean isGrouped = switch (step.getJoinType()) {
-                case INNER, CROSS, LEFT_OUTER, SEMI, ANTI -> step.isKeyed() || isResultStable(step.getInput(), false, null);
+                case INNER, CROSS, LEFT_OUTER, SEMI, ANTI ->
+                        step.isKeyed() || isResultStable(step.getInput(), false, null);
                 case ASOF, LT -> isResultStable(step.getInput(), false, null);
                 case UNNEST -> isStableWithinExecution(step.getUnnest().getExpressions());
                 case RIGHT_OUTER, FULL_OUTER, SPLICE, OUTER_CROSS, OUTER_LEFT -> false;
@@ -1170,7 +1172,8 @@ public final class LogicalPlans {
      */
     public static boolean isPrimitiveNumber(int type) {
         return switch (ColumnType.tagOf(type)) {
-            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE -> true;
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT,
+                 ColumnType.DOUBLE -> true;
             default -> false;
         };
     }
@@ -1407,13 +1410,19 @@ public final class LogicalPlans {
      */
     public static void deriveNodeTimestamp(LogicalPlan plan) {
         switch (plan) {
-            case ForwardingPlan forwarding -> forwarding.getOutput().setTimestampIndex(forwarding.derivedTimestampIndex());
+            case ForwardingPlan forwarding ->
+                    forwarding.getOutput().setTimestampIndex(forwarding.derivedTimestampIndex());
             case JoinPlan join -> deriveJoinTimestamps(join);
-            case WindowPlan window -> window.getOutput().setTimestampColumnId(window.getChild().getOutput().getTimestampColumnId());
-            case WindowJoinPlan windowJoin -> windowJoin.getOutput().setTimestampColumnId(windowJoin.getMaster().getOutput().getTimestampColumnId());
-            case HorizonJoinPlan horizon -> horizon.getOutput().setTimestampColumnId(horizon.getMaster().getOutput().getTimestampColumnId());
-            case GuardedReadPlan read -> read.getOutput().setTimestampIndex(read.getOpen().getOutput().getTimestampIndex());
-            case SetOperationPlan operation -> operation.getOutput().setTimestampIndex(operation.derivedTimestampIndex());
+            case WindowPlan window ->
+                    window.getOutput().setTimestampColumnId(window.getChild().getOutput().getTimestampColumnId());
+            case WindowJoinPlan windowJoin ->
+                    windowJoin.getOutput().setTimestampColumnId(windowJoin.getMaster().getOutput().getTimestampColumnId());
+            case HorizonJoinPlan horizon ->
+                    horizon.getOutput().setTimestampColumnId(horizon.getMaster().getOutput().getTimestampColumnId());
+            case GuardedReadPlan read ->
+                    read.getOutput().setTimestampIndex(read.getOpen().getOutput().getTimestampIndex());
+            case SetOperationPlan operation ->
+                    operation.getOutput().setTimestampIndex(operation.derivedTimestampIndex());
             case ProjectPlan project -> project.getOutput().setTimestampIndex(deriveProjectTimestamp(project));
             default -> {
                 // ScanPlan, FunctionSourcePlan, ReadPlan, and GroupingPlan own their designated timestamp.
@@ -2472,6 +2481,7 @@ public final class LogicalPlans {
                 && isStable(sampleBy.getTo()) && isStable(sampleBy.getOffset()) && isStable(sampleBy.getTimezone())
                 ? RESULT_STABLE : 0;
     }
+
     private static int stability(LogicalPlan plan, boolean isParallelGroupByEnabled, IntHashSet readColumnIds) {
         return switch (plan) {
             case ScanPlan scan -> scan.getTableToken().isLiveView() ? 0 : SEQUENCE_STABLE;

@@ -94,7 +94,9 @@ final class SlotValue implements QuietCloseable {
         reader = slot.newReader();
     }
 
-    /** Ends the use of the object by a program that called {@link #retain}. */
+    /**
+     * Ends the use of the object by a program that called {@link #retain}.
+     */
     @Override
     public void close() {
         assert programCount > 0;
@@ -105,7 +107,9 @@ final class SlotValue implements QuietCloseable {
         }
     }
 
-    /** Writes the descriptor of the slot for the states of a program to {@code descriptor}, which is zero. */
+    /**
+     * Writes the descriptor of the slot for the states of a program to {@code descriptor}, which is zero.
+     */
     void describe(long descriptor) {
         if (slot.isCheck()) {
             return;
@@ -129,7 +133,9 @@ final class SlotValue implements QuietCloseable {
         Unsafe.putLong(descriptor + NativeExpressions.SLOT_DESC_CHUNK_COUNT_OFFSET, 0);
     }
 
-    /** Ends the execution, once no state reads the value. */
+    /**
+     * Ends the execution, once no state reads the value.
+     */
     @Nullable Throwable end(@Nullable Throwable failure) {
         if (startedCount > 0 || isBufferOpen || isReadStarted) {
             failure = reader.release(failure);
@@ -154,61 +160,83 @@ final class SlotValue implements QuietCloseable {
         return failure;
     }
 
-    /** The number of zero-copy chunks, or 0 when the slot publishes a single inline view. */
+    /**
+     * The number of zero-copy chunks, or 0 when the slot publishes a single inline view.
+     */
     int getChunkCount() {
         return chunkCount;
     }
 
-    /** The row count of chunk {@code chunkIndex} in a multi-chunk slot. */
+    /**
+     * The row count of chunk {@code chunkIndex} in a multi-chunk slot.
+     */
     int getChunkRowCount(int chunkIndex) {
         return chunkCounts.getQuick(chunkIndex);
     }
 
-    /** The number of values of an open slot. */
+    /**
+     * The number of values of an open slot.
+     */
     int getCount() {
         return count;
     }
 
-    /** The one value of an open slot of eight bytes. */
+    /**
+     * The one value of an open slot of eight bytes.
+     */
     long getLong() {
         assert count == 1;
         return Unsafe.getLong(view.getDataAddress());
     }
 
-    /** Whether a program uses the object: the last one that closes it frees its functions. */
+    /**
+     * Whether a program uses the object: the last one that closes it frees its functions.
+     */
     boolean isUsed() {
         return programCount > 0;
     }
 
-    /** Whether this execution opened a backing {@link ColumnBuffer} rather than publishing a zero-copy view. */
+    /**
+     * Whether this execution opened a backing {@link ColumnBuffer} rather than publishing a zero-copy view.
+     */
     boolean isBufferOpen() {
         return isBufferOpen && buffer != null;
     }
 
-    /** Has {@code values} read the values of an open slot, one a row, until the release. */
+    /**
+     * Has {@code values} read the values of an open slot, one a row, until the release.
+     */
     void publish(ColumnView values) {
         values.copyFrom(view);
     }
 
-    /** Has {@code values} read chunk {@code chunkIndex} of a multi-chunk open slot. */
+    /**
+     * Has {@code values} read chunk {@code chunkIndex} of a multi-chunk open slot.
+     */
     void publishChunk(int chunkIndex, ColumnView values) {
         values.copyFrom(chunkViews.getQuick(chunkIndex));
     }
 
-    /** Publishes an absent (all-NULL) view without opening a {@link ColumnBuffer}. */
+    /**
+     * Publishes an absent (all-NULL) view without opening a {@link ColumnBuffer}.
+     */
     void publishAbsent() {
         clearChunks();
         view.ofAbsent();
     }
 
-    /** Publishes the open {@link ColumnBuffer} into this slot's view. */
+    /**
+     * Publishes the open {@link ColumnBuffer} into this slot's view.
+     */
     void publishBuffer() {
         assert buffer != null;
         clearChunks();
         buffer.publish(view, null);
     }
 
-    /** Publishes zero or more retained external {@link ColumnView} chunks zero-copy. */
+    /**
+     * Publishes zero or more retained external {@link ColumnView} chunks zero-copy.
+     */
     void publishChunks(ObjList<ColumnView> views, IntList counts, int numChunks, SqlExecutionContext context) {
         clearChunks();
         if (numChunks == 0) {
@@ -243,7 +271,9 @@ final class SlotValue implements QuietCloseable {
         view.ofAbsent();
     }
 
-    /** Publishes an empty STRING list view without opening a {@link ColumnBuffer}. */
+    /**
+     * Publishes an empty STRING list view without opening a {@link ColumnBuffer}.
+     */
     void publishEmptyString() {
         assert slot.getType() == ColumnType.STRING;
         clearChunks();
@@ -281,7 +311,9 @@ final class SlotValue implements QuietCloseable {
         work.complete();
     }
 
-    /** Ends the use of the value by {@code program} in the execution, which keeps a shared one for the other programs. */
+    /**
+     * Ends the use of the value by {@code program} in the execution, which keeps a shared one for the other programs.
+     */
     @Nullable Throwable release(SharedWork.User program, @Nullable Throwable failure) {
         if (programCount == 1) {
             return end(failure);
@@ -290,7 +322,9 @@ final class SlotValue implements QuietCloseable {
         return failure;
     }
 
-    /** Adds a program to those that share the object. */
+    /**
+     * Adds a program to those that share the object.
+     */
     SlotValue retain() {
         programCount++;
         return this;
@@ -323,7 +357,9 @@ final class SlotValue implements QuietCloseable {
         count = reader.readInto(functions, context, this);
     }
 
-    /** Opens the buffer with room for one value, or returns it if already open for this execution. */
+    /**
+     * Opens the buffer with room for one value, or returns it if already open for this execution.
+     */
     @Nullable ColumnBuffer openBuffer(SqlExecutionContext context) {
         if (!isBufferOpen) {
             if (!slot.isCheck()) {

@@ -218,12 +218,16 @@ public final class FetchedRows implements ExecutionMemory.Kept, QuietCloseable {
         return rowBytes;
     }
 
-    /** The first of the frames that have rows of the fetch, which takes no {@link #begin}. */
+    /**
+     * The first of the frames that have rows of the fetch, which takes no {@link #begin}.
+     */
     int getFirstFrame() {
         return NativeRowFetch.firstFrame(fetch);
     }
 
-    /** The {@code index}-th frame that has rows of the fetch, see {@link Rows}. */
+    /**
+     * The {@code index}-th frame that has rows of the fetch, see {@link Rows}.
+     */
     int getFrame(int index) {
         return NativeRowFetch.frame(fetch, index);
     }
@@ -232,22 +236,30 @@ public final class FetchedRows implements ExecutionMemory.Kept, QuietCloseable {
         return NativeRowFetch.frameCount(fetch);
     }
 
-    /** The last of the frames that have rows of the fetch, as {@link #getFirstFrame}. */
+    /**
+     * The last of the frames that have rows of the fetch, as {@link #getFirstFrame}.
+     */
     int getLastFrame() {
         return NativeRowFetch.lastFrame(fetch);
     }
 
-    /** The place after that of the last row of the {@code index}-th frame. */
+    /**
+     * The place after that of the last row of the {@code index}-th frame.
+     */
     int getPlaceHi(int index) {
         return NativeRowFetch.frameFirst(fetch, index) + NativeRowFetch.frameRows(fetch, index);
     }
 
-    /** The place of the first row of the {@code index}-th frame. */
+    /**
+     * The place of the first row of the {@code index}-th frame.
+     */
     int getPlaceLo(int index) {
         return NativeRowFetch.frameFirst(fetch, index);
     }
 
-    /** The row at {@code place}, by its number in its frame. */
+    /**
+     * The row at {@code place}, by its number in its frame.
+     */
     long getRow(int place) {
         return Rows.toLocalRowID(NativeRowFetch.id(fetch, place));
     }
@@ -459,7 +471,9 @@ public final class FetchedRows implements ExecutionMemory.Kept, QuietCloseable {
         return (long) (columnCount + 1) * NativeExpressions.COLUMN_DESC_SIZE + NativeTablePages.DESC_SIZE + NativeColumns.columnsSize(columnCount);
     }
 
-    /** The rows of the fetch, each once: no frame has more of them. */
+    /**
+     * The rows of the fetch, each once: no frame has more of them.
+     */
     private int getRowCount() {
         return getPlaceHi(getFrameCount() - 1);
     }

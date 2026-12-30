@@ -516,7 +516,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [l, s]
                                   values: []
                             """)
@@ -545,7 +545,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [l AS l1, s AS s1]
                               1 - keys: [l, s]
                                   values: []
@@ -741,7 +741,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [x + 1 AS column]
                                   values: [count()]
                             """)
@@ -788,7 +788,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [case(x < 0, -1, x = 0, 0, 1)]
                                   values: [count()]
                             """)
@@ -836,7 +836,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [case(column < 0, -1, column = 0, 0, 1), count]
                               1 - keys: [x + 1 AS column]
                                   values: [count()]
@@ -884,7 +884,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [x, avg, avg + min AS column, x + 10 AS column1, avg1, avg1 + 10 AS column2]
                               1 - keys: [x]
                                   values: [avg(y), min(y), avg(x) AS avg1]
@@ -935,7 +935,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [x, avg, :bv AS :bv]
                               1 - keys: [x]
                                   values: [avg(y)]
@@ -980,7 +980,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [x * 10 AS column, x + avg AS column1, min]
                               1 - keys: [x]
                                   values: [avg(y), min(y)]
@@ -1025,7 +1025,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [column, x + avg AS column1, min]
                               1 - keys: [x * 10 AS column, x]
                                   values: [avg(y), min(y)]
@@ -1096,11 +1096,11 @@ public class GroupByTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | dat   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [date_report]
                               1 - keys: [date_report]
                                   values: [count()]
-
+                            
                             Note
                               - output ordered by date_report
                             """)
@@ -1149,11 +1149,11 @@ public class GroupByTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | dat   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [date_report]
                               1 - keys: [date_report]
                                   values: [count()]
-
+                            
                             Note
                               - output ordered by date_report
                             """)
@@ -1203,11 +1203,11 @@ public class GroupByTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | dat   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [date_report]
                               1 - keys: [date_report]
                                   values: [count()]
-
+                            
                             Note
                               - output ordered by date_report
                             """)
@@ -1258,12 +1258,12 @@ public class GroupByTest extends AbstractCairoTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | dat   |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [date_report1]
                               1 - columns: [date_report, date_report AS date_report1, count]
                               2 - keys: [date_report]
                                   values: [count()]
-
+                            
                             Note
                               - output ordered by date_report1
                             """)
@@ -1317,12 +1317,12 @@ public class GroupByTest extends AbstractCairoTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | dat   |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [date_report]
                               1 - columns: [date_report, dateadd AS minusday, dateadd('d', 1, date_report) AS plusday, concat('1', date_report, '3'), count]
                               2 - keys: [dateadd('d', -1, date_report), date_report]
                                   values: [count()]
-
+                            
                             Note
                               - output ordered by date_report
                             """)
@@ -1379,12 +1379,12 @@ public class GroupByTest extends AbstractCairoTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | dat   |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [date_report]
                               1 - columns: [date_report, to_str(date_report, 'dd.MM.yyyy') AS dt, dateadd('d', 1, date_report) AS plusday, dateadd('d', -1, date_report) AS minusday, count]
                               2 - keys: [date_report]
                                   values: [count()]
-
+                            
                             Note
                               - output ordered by date_report
                             """)
@@ -1449,13 +1449,13 @@ public class GroupByTest extends AbstractCairoTest {
                             |  5 |       └─Hash Build   |       |       1 |
                             |  6 |         └─Table Scan | det   |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [date_report]
                               1 - columns: [date_report, to_str(date_report, 'dd.MM.yyyy') AS dt, dateadd('d', 1, date_report) AS plusday, min, count, minminusday]
                               2 - keys: [details.date_report]
                                   values: [min(details.x), count(), min(dateadd('d', -1, ordr.date_report)) AS minminusday]
                               3 - condition: ordr.x = details.x
-
+                            
                             Note
                               - output ordered by date_report
                             """)
@@ -3111,7 +3111,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [l, s, column]
                               1 - keys: [l + 1 AS column, s, l, l + 2 AS column1]
                                   values: []
@@ -3648,7 +3648,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  3 |     └─Group By     |        |       1 |
                             |  4 |       └─Table Scan | trades |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [sym, a]
                               1 - keys: [column1, sym]
                               2 - columns: [sym, avg + 1 AS a, column AS column1]
@@ -3936,7 +3936,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - columns: [a, a + 1 AS column, column1, count]
                               2 - keys: [a, -a AS column1]
@@ -3981,7 +3981,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - columns: [a, a + 1 AS column, count AS c]
                               2 - keys: [a]
@@ -4114,7 +4114,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [s, max]
                               1 - keys: [s, max]
                                   values: [max(l) AS max1]
@@ -4198,7 +4198,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  6 |         └─Hash Build   |       |       1 |
                             |  7 |           └─Table Scan | t2    |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [x, max, case]
                               1 - keys: [x, x1]
                               2 - columns: [x, max, case(x > 1, 100 * x, 10 * x1), x1]
@@ -4269,7 +4269,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | t2    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [x, max, case]
                               1 - keys: [t1.x, t2.x AS x1, case(t1.x > 1, 30 * t1.x, 20 * t2.x)]
                                   values: [max(t2.y)]
@@ -4337,7 +4337,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  5 |       └─Hash Build   |       |       1 |
                             |  6 |         └─Table Scan | t2    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [x, max, dateadd::LONG + x1 AS column]
                               2 - keys: [t1.x, t2.x AS x1, dateadd('d', t1.x, '2023-03-01T00:00:00'::TIMESTAMP)]
@@ -4409,7 +4409,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  5 |       └─Hash Build   |       |       1 |
                             |  6 |         └─Table Scan | t2    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [x, max, dateadd]
                               1 - columns: [x, max, dateadd('s', max::INT, dateadd)]
                               2 - keys: [t1.x, t2.x AS x1, dateadd('d', t1.x, '2023-03-01T00:00:00'::TIMESTAMP)]
@@ -4513,7 +4513,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |                   |       1 |
                             |  5 |       └─Table Scan | dim_apTemperature |       1 |
                             ---------------------------------------------------------
-
+                            
                               0 - keys: [fact_table__avg_radiation desc]
                                   limit: 10000
                               1 - keys: [dim_ap_temperature.category AS dim_ap_temperature__category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC')) AS fact_table__date_time_day]
@@ -4531,7 +4531,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build    |                   |       1 |
                             |  5 |       └─Table Scan  | dim_apTemperature |       1 |
                             ----------------------------------------------------------
-
+                            
                               0 - keys: [fact_table__avg_radiation desc]
                                   limit: 10000
                               1 - keys: [dim_ap_temperature.category AS dim_ap_temperature__category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC')) AS fact_table__date_time_day]
@@ -4548,13 +4548,13 @@ public class GroupByTest extends AbstractCairoTest {
                             |  3 |     ├─Table Scan   | fact_table        |       1 |
                             |  4 |     └─Table Scan   | dim_apTemperature |       1 |
                             ---------------------------------------------------------
-
+                            
                               0 - keys: [fact_table__avg_radiation desc]
                                   limit: 10000
                               1 - keys: [dim_ap_temperature.category AS dim_ap_temperature__category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC')) AS fact_table__date_time_day]
                                   values: [avg(fact_table.radiation) AS fact_table__avg_radiation, avg(fact_table.energy_power) AS fact_table__energy_power]
                               2 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
-
+                            
                             Note
                               - operation 2 builds the input that reports fewer rows when it executes and probes the other
                             """;
@@ -4572,7 +4572,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  5 |       └─Hash Build   |                   |       1 |
                             |  6 |         └─Table Scan | dim_apTemperature |       1 |
                             -----------------------------------------------------------
-
+                            
                               0 - keys: [fact_table__avg_radiation desc]
                                   limit: 10000
                               1 - columns: [category AS dim_ap_temperature__category, timestamp_floor AS fact_table__date_time_day, fact_table__avg_radiation, fact_table__energy_power]
@@ -4592,7 +4592,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  5 |       └─Hash Build    |                   |       1 |
                             |  6 |         └─Table Scan  | dim_apTemperature |       1 |
                             ------------------------------------------------------------
-
+                            
                               0 - keys: [fact_table__avg_radiation desc]
                                   limit: 10000
                               1 - columns: [category AS dim_ap_temperature__category, timestamp_floor AS fact_table__date_time_day, fact_table__avg_radiation, fact_table__energy_power]
@@ -4611,14 +4611,14 @@ public class GroupByTest extends AbstractCairoTest {
                             |  4 |       ├─Table Scan   | fact_table        |       1 |
                             |  5 |       └─Table Scan   | dim_apTemperature |       1 |
                             -----------------------------------------------------------
-
+                            
                               0 - keys: [fact_table__avg_radiation desc]
                                   limit: 10000
                               1 - columns: [category AS dim_ap_temperature__category, timestamp_floor AS fact_table__date_time_day, fact_table__avg_radiation, fact_table__energy_power]
                               2 - keys: [dim_ap_temperature.category, timestamp_floor('d', to_timezone(fact_table.date_time, 'UTC'))]
                                   values: [avg(fact_table.radiation) AS fact_table__avg_radiation, avg(fact_table.energy_power) AS fact_table__energy_power]
                               3 - condition: fact_table.id_aparent_temperature = dim_ap_temperature.id
-
+                            
                             Note
                               - operation 3 builds the input that reports fewer rows when it executes and probes the other
                             """;
@@ -4798,7 +4798,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [l, s, rnd_int(0, 1, 0) / 10 AS column]
                               1 - keys: [l, s]
                                   values: []
@@ -6017,7 +6017,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - filter: count > 1
                               1 - keys: [sym]
                                   values: [count()]
@@ -6088,7 +6088,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [x, x + 1 AS column, x + 2 AS column1, sum * 10 AS s]
                               1 - filter: sum * 10 > 10
                               2 - keys: [x]
@@ -6116,7 +6116,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sym, concat(sym, 'x') AS k, count]
                               1 - keys: [sym]
                                   values: [count()]
@@ -6460,7 +6460,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | gt    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [s]
                               1 - keys: [t.s]
                                   values: [count() AS c]
@@ -6506,7 +6506,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  5 |     └─Projection   |       |       1 |
                             |  6 |       └─Table Scan | gu    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [s]
                               1 - keys: [s]
                                   values: [count() AS c]
@@ -6793,7 +6793,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  1 | └─Latest By    |       |       1 |
                             |* 2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [s2]
                                   values: [sum(l)]
                               1 - keys: [s1]
@@ -6846,7 +6846,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  2 |   └─Latest By    |       |       1 |
                             |* 3 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [s2]
                               1 - keys: [s2]
                                   values: [sum(l)]
@@ -6902,7 +6902,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  1 | └─Latest By    |       |       1 |
                             |* 2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [concat('_', s2, '_')]
                                   values: [sum(l)]
                               1 - keys: [s1]
@@ -6954,7 +6954,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [a, b, c AS z]
                                   values: [count() AS views]
                               1 - filter: a = 1
@@ -7046,7 +7046,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  8 |             └─Group By     |       |       1 |
                             |  9 |               └─Table Scan | tab   |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - columns: [ts, i, avg, sum, first_value]
                               1 - keys: [i]
                                   values: [max(ts) AS ts, avg(j), sum(j::DOUBLE), first(j::DOUBLE) AS first_value]
@@ -7138,7 +7138,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  5 |         └─Window       |       |       1 |
                             |  6 |           └─Table Scan | tab   |       1 |
                             -------------------------------------------------
-
+                            
                               0 - keys: [i]
                               1 - columns: [ts, i, avg, sum, first_value]
                               2 - keys: [i]
@@ -7190,7 +7190,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [a, b, c AS z]
                                   values: [count() AS views]
                               1 - filter: a = 1
@@ -7237,7 +7237,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [a, b AS B, c AS z]
                                   values: [count() AS views]
                               1 - filter: a = 1
@@ -7287,7 +7287,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |* 2 |   └─Table Scan | x     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [a, b, c AS z, views]
                               1 - keys: [a, b, c]
                                   values: [count() AS views]
@@ -7338,7 +7338,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [a, b, c]
                                   values: [count() AS views]
                               1 - filter: a = 1
@@ -7490,11 +7490,11 @@ public class GroupByTest extends AbstractCairoTest {
                             |  0 | Stream Group By |        |       1 |
                             |* 1 | └─Table Scan    | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [delivery_start_utc AS y_utc_15m]
                                   values: [sum(case(seller = 'sf', -1.0 * volume_mw, buyer = 'sf', 1.0 * volume_mw, 0.0)) AS y_sf_position_mw]
                               1 - filter: seller = 'sf' OR buyer = 'sf'
-
+                            
                             Note
                               - output ordered by y_utc_15m
                             """)
@@ -7536,7 +7536,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  2 |   └─Group By     |       |       1 |
                             |* 3 |     └─Table Scan | x     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a, sum, z, views]
                               1 - keys: [a, b, z]
                               2 - keys: [a, b, c AS z]
@@ -7601,7 +7601,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  1 | └─Group By        |       |       1 |
                             |* 2 |   └─Interval Scan | hits  |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [PageViews desc]
                                   limit: 1000, 1010
                               1 - keys: [TraficSourceID, SearchEngineID, AdvEngineID, case(SearchEngineID = 0 AND AdvEngineID = 0, Referer, '') AS Src, URL AS Dst]
@@ -7640,7 +7640,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  1 | └─Group By        |       |       1 |
                             |* 2 |   └─Interval Scan | hits  |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [PageViews desc]
                                   limit: 1000, 1010
                               1 - keys: [TraficSourceID, SearchEngineID, AdvEngineID, case(SearchEngineID = 0 AND AdvEngineID = 0, Referer, '') AS Src, URL]
@@ -7679,7 +7679,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  2 |   └─Group By        |       |       1 |
                             |* 3 |     └─Interval Scan | hits  |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [PageViews desc]
                                   limit: 1000, 1010
                               1 - columns: [TraficSourceID, SearchEngineID, AdvEngineID, Src, URL, PageViews, cat]
@@ -7732,7 +7732,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [k1, key2]
                               1 - columns: [k1, key2, key2 AS key21, count]
                               2 - keys: [key2, key1 AS k1]
@@ -7778,7 +7778,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [column, key, key1 desc]
                               1 - columns: [key + 1 AS column, key, key AS key1, count]
                               2 - keys: [key]
@@ -7827,7 +7827,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  5 |       └─Hash Build   |       |       1 |
                             |  6 |         └─Table Scan | t2    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [x, max, dateadd]
                               1 - columns: [x, max, dateadd('s', max::INT, dateadd)]
                               2 - keys: [t1.x, t2.x AS x1, dateadd('d', t1.x, '2023-03-01T00:00:00'::TIMESTAMP)]
@@ -8186,7 +8186,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [sum(v), min(v), max(v), count(), avg(v), first(v), last(v)]
                             """)
                     .assertsPlan("""
@@ -8300,7 +8300,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [first(v), last(v), first_not_null(v), last_not_null(v)]
                             """)
                     .assertsPlan("""
@@ -8346,7 +8346,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [first(v), last(v + 1)]
                             """)
                     .assertsPlan("""
@@ -8420,7 +8420,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [first(v * 2), last(v + 1)]
                             """)
                     .assertsPlan("""
@@ -8467,7 +8467,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [sum(v), count(), first(v)]
                               1 - filter: v > 15
                             """)
@@ -8596,12 +8596,12 @@ public class GroupByTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |* 2 |   └─Table Scan    | tab   |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [created AS ref0]
                               1 - keys: [created]
                                   values: []
                               2 - filter: created IS NOT NULL
-
+                            
                             Note
                               - output ordered by ref0
                             """)
@@ -8654,12 +8654,12 @@ public class GroupByTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |* 2 |   └─Table Scan    | tab   |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', 1, created) AS ref0]
                               1 - keys: [created]
                                   values: []
                               2 - filter: created IS NOT NULL
-
+                            
                             Note
                               - output ordered by ref0
                             """)
@@ -8712,11 +8712,11 @@ public class GroupByTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Table Scan    | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [created]
                                   values: []
                               1 - filter: created IS NOT NULL
-
+                            
                             Note
                               - output ordered by created
                             """)
@@ -8769,7 +8769,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | x     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [hour, sym]
                               1 - columns: [sym, hour, avgBid]
                               2 - keys: [hour(ts), sym]
@@ -8846,7 +8846,7 @@ public class GroupByTest extends AbstractCairoTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | avg   |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [category]
                               1 - columns: [sum, sum1, category]
                               2 - keys: [category]

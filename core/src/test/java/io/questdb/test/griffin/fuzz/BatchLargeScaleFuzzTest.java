@@ -111,8 +111,9 @@ public class BatchLargeScaleFuzzTest extends AbstractCairoTest {
                             + "WHERE d.tag < " + tagCut + " AND f.id % 13 = 0 GROUP BY d.tag, f.sym ORDER BY d.tag, f.sym LIMIT 100";
                     case 2 -> "SELECT " + hints + "f.k, count() c FROM fact f JOIN dim d ON f.k = d.k "
                             + "WHERE f.id % 7 = 0 AND d.tag < " + tagCut + " GROUP BY f.k ORDER BY f.k LIMIT 200";
-                    default -> "SELECT " + hints + "count() c, min(f.id) mn, max(f.id) mx FROM fact f LEFT JOIN dim d ON f.k = d.k "
-                            + "WHERE f.g = " + (rnd.nextInt(37));
+                    default ->
+                            "SELECT " + hints + "count() c, min(f.id) mn, max(f.id) mx FROM fact f LEFT JOIN dim d ON f.k = d.k "
+                                    + "WHERE f.g = " + (rnd.nextInt(37));
                 };
                 assertBatchMatchesLegacyWithRewind(engine, compiler, context, sql, "iter=" + i);
             }
@@ -220,17 +221,21 @@ public class BatchLargeScaleFuzzTest extends AbstractCairoTest {
                         final String symPick = "'sym_" + rnd.nextInt(150) + "'";
                         final String sql = switch (i % 5) {
                             // H3 shape: SYMBOL join key with runtime filter over small Parquet data pages
-                            case 0 -> "SELECT " + hint + "f.sym, count() c, sum(f.id) s FROM pq_small f JOIN pq_dim d ON f.sym = d.sym "
-                                    + "WHERE d.tag < " + (1 + rnd.nextInt(6)) + " GROUP BY f.sym ORDER BY f.sym";
+                            case 0 ->
+                                    "SELECT " + hint + "f.sym, count() c, sum(f.id) s FROM pq_small f JOIN pq_dim d ON f.sym = d.sym "
+                                            + "WHERE d.tag < " + (1 + rnd.nextInt(6)) + " GROUP BY f.sym ORDER BY f.sym";
                             // INT join key with NULLs + runtime filter
-                            case 1 -> "SELECT " + hint + "count() c, sum(f.id) s FROM pq_small f JOIN pq_dim d ON f.k = d.k "
-                                    + "WHERE d.tag = " + rnd.nextInt(7);
+                            case 1 ->
+                                    "SELECT " + hint + "count() c, sum(f.id) s FROM pq_small f JOIN pq_dim d ON f.k = d.k "
+                                            + "WHERE d.tag = " + rnd.nextInt(7);
                             // Range + dictionary filter over small pages
                             case 2 -> "SELECT " + hint + "sym, count() c, min(d) mn, max(d) mx FROM pq_small "
                                     + "WHERE k BETWEEN " + lo + " AND " + hi + " GROUP BY sym ORDER BY sym";
                             // Point SYMBOL filter + VARCHAR projection
-                            case 3 -> "SELECT " + hint + "id, sym, vc FROM pq_small WHERE sym = " + symPick + " ORDER BY id LIMIT 200";
-                            default -> "SELECT " + hint + "count() c, count(sym) cs, count(vc) cv FROM pq_small WHERE d >= " + lo + " AND d <= " + hi;
+                            case 3 ->
+                                    "SELECT " + hint + "id, sym, vc FROM pq_small WHERE sym = " + symPick + " ORDER BY id LIMIT 200";
+                            default ->
+                                    "SELECT " + hint + "count() c, count(sym) cs, count(vc) cv FROM pq_small WHERE d >= " + lo + " AND d <= " + hi;
                         };
                         assertBatchMatchesLegacyWithRewind(engine, compiler, context, sql, "pq-small#" + i);
                     }

@@ -948,6 +948,7 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
             execute("DROP TABLE base");
         });
     }
+
     private void assertActiveDedupFormatModeFlips(boolean isInitiallyParquet) throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, i LONG) "

@@ -171,6 +171,7 @@ public final class FunctionExpression extends BoundExpression {
     public String getIntrinsicName() {
         return overload.isIntrinsic() ? overload.getName() : "";
     }
+
     public String getName() {
         return overload.getName();
     }
@@ -217,7 +218,9 @@ public final class FunctionExpression extends BoundExpression {
         return overload.getFactory().getSignature();
     }
 
-    /** The prepared function named by a single LINEAR fill's cursor-open error, if any. */
+    /**
+     * The prepared function named by a single LINEAR fill's cursor-open error, if any.
+     */
     public @Nullable String getUnsupportedInterpolationFunction() {
         return unsupportedInterpolationFunction;
     }
@@ -455,11 +458,13 @@ public final class FunctionExpression extends BoundExpression {
         argumentCount = arguments.size();
         return this;
     }
+
     public FunctionExpression ofProjectedOffset(FunctionExpression expression) {
         of(expression, expression.getPosition());
         isProjectedOffset = true;
         return this;
     }
+
     /**
      * Records that the call needs the Enterprise security context of the caller, see {@link #getAdministrativeFact()};
      * null records that it does not.

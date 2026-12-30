@@ -56,7 +56,9 @@ public class DirectBitSet implements Mutable, Closeable, Reopenable {
         }
     }
 
-    /** Atomically unions a privately owned set into this pre-sized set and counts the bits this call added. */
+    /**
+     * Atomically unions a privately owned set into this pre-sized set and counts the bits this call added.
+     */
     public int atomicOr(DirectBitSet source) {
         if (source.wordCount > wordCount) {
             throw new IllegalArgumentException("destination bit set is too small");
@@ -67,7 +69,7 @@ public class DirectBitSet implements Mutable, Closeable, Reopenable {
             final long bits = Unsafe.getLong(source.address + offset);
             if (bits != 0) {
                 final long word = address + offset;
-                for (;;) {
+                for (; ; ) {
                     final long current = Unsafe.getLongVolatile(word);
                     final long added = bits & ~current;
                     if (added == 0) {

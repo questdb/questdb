@@ -28,7 +28,9 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 
-/** The results a scalar comparison or IN predicate reads from its already-open cursor argument. */
+/**
+ * The results a scalar comparison or IN predicate reads from its already-open cursor argument.
+ */
 public abstract class SubqueryRows {
     public static SubqueryRows of(RecordCursor cursor) {
         final ResultBatch batch = ResultBatch.of(cursor);
@@ -58,7 +60,9 @@ public abstract class SubqueryRows {
         };
     }
 
-    /** The getter that reads a value of {@code type}, a type of text, as UTF-16. */
+    /**
+     * The getter that reads a value of {@code type}, a type of text, as UTF-16.
+     */
     public static Record.CharSequenceFunction textGetter(int type) {
         return switch (ColumnType.tagOf(type)) {
             case ColumnType.STRING -> Record.GET_STR;

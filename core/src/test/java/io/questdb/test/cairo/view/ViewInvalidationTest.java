@@ -51,7 +51,7 @@ public class ViewInvalidationTest extends AbstractViewTest {
             |  0 | Sort            |       |       1 |
             |  1 | └─Function Scan | views |       1 |
             ------------------------------------------
-
+            
               0 - keys: [view_name]
             """;
 

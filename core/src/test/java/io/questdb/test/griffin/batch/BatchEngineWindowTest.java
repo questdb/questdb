@@ -1484,7 +1484,7 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
                     |  0 | Group By     |       |       1 |
                     |  1 | └─Table Scan | t     |       1 |
                     ---------------------------------------
-
+                    
                       0 - keys: [s]
                           values: [count() AS c]
                     """);
@@ -5772,7 +5772,7 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
                     |  1 | └─Window       |       |       1 |
                     |* 2 |   └─Table Scan | t     |       1 |
                     -----------------------------------------
-
+                    
                       0 - columns: [ts, a, rn, total]
                       1 - functions: [row_number() AS rn, sum(a) AS total]
                           partition by: [s]
@@ -5780,7 +5780,7 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
                           frame: range between unbounded preceding and current row
                       2 - filter: a > 0
                           read after filter: ts, s
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -5797,7 +5797,7 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
                     |  1 | └─Cached Window |       |       1 |
                     |  2 |   └─Table Scan  | t     |       1 |
                     ------------------------------------------
-
+                    
                       0 - columns: [a, l, r, av, dr, m]
                       1 - functions: [lag(a) ignore nulls AS l]
                           order by: [ts desc]
@@ -5825,14 +5825,14 @@ public class BatchEngineWindowTest extends AbstractBatchEngineTest {
                     |  1 | └─Window       |       |       1 |
                     |  2 |   └─Table Scan | t     |       1 |
                     -----------------------------------------
-
+                    
                       0 - columns: [ts, c, l]
                       1 - functions: [last_value(a) AS c, lag(a) AS l]
                           partition by: [s]
                           order by: [ts desc]
                           frame: range between unbounded preceding and current row
                       2 - order: ts desc
-
+                    
                     Note
                       - output ordered by ts desc
                     """);

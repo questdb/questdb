@@ -182,8 +182,8 @@ final class CoveredIndexRows implements QuietCloseable {
                 final int tag = latestTags[i];
                 switch (tag) {
                     case ColumnType.DOUBLE -> Unsafe.putDouble(addr, cursor.getCoveredDouble(include));
-                    case ColumnType.LONG, ColumnType.TIMESTAMP, ColumnType.DATE, ColumnType.GEOLONG, ColumnType.DECIMAL64 ->
-                            Unsafe.putLong(addr, cursor.getCoveredLong(include));
+                    case ColumnType.LONG, ColumnType.TIMESTAMP, ColumnType.DATE, ColumnType.GEOLONG,
+                         ColumnType.DECIMAL64 -> Unsafe.putLong(addr, cursor.getCoveredLong(include));
                     case ColumnType.INT, ColumnType.SYMBOL, ColumnType.IPv4, ColumnType.GEOINT, ColumnType.DECIMAL32 ->
                             Unsafe.putInt(addr, cursor.getCoveredInt(include));
                     default -> CoveredColumnDecoder.writeFixedWidthCovered(addr, 0, tag, cursor, include);

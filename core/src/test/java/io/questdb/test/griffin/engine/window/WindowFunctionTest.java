@@ -530,7 +530,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                                 |  1 | └─Cached Window |       |       1 |
                                 |  2 |   └─Table Scan  | tab   |       1 |
                                 ------------------------------------------
-
+                                
                                   0 - columns: [row_number]
                                   1 - functions: [row_number()]
                                       order by: [#COL]
@@ -586,7 +586,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [row_number]
                               1 - functions: [row_number()]
                                   order by: [d1, d2, d3]
@@ -619,7 +619,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [row_number]
                               1 - functions: [row_number()]
                                   order by: [v]
@@ -708,7 +708,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [row_number]
                               1 - functions: [row_number()]
                                   order by: [v]
@@ -738,7 +738,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [lag, sum]
                               1 - functions: [lag(v, 1), sum(v)]
                                   order by: [ts desc]
@@ -797,7 +797,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  3 |     ├─Table Scan | tab   |       1 |
                             |  4 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [row_number]
                               1 - functions: [row_number()]
                                   order by: [v]
@@ -898,7 +898,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [row_number]
                               1 - functions: [row_number()]
                                   order by: [v]
@@ -988,7 +988,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [row_number]
                               1 - functions: [row_number()]
                                   order by: [v]
@@ -1056,7 +1056,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [row_number, vGeoB, vGeoS, vGeoI, vGeoL, vL256, vUuid, vBin, vArr]
                               1 - functions: [row_number()]
                                   order by: [vSort]
@@ -1666,13 +1666,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, covar_pop]
                               1 - functions: [covar_pop(y, x)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between 10s preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1693,13 +1693,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, covar_pop]
                               1 - functions: [covar_pop(y, x)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: rows between 3 preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1722,12 +1722,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, covar_pop]
                               1 - functions: [covar_pop(y, x)]
                                   order by: [ts]
                                   frame: rows between 3 preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2146,7 +2146,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [1.0 AS cume_dist]
                             """)
                     .assertsPlan("""
@@ -2165,7 +2165,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [1.0 AS cume_dist]
                             """)
                     .assertsPlan("""
@@ -2187,7 +2187,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [cume_dist]
                               1 - functions: [cume_dist()]
                                   order by: [ts]
@@ -2210,7 +2210,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [cume_dist]
                               1 - functions: [cume_dist()]
                                   partition by: [i]
@@ -2236,7 +2236,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [cume_dist]
                               1 - functions: [cume_dist()]
                                   order by: [val]
@@ -2259,7 +2259,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [cume_dist]
                               1 - functions: [cume_dist()]
                                   partition by: [i]
@@ -6270,13 +6270,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, val, ksum]
                               1 - functions: [ksum(val)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between 10s preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -6297,13 +6297,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, val, ksum]
                               1 - functions: [ksum(val)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between unbounded preceding and 2s preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -6392,13 +6392,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, val, ksum]
                               1 - functions: [ksum(val)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: rows between unbounded preceding and 1 preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -6421,13 +6421,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, val, ksum]
                               1 - functions: [ksum(val)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: rows between 3 preceding and 1 preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -6667,12 +6667,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, val, ksum]
                               1 - functions: [ksum(val)]
                                   order by: [ts]
                                   frame: range between 10s preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -6693,12 +6693,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, val, ksum]
                               1 - functions: [ksum(val)]
                                   order by: [ts]
                                   frame: range between unbounded preceding and 2s preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -6790,12 +6790,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, val, ksum]
                               1 - functions: [ksum(val)]
                                   order by: [ts]
                                   frame: rows between 3 preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -6818,12 +6818,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, val, ksum]
                               1 - functions: [ksum(val)]
                                   order by: [ts]
                                   frame: rows between unbounded preceding and 1 preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -9991,7 +9991,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [x, sum1, sum1 AS sum2]
                               1 - functions: [sum(x) AS sum1]
                                   order by: [ts]
@@ -10028,7 +10028,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [x, sum1, sum2]
                               1 - functions: [sum(x) AS sum1]
                                   order by: [ts]
@@ -10126,7 +10126,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(x)]
                                   order by: [ts]
@@ -10145,7 +10145,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(x)]
                                   order by: [ts]
@@ -10909,7 +10909,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(x)]
                                   partition by: [category]
@@ -10929,7 +10929,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum]
                               1 - functions: [sum(x)]
                                   partition by: [category]
@@ -11557,12 +11557,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, ntile]
                               1 - functions: [ntile(3)]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -11583,13 +11583,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, ntile]
                               1 - functions: [ntile(2)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -11611,12 +11611,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, cume_dist]
                               1 - functions: [cume_dist()]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -11637,13 +11637,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, cume_dist]
                               1 - functions: [cume_dist()]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -11665,12 +11665,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -13231,13 +13231,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: rows between 2 preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -13258,11 +13258,11 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -13283,12 +13283,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -13308,9 +13308,9 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [ts, null AS nth_value]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -13331,12 +13331,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   order by: [ts]
                                   frame: rows between 2 preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -13357,12 +13357,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   order by: [ts]
                                   frame: range between 10u preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -13381,12 +13381,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -13407,13 +13407,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -13434,13 +13434,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: rows between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -13461,13 +13461,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between 2u preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -13486,12 +13486,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 1)]
                                   order by: [ts]
                                   frame: rows between unbounded preceding and 2 preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -13512,13 +13512,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 1)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: rows between unbounded preceding and 1 preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -13539,12 +13539,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   order by: [ts]
                                   frame: range between unbounded preceding and 5u preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -13564,13 +13564,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between unbounded preceding and 5u preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -13590,12 +13590,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   order by: [ts]
                                   frame: rows between 3 preceding and 1 preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -13616,13 +13616,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: rows between 3 preceding and 1 preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -16815,13 +16815,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: rows between 2 preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -16842,11 +16842,11 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -16867,12 +16867,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -16892,9 +16892,9 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [ts, null::TIMESTAMP AS nth_value]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -16915,12 +16915,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   order by: [ts]
                                   frame: rows between 2 preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -16941,12 +16941,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   order by: [ts]
                                   frame: range between 10u preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -16965,12 +16965,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -16991,13 +16991,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17018,13 +17018,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: rows between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17045,13 +17045,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between 2u preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17070,12 +17070,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 1)]
                                   order by: [ts]
                                   frame: rows between unbounded preceding and 2 preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17096,13 +17096,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 1)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: rows between unbounded preceding and 1 preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17123,12 +17123,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   order by: [ts]
                                   frame: range between unbounded preceding and 5u preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17148,13 +17148,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between unbounded preceding and 5u preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17174,12 +17174,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   order by: [ts]
                                   frame: rows between 3 preceding and 1 preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17200,13 +17200,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: rows between 3 preceding and 1 preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17336,13 +17336,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: rows between 2 preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17364,11 +17364,11 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17390,12 +17390,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17416,9 +17416,9 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [ts, NaN AS nth_value]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17441,12 +17441,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   order by: [ts]
                                   frame: rows between 2 preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17468,12 +17468,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   order by: [ts]
                                   frame: range between 10u preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17493,12 +17493,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17521,13 +17521,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17550,13 +17550,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: rows between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17578,13 +17578,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between 2u preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17604,12 +17604,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 1)]
                                   order by: [ts]
                                   frame: rows between unbounded preceding and 2 preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17631,13 +17631,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 1)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: rows between unbounded preceding and 1 preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17661,12 +17661,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   order by: [ts]
                                   frame: range between unbounded preceding and 5u preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17687,13 +17687,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between unbounded preceding and 5u preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17716,12 +17716,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   order by: [ts]
                                   frame: rows between 3 preceding and 1 preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -17743,13 +17743,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, nth_value]
                               1 - functions: [nth_value(val, 2)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: rows between 3 preceding and 1 preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -18211,7 +18211,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ntile]
                               1 - functions: [ntile(3)]
                                   frame: range between unbounded preceding and current row
@@ -18233,7 +18233,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ntile]
                               1 - functions: [ntile(3)]
                                   partition by: [i]
@@ -18256,7 +18256,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ntile]
                               1 - functions: [ntile(3)]
                                   order by: [ts]
@@ -18279,7 +18279,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ntile]
                               1 - functions: [ntile(3)]
                                   partition by: [i]
@@ -18303,7 +18303,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ntile]
                               1 - functions: [ntile(3)]
                                   order by: [val]
@@ -18326,7 +18326,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ntile]
                               1 - functions: [ntile(3)]
                                   partition by: [i]
@@ -18998,7 +18998,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [row_number, avg, sum, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, count, count1, count2, count3, count4, max, min, rank, dense_rank, lag, lead, lag_ignore_nulls, lead_ignore_nulls]
                               1 - functions: [row_number()]
                                   partition by: [i]
@@ -20152,12 +20152,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, i, j, NaN AS avg, NaN AS sum, null AS first_value, null AS last_value, 0 AS count, 0 AS count1, 0 AS count2, 0 AS count3, NaN AS max, NaN AS min, lead, lag]
                               1 - functions: [lead(ts), lag(ts)]
                                   order by: [ts]
                                   frame: rows between 2 preceding and 4 preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -20206,13 +20206,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, i, j, NaN AS avg, NaN AS sum, null AS first_value, null AS last_value, 0 AS count, 0 AS count1, 0 AS count2, 0 AS count3, NaN AS max, NaN AS min, lead, lag]
                               1 - functions: [lead(ts), lag(ts)]
                                   partition by: [s]
                                   order by: [ts]
                                   frame: rows between 2 preceding and 4 preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -21036,13 +21036,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, stddev_pop]
                               1 - functions: [stddev_pop(val)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between 10s preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -21063,13 +21063,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, stddev_pop]
                               1 - functions: [stddev_pop(val)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: rows between 3 preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -21092,12 +21092,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, stddev_pop]
                               1 - functions: [stddev_pop(val)]
                                   order by: [ts]
                                   frame: range between 10s preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -21118,12 +21118,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, stddev_pop]
                               1 - functions: [stddev_pop(val)]
                                   order by: [ts]
                                   frame: rows between 3 preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -21146,13 +21146,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, stddev_pop]
                               1 - functions: [stddev_pop(val)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between unbounded preceding and 2s preceding
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -21173,13 +21173,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, stddev_pop]
                               1 - functions: [stddev_pop(val)]
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -22177,11 +22177,11 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min, row_number, 1 AS rank, 1 AS dense_rank, lag, lead, lag_ignore_nulls, lead_ignore_nulls]
                               1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(j), count() AS count1, count(c) AS count2, count(sym) AS count3, max(j), min(j), row_number(), lag(j), lead(j), lag(j) ignore nulls AS lag_ignore_nulls, lead(j) ignore nulls AS lead_ignore_nulls]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -22209,12 +22209,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | tab   |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [ts desc]
                               1 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
                               2 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -22254,7 +22254,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
                               1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls]
                                   order by: [ts]
@@ -22264,7 +22264,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                                   functions: [last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -22304,7 +22304,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
                               1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls]
                                   order by: [ts desc]
@@ -22315,7 +22315,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                                   order by: [ts desc]
                                   frame: range between unbounded preceding and current row
                               2 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -22354,12 +22354,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
                               1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
                                   partition by: [i]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -22399,13 +22399,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | tab   |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [ts desc]
                               1 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
                               2 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls, last_value(j), last_value(j) ignore nulls AS last_value_ignore_nulls, avg(j), sum(j), count(), count(j) AS count1, count(sym) AS count2, count(c) AS count3, max(j), min(j)]
                                   partition by: [i]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -22444,7 +22444,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
                               1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls]
                                   partition by: [i]
@@ -22456,7 +22456,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -22496,7 +22496,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
                               1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls]
                                   partition by: [i]
@@ -22509,7 +22509,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                                   order by: [ts desc]
                                   frame: range between unbounded preceding and current row
                               2 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -22549,7 +22549,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
                               1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls]
                                   partition by: [i]
@@ -22599,7 +22599,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min]
                               1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls]
                                   partition by: [i]
@@ -22649,7 +22649,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [i, j, first_value, first_value_ignore_nulls, last_value, last_value_ignore_nulls, avg, sum, count, count1, count2, count3, max, min, ts]
                               1 - functions: [first_value(j), first_value(j) ignore nulls AS first_value_ignore_nulls]
                                   partition by: [i]
@@ -22661,7 +22661,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                                   partition by: [i]
                                   order by: [ts]
                                   frame: range between 10s preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -22688,12 +22688,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |* 2 |   └─Index Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, i, j, row_number]
                               1 - functions: [row_number()]
                                   frame: range between unbounded preceding and current row
                               2 - keys: sym = 'X'
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -22721,13 +22721,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  2 |   └─Window       |       |       1 |
                             |* 3 |     └─Index Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [ts desc]
                               1 - columns: [ts, i, j, row_number]
                               2 - functions: [row_number()]
                                   frame: range between unbounded preceding and current row
                               3 - keys: sym = 'X'
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -22757,7 +22757,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  2 |   └─Window       |       |       1 |
                             |* 3 |     └─Index Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [ts, i, j, row_number]
                               1 - keys: [sym]
                               2 - functions: [row_number()]
@@ -22795,12 +22795,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |* 2 |   └─Index Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, i, j, lead, lag, lead_ignore_nulls, lag_ignore_nulls, lead AS lead1, lag AS lag1]
                               1 - functions: [lead(j), lag(j), lead(j) ignore nulls AS lead_ignore_nulls, lag(j) ignore nulls AS lag_ignore_nulls]
                                   frame: range between unbounded preceding and current row
                               2 - keys: sym = 'X'
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -22832,13 +22832,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |* 3 |     └─Index Scan  | tab   |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [ts desc]
                               1 - columns: [ts, i, j, lead, lag, lead_ignore_nulls, lag_ignore_nulls, lead AS lead1, lag AS lag1]
                               2 - functions: [lead(j), lag(j), lead(j) ignore nulls AS lead_ignore_nulls, lag(j) ignore nulls AS lag_ignore_nulls]
                                   frame: range between unbounded preceding and current row
                               3 - keys: sym = 'X'
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -22872,7 +22872,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |* 3 |     └─Index Scan  | tab   |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts, i, j, lead, lag, lead_ignore_nulls, lag_ignore_nulls, lead AS lead1, lag AS lag1]
                               1 - keys: [sym]
                               2 - functions: [lead(j), lag(j), lead(j) ignore nulls AS lead_ignore_nulls, lag(j) ignore nulls AS lag_ignore_nulls]
@@ -22957,7 +22957,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |        |       1 |
                             |  2 |   └─Table Scan  | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [qty, qty AS q2, s]
                               1 - functions: [sum(qty) AS s]
                                   order by: [qty]
@@ -22989,7 +22989,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [qty, qty AS q2, s]
                               1 - functions: [sum(qty) AS s]
                                   order by: [ts]
@@ -23021,7 +23021,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |        |       1 |
                             |  2 |   └─Table Scan  | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [qty, qty AS q2, sum + 1 AS s]
                               1 - functions: [sum(qty)]
                                   order by: [qty]
@@ -23845,7 +23845,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  2 |   └─Window       |        |       1 |
                             |  3 |     └─Table Scan | trades |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts, qty, qty AS q2, s]
                               1 - functions: [sum(sum) AS s]
                                   order by: [ts]
@@ -23853,7 +23853,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                               2 - functions: [sum(qty)]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -23897,7 +23897,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |        |       1 |
                             |  3 |     └─Table Scan  | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [qty, qty AS q2, s]
                               1 - functions: [sum(row_number) AS s]
                                   frame: range between unbounded preceding and current row
@@ -23966,7 +23966,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [a, a AS b, rn]
                               1 - functions: [row_number() AS rn]
                                   order by: [a]
@@ -23997,7 +23997,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [a, a AS b, rn]
                               1 - functions: [row_number() AS rn]
                                   order by: [a desc]
@@ -24030,7 +24030,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [s, b AS x, a, a AS b, rn]
                               1 - functions: [sum(b) AS s]
                                   frame: range between unbounded preceding and current row
@@ -24077,12 +24077,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, ts AS ts2, rn]
                               1 - functions: [row_number() AS rn]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -24112,12 +24112,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |        |       1 |
                             |  2 |   └─Table Scan  | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [ts, ts AS ts2, rn]
                               1 - functions: [row_number() AS rn]
                                   order by: [ts desc]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -24149,13 +24149,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  2 |   └─Projection   |        |       1 |
                             |  3 |     └─Table Scan | trades |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts, ts AS ts2, q, rn]
                               1 - functions: [row_number() AS rn]
                                   order by: [ts desc]
                                   frame: range between unbounded preceding and current row
                               2 - columns: [ts, qty + 1 AS q]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -24186,7 +24186,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |        |       1 |
                             |  2 |   └─Table Scan  | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [id, id AS id2, rn]
                               1 - functions: [row_number() AS rn]
                                   order by: [id]
@@ -24217,7 +24217,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |        |       1 |
                             |  2 |   └─Table Scan  | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [id, id AS id2, rn]
                               1 - functions: [row_number() AS rn]
                                   order by: [id desc]
@@ -24263,7 +24263,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |        |       1 |
                             |  2 |   └─Table Scan  | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [id AS x, id AS y, rn]
                               1 - functions: [row_number() AS rn]
                                   order by: [id]
@@ -24282,7 +24282,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |        |       1 |
                             |  2 |   └─Table Scan  | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [id AS x, id AS y, rn]
                               1 - functions: [row_number() AS rn]
                                   order by: [id]
@@ -24302,7 +24302,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |        |       1 |
                             |  2 |   └─Table Scan  | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [qty, qty AS q2, rn]
                               1 - functions: [row_number() AS rn]
                                   order by: [qty desc]
@@ -24346,7 +24346,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  2 |   └─Projection   |        |       1 |
                             |  3 |     └─Table Scan | trades |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [id, rn]
                               1 - functions: [row_number() AS rn]
                                   order by: [id]
@@ -24382,7 +24382,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  2 |   └─Projection   |        |       1 |
                             |  3 |     └─Table Scan | trades |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [id, rn]
                               1 - functions: [row_number() AS rn]
                                   order by: [id]
@@ -24437,7 +24437,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  2 |   └─Projection   |       |       1 |
                             |  3 |     └─Table Scan | g     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [abs, rn]
                               1 - functions: [row_number() AS rn]
                                   order by: [abs]
@@ -24472,7 +24472,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  2 |   └─Projection   |       |       1 |
                             |  3 |     └─Table Scan | g     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [abs, s]
                               1 - functions: [sum(abs) AS s]
                                   frame: range between unbounded preceding and current row
@@ -24566,7 +24566,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  6 |         └─Hash Build   |       |       1 |
                             |  7 |           └─Table Scan | tb    |       1 |
                             -------------------------------------------------
-
+                            
                               0 - keys: [id]
                               1 - columns: [a.id, b.id AS id1, b.id AS bid2, rn]
                               2 - functions: [row_number() AS rn]
@@ -24628,7 +24628,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  6 |         └─Hash Build   |       |       1 |
                             |  7 |           └─Table Scan | tb    |       1 |
                             -------------------------------------------------
-
+                            
                               0 - keys: [id]
                               1 - columns: [a.id, b.id AS id1, b.id AS bid2, p, rn]
                               2 - functions: [row_number() AS rn]
@@ -24681,7 +24681,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  6 |         └─Hash Build   |       |       1 |
                             |  7 |           └─Table Scan | tb    |       1 |
                             -------------------------------------------------
-
+                            
                               0 - keys: [id]
                               1 - columns: [a.id, b.id AS id1, b.id AS bid2, rn]
                               2 - functions: [row_number() AS rn]
@@ -24808,12 +24808,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, ts AS ts2, dateadd('s', 1, ts) AS t3, s]
                               1 - functions: [sum(qty) AS s]
                                   order by: [ts]
                                   frame: range between 1m preceding and current row
-
+                            
                             Note
                               - output ordered by ts2
                             """)
@@ -24850,13 +24850,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, ts AS ts2, dateadd('s', 1, ts) AS t3, s]
                               1 - functions: [sum(qty) AS s]
                                   partition by: [grp]
                                   order by: [ts]
                                   frame: range between 1m preceding and current row
-
+                            
                             Note
                               - output ordered by ts2
                             """)
@@ -24893,12 +24893,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, ts AS ts2, dateadd('s', 1, ts) AS t3, s]
                               1 - functions: [sum(qty) AS s]
                                   order by: [ts]
                                   frame: rows between 1 preceding and current row
-
+                            
                             Note
                               - output ordered by ts2
                             """)
@@ -24931,12 +24931,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, ts AS ts2, dateadd('s', 1, ts) AS t3, s]
                               1 - functions: [sum(qty) AS s]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts2
                             """)
@@ -24977,7 +24977,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [grp, grp AS grp2, id, rn]
                               1 - functions: [row_number() AS rn]
                                   partition by: [grp]
@@ -25009,7 +25009,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |        |       1 |
                             |  2 |   └─Table Scan  | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [grp, grp AS grp2, id, rn]
                               1 - functions: [row_number() AS rn]
                                   partition by: [grp]
@@ -25736,7 +25736,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |* 2 |   └─Index Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sym, l, rn]
                               1 - functions: [row_number() AS rn]
                                   order by: [sym, ts]
@@ -25780,7 +25780,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |* 2 |   └─Index Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [sym, l, rn, mean]
                               1 - functions: [row_number() AS rn]
                                   order by: [sym, ts]

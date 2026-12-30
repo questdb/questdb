@@ -90,7 +90,7 @@ public class SubStringFromFunctionFactoryTest extends AbstractFunctionFactoryTes
                         |  0 | Projection   |       |       1 |
                         |  1 | └─Table Scan | t     |       1 |
                         ---------------------------------------
-
+                        
                           0 - columns: [substring(s, 2)]
                         """)
                 .assertsPlan("""

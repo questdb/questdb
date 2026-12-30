@@ -210,7 +210,7 @@ final class TimeOrder implements OptimiserPass {
         final boolean isOrderNeeded = grouping instanceof SampleByPlan
                 ? isDeclared(input, false)
                 : LogicalPlans.hasTimestampAggregate(aggregates) && isDeclared(input, true)
-                        || grouping.isSampleBy() && LogicalPlans.hasTableOrderAggregate(aggregates) && isDeclared(input, false);
+                  || grouping.isSampleBy() && LogicalPlans.hasTableOrderAggregate(aggregates) && isDeclared(input, false);
         if (isOrderNeeded) {
             grouping.replaceInput(0, sorted(input, input.getOutput().getTimestampColumnId()));
         }

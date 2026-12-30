@@ -118,6 +118,7 @@ public class MatViewRefreshSnapshotTest extends AbstractCairoTest {
                             """);
         });
     }
+
     private static long[] refreshCounts() {
         final long[] counts = new long[2];
         engine.getMetrics().getRegistry().snapshot(new MetricSnapshotVisitor() {

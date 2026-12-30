@@ -433,7 +433,7 @@ public class UseWindowHintTest extends AbstractBatchPlanTest {
             createTables();
             // the solver joins c, which has no key, after the tables of the sub-query, where the RIGHT JOIN before them leaves its rows without a
             assertStatement("SELECT " + HINT + "f.id, c.w, q.a FROM dim a LEFT JOIN quotes c ON a.w > c.w RIGHT JOIN dim b ON a.k = b.k JOIN fact f ON f.k = b.k"
-                    + " JOIN tag t ON t.g = f.g JOIN (SELECT " + QUERY + "x.k, max(x.i) a FROM fact x JOIN tag y ON y.g = x.g GROUP BY x.k) q ON q.k = f.k ORDER BY 1, 2, 3",
+                            + " JOIN tag t ON t.g = f.g JOIN (SELECT " + QUERY + "x.k, max(x.i) a FROM fact x JOIN tag y ON y.g = x.g GROUP BY x.k) q ON q.k = f.k ORDER BY 1, 2, 3",
                     "use_window(@q) ignored: " + OUTER_STEP, 0, 2, null);
             // the condition of the sub-query, which the join has over the grouping column of the sub-query itself
             assertWindows("SELECT " + HINT + "f.id, q.a FROM (SELECT " + QUERY + "k, max(i) a FROM fact WHERE g > k GROUP BY k) q JOIN dim d ON d.k = q.k"
@@ -564,7 +564,7 @@ public class UseWindowHintTest extends AbstractBatchPlanTest {
                     |   9 |   └─Hash Build           |       |       1 |
                     |* 10 |     └─Table Scan         | tag   |       1 |
                     ----------------------------------------------------
-
+                    
                        0 - columns: [f.id AS id, d.w AS w, t.p]
                        1 - condition: f.g = t.g
                        2 - filter: f.g = 1 AND f.i > avg
@@ -599,7 +599,7 @@ public class UseWindowHintTest extends AbstractBatchPlanTest {
                     |  6 |         └─Hash Build   |       |       1 |
                     |* 7 |           └─Table Scan | dim   |       1 |
                     -------------------------------------------------
-
+                    
                       0 - values: [sum(f.id)]
                       1 - filter: f.i < column
                       2 - columns: [0.5 * avg AS column, f.id AS f.id, f.i AS f.i]

@@ -181,7 +181,7 @@ public class HavingTest extends AbstractCairoTest {
                         |  2 |   └─Group By     |       |       1 |
                         |  3 |     └─Table Scan | t     |       1 |
                         -------------------------------------------
-
+                        
                           0 - columns: [k]
                           1 - filter: count > 1
                           2 - keys: [k]
@@ -347,7 +347,7 @@ public class HavingTest extends AbstractCairoTest {
                         |  1 | └─Group By     |       |       1 |
                         |* 2 |   └─Table Scan | t     |       1 |
                         -----------------------------------------
-
+                        
                           0 - filter: s > 5
                           1 - keys: [k]
                               values: [sum(v) AS s]
@@ -533,7 +533,7 @@ public class HavingTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .returns("""
                             k
-
+                            
                             a
                             b
                             c

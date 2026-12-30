@@ -282,19 +282,33 @@ public abstract class AbstractLikeStrFunctionFactory implements NullRejectingFun
 
     protected abstract boolean isCaseInsensitive();
 
-    /** How a LIKE over a constant pattern matches, see {@link #likeShape}. */
+    /**
+     * How a LIKE over a constant pattern matches, see {@link #likeShape}.
+     */
     public enum LikeShape {
-        /** A NULL or empty pattern, which matches no row. */
+        /**
+         * A NULL or empty pattern, which matches no row.
+         */
         NONE,
-        /** '%' or '%%', which matches every value that is not NULL. */
+        /**
+         * '%' or '%%', which matches every value that is not NULL.
+         */
         NOT_NULL,
-        /** A literal followed by '%'. */
+        /**
+         * A literal followed by '%'.
+         */
         PREFIX,
-        /** '%' followed by a literal. */
+        /**
+         * '%' followed by a literal.
+         */
         SUFFIX,
-        /** A literal between two '%'. */
+        /**
+         * A literal between two '%'.
+         */
         CONTAINS,
-        /** Any other pattern, which matches through its regular expression, see {@link #escapeSpecialChars}. */
+        /**
+         * Any other pattern, which matches through its regular expression, see {@link #escapeSpecialChars}.
+         */
         REGEX
     }
 

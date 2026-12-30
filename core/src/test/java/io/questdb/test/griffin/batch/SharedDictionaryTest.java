@@ -390,7 +390,9 @@ public class SharedDictionaryTest extends AbstractCairoTest {
         );
     }
 
-    /** Asserts that batch returns the rows that legacy returns, in its order if {@code sql} asks for one, in two executions. */
+    /**
+     * Asserts that batch returns the rows that legacy returns, in its order if {@code sql} asks for one, in two executions.
+     */
     private static void assertLegacyRows(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
         final boolean isJoined = sql.contains(" JOIN ") && !sql.contains("ASOF JOIN");
         final boolean isOrdered = sql.contains("ORDER BY") || !isJoined && !sql.contains("DISTINCT") && !sql.contains("GROUP BY") && !sql.contains("SAMPLE BY") && !sql.contains("sum(")

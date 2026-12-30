@@ -141,7 +141,9 @@ final class NativeProjection implements BatchOperator, LiveViewWalInput.ScratchR
         return false;
     }
 
-    /** Null for a SYMBOL column whose text the projection writes instead of keys, see {@link PhysicalProjection#of}. */
+    /**
+     * Null for a SYMBOL column whose text the projection writes instead of keys, see {@link PhysicalProjection#of}.
+     */
     @Override
     public @Nullable SymbolTable getSymbolTable(int columnIndex) {
         final int inputIndex = inputIndexes.getQuick(columnIndex);
@@ -162,7 +164,9 @@ final class NativeProjection implements BatchOperator, LiveViewWalInput.ScratchR
         return state.getKernelState() != 0;
     }
 
-    /** As {@link #getSymbolTable}, null for the same columns. */
+    /**
+     * As {@link #getSymbolTable}, null for the same columns.
+     */
     @Override
     public @Nullable SymbolTable newSymbolTable(int columnIndex) {
         final int inputIndex = inputIndexes.getQuick(columnIndex);

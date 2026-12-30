@@ -58,6 +58,7 @@ import org.junit.Test;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+
 public class LateralJoinTest extends AbstractCairoTest {
 
     // over the tables of createCorrelatedRightJoinTables(), the trade that refund 100 matches for
@@ -266,7 +267,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  6 |         └─Group By     |       |       1 |
                             |  7 |           └─Table Scan | b     |       1 |
                             -------------------------------------------------
-
+                            
                               0 - keys: [k]
                               1 - columns: [a.k, l.r]
                               2 - condition: a.k = l.__qdb_outer_ref__0_k
@@ -658,7 +659,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  7 |           └─Group By     |       |       1 |
                             |  8 |             └─Table Scan | t2    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - columns: [t0.a, l1.cnt]
                               2 - condition: t0.a = l1.__qdb_outer_ref__0_a
@@ -715,7 +716,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  7 |           └─Group By     |       |       1 |
                             |  8 |             └─Table Scan | t2    |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - keys: [a]
                               1 - columns: [t0.a, coalesce(l1.cnt, 0) AS cnt]
                               2 - condition: t0.a = l1.__qdb_outer_ref__0_a
@@ -1842,7 +1843,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  6 |         └─Group By     |       |       1 |
                             |  7 |           └─Table Scan | t2    |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [t1.k, t1.n, l.c]
                               1 - condition: t1.k = l.__qdb_outer_ref__0_k
                               4 - columns: [c, __qdb_outer_ref__0_k]
@@ -5756,7 +5757,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  18 |                 └─Hash Build       |       |       1 |
                             |  19 |                   └─Shared Read #1 |       |       1 |
                             --------------------------------------------------------------
-
+                            
                                0 - keys: [id, s]
                                1 - columns: [o.id, _xQdbA1.s]
                                2 - condition: o.k = _xQdbA1.__qdb_outer_ref__0_k AND o.id = _xQdbA1.__qdb_outer_ref__0_id
@@ -5770,7 +5771,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                                    values: []
                               15 - columns: [s, __qdb_outer_ref__0_1.__qdb_outer_ref__0_k, __qdb_outer_ref__0_1.__qdb_outer_ref__0_id]
                               16 - condition: y = __qdb_outer_ref__0_1.__qdb_outer_ref__0_id
-
+                            
                             Note
                               - operation 14 keeps the keys of its rows
                             """)
@@ -5864,7 +5865,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  28 |               └─Hash Build         |       |       1 |
                             |  29 |                 └─Shared Read #1   |       |       1 |
                             --------------------------------------------------------------
-
+                            
                                0 - keys: [id, s]
                                1 - columns: [o.id, _xQdbA1.s]
                                2 - condition: o.k = _xQdbA1.__qdb_outer_ref__0_k AND o.id = _xQdbA1.__qdb_outer_ref__0_id
@@ -5885,7 +5886,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                               23 - filter: y <= __qdb_outer_ref__0_2.__qdb_outer_ref__0_id
                               26 - keys: [id AS __qdb_outer_ref__0_id]
                                    values: []
-
+                            
                             Note
                               - operation 11 builds the input that reports fewer rows when it executes and probes the other
                               - operation 24 builds the input that reports fewer rows when it executes and probes the other
@@ -6144,7 +6145,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  20 |                 └─Group By     |       |       1 |
                             |  21 |                   └─Table Scan | b     |       1 |
                             ----------------------------------------------------------
-
+                            
                                0 - keys: [id, c]
                                1 - columns: [o.id, _xQdbA1.c]
                                2 - condition: o.k = _xQdbA1.__qdb_outer_ref__0_k AND o.id = _xQdbA1.__qdb_outer_ref__0_id
@@ -7195,7 +7196,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  6 |         └─Cached Window |       |       1 |
                             |  7 |           └─Table Scan  | t2    |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [t1.k, l.v]
                               1 - condition: t1.k = l.__qdb_outer_ref__0_k
                               2 - filter: __lateral_limit(t1.k - 1, 0) >= 0
@@ -7298,7 +7299,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  6 |         └─Cached Window |       |       1 |
                             |  7 |           └─Table Scan  | t2    |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [t1.k, l.v]
                               1 - condition: t1.k = l.__qdb_outer_ref__0_k
                               4 - columns: [v, k AS __qdb_outer_ref__0_k]
@@ -8291,7 +8292,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |   9 |             └─Group By     |         |       1 |
                             |  10 |               └─Table Scan | outer_t |       1 |
                             --------------------------------------------------------
-
+                            
                                0 - columns: [o.id, o.val + 1 AS x, lat.y]
                                1 - condition: o.id = lat.__qdb_outer_ref__0_id AND o.val = lat.__qdb_outer_ref__0_val
                                4 - keys: [lat.y desc]
@@ -8362,7 +8363,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  5 |   └─Hash Build     |         |       1 |
                             |  6 |     └─Table Scan   | outer_t |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [o.id, o.val + 1 AS x, lat.y]
                               1 - condition: o.id = lat.__qdb_outer_ref__0_id
                               2 - keys: [lat.y desc]
@@ -8420,7 +8421,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  6 |     └─Hash Build     |         |       1 |
                             |  7 |       └─Table Scan   | outer_t |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [o.id, lat.id AS id1, lat.a]
                               1 - filter: lat.b > o.val
                               2 - condition: o.id = lat.__qdb_outer_ref__0_id
@@ -8477,7 +8478,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  6 |         └─Projection   |         |       1 |
                             |* 7 |           └─Table Scan | inner_t |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [o.id, lat.id AS id1, lat.a]
                               1 - condition: o.id = lat.__qdb_outer_ref__0_id
                               4 - columns: [id, a, id AS __qdb_outer_ref__0_id]
@@ -8542,7 +8543,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  5 |   └─Hash Build     |         |       1 |
                             |  6 |     └─Table Scan   | outer_t |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [o.id, o.val + 1 AS x, o.val + 2 AS y]
                               1 - condition: o.id = lat.__qdb_outer_ref__0_id
                               2 - columns: [id AS __qdb_outer_ref__0_id]
@@ -8598,7 +8599,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  5 |   └─Hash Build     |         |       1 |
                             |  6 |     └─Table Scan   | outer_t |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [o.id, o.val + 1 AS x, lat.a]
                               1 - condition: o.id = lat.__qdb_outer_ref__0_id
                               2 - keys: [lat.a desc]
@@ -8773,7 +8774,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  6 |         └─Group By     |       |       1 |
                             |  7 |           └─Table Scan | t2    |       1 |
                             -------------------------------------------------
-
+                            
                               0 - keys: [k]
                               1 - columns: [t1.k, coalesce(l.c, 0) AS c]
                               2 - condition: t1.k = l.__qdb_outer_ref__0_k
@@ -9587,7 +9588,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  6 |         └─Group By     |       |       1 |
                             |  7 |           └─Table Scan | t2    |       1 |
                             -------------------------------------------------
-
+                            
                               0 - keys: [k, n]
                               1 - columns: [t1.k, t1.n, case(__lateral_limit(t1.k - 1, 9223372036854775807) >= 1, coalesce(l.c, 0), null) AS c]
                               2 - condition: t1.k = l.__qdb_outer_ref__0_k
@@ -9798,7 +9799,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  8 |   └─Hash Build         |       |       1 |
                             |  9 |     └─Table Scan       | q     |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [o.ok, coalesce(b.c, 0) AS c, q.qk]
                               1 - condition: o.ok = q.qk
                               2 - condition: o.ok = b.__qdb_outer_ref__0_ok
@@ -13267,7 +13268,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |   9 |             └─Hash Build   |       |       1 |
                             |  10 |               └─Table Scan | a     |       1 |
                             ------------------------------------------------------
-
+                            
                                0 - keys: [id, aid]
                                1 - columns: [o.id, l.aid, l.n]
                                2 - condition: o.x = l.__qdb_outer_ref__0_x
@@ -13334,7 +13335,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  12 |             └─Hash Build     |       |       1 |
                             |  13 |               └─Table Scan   | b     |       1 |
                             --------------------------------------------------------
-
+                            
                                0 - keys: [id, aid]
                                1 - columns: [o.id, l.aid, l.n]
                                2 - condition: o.x = l.__qdb_outer_ref__0_x
@@ -18051,7 +18052,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  17 |               └─Projection     |       |       1 |
                             |* 18 |                 └─Table Scan   | x     |       1 |
                             ----------------------------------------------------------
-
+                            
                                0 - keys: [i, k]
                                1 - columns: [a.i, x.k, x.v, l.s]
                                2 - condition: x.k = l.__qdb_outer_ref__0_k
@@ -18066,7 +18067,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                               15 - filter: v > 5
                               17 - columns: [k]
                               18 - filter: v > 5
-
+                            
                             Note
                               - operation 12 builds the input that reports fewer rows when it executes and probes the other
                               - operation 16 keeps the keys of its rows
@@ -26011,7 +26012,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |   9 |               └─Stream Group By |        |       1 |
                             |  10 |                 └─Table Scan    | trades |       1 |
                             ------------------------------------------------------------
-
+                            
                                0 - keys: [id, ts]
                                1 - columns: [o.id, t.ts, t.total]
                                2 - condition: o.id = t.__qdb_outer_ref__0_id
@@ -26125,7 +26126,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |   9 |               └─Stream Group By |        |       1 |
                             |  10 |                 └─Table Scan    | trades |       1 |
                             ------------------------------------------------------------
-
+                            
                                0 - keys: [id, ts]
                                1 - columns: [o.id, t.ts, t.ts2, t.total]
                                2 - condition: o.id = t.__qdb_outer_ref__0_id
@@ -26173,7 +26174,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |   9 |               └─Stream Group By |        |       1 |
                             |  10 |                 └─Table Scan    | trades |       1 |
                             ------------------------------------------------------------
-
+                            
                                0 - keys: [id, ts]
                                1 - columns: [o.id, t.ts, t.ts2, t.total]
                                2 - condition: o.id = t.__qdb_outer_ref__0_id
@@ -26220,7 +26221,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |   9 |               └─Stream Group By |        |       1 |
                             |  10 |                 └─Table Scan    | trades |       1 |
                             ------------------------------------------------------------
-
+                            
                                0 - keys: [id, ts]
                                1 - columns: [o.id, t.ts, t.total]
                                2 - condition: o.id = t.__qdb_outer_ref__0_id
@@ -30845,7 +30846,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  14 |               └─Projection     |        |       1 |
                             |* 15 |                 └─Table Scan   | orders |       1 |
                             -----------------------------------------------------------
-
+                            
                                0 - keys: [id]
                                1 - columns: [o.id, coalesce(sub.cnt, 0) AS cnt]
                                2 - condition: o.id = sub.__qdb_outer_ref__0_id
@@ -30861,7 +30862,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                               12 - filter: status = 'ACTIVE'
                               14 - columns: [id]
                               15 - filter: status = 'ACTIVE'
-
+                            
                             Note
                               - operation 9 builds the input that reports fewer rows when it executes and probes the other
                               - operation 13 keeps the keys of its rows
@@ -30951,7 +30952,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  13 |             └─Hash Build       |        |       1 |
                             |* 14 |               └─Table Scan     | orders |       1 |
                             -----------------------------------------------------------
-
+                            
                                0 - keys: [id]
                                1 - columns: [o.id, coalesce(sub.cnt, 0) AS cnt]
                                2 - condition: o.id = sub.__qdb_outer_ref__0_id
@@ -30966,7 +30967,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                                    values: []
                               12 - filter: abs(id) > 1
                               14 - filter: abs(id) > 1
-
+                            
                             Note
                               - operation 9 builds the input that reports fewer rows when it executes and probes the other
                               - operation 13 keeps the keys of its rows
@@ -31078,7 +31079,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  21 |               └─Projection           |       |       1 |
                             |* 22 |                 └─Table Scan         | t1    |       1 |
                             ----------------------------------------------------------------
-
+                            
                                0 - keys: [id]
                                1 - columns: [t1.id, t2.category, coalesce(sub.cnt, 0) AS cnt]
                                2 - condition: t1.id = sub.__qdb_outer_ref__0_id AND t2.category = sub.__qdb_outer_ref__0_category
@@ -31097,7 +31098,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                               19 - filter: t1.status = 'ACTIVE'
                               21 - columns: [id]
                               22 - filter: status = 'ACTIVE'
-
+                            
                             Note
                               - operation 20 keeps the keys of its rows
                             """)
@@ -31222,7 +31223,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             |  19 |                       └─Hash Build   |       |       1 |
                             |  20 |                         └─Table Scan | t2    |       1 |
                             ----------------------------------------------------------------
-
+                            
                                0 - keys: [id]
                                1 - columns: [t1.id, t2.val AS t2_val, coalesce(sub.cnt, 0) AS cnt]
                                2 - condition: t1.id = sub.__qdb_outer_ref__0_id AND t2.val = sub.__qdb_outer_ref__0_val1

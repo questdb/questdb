@@ -81,10 +81,12 @@ public class NativeCoveringTest extends AbstractTest {
         try {
             write(type, values, count, rnd);
             final int blockSize = switch (type) {
-                case ColumnType.DOUBLE -> CoveringCompressor.compressDoubles(values, count, 3, block, workspace, exceptions);
+                case ColumnType.DOUBLE ->
+                        CoveringCompressor.compressDoubles(values, count, 3, block, workspace, exceptions);
                 case ColumnType.FLOAT -> CoveringCompressor.compressFloats(values, count, block, workspace, exceptions);
                 case ColumnType.LONG -> CoveringCompressor.compressLongs(values, count, block);
-                case ColumnType.TIMESTAMP -> CoveringCompressor.compressLongsLinearPred(values, count, block, workspace);
+                case ColumnType.TIMESTAMP ->
+                        CoveringCompressor.compressLongsLinearPred(values, count, block, workspace);
                 case ColumnType.INT -> CoveringCompressor.compressInts(values, count, block, workspace);
                 case ColumnType.SHORT -> CoveringCompressor.compressShorts(values, count, block, workspace);
                 default -> CoveringCompressor.compressBytes(values, count, block, workspace);
@@ -125,8 +127,10 @@ public class NativeCoveringTest extends AbstractTest {
             final long address = values + (long) i * size;
             final int special = hasSpecial ? rnd.nextInt(50) : -1;
             switch (type) {
-                case ColumnType.DOUBLE -> Unsafe.putDouble(address, special == 0 ? Double.NaN : special == 1 ? -0.0 : special == 2 ? Double.NEGATIVE_INFINITY : value / scale);
-                case ColumnType.FLOAT -> Unsafe.putFloat(address, special == 0 ? Float.NaN : special == 1 ? -0.0f : special == 2 ? Float.MIN_VALUE : (float) (value / scale));
+                case ColumnType.DOUBLE ->
+                        Unsafe.putDouble(address, special == 0 ? Double.NaN : special == 1 ? -0.0 : special == 2 ? Double.NEGATIVE_INFINITY : value / scale);
+                case ColumnType.FLOAT ->
+                        Unsafe.putFloat(address, special == 0 ? Float.NaN : special == 1 ? -0.0f : special == 2 ? Float.MIN_VALUE : (float) (value / scale));
                 case ColumnType.TIMESTAMP -> Unsafe.putLong(address, i * step + (value >> 8));
                 case ColumnType.LONG -> Unsafe.putLong(address, special == 0 ? Long.MIN_VALUE : value);
                 case ColumnType.INT -> Unsafe.putInt(address, special == 0 ? Integer.MIN_VALUE : (int) value);

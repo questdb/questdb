@@ -39,13 +39,17 @@ final class BatchGate implements BatchOperator {
     private final Gate gate;
     private SymbolTableSource input;
 
-    /** Lets rows of {@code columnCount} columns pass {@code gate}, which it takes. */
+    /**
+     * Lets rows of {@code columnCount} columns pass {@code gate}, which it takes.
+     */
     BatchGate(Gate gate, int columnCount) {
         this.gate = gate;
         this.columnCount = columnCount;
     }
 
-    /** The traits of every gate. */
+    /**
+     * The traits of every gate.
+     */
     static BatchTraits sharedTraits() {
         return TRAITS;
     }

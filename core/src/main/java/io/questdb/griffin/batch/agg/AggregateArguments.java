@@ -161,7 +161,9 @@ public final class AggregateArguments implements QuietCloseable {
         CairoException.rethrowCleanupFailure(failure);
     }
 
-    /** The first argument slot whose preparation failed at the given row. */
+    /**
+     * The first argument slot whose preparation failed at the given row.
+     */
     public int firstFailure(int row) {
         for (int i = 0, n = counts.size(); i < n; i++) {
             if (errorRow(i) == row) {
@@ -235,7 +237,9 @@ public final class AggregateArguments implements QuietCloseable {
         throw new AssertionError("no argument fails at row " + row);
     }
 
-    /** The argument that computes nothing, see {@link NativeValues#computes}: a column in the type the kernel reads, or NULL. */
+    /**
+     * The argument that computes nothing, see {@link NativeValues#computes}: a column in the type the kernel reads, or NULL.
+     */
     private static Argument newStoredArgument(int type, BoundExpression value, OutputSchema schema) {
         return value instanceof ColumnExpression column ? new Column(valueType(type, value), schema.getColumnIndexById(column.getColumnId()))
                 : new LiteralNull(valueType(type, value));
@@ -627,7 +631,9 @@ public final class AggregateArguments implements QuietCloseable {
         }
     }
 
-    /** The SQL literal NULL in the type of its kernel's getter. An absent input column holds these same NULLs. */
+    /**
+     * The SQL literal NULL in the type of its kernel's getter. An absent input column holds these same NULLs.
+     */
     private static final class LiteralNull extends Argument {
         private static final ColumnView ABSENT = new ColumnView();
 

@@ -317,7 +317,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Frame Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [arg_max(v, ts)]
                               1 - filter: sym IN ('a', 'b')
                                   selectivity: at least 2 of 5 sampled rows, threshold 1/20
@@ -343,7 +343,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Frame Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [mode(v)]
                               1 - filter: sym IN ('a', 'b')
                                   selectivity: at least 2 of 5 sampled rows, threshold 1/20
@@ -369,7 +369,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |* 1 | └─Frame Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [string_agg(v::STRING, ',')]
                               1 - filter: sym IN ('a', 'b')
                                   selectivity: at least 2 of 5 sampled rows, threshold 1/20
@@ -411,12 +411,12 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             |  0 | Top K           |       |       1 |
                             |* 1 | └─Interval Scan | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [ts desc, v]
                                   limit: 5
                               1 - intervals: ts in [1970-01-01, 1970-01-02)
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -1200,7 +1200,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             |  3 |     └─Top K        |       |       1 |
                             |* 4 |       └─Frame Scan | t     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [ts, id]
                               1 - keys: [ts, id]
                               2 - columns: [id, ts]
@@ -1209,7 +1209,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                               4 - filter: s = 'S1'
                                   order: ts desc
                                   selectivity: at least 3 of 6 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1250,7 +1250,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             |  2 |   └─Projection   |       |       1 |
                             |* 3 |     └─Frame Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [ts, id]
                               1 - keys: [ts desc, id]
                                   limit: 4
@@ -1258,7 +1258,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                               3 - filter: s = 'S1'
                                   order: ts desc
                                   selectivity: at least 3 of 6 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -1371,7 +1371,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |* 2 |   └─Index Scan | k     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [s, id]
                               1 - columns: [id, s]
                               2 - intervals: ts in [2024-01-01, 2024-01-02)
@@ -1423,7 +1423,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |* 2 |   └─Index Scan | k     |       1 |
                             -----------------------------------------
-
+                            
                               0 - limit: 6, 10
                               1 - columns: [s, id]
                               2 - intervals: ts in [2024-01-01, 2024-01-02)
@@ -1545,7 +1545,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | k     |       1 |
                             -------------------------------------
-
+                            
                               0 - intervals: ts in [2024-01-01, 2024-01-02)
                                   order: s, ts
                             """)
@@ -1899,7 +1899,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | k     |       1 |
                             -------------------------------------
-
+                            
                               0 - intervals: ts in [2024-01-01, 2024-01-02)
                                   order: s desc, ts desc
                             """)
@@ -2766,7 +2766,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Index Scan | k     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [s, id]
                               1 - keys: s = 'S1'
                                   intervals: ts in [2024-01-01T00:00:01Z, 2024-01-01T00:00:05Z), [2024-01-01T00:00:13Z, 2024-01-01T00:00:17Z)
@@ -2799,7 +2799,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |* 2 |   └─Index Scan | k     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [s, id]
                               1 - columns: [id, s]
                               2 - keys: s IN ('S0', 'S1')
@@ -2838,7 +2838,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | n     |       1 |
                             -------------------------------------
-
+                            
                               0 - keys: s IN ('S0', 'S1')
                                   order: s, ts
                             """)
@@ -2895,7 +2895,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Index Scan | n     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [s, id]
                               1 - keys: s IN ('S0', 'S1')
                                   order: s, ts desc
@@ -2943,7 +2943,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Index Scan | n     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [s, id]
                               1 - keys: s = 'S1'
                                   order: s, ts desc
@@ -3438,7 +3438,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | k     |       1 |
                             -------------------------------------
-
+                            
                               0 - keys: s IN ('S0', 'S2')
                                   intervals: ts in [2024-01-01, 2024-01-02)
                                   order: s, ts
@@ -3467,7 +3467,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | k     |       1 |
                             -------------------------------------
-
+                            
                               0 - keys: s != 'S1'
                                   intervals: ts in [2024-01-01, 2024-01-02)
                                   order: s, ts
@@ -3686,13 +3686,13 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                                 |  0 | Top K        |       |       1 |
                                 |* 1 | └─Frame Scan | t     |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - keys: [ts, v]
                                       limit: 9
                                   1 - key filter: sym IN ('a', 'b', 'c')
                                       filter: v > 1
                                       selectivity: at least 25 of 100 sampled rows, threshold 1/20
-
+                                
                                 Note
                                   - output ordered by ts
                                 """)
@@ -3733,13 +3733,13 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                                 |  0 | Top K        |       |       1 |
                                 |* 1 | └─Frame Scan | t     |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - keys: [ts, v]
                                       limit: 10
                                   1 - key filter: sym IN ('a', 'b', 'c')
                                       filter: v > 1
                                       selectivity: at least 25 of 100 sampled rows, threshold 1/20
-
+                                
                                 Note
                                   - output ordered by ts
                                 """)
@@ -3825,7 +3825,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             |  2 |   └─Projection   |       |       1 |
                             |* 3 |     └─Frame Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [v]
                               1 - keys: [ts, v]
                                   limit: 2
@@ -3864,7 +3864,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             |  2 |   └─Projection   |       |       1 |
                             |* 3 |     └─Frame Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [v]
                               1 - keys: [ts, v]
                               2 - columns: [v, ts]
@@ -3904,7 +3904,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             |  2 |   └─Projection   |       |       1 |
                             |* 3 |     └─Frame Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [v]
                               1 - keys: [v, ts]
                                   limit: 2

@@ -1231,7 +1231,7 @@ mod tests {
             ty: SqlType::SYMBOL.code(),
             layout: layout::FIXED,
             data: keys.as_ptr() as u64,
-            data_size: (keys.len() * size_of::<i32>()) as u64,
+            data_size: std::mem::size_of_val(keys) as u64,
             symbols: sym_desc as *const SymbolsDesc as u64,
             identity_step: 1,
             ..ColumnDesc::default()

@@ -189,33 +189,33 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
             bindVariableService.setTimestamp(0, MicrosTimestampDriver.floor("2024-01-01T11:30"));
             assertBatchMatchesLegacy("SELECT a_int, ts FROM all_types WHERE ts > $1 ORDER BY ts DESC");
             assertExplain("SELECT * FROM all_types ORDER BY ts DESC", """
-                            -----------------------------------------
-                            | Id | Operation  | Table     | Workers |
-                            -----------------------------------------
-                            |  0 | Table Scan | all_types |       1 |
-                            -----------------------------------------
-
-                              0 - order: ts desc
-
-                            Note
-                              - output ordered by ts desc
-                            """);
+                    -----------------------------------------
+                    | Id | Operation  | Table     | Workers |
+                    -----------------------------------------
+                    |  0 | Table Scan | all_types |       1 |
+                    -----------------------------------------
+                    
+                      0 - order: ts desc
+                    
+                    Note
+                      - output ordered by ts desc
+                    """);
             assertExplain("SELECT * FROM all_types WHERE ts >= '2024-01-01T05:00' AND a_int > 0 ORDER BY ts DESC", """
-                            --------------------------------------------
-                            | Id | Operation     | Table     | Workers |
-                            --------------------------------------------
-                            |* 0 | Interval Scan | all_types |       1 |
-                            --------------------------------------------
-
-                              0 - intervals: ts in [2024-01-01T05:00:00Z, +inf)
-                                  filter: a_int > 0
-                                  order: ts desc
-                                  dictionary filter: a_int > 0
-                                  read after filter: a_boolean, a_byte, a_short, a_char, a_ipv4, a_float, a_long, a_date, a_double, a_geobyte, a_geoshort, a_geoint, a_geolong, a_decimal8, a_decimal16, a_decimal32, a_decimal64, a_decimal128, a_decimal256, a_uuid, a_long128, a_long256, a_string, a_varchar, a_binary, a_symbol, a_array, ts, extra
-
-                            Note
-                              - output ordered by ts desc
-                            """);
+                    --------------------------------------------
+                    | Id | Operation     | Table     | Workers |
+                    --------------------------------------------
+                    |* 0 | Interval Scan | all_types |       1 |
+                    --------------------------------------------
+                    
+                      0 - intervals: ts in [2024-01-01T05:00:00Z, +inf)
+                          filter: a_int > 0
+                          order: ts desc
+                          dictionary filter: a_int > 0
+                          read after filter: a_boolean, a_byte, a_short, a_char, a_ipv4, a_float, a_long, a_date, a_double, a_geobyte, a_geoshort, a_geoint, a_geolong, a_decimal8, a_decimal16, a_decimal32, a_decimal64, a_decimal128, a_decimal256, a_uuid, a_long128, a_long256, a_string, a_varchar, a_binary, a_symbol, a_array, ts, extra
+                    
+                    Note
+                      - output ordered by ts desc
+                    """);
             execute("CREATE TABLE nt (id INT, ts TIMESTAMP, other TIMESTAMP_NS)");
             execute("INSERT INTO nt VALUES (1, '2020-01-01', '2020-01-03'), (2, '2020-01-02', '2020-01-02')");
             // the table has no designated timestamp: the query designates one
@@ -231,10 +231,10 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     |  0 | Sort         |       |       1 |
                     |  1 | └─Table Scan | nt    |       1 |
                     ---------------------------------------
-
+                    
                       0 - keys: [ts desc]
                       1 - order: ts desc
-
+                    
                     Note
                       - output ordered by ts desc
                     """, 1);
@@ -971,7 +971,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     |  0 | Projection   |       |       1 |
                     |* 1 | └─Table Scan | t     |       1 |
                     ---------------------------------------
-
+                    
                       0 - columns: [a, v::SYMBOL AS k]
                       1 - filter: a > 0
                           read after filter: v
@@ -983,7 +983,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     |  0 | Group By     |       |       1 |
                     |  1 | └─Table Scan | t     |       1 |
                     ---------------------------------------
-
+                    
                       0 - keys: [v::SYMBOL AS k]
                           values: [count()]
                     """);
@@ -1136,11 +1136,11 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     |  1 | S1  | └─Projection   |       |       4 |
                     |* 2 | S1  |   └─Table Scan | t     |       4 |
                     -----------------------------------------------
-
+                    
                       1 - columns: [a, v::SYMBOL AS k]
                       2 - filter: a > 0
                           read after filter: v
-
+                    
                     Note
                       - operation 0 restores scan order for the result
                     """), plan);
@@ -1855,42 +1855,42 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
             assertBatch("SELECT s, sum(a) FROM t WHERE ts IN '2024-01-01' AND ts IN '2024-01-02'", "s\tsum\n", null);
             assertBatch("SELECT a FROM t WHERE ts > '2025' AND ts < '2024' UNION ALL SELECT a FROM t WHERE a = 7", "a\n7\n", null);
             assertExplain("SELECT a, ts FROM t WHERE ts IN '2024-01-01' AND ts IN '2024-01-02'", """
-                            -------------------------------------
-                            | Id | Operation  | Table | Workers |
-                            -------------------------------------
-                            |  0 | Empty Scan | t     |       1 |
-                            -------------------------------------
-
-                            Note
-                              - output ordered by ts
-                            """);
+                    -------------------------------------
+                    | Id | Operation  | Table | Workers |
+                    -------------------------------------
+                    |  0 | Empty Scan | t     |       1 |
+                    -------------------------------------
+                    
+                    Note
+                      - output ordered by ts
+                    """);
             assertExplain("SELECT a FROM t WHERE ts > '2025' AND ts < '2024' UNION ALL SELECT a FROM t WHERE a = 7", """
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Union All      |       |       1 |
-                            |  1 | ├─Projection   |       |       1 |
-                            |  2 | │ └─Empty Scan | t     |       1 |
-                            |* 3 | └─Table Scan   | t     |       1 |
-                            -----------------------------------------
-
-                              1 - columns: [a]
-                              3 - filter: a = 7
-                            """);
+                    -----------------------------------------
+                    | Id | Operation      | Table | Workers |
+                    -----------------------------------------
+                    |  0 | Union All      |       |       1 |
+                    |  1 | ├─Projection   |       |       1 |
+                    |  2 | │ └─Empty Scan | t     |       1 |
+                    |* 3 | └─Table Scan   | t     |       1 |
+                    -----------------------------------------
+                    
+                      1 - columns: [a]
+                      3 - filter: a = 7
+                    """);
             assertBatchMatchesLegacy("SELECT a, ts FROM t WHERE ts = NULL OR ts = '2024-01-01T05:00'", "ts");
             assertBatchMatchesLegacy("SELECT a, ts FROM t WHERE ts IN (NULL, '2024-01-01T05:00')", "ts");
             assertExplain("SELECT a, ts FROM t WHERE ts = NULL OR ts = '2024-01-01T05:00'", """
-                            ----------------------------------------
-                            | Id | Operation     | Table | Workers |
-                            ----------------------------------------
-                            |* 0 | Interval Scan | t     |       1 |
-                            ----------------------------------------
-
-                              0 - intervals: ts in null, 2024-01-01T05:00:00Z
-
-                            Note
-                              - output ordered by ts
-                            """);
+                    ----------------------------------------
+                    | Id | Operation     | Table | Workers |
+                    ----------------------------------------
+                    |* 0 | Interval Scan | t     |       1 |
+                    ----------------------------------------
+                    
+                      0 - intervals: ts in null, 2024-01-01T05:00:00Z
+                    
+                    Note
+                      - output ordered by ts
+                    """);
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try (
@@ -2760,9 +2760,9 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     -------------------------------------
                     |* 0 | Index Scan | t     |       1 |
                     -------------------------------------
-
+                    
                       0 - keys: sym = 'A'
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -2772,11 +2772,11 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     -------------------------------------
                     |* 0 | Index Scan | t     |       1 |
                     -------------------------------------
-
+                    
                       0 - keys: sym IN ('A', 'B')
                           intervals: ts in [2024-01-02, 2024-01-03)
                           filter: v > 0
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -2786,9 +2786,9 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     -------------------------------------
                     |* 0 | Index Scan | t     |       1 |
                     -------------------------------------
-
+                    
                       0 - keys: sym != 'A'
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -2798,9 +2798,9 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     -------------------------------------
                     |* 0 | Index Scan | t     |       1 |
                     -------------------------------------
-
+                    
                       0 - keys: sym NOT IN ('A', null)
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -2812,9 +2812,9 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     |  1 | └─Subquery #1  |       |       1 |
                     |  2 |   └─Table Scan | keys  |       1 |
                     -----------------------------------------
-
+                    
                       0 - keys: sym IN (subquery #1)
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -2824,10 +2824,10 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     -------------------------------------
                     |* 0 | Index Scan | t     |       1 |
                     -------------------------------------
-
+                    
                       0 - keys: sym LIKE 'A%'
                           filter: sym LIKE 'A%'
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -2837,10 +2837,10 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     -------------------------------------
                     |* 0 | Index Scan | t     |       1 |
                     -------------------------------------
-
+                    
                       0 - keys: sym = 'A'
                           order: ts desc
-
+                    
                     Note
                       - output ordered by ts desc
                     """);
@@ -2850,7 +2850,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     -------------------------------------
                     |* 0 | Index Scan | t     |       1 |
                     -------------------------------------
-
+                    
                       0 - keys: sym IN ('A', 'B')
                           intervals: ts in [2024-01-02, 2024-01-03)
                           order: sym, ts desc
@@ -2861,7 +2861,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     -------------------------------------
                     |* 0 | Index Scan | t     |       1 |
                     -------------------------------------
-
+                    
                       0 - intervals: ts in [2024-01-02, 2024-01-03)
                           order: sym desc, ts
                     """);
@@ -2871,10 +2871,10 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     -------------------------------------
                     |* 0 | Index Scan | t     |       1 |
                     -------------------------------------
-
+                    
                       0 - keys: sym = 'A'
                           intervals: ts > now()
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -2884,10 +2884,10 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     -------------------------------------
                     |* 0 | Index Scan | t     |       1 |
                     -------------------------------------
-
+                    
                       0 - keys: sym = 'A'
                           intervals: ts in 2024-01-02T00:00:00Z, 2024-01-04T00:00:00Z
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -2897,7 +2897,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     ----------------------------------------------
                     |* 0 | Distinct Index Scan | p     |       1 |
                     ----------------------------------------------
-
+                    
                       0 - keys: [sym]
                           intervals: ts in [2024-01-02, 2024-01-03)
                     """);
@@ -2910,7 +2910,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     |  1 | └─Subquery #1       |        |       1 |
                     |  2 |   └─Table Scan      | bounds |       1 |
                     -----------------------------------------------
-
+                    
                       0 - keys: [sym]
                           intervals: ts >= (subquery #1)
                     """);
@@ -3700,7 +3700,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                 for (int invalid : new int[]{-1, 3}) {
                     duplicates.set(1, invalid);
                     TestUtils.assertContains(Assert.assertThrows(CairoException.class,
-                            () -> BatchView.select(input, duplicates, joined, mappingKeys)).getFlyweightMessage(),
+                                    () -> BatchView.select(input, duplicates, joined, mappingKeys)).getFlyweightMessage(),
                             "index=" + invalid + ", physicalRows=3");
                 }
                 duplicates.clear();
@@ -5137,7 +5137,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     |* 0 | Filter          |              |       1 |
                     |* 1 | └─Function Scan | read_parquet |       1 |
                     -------------------------------------------------
-
+                    
                       0 - filter: a_int > 0
                       1 - path: 'all.parquet'
                           dictionary filter: a_int > 0
@@ -5167,12 +5167,12 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     |* 2 | S1  |   └─Filter          |              |       4 |
                     |* 3 | S1  |     └─Function Scan | read_parquet |       4 |
                     -----------------------------------------------------------
-
+                    
                       0 - values: [count()]
                       2 - filter: a_int > 0
                       3 - path: 'all.parquet'
                           dictionary filter: a_int > 0
-
+                    
                     Note
                       - operation 0 merges partial groups
                     """, plan);
@@ -6781,7 +6781,7 @@ public class BatchEngineScanAndParquetTest extends AbstractBatchEngineTest {
                     |  3 |     └─Group By     |               |       1 |
                     |  4 |       └─Table Scan | d             |       1 |
                     -----------------------------------------------------
-
+                    
                       0 - count: case((subquery #1), 3, 4)
                       2 - columns: [max > 5 AS column]
                       3 - values: [max(v)]

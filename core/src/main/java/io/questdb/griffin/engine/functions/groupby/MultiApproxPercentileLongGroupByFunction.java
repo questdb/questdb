@@ -238,6 +238,7 @@ public class MultiApproxPercentileLongGroupByFunction extends ArrayFunction impl
         BinaryFunction.super.toTop();
         reusePoolFrom(0);
     }
+
     @Override
     public void toTopShared() {
         percentileFunc.toTop();

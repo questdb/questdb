@@ -350,7 +350,8 @@ public class WindowLoweringTest extends AbstractCairoTest {
      */
     private static boolean isAdding(String call) {
         return switch (call.substring(0, call.indexOf('('))) {
-            case "avg", "corr", "covar_pop", "covar_samp", "ksum", "stddev", "stddev_pop", "stddev_samp", "sum", "var_pop", "var_samp", "variance" -> true;
+            case "avg", "corr", "covar_pop", "covar_samp", "ksum", "stddev", "stddev_pop", "stddev_samp", "sum",
+                 "var_pop", "var_samp", "variance" -> true;
             default -> false;
         };
     }

@@ -241,7 +241,7 @@ public class InTest extends AbstractCairoTest {
                         |  0 | Group By     |             |       1 |
                         |* 1 | └─Table Scan | anomaly_log |       1 |
                         ---------------------------------------------
-
+                        
                           0 - values: [count()]
                           1 - filter: action IN (-2, 0, -1)
                         """)
@@ -265,7 +265,7 @@ public class InTest extends AbstractCairoTest {
                         |  0 | Group By     |             |       1 |
                         |* 1 | └─Table Scan | anomaly_log |       1 |
                         ---------------------------------------------
-
+                        
                           0 - values: [count()]
                           1 - filter: action IN (null, -2, 0, -1)
                         """)
@@ -294,7 +294,7 @@ public class InTest extends AbstractCairoTest {
                         |  0 | Group By     |             |       1 |
                         |* 1 | └─Table Scan | anomaly_log |       1 |
                         ---------------------------------------------
-
+                        
                           0 - values: [count()]
                           1 - filter: action IN (:a, :b, :c, :d)
                         """)

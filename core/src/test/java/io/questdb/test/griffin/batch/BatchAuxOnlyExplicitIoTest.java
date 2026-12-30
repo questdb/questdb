@@ -95,33 +95,33 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
         assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
             engine.execute(
                     """
-                    CREATE TABLE aux_ops (
-                        ts TIMESTAMP,
-                        counter_id INT,
-                        url VARCHAR
-                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                    """,
+                            CREATE TABLE aux_ops (
+                                ts TIMESTAMP,
+                                counter_id INT,
+                                url VARCHAR
+                            ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                            """,
                     context
             );
             engine.execute(
                     """
-                    INSERT INTO aux_ops
-                    SELECT
-                        ('2024-01-01'::TIMESTAMP + ((x - 1) / 3000) * 86_400_000_000L + ((x - 1) % 3000) * 1_000_000L)::TIMESTAMP,
-                        (x % 100)::INT,
-                        CASE (x % 12)::INT
-                            WHEN 0 THEN NULL
-                            WHEN 1 THEN ''
-                            WHEN 2 THEN 'abc'
-                            WHEN 3 THEN '123456789'
-                            WHEN 4 THEN '1234567890'
-                            WHEN 5 THEN 'ééé'
-                            WHEN 6 THEN 'ééééé'
-                            WHEN 7 THEN '😀😀'
-                            ELSE concat('https://example.com/long-path/', lpad(x::VARCHAR, 200, 'x'))
-                        END
-                    FROM long_sequence(9_000)
-                    """,
+                            INSERT INTO aux_ops
+                            SELECT
+                                ('2024-01-01'::TIMESTAMP + ((x - 1) / 3000) * 86_400_000_000L + ((x - 1) % 3000) * 1_000_000L)::TIMESTAMP,
+                                (x % 100)::INT,
+                                CASE (x % 12)::INT
+                                    WHEN 0 THEN NULL
+                                    WHEN 1 THEN ''
+                                    WHEN 2 THEN 'abc'
+                                    WHEN 3 THEN '123456789'
+                                    WHEN 4 THEN '1234567890'
+                                    WHEN 5 THEN 'ééé'
+                                    WHEN 6 THEN 'ééééé'
+                                    WHEN 7 THEN '😀😀'
+                                    ELSE concat('https://example.com/long-path/', lpad(x::VARCHAR, 200, 'x'))
+                                END
+                            FROM long_sequence(9_000)
+                            """,
                     context
             );
 
@@ -179,37 +179,37 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
         assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
             engine.execute(
                     """
-                    CREATE TABLE hits_q28 (
-                        ts TIMESTAMP,
-                        counter_id INT,
-                        url VARCHAR
-                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                    """,
+                            CREATE TABLE hits_q28 (
+                                ts TIMESTAMP,
+                                counter_id INT,
+                                url VARCHAR
+                            ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                            """,
                     context
             );
             engine.execute(
                     """
-                    INSERT INTO hits_q28
-                    SELECT
-                        ('2024-01-01'::TIMESTAMP + ((x - 1) / 5000) * 86_400_000_000L + ((x - 1) % 5000) * 1_000_000L)::TIMESTAMP,
-                        (x % 20)::INT,
-                        CASE WHEN x % 25 = 0 THEN '' WHEN x % 25 = 1 THEN NULL ELSE lpad(x::VARCHAR, 512, 'u') END
-                    FROM long_sequence(10_000)
-                    """,
+                            INSERT INTO hits_q28
+                            SELECT
+                                ('2024-01-01'::TIMESTAMP + ((x - 1) / 5000) * 86_400_000_000L + ((x - 1) % 5000) * 1_000_000L)::TIMESTAMP,
+                                (x % 20)::INT,
+                                CASE WHEN x % 25 = 0 THEN '' WHEN x % 25 = 1 THEN NULL ELSE lpad(x::VARCHAR, 512, 'u') END
+                            FROM long_sequence(10_000)
+                            """,
                     context
             );
             // Add a later partition after ALTER ADD COLUMN so column-top > 0 is exercised too.
             engine.execute("ALTER TABLE hits_q28 ADD COLUMN extra VARCHAR", context);
             engine.execute(
                     """
-                    INSERT INTO hits_q28
-                    SELECT
-                        ('2024-01-03'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
-                        (x % 20)::INT,
-                        lpad(x::VARCHAR, 512, 'w'),
-                        lpad(x::VARCHAR, 256, 'e')
-                    FROM long_sequence(2_000)
-                    """,
+                            INSERT INTO hits_q28
+                            SELECT
+                                ('2024-01-03'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
+                                (x % 20)::INT,
+                                lpad(x::VARCHAR, 512, 'w'),
+                                lpad(x::VARCHAR, 256, 'e')
+                            FROM long_sequence(2_000)
+                            """,
                     context
             );
 
@@ -244,32 +244,32 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
         assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
             engine.execute(
                     """
-                    CREATE TABLE hits_q37 (
-                        ts TIMESTAMP,
-                        counter_id INT,
-                        event_date INT,
-                        is_refresh SHORT,
-                        is_link SHORT,
-                        is_download SHORT,
-                        url VARCHAR
-                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                    """,
+                            CREATE TABLE hits_q37 (
+                                ts TIMESTAMP,
+                                counter_id INT,
+                                event_date INT,
+                                is_refresh SHORT,
+                                is_link SHORT,
+                                is_download SHORT,
+                                url VARCHAR
+                            ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                            """,
                     context
             );
             // 20_000 rows x 512 B = ~10 MB in url.d; only ~0.5% (100 rows) match counter_id = 62.
             engine.execute(
                     """
-                    INSERT INTO hits_q37
-                    SELECT
-                        ('2024-01-01'::TIMESTAMP + ((x - 1) / 10_000) * 86_400_000_000L + ((x - 1) % 10_000) * 1_000_000L)::TIMESTAMP,
-                        CASE WHEN x % 200 = 0 THEN 62 ELSE (x % 50)::INT END,
-                        15,
-                        0::SHORT,
-                        1::SHORT,
-                        0::SHORT,
-                        CASE WHEN x % 1000 = 0 THEN NULL ELSE concat('https://site.test/p/', (x % 5)::VARCHAR, '/', lpad(x::VARCHAR, 500, 'a')) END
-                    FROM long_sequence(20_000)
-                    """,
+                            INSERT INTO hits_q37
+                            SELECT
+                                ('2024-01-01'::TIMESTAMP + ((x - 1) / 10_000) * 86_400_000_000L + ((x - 1) % 10_000) * 1_000_000L)::TIMESTAMP,
+                                CASE WHEN x % 200 = 0 THEN 62 ELSE (x % 50)::INT END,
+                                15,
+                                0::SHORT,
+                                1::SHORT,
+                                0::SHORT,
+                                CASE WHEN x % 1000 = 0 THEN NULL ELSE concat('https://site.test/p/', (x % 5)::VARCHAR, '/', lpad(x::VARCHAR, 500, 'a')) END
+                            FROM long_sequence(20_000)
+                            """,
                     context
             );
 
@@ -333,21 +333,21 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
         assertMemoryLeak(() -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
             engine.execute(
                     """
-                    CREATE TABLE fallible_t (
-                        ts TIMESTAMP,
-                        x INT,
-                        v VARCHAR
-                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                    """,
+                            CREATE TABLE fallible_t (
+                                ts TIMESTAMP,
+                                x INT,
+                                v VARCHAR
+                            ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                            """,
                     context
             );
             // Row 1 has v = NULL and x = 0: evaluating `1 / x > 0` before `v IS NOT NULL` would throw!
             engine.execute(
                     """
-                    INSERT INTO fallible_t VALUES
-                        ('2024-01-01T00:00:00.000000Z', 0, NULL),
-                        ('2024-01-01T00:00:01.000000Z', 1, 'hello_world_long_value')
-                    """,
+                            INSERT INTO fallible_t VALUES
+                                ('2024-01-01T00:00:00.000000Z', 0, NULL),
+                                ('2024-01-01T00:00:01.000000Z', 1, 'hello_world_long_value')
+                            """,
                     context
             );
             final String sql = "SELECT v FROM fallible_t WHERE v IS NOT NULL AND (1 / x) > 0";
@@ -365,31 +365,31 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
         assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
             engine.execute(
                     """
-                    CREATE TABLE non_aux (
-                        ts TIMESTAMP,
-                        counter_id INT,
-                        url VARCHAR
-                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                    """,
+                            CREATE TABLE non_aux (
+                                ts TIMESTAMP,
+                                counter_id INT,
+                                url VARCHAR
+                            ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                            """,
                     context
             );
             engine.execute(
                     """
-                    INSERT INTO non_aux
-                    SELECT
-                        ('2024-01-01'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
-                        (x % 10)::INT,
-                        CASE (x % 7)::INT
-                            WHEN 0 THEN NULL
-                            WHEN 1 THEN ''
-                            WHEN 2 THEN '1234567890'
-                            WHEN 3 THEN 'ééééé'
-                            WHEN 4 THEN 'a'
-                            WHEN 5 THEN '😀😀😀'
-                            ELSE concat('https://example.com/', lpad(x::VARCHAR, 64, 'z'))
-                        END
-                    FROM long_sequence(2_500)
-                    """,
+                            INSERT INTO non_aux
+                            SELECT
+                                ('2024-01-01'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
+                                (x % 10)::INT,
+                                CASE (x % 7)::INT
+                                    WHEN 0 THEN NULL
+                                    WHEN 1 THEN ''
+                                    WHEN 2 THEN '1234567890'
+                                    WHEN 3 THEN 'ééééé'
+                                    WHEN 4 THEN 'a'
+                                    WHEN 5 THEN '😀😀😀'
+                                    ELSE concat('https://example.com/', lpad(x::VARCHAR, 64, 'z'))
+                                END
+                            FROM long_sequence(2_500)
+                            """,
                     context
             );
 
@@ -437,32 +437,32 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
         assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
             engine.execute(
                     """
-                    CREATE TABLE aux_sparse (
-                        ts TIMESTAMP,
-                        counter_id INT,
-                        p1 LONG,
-                        p2 LONG,
-                        p3 LONG,
-                        payload VARCHAR,
-                        url VARCHAR
-                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                    """,
+                            CREATE TABLE aux_sparse (
+                                ts TIMESTAMP,
+                                counter_id INT,
+                                p1 LONG,
+                                p2 LONG,
+                                p3 LONG,
+                                payload VARCHAR,
+                                url VARCHAR
+                            ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                            """,
                     context
             );
             // 5% of rows (<= 25% sparse threshold) survive with >9-byte non-inlined url values and wide payload (>= 16 B/row).
             engine.execute(
                     """
-                    INSERT INTO aux_sparse
-                    SELECT
-                        ('2024-01-01'::TIMESTAMP + ((x - 1) / 5000) * 86_400_000_000L + ((x - 1) % 5000) * 1_000_000L)::TIMESTAMP,
-                        (x % 20)::INT,
-                        x * 3,
-                        x * 7,
-                        x * 11,
-                        lpad(x::VARCHAR, 256, 'p'),
-                        CASE WHEN x % 20 = 0 THEN lpad(x::VARCHAR, 55, 'u') ELSE lpad(x::VARCHAR, 200, 'v') END
-                    FROM long_sequence(10_000)
-                    """,
+                            INSERT INTO aux_sparse
+                            SELECT
+                                ('2024-01-01'::TIMESTAMP + ((x - 1) / 5000) * 86_400_000_000L + ((x - 1) % 5000) * 1_000_000L)::TIMESTAMP,
+                                (x % 20)::INT,
+                                x * 3,
+                                x * 7,
+                                x * 11,
+                                lpad(x::VARCHAR, 256, 'p'),
+                                CASE WHEN x % 20 = 0 THEN lpad(x::VARCHAR, 55, 'u') ELSE lpad(x::VARCHAR, 200, 'v') END
+                            FROM long_sequence(10_000)
+                            """,
                     context
             );
 
@@ -563,30 +563,30 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
         assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
             engine.execute(
                     """
-                    CREATE TABLE aux_h1m1 (
-                        ts TIMESTAMP,
-                        counter_id INT,
-                        num_str VARCHAR,
-                        url VARCHAR
-                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                    """,
+                            CREATE TABLE aux_h1m1 (
+                                ts TIMESTAMP,
+                                counter_id INT,
+                                num_str VARCHAR,
+                                url VARCHAR
+                            ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                            """,
                     context
             );
             engine.execute(
                     """
-                    INSERT INTO aux_h1m1
-                    SELECT
-                        ('2024-01-01'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
-                        (x % 10)::INT,
-                        (x % 50)::VARCHAR,
-                        CASE (x % 5)::INT
-                            WHEN 0 THEN NULL
-                            WHEN 1 THEN ''
-                            WHEN 2 THEN 'abc'
-                            ELSE lpad(x::VARCHAR, 128, 'm')
-                        END
-                    FROM long_sequence(1_500)
-                    """,
+                            INSERT INTO aux_h1m1
+                            SELECT
+                                ('2024-01-01'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
+                                (x % 10)::INT,
+                                (x % 50)::VARCHAR,
+                                CASE (x % 5)::INT
+                                    WHEN 0 THEN NULL
+                                    WHEN 1 THEN ''
+                                    WHEN 2 THEN 'abc'
+                                    ELSE lpad(x::VARCHAR, 128, 'm')
+                                END
+                            FROM long_sequence(1_500)
+                            """,
                     context
             );
 
@@ -727,45 +727,45 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
             TestUtils.execute(newPool(), (engine, compiler, context) -> {
                 engine.execute(
                         """
-                        CREATE TABLE normal_mixed_varchar (
-                            ts TIMESTAMP,
-                            k INT,
-                            url VARCHAR
-                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                        """,
+                                CREATE TABLE normal_mixed_varchar (
+                                    ts TIMESTAMP,
+                                    k INT,
+                                    url VARCHAR
+                                ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                                """,
                         context
                 );
                 // Partition 1: non-inlined (>9 bytes)
                 engine.execute(
                         """
-                        INSERT INTO normal_mixed_varchar
-                        SELECT ('2024-01-01'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
-                               (x % 17)::INT,
-                               concat('p1_long_', lpad(x::VARCHAR, 48, 'a'))
-                        FROM long_sequence(200)
-                        """,
+                                INSERT INTO normal_mixed_varchar
+                                SELECT ('2024-01-01'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
+                                       (x % 17)::INT,
+                                       concat('p1_long_', lpad(x::VARCHAR, 48, 'a'))
+                                FROM long_sequence(200)
+                                """,
                         context
                 );
                 // Partition 2: strictly inlined (<=9 bytes), empty, and NULL -> empty .d file (dataAddress=0, dataSize=0)
                 engine.execute(
                         """
-                        INSERT INTO normal_mixed_varchar
-                        SELECT ('2024-01-02'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
-                               (x % 17)::INT,
-                               CASE (x % 3)::INT WHEN 0 THEN NULL WHEN 1 THEN '' ELSE concat('s', (x % 9)::VARCHAR) END
-                        FROM long_sequence(200)
-                        """,
+                                INSERT INTO normal_mixed_varchar
+                                SELECT ('2024-01-02'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
+                                       (x % 17)::INT,
+                                       CASE (x % 3)::INT WHEN 0 THEN NULL WHEN 1 THEN '' ELSE concat('s', (x % 9)::VARCHAR) END
+                                FROM long_sequence(200)
+                                """,
                         context
                 );
                 // Partition 3: non-inlined (>9 bytes) again
                 engine.execute(
                         """
-                        INSERT INTO normal_mixed_varchar
-                        SELECT ('2024-01-03'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
-                               (x % 17)::INT,
-                               concat('p3_long_', lpad(x::VARCHAR, 48, 'b'))
-                        FROM long_sequence(200)
-                        """,
+                                INSERT INTO normal_mixed_varchar
+                                SELECT ('2024-01-03'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
+                                       (x % 17)::INT,
+                                       concat('p3_long_', lpad(x::VARCHAR, 48, 'b'))
+                                FROM long_sequence(200)
+                                """,
                         context
                 );
 
@@ -787,18 +787,18 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
         assertMemoryLeak(() -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
             engine.execute(
                     """
-                    CREATE TABLE hits_fixed (
-                        ts TIMESTAMP,
-                        counter_id INT,
-                        is_refresh BYTE,
-                        dont_count_hits BYTE,
-                        trafic_source_id INT,
-                        referer_hash LONG,
-                        url_hash LONG,
-                        win_w SHORT,
-                        win_h SHORT
-                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                    """,
+                            CREATE TABLE hits_fixed (
+                                ts TIMESTAMP,
+                                counter_id INT,
+                                is_refresh BYTE,
+                                dont_count_hits BYTE,
+                                trafic_source_id INT,
+                                referer_hash LONG,
+                                url_hash LONG,
+                                win_w SHORT,
+                                win_h SHORT
+                            ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                            """,
                     context
             );
             // 200_000 rows:
@@ -808,19 +808,19 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
             //   Full scan for Q41 reads 26 B/row (~5.2 MB); Phase-1 (counter_id + url_hash) = 12 B/row (~2.4 MB).
             engine.execute(
                     """
-                    INSERT INTO hits_fixed
-                    SELECT
-                        ('2013-07-01T00:00:00.000000Z'::TIMESTAMP + ((x - 1) / 50_000) * 86_400_000_000L + ((x - 1) % 50_000) * 1_000_000L)::TIMESTAMP,
-                        CASE WHEN x % 23 = 0 THEN 62 ELSE (1 + (x % 1009))::INT END,
-                        CASE WHEN x % 31 = 0 THEN 1::BYTE ELSE 0::BYTE END,
-                        CASE WHEN x % 47 = 0 THEN 1::BYTE ELSE 0::BYTE END,
-                        CASE WHEN x % 5 < 2 THEN (CASE WHEN x % 2 = 0 THEN -1 ELSE 6 END) ELSE (x % 10)::INT END,
-                        CASE WHEN x % 2003 = 0 THEN 3594120000172545465L ELSE (x * 2654435761L + 17L) END,
-                        CASE WHEN x % 2003 = 0 THEN 2868770270353813622L ELSE (x * 2246822519L + 31L) END,
-                        (800 + ((x * 31) % 1200))::SHORT,
-                        (600 + ((x * 37) % 600))::SHORT
-                    FROM long_sequence(200_000)
-                    """,
+                            INSERT INTO hits_fixed
+                            SELECT
+                                ('2013-07-01T00:00:00.000000Z'::TIMESTAMP + ((x - 1) / 50_000) * 86_400_000_000L + ((x - 1) % 50_000) * 1_000_000L)::TIMESTAMP,
+                                CASE WHEN x % 23 = 0 THEN 62 ELSE (1 + (x % 1009))::INT END,
+                                CASE WHEN x % 31 = 0 THEN 1::BYTE ELSE 0::BYTE END,
+                                CASE WHEN x % 47 = 0 THEN 1::BYTE ELSE 0::BYTE END,
+                                CASE WHEN x % 5 < 2 THEN (CASE WHEN x % 2 = 0 THEN -1 ELSE 6 END) ELSE (x % 10)::INT END,
+                                CASE WHEN x % 2003 = 0 THEN 3594120000172545465L ELSE (x * 2654435761L + 17L) END,
+                                CASE WHEN x % 2003 = 0 THEN 2868770270353813622L ELSE (x * 2246822519L + 31L) END,
+                                (800 + ((x * 31) % 1200))::SHORT,
+                                (600 + ((x * 37) % 600))::SHORT
+                            FROM long_sequence(200_000)
+                            """,
                     context
             );
             final AtomicBoolean ignored = new AtomicBoolean();
@@ -906,14 +906,14 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
         assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
             engine.execute(
                     """
-                    CREATE TABLE hits_multi_v (
-                        ts TIMESTAMP,
-                        user_id LONG,
-                        title VARCHAR,
-                        url VARCHAR,
-                        search_phrase VARCHAR
-                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                    """,
+                            CREATE TABLE hits_multi_v (
+                                ts TIMESTAMP,
+                                user_id LONG,
+                                title VARCHAR,
+                                url VARCHAR,
+                                search_phrase VARCHAR
+                            ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                            """,
                     context
             );
             // 4 partitions x 10_000 rows = 40_000 rows.
@@ -923,36 +923,36 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
             //   title LIKE '%Google%' matches 1/500 rows (0.2%) across all partitions.
             engine.execute(
                     """
-                    INSERT INTO hits_multi_v
-                    SELECT
-                        ('2013-07-01T00:00:00.000000Z'::TIMESTAMP + ((x - 1) / 10_000) * 86_400_000_000L + ((x - 1) % 10_000) * 1_000_000L)::TIMESTAMP,
-                        (x * 1315423911L) % 5003,
-                        CASE WHEN x % 500 = 0 THEN concat('Google Headline ', (x % 17)::VARCHAR, ' ', lpad(x::VARCHAR, 60, 't'))
-                             ELSE concat('Regular Title ', (x % 31)::VARCHAR, ' ', lpad(x::VARCHAR, 60, 'r')) END,
-                        CASE WHEN x % 1000 = 0 THEN concat('https://news.google.com/a/', (x % 13)::VARCHAR, '/', lpad(x::VARCHAR, 500, 'g'))
-                             WHEN x % 250 = 0 THEN concat('https://search-google-mirror.org/p/', (x % 13)::VARCHAR, '/', lpad(x::VARCHAR, 500, 'm'))
-                             ELSE concat('https://shop.example.org/item/', (x % 97)::VARCHAR, '/', lpad(x::VARCHAR, 500, 'u')) END,
-                        CASE WHEN x <= 30_000 THEN (CASE WHEN x % 2000 = 0 THEN concat('rare_phrase_', (x % 7)::VARCHAR, '_', lpad(x::VARCHAR, 100, 's')) ELSE NULL END)
-                             WHEN x % 5 = 0 THEN NULL
-                             ELSE concat('dense_phrase_', (x % 29)::VARCHAR, '_', lpad(x::VARCHAR, 100, 's')) END
-                    FROM long_sequence(40_000)
-                    """,
+                            INSERT INTO hits_multi_v
+                            SELECT
+                                ('2013-07-01T00:00:00.000000Z'::TIMESTAMP + ((x - 1) / 10_000) * 86_400_000_000L + ((x - 1) % 10_000) * 1_000_000L)::TIMESTAMP,
+                                (x * 1315423911L) % 5003,
+                                CASE WHEN x % 500 = 0 THEN concat('Google Headline ', (x % 17)::VARCHAR, ' ', lpad(x::VARCHAR, 60, 't'))
+                                     ELSE concat('Regular Title ', (x % 31)::VARCHAR, ' ', lpad(x::VARCHAR, 60, 'r')) END,
+                                CASE WHEN x % 1000 = 0 THEN concat('https://news.google.com/a/', (x % 13)::VARCHAR, '/', lpad(x::VARCHAR, 500, 'g'))
+                                     WHEN x % 250 = 0 THEN concat('https://search-google-mirror.org/p/', (x % 13)::VARCHAR, '/', lpad(x::VARCHAR, 500, 'm'))
+                                     ELSE concat('https://shop.example.org/item/', (x % 97)::VARCHAR, '/', lpad(x::VARCHAR, 500, 'u')) END,
+                                CASE WHEN x <= 30_000 THEN (CASE WHEN x % 2000 = 0 THEN concat('rare_phrase_', (x % 7)::VARCHAR, '_', lpad(x::VARCHAR, 100, 's')) ELSE NULL END)
+                                     WHEN x % 5 = 0 THEN NULL
+                                     ELSE concat('dense_phrase_', (x % 29)::VARCHAR, '_', lpad(x::VARCHAR, 100, 's')) END
+                            FROM long_sequence(40_000)
+                            """,
                     context
             );
             // Add a later partition after ALTER ADD COLUMN to verify column-top > 0 with Phase-1 aux-only override.
             engine.execute("ALTER TABLE hits_multi_v ADD COLUMN extra VARCHAR", context);
             engine.execute(
                     """
-                    INSERT INTO hits_multi_v
-                    SELECT
-                        ('2013-07-05T00:00:00.000000Z'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
-                        (x * 1315423911L) % 5003,
-                        CASE WHEN x % 500 = 0 THEN concat('Google New ', lpad(x::VARCHAR, 60, 'n')) ELSE lpad(x::VARCHAR, 60, 'x') END,
-                        concat('https://shop.example.org/new/', lpad(x::VARCHAR, 500, 'v')),
-                        NULL,
-                        lpad(x::VARCHAR, 100, 'e')
-                    FROM long_sequence(5_000)
-                    """,
+                            INSERT INTO hits_multi_v
+                            SELECT
+                                ('2013-07-05T00:00:00.000000Z'::TIMESTAMP + (x - 1) * 1_000_000L)::TIMESTAMP,
+                                (x * 1315423911L) % 5003,
+                                CASE WHEN x % 500 = 0 THEN concat('Google New ', lpad(x::VARCHAR, 60, 'n')) ELSE lpad(x::VARCHAR, 60, 'x') END,
+                                concat('https://shop.example.org/new/', lpad(x::VARCHAR, 500, 'v')),
+                                NULL,
+                                lpad(x::VARCHAR, 100, 'e')
+                            FROM long_sequence(5_000)
+                            """,
                     context
             );
 
@@ -1050,25 +1050,25 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
         assertMemoryLeak(() -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
             engine.execute(
                     """
-                    CREATE TABLE guard_t (
-                        ts TIMESTAMP,
-                        a INT,
-                        counter_id INT,
-                        payload LONG,
-                        title VARCHAR,
-                        url VARCHAR,
-                        search_phrase VARCHAR
-                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                    """,
+                            CREATE TABLE guard_t (
+                                ts TIMESTAMP,
+                                a INT,
+                                counter_id INT,
+                                payload LONG,
+                                title VARCHAR,
+                                url VARCHAR,
+                                search_phrase VARCHAR
+                            ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                            """,
                     context
             );
             engine.execute(
                     """
-                    INSERT INTO guard_t VALUES
-                        ('2024-01-01T00:00:00.000000Z', 0, 1,  100L, '',      'https://a.google.com/1', NULL),
-                        ('2024-01-01T00:00:01.000000Z', 0, 62, 200L, 'ok',    'https://shop.example/2', 'query2'),
-                        ('2024-01-01T00:00:02.000000Z', 2, 62, 300L, 'Google','https://shop.example/3', 'query3')
-                    """,
+                            INSERT INTO guard_t VALUES
+                                ('2024-01-01T00:00:00.000000Z', 0, 1,  100L, '',      'https://a.google.com/1', NULL),
+                                ('2024-01-01T00:00:01.000000Z', 0, 62, 200L, 'ok',    'https://shop.example/2', 'query2'),
+                                ('2024-01-01T00:00:02.000000Z', 2, 62, 300L, 'Google','https://shop.example/3', 'query3')
+                            """,
                     context
             );
             final AtomicBoolean ignored = new AtomicBoolean();
@@ -1169,31 +1169,31 @@ public class BatchAuxOnlyExplicitIoTest extends AbstractCairoTest {
         assertMemoryLeak(ff, () -> TestUtils.execute(newPool(), (engine, compiler, context) -> {
             engine.execute(
                     """
-                    CREATE TABLE server_aux (
-                        ts TIMESTAMP,
-                        title VARCHAR,
-                        url VARCHAR
-                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                    """,
+                            CREATE TABLE server_aux (
+                                ts TIMESTAMP,
+                                title VARCHAR,
+                                url VARCHAR
+                            ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                            """,
                     context
             );
             // Include > 9-byte out-of-line VARCHAR rows so Java ServerColumns reading an aux-only
             // (dataAddr=0, dataLim=0) window would immediately throw "varchar is outside of file boundary".
             engine.execute(
                     """
-                    INSERT INTO server_aux
-                    SELECT
-                        ('2024-01-01'::TIMESTAMP + ((x - 1) / 2_000) * 86_400_000_000L + ((x - 1) % 2_000) * 1_000_000L)::TIMESTAMP,
-                        CASE (x % 6)::INT
-                            WHEN 0 THEN 'abc'
-                            WHEN 1 THEN NULL
-                            WHEN 2 THEN ''
-                            WHEN 3 THEN 'ééééé_out_of_line_utf8'
-                            ELSE concat('out_of_line_title_value_', lpad(x::VARCHAR, 48, 't'))
-                        END,
-                        concat('https://example.org/page/', lpad(x::VARCHAR, 128, 'u'))
-                    FROM long_sequence(4_000)
-                    """,
+                            INSERT INTO server_aux
+                            SELECT
+                                ('2024-01-01'::TIMESTAMP + ((x - 1) / 2_000) * 86_400_000_000L + ((x - 1) % 2_000) * 1_000_000L)::TIMESTAMP,
+                                CASE (x % 6)::INT
+                                    WHEN 0 THEN 'abc'
+                                    WHEN 1 THEN NULL
+                                    WHEN 2 THEN ''
+                                    WHEN 3 THEN 'ééééé_out_of_line_utf8'
+                                    ELSE concat('out_of_line_title_value_', lpad(x::VARCHAR, 48, 't'))
+                                END,
+                                concat('https://example.org/page/', lpad(x::VARCHAR, 128, 'u'))
+                            FROM long_sequence(4_000)
+                            """,
                     context
             );
 

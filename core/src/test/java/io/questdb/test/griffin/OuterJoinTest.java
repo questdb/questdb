@@ -208,7 +208,7 @@ public class OuterJoinTest extends AbstractCairoTest {
                             |  5 |       └─Hash Build    |       |       1 |
                             |  6 |         └─Table Scan  | b     |       1 |
                             ------------------------------------------------
-
+                            
                               0 - keys: [k]
                               1 - columns: [a.x, b.k]
                               2 - filter: a.ts IN ('-9223372036854775808')
@@ -242,7 +242,7 @@ public class OuterJoinTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |* 5 |       └─Table Scan | a     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [k]
                               1 - columns: [a.x, b.k]
                               2 - condition: a.x = b.k
@@ -403,7 +403,7 @@ public class OuterJoinTest extends AbstractCairoTest {
                             |  5 |       └─Hash Build    |       |       1 |
                             |  6 |         └─Table Scan  | b     |       1 |
                             ------------------------------------------------
-
+                            
                               0 - keys: [k]
                               1 - columns: [a.x, b.k]
                               2 - filter: a.ip << '0.0.0.0/1'
@@ -437,7 +437,7 @@ public class OuterJoinTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |* 5 |       └─Table Scan | a     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [k]
                               1 - columns: [a.x, b.k]
                               2 - condition: a.x = b.k
@@ -597,7 +597,7 @@ public class OuterJoinTest extends AbstractCairoTest {
                             |  5 |       └─Hash Build    |       |       1 |
                             |  6 |         └─Table Scan  | b     |       1 |
                             ------------------------------------------------
-
+                            
                               0 - keys: [k, x]
                               1 - columns: [a.x, b.k]
                               2 - filter: ('-9223372036854775808' != a.l) = (a.l != 5)
@@ -631,7 +631,7 @@ public class OuterJoinTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | b     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [k, x]
                               1 - columns: [a.x, b.k]
                               2 - condition: a.x = b.k
@@ -1975,7 +1975,7 @@ public class OuterJoinTest extends AbstractCairoTest {
                             |  6 |   └─Hash Build     |       |       1 |
                             |  7 |     └─Table Scan   | ik_c  |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [a.id, b.id AS id1, c.id AS id2]
                               1 - condition: a.w = c.k AND b.k = c.k
                               2 - condition: a.w = b.k

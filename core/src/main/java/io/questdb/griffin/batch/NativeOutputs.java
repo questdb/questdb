@@ -39,7 +39,9 @@ import org.jetbrains.annotations.Nullable;
  * that keeps the columns holds it, and nothing of the input that they were computed from but what {@link #setSource} names.
  */
 public final class NativeOutputs implements ExecutionMemory.Kept, QuietCloseable {
-    /** The entry of the pool, or null for the memory of a view that owns it. */
+    /**
+     * The entry of the pool, or null for the memory of a view that owns it.
+     */
     public final @Nullable BufferPool.OutputsAllocation allocation;
     private final Kind kind;
     // the Rust object, 0 until a call needs it, and again once the pool freed its memory; it begins with the description
@@ -384,9 +386,13 @@ public final class NativeOutputs implements ExecutionMemory.Kept, QuietCloseable
     }
 
     public enum Kind {
-        /** The rows that an operator returns. */
+        /**
+         * The rows that an operator returns.
+         */
         ROWS,
-        /** The values of expressions. */
+        /**
+         * The values of expressions.
+         */
         VALUES
     }
 }

@@ -82,11 +82,17 @@ public interface RowRetention {
      * How a consumer publishes the rows that it keeps.
      */
     enum Publishing {
-        /** In any order, and maybe few of them or those that lie together one after the other. */
+        /**
+         * In any order, and maybe few of them or those that lie together one after the other.
+         */
         ANY_ORDER,
-        /** In scan order, once the consumer took them all. */
+        /**
+         * In scan order, once the consumer took them all.
+         */
         SCAN_ORDER,
-        /** Every row once, in an order that scatters them over the scan. */
+        /**
+         * Every row once, in an order that scatters them over the scan.
+         */
         SORTED
     }
 }

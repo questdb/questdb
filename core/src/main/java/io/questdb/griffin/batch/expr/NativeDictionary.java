@@ -287,7 +287,9 @@ public final class NativeDictionary implements QuietCloseable {
         return dictionary != null ? describe(dictionary, tracker) : description.getAddress();
     }
 
-    /** The number of keys from 0 on that hold the key of each row, or every key where {@code rowCount} is -1, see {@link #describe}. */
+    /**
+     * The number of keys from 0 on that hold the key of each row, or every key where {@code rowCount} is -1, see {@link #describe}.
+     */
     private static int keyCount(long data, long rows, long rowCount, @Nullable StaticSymbolTable dictionary) {
         if (rowCount <= 0) {
             return rowCount == 0 ? 0 : dictionary.getSymbolCount();
@@ -304,7 +306,9 @@ public final class NativeDictionary implements QuietCloseable {
         return max < 0 ? 0 : dictionary != null ? Math.min(max, dictionary.getSymbolCount() - 1) + 1 : max + 1;
     }
 
-    /** The dictionary that {@code symbols} reads: the key of a group has that of the column the groups are of. */
+    /**
+     * The dictionary that {@code symbols} reads: the key of a group has that of the column the groups are of.
+     */
     public static @Nullable SymbolTable source(@Nullable SymbolTable symbols) {
         SymbolTable source = symbols;
         while (source instanceof MapSymbolColumn key) {

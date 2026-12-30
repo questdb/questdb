@@ -335,12 +335,12 @@ public class LateralOuterSourceBoundaryTest extends AbstractCairoTest {
                         .withPlanContaining("(Shared)")
                         .withBatchPlanContaining("Shared Result #1", "Shared Read #1")
                         .returns("""
-                        ts\tx\tc\td
-                        1970-01-01T00:00:00.000001Z\t1\t1\t0
-                        1970-01-01T00:00:00.000101Z\t101\t50\t50
-                        1970-01-01T00:00:00.000150Z\t150\t50\t50
-                        1970-01-01T00:00:00.000200Z\t200\t50\t50
-                        """);
+                                ts\tx\tc\td
+                                1970-01-01T00:00:00.000001Z\t1\t1\t0
+                                1970-01-01T00:00:00.000101Z\t101\t50\t50
+                                1970-01-01T00:00:00.000150Z\t150\t50\t50
+                                1970-01-01T00:00:00.000200Z\t200\t50\t50
+                                """);
                 assertTailSelection(query);
             }
         });

@@ -181,7 +181,9 @@ public final class BatchOperatorLowering {
         return projectAtOnce(project, metadata, operators);
     }
 
-    /** As {@link #project}, by one operator. */
+    /**
+     * As {@link #project}, by one operator.
+     */
     private RecordMetadata projectAtOnce(ProjectPlan project, RecordMetadata metadata, ObjList<PhysicalOperator<?>> operators) throws SqlException {
         // one that waits for WAL progress puts out a row at a time, as it waits only at a row that reads what it waits for
         final boolean waitsForWal = hasWalWait(project);
@@ -383,8 +385,8 @@ public final class BatchOperatorLowering {
      * {@code observer}: told of each step the projection evaluates, or null.
      */
     private PhysicalLazyProjection lazyProjection(ObjList<LogicalPlan> steps, RecordMetadata input, boolean emitOneRow, boolean isOpenWaiting,
-                                                    boolean isDeferringOutput, @Nullable PhysicalLazyProjection.StepObserver observer,
-                                                    ObjList<PhysicalOperator<?>> operators) throws SqlException {
+                                                  boolean isDeferringOutput, @Nullable PhysicalLazyProjection.StepObserver observer,
+                                                  ObjList<PhysicalOperator<?>> operators) throws SqlException {
         final PhysicalLazyProjection lazy = new PhysicalLazyProjection(steps, input, true, emitOneRow, isOpenWaiting, isDeferringOutput, observer);
         operators.add(lazy);
         return lazy;
@@ -455,7 +457,9 @@ public final class BatchOperatorLowering {
         return scan != null && PlanRules.predicateScan(filter) == scan;
     }
 
-    /** Whether a table writer reads the rows of the projection directly without a tail-copying LIMIT in between. */
+    /**
+     * Whether a table writer reads the rows of the projection directly without a tail-copying LIMIT in between.
+     */
     private boolean isTableResult(ProjectPlan project) {
         return generator.isTableWriterResult && generator.feedsResultDirect(project);
     }

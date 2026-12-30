@@ -306,7 +306,7 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
             final boolean inChunk = len > 0
                     ? textAddress >= base && textAddress < base + size
                     : targetChunk == 0 ? textAddress >= base && textAddress <= base + size
-                    : textAddress > base && textAddress <= base + size;
+                      : textAddress > base && textAddress <= base + size;
             if (inChunk) {
                 currentChunkAddress = base;
                 currentChunkSize = size;

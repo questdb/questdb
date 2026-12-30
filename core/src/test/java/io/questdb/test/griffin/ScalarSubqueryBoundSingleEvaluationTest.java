@@ -137,39 +137,39 @@ public class ScalarSubqueryBoundSingleEvaluationTest extends AbstractCairoTest {
                             |  6 |   └─Hash Build       |        |       1 |
                             |* 7 |     └─Table Scan     | tn     |       1 |
                             ------------------------------------------------
-
+                            
                               1 - condition: ts = right.ts AND v = right.v
                               2 - intervals: dateadd('d', 1, ts) >= (subquery #1)
                                   filter: dateadd('d', 1, ts) >= (subquery #1)
                               4 - values: [max(b)]
                               7 - filter: dateadd('d', 1, ts) >= (subquery #1)
-
+                            
                             Note
                               - operation 6 keeps the keys of its rows
                               - output ordered by ts
                             """)
                     .assertsPlan("""
-                    Except
-                        Async Filter workers: 1
-                          filter: dateadd('d',1,ts)>=scalar_subquery_bound
-                            PageFrame
-                                Row forward scan
-                                Interval forward scan on: t
-                                  intervals: [("2020-06-01T00:00:00.000000Z","294247-01-09T04:00:54.775807Z")]
-                        Hash
-                            Async Filter workers: 1
-                              filter: dateadd('d',1,ts) [thread-safe] >= cursor\s
-                                Async Group By workers: 1
-                                  vectorized: true
-                                  values: [max(b)]
-                                  filter: null
+                            Except
+                                Async Filter workers: 1
+                                  filter: dateadd('d',1,ts)>=scalar_subquery_bound
                                     PageFrame
                                         Row forward scan
-                                        Frame forward scan on: bounds
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: tn
-                    """);
+                                        Interval forward scan on: t
+                                          intervals: [("2020-06-01T00:00:00.000000Z","294247-01-09T04:00:54.775807Z")]
+                                Hash
+                                    Async Filter workers: 1
+                                      filter: dateadd('d',1,ts) [thread-safe] >= cursor\s
+                                        Async Group By workers: 1
+                                          vectorized: true
+                                          values: [max(b)]
+                                          filter: null
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: bounds
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: tn
+                            """);
         });
     }
 
@@ -213,7 +213,7 @@ public class ScalarSubqueryBoundSingleEvaluationTest extends AbstractCairoTest {
                             |* 6 | │ └─Table Scan       | tn     |       1 |
                             |* 7 | └─Interval Scan      | td     |       1 |
                             ------------------------------------------------
-
+                            
                               2 - intervals: dateadd('d', 1, ts) >= (subquery #1)
                                   filter: dateadd('d', 1, ts) >= (subquery #1)
                               4 - values: [max(b)]
@@ -223,9 +223,9 @@ public class ScalarSubqueryBoundSingleEvaluationTest extends AbstractCairoTest {
                             """)
                     .assertsPlanContaining(
                             "Interval forward scan on: t\n",
-                    "filter: dateadd('d',1,ts) [thread-safe] >= cursor",
-                    "Interval forward scan on: td\n"
-            );
+                            "filter: dateadd('d',1,ts) [thread-safe] >= cursor",
+                            "Interval forward scan on: td\n"
+                    );
         });
     }
 
@@ -288,12 +288,12 @@ public class ScalarSubqueryBoundSingleEvaluationTest extends AbstractCairoTest {
                             |  5 |   └─Group By     |        |       1 |
                             |  6 |     └─Table Scan | bounds |       1 |
                             --------------------------------------------
-
+                            
                               0 - intervals: dateadd('d', 1, ts) BETWEEN (subquery #1) AND (subquery #2)
                                   filter: dateadd('d', 1, ts) BETWEEN (subquery #1) AND (subquery #2)
                               2 - values: [min(b)]
                               5 - values: [max(b)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -320,11 +320,11 @@ public class ScalarSubqueryBoundSingleEvaluationTest extends AbstractCairoTest {
                             |  2 |   └─Group By     |        |       1 |
                             |  3 |     └─Table Scan | bounds |       1 |
                             --------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
                               2 - values: [max(b)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -378,7 +378,7 @@ public class ScalarSubqueryBoundSingleEvaluationTest extends AbstractCairoTest {
                                 |  4 |       └─Group By     |        |       1 |
                                 |  5 |         └─Table Scan | bounds |       1 |
                                 ------------------------------------------------
-
+                                
                                   0 - keys: [v]
                                       limit: 10
                                   1 - intervals: dateadd('h', 1, ts) >= (subquery #1)
@@ -488,7 +488,7 @@ public class ScalarSubqueryBoundSingleEvaluationTest extends AbstractCairoTest {
                                 |  5 |         └─Group By     |        |       1 |
                                 |  6 |           └─Table Scan | bounds |       1 |
                                 --------------------------------------------------
-
+                                
                                   0 - keys: [v]
                                       limit: 10
                                   1 - columns: [ts, v]

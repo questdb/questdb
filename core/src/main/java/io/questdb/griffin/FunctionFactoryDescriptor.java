@@ -342,7 +342,9 @@ public class FunctionFactoryDescriptor {
         return openParenIndex;
     }
 
-    /** The type tag the signature declares at the given position, without its array and constant flags. */
+    /**
+     * The type tag the signature declares at the given position, without its array and constant flags.
+     */
     public short getArgType(int index) {
         return toTypeTag(getArgTypeWithFlags(index));
     }
@@ -401,7 +403,9 @@ public class FunctionFactoryDescriptor {
         return orderDependence;
     }
 
-    /** The built-in aggregate family declared by the concrete factory, or null when it declares none. */
+    /**
+     * The built-in aggregate family declared by the concrete factory, or null when it declares none.
+     */
     public @Nullable AggregateLowering.Family getAggregateLowering() {
         return aggregateLowering;
     }
@@ -414,12 +418,16 @@ public class FunctionFactoryDescriptor {
         return policyVariant;
     }
 
-    /** The operation the concrete factory declares, or null when it has no batch lowering of its own. */
+    /**
+     * The operation the concrete factory declares, or null when it has no batch lowering of its own.
+     */
     public @Nullable ScalarLowering.Operation getScalarLowering() {
         return scalarLowering;
     }
 
-    /** The window family the concrete factory declares, or null when the batch engine has no kernel for it yet. */
+    /**
+     * The window family the concrete factory declares, or null when the batch engine has no kernel for it yet.
+     */
     public @Nullable WindowLowering.Family getWindowLowering() {
         return windowLowering;
     }
@@ -439,6 +447,7 @@ public class FunctionFactoryDescriptor {
     public boolean isArgumentReadForEveryRow() {
         return isArgumentReadForEveryRow;
     }
+
     public boolean isArrayElementWiseScalar() {
         return isArrayElementWiseScalar;
     }

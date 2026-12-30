@@ -44,7 +44,7 @@ public class CastByteToDecimalFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::DECIMAL(5,2)]
                                       1 - columns: [123 AS value]
                                       2 - count: 1
@@ -68,7 +68,7 @@ public class CastByteToDecimalFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::DECIMAL(5,0)]
                                       1 - columns: [123 AS value]
                                       2 - count: 1
@@ -91,7 +91,7 @@ public class CastByteToDecimalFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::DECIMAL(26,0)]
                                       1 - columns: [123 AS value]
                                       2 - count: 1
@@ -114,7 +114,7 @@ public class CastByteToDecimalFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::DECIMAL(55,0)]
                                       1 - columns: [123 AS value]
                                       2 - count: 1
@@ -137,7 +137,7 @@ public class CastByteToDecimalFunctionFactoryTest extends AbstractCairoTest {
                                     |  0 | Projection      |               |       1 |
                                     |  1 | └─Function Scan | long_sequence |       1 |
                                     --------------------------------------------------
-
+                                    
                                       0 - columns: [DECIMAL(5,2) constant AS cast]
                                       1 - count: 1
                                     """)

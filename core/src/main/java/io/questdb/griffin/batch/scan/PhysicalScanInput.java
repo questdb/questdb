@@ -75,7 +75,7 @@ public final class PhysicalScanInput extends PhysicalSegmentInput {
      * evaluate, or null. Takes the physical nodes.
      */
     public PhysicalScanInput(CairoConfiguration configuration, PhysicalTableScan scan, @Nullable PhysicalLatestPredicate predicate,
-                        int batchRowCount, StageChoice choice) {
+                             int batchRowCount, StageChoice choice) {
         this.configuration = configuration;
         this.scan = scan;
         this.predicate = predicate;

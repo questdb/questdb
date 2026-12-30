@@ -87,7 +87,9 @@ final class NativeSetLowering {
     private NativeSetLowering() {
     }
 
-    /** Writes {@code call} and returns its instruction, or -1 when it is none of these calls. */
+    /**
+     * Writes {@code call} and returns its instruction, or -1 when it is none of these calls.
+     */
     static int lower(FunctionExpression call, int flags, NativeLoweringScope scope) throws SqlException {
         final ScalarLowering.Operation operation = call.getOverload().getScalarLowering();
         if (operation == null) {
@@ -103,7 +105,9 @@ final class NativeSetLowering {
         };
     }
 
-    /** The elements of {@code args}, from 1 on, as the function of {@code operation} reads them. */
+    /**
+     * The elements of {@code args}, from 1 on, as the function of {@code operation} reads them.
+     */
     private static int appendElements(ScalarLowering.Operation operation, ObjList<Function> args, IntList positions, ColumnBuffer values) throws SqlException {
         final int n = args.size();
         switch (operation) {
@@ -151,7 +155,8 @@ final class NativeSetLowering {
                                 values.appendLong256(parsed);
                             }
                         }
-                        default -> values.appendLong256(InLong256FunctionFactory.parseElement(element, positions.getQuick(i), parsed));
+                        default ->
+                                values.appendLong256(InLong256FunctionFactory.parseElement(element, positions.getQuick(i), parsed));
                     }
                 }
             }
@@ -276,8 +281,10 @@ final class NativeSetLowering {
                                         : typed(when, array.getType()), context);
                             }
                         }
-                        case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64, ColumnType.DECIMAL128,
-                             ColumnType.DECIMAL256, ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG,
+                        case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
+                             ColumnType.DECIMAL128,
+                             ColumnType.DECIMAL256, ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT,
+                             ColumnType.GEOLONG,
                              ColumnType.INTERVAL, ColumnType.LONG128, ColumnType.LONG256, ColumnType.UUID -> {
                             constant = SwitchFunctionFactory.toOperandKey(value, when.getPosition(), keyType, context);
                             isValueOwnedByKey = constant == value;
@@ -369,7 +376,9 @@ final class NativeSetLowering {
         return finishChoice(call, flags, arms, chooseFrom(to, call, flags, key, keys, equalities, otherwise, scope), scope);
     }
 
-    /** The overload of {@code =} that compares {@code key} with {@code when}, whose errors name the WHEN value. */
+    /**
+     * The overload of {@code =} that compares {@code key} with {@code when}, whose errors name the WHEN value.
+     */
     private static FunctionExpression equality(ColumnExpression key, BoundExpression when, SqlExecutionContext context) throws SqlException {
         final ObjList<Function> probes = new ObjList<>(2);
         probes.add(FunctionResolver.createColumn(key.getPosition(), 0, key.getDataType(), false));
@@ -434,7 +443,9 @@ final class NativeSetLowering {
         return contains(call, operation.name(), flags, symbol, scope);
     }
 
-    /** {@code x IN (array)} and {@code x != ALL(array)} over an array of texts, whose elements are the list. */
+    /**
+     * {@code x IN (array)} and {@code x != ALL(array)} over an array of texts, whose elements are the list.
+     */
     private static int inArray(FunctionExpression call, ScalarLowering.Operation operation, int flags, NativeLoweringScope scope) throws SqlException {
         final int declared = ColumnType.tagOf(call.getOverload().getArgType(0));
         final boolean isUtf8 = declared == ColumnType.VARCHAR;
@@ -532,13 +543,16 @@ final class NativeSetLowering {
         return writer.let(key, scope.negated(call, flags, found), flags);
     }
 
-    /** The WHEN value {@code value}, a key of {@code keyType}, as a constant of the type the switch looks up. */
+    /**
+     * The WHEN value {@code value}, a key of {@code keyType}, as a constant of the type the switch looks up.
+     */
     private static int keyConstant(Function value, int keyType, NativeProgramWriter writer) {
         final int flags = BoundExpression.CONSTANT;
         return switch (ColumnType.tagOf(keyType)) {
             case ColumnType.STRING, ColumnType.SYMBOL -> writer.string(value.getStrA(null), flags);
             case ColumnType.VARCHAR -> writer.varchar(value.getVarcharA(null), flags);
-            case ColumnType.FLOAT, ColumnType.DOUBLE -> writer.constant(ColumnType.DOUBLE, Double.doubleToRawLongBits(value.getDouble(null)), flags);
+            case ColumnType.FLOAT, ColumnType.DOUBLE ->
+                    writer.constant(ColumnType.DOUBLE, Double.doubleToRawLongBits(value.getDouble(null)), flags);
             case ColumnType.BOOLEAN -> writer.constant(keyType, value.getBool(null) ? 1 : 0, flags);
             case ColumnType.BYTE -> writer.constant(keyType, value.getByte(null), flags);
             case ColumnType.SHORT -> writer.constant(keyType, value.getShort(null), flags);
@@ -567,7 +581,8 @@ final class NativeSetLowering {
                 final Interval key = value.getInterval(null);
                 yield writer.constant(keyType, 0, 0, key.getLo(), key.getHi(), flags);
             }
-            case ColumnType.LONG128, ColumnType.UUID -> writer.constant(keyType, 0, 0, value.getLong128Lo(null), value.getLong128Hi(null), flags);
+            case ColumnType.LONG128, ColumnType.UUID ->
+                    writer.constant(keyType, 0, 0, value.getLong128Lo(null), value.getLong128Hi(null), flags);
             case ColumnType.LONG256 -> {
                 final Long256 key = value.getLong256A(null);
                 yield writer.constant(keyType, key.getLong0(), key.getLong1(), key.getLong2(), key.getLong3(), flags);
@@ -654,7 +669,9 @@ final class NativeSetLowering {
         return scope.writer().call(ScalarLowering.Operation.PIVOT_SNAP.name(), flags, call.getDataType(), 2);
     }
 
-    /** A list of the constants {@code [from, to)} of {@code call} for a list whose elements parse quietly. */
+    /**
+     * A list of the constants {@code [from, to)} of {@code call} for a list whose elements parse quietly.
+     */
     private static int quietList(FunctionExpression call, int from, int to, int type, NativeLoweringScope scope) throws SqlException {
         return list(call, from, to, type, (args, positions, values) -> {
             for (int i = 1, n = args.size(); i < n; i++) {
@@ -670,7 +687,9 @@ final class NativeSetLowering {
         }, -1, scope);
     }
 
-    /** The constant {@code array} as an array of {@code type}, which the literal {@code ARRAY[]} takes where it is read. */
+    /**
+     * The constant {@code array} as an array of {@code type}, which the literal {@code ARRAY[]} takes where it is read.
+     */
     private static BoundExpression typed(BoundExpression array, int type) {
         return array.getDataType() == type || !(array instanceof FunctionExpression call) ? array
                 : new FunctionExpression().of(call.getOverload(), call.getArguments(), call.getArgumentPositions(), type, call.getFunctionFlags(), call.getPosition());
@@ -687,7 +706,9 @@ final class NativeSetLowering {
         return scope.requireInstantiator(when).instantiate(when, scope.input(), context);
     }
 
-    /** Reads the elements of a list from the functions of its arguments. */
+    /**
+     * Reads the elements of a list from the functions of its arguments.
+     */
     @FunctionalInterface
     private interface Elements {
         /**

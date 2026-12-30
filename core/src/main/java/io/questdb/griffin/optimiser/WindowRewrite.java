@@ -464,7 +464,7 @@ final class WindowRewrite implements OptimiserPass {
         final boolean isOfSubquery = step == match.getSubquery();
         final boolean isKept = isOfSubquery ? match.isEqualInJoin(masterId, slaveId)
                 : masterId == key.getMasterColumnId() && match.rankOf(masterId) > -1 && match.rankOf(masterId) < match.rankOf(slaveId)
-                && (!isTableKey || isEqualInWindow || match.isPartitionColumn(masterId) && match.isPartitionColumn(slaveId));
+                  && (!isTableKey || isEqualInWindow || match.isPartitionColumn(masterId) && match.isPartitionColumn(slaveId));
         if (isKept) {
             return;
         }

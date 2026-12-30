@@ -527,7 +527,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                     ---------------------------------------------------
                     |  0 | Function Scan | table_partitions |       1 |
                     ---------------------------------------------------
-
+                    
                       0 - of: lp_meta_nano
                     """);
         });
@@ -606,7 +606,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                             |  0 | Sort            |          |       1 |
                             |  1 | └─Function Scan | pg_class |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [oid, relname]
                             """);
                 }
@@ -637,7 +637,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                             |  0 | Sort            |          |       1 |
                             |  1 | └─Function Scan | pg_class |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [oid, relname]
                             """);
                 }
@@ -669,7 +669,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                             |  0 | Sort            |              |       1 |
                             |  1 | └─Function Scan | pg_attribute |       1 |
                             -------------------------------------------------
-
+                            
                               0 - keys: [attrelid, attname]
                             """);
                 }
@@ -701,7 +701,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                             |  0 | Sort            |              |       1 |
                             |  1 | └─Function Scan | pg_attribute |       1 |
                             -------------------------------------------------
-
+                            
                               0 - keys: [attrelid, attname]
                             """);
                 }
@@ -734,7 +734,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                             |  0 | Sort            |            |       1 |
                             |  1 | └─Function Scan | pg_attrdef |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [adrelid, adnum]
                             """);
                 }
@@ -767,7 +767,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                             |  0 | Sort            |            |       1 |
                             |  1 | └─Function Scan | pg_attrdef |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [adrelid, adnum]
                             """);
                 }
@@ -812,7 +812,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                             |  0 | Sort            |         |       1 |
                             |  1 | └─Function Scan | pg_proc |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [oid, proname]
                             """);
                 }
@@ -853,7 +853,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                         |  5 |     └─Hash Build      |              |       1 |
                         |  6 |       └─Function Scan | pg_attribute |       1 |
                         -------------------------------------------------------
-
+                        
                           0 - keys: [attnum]
                           1 - columns: [c.relname, a.attname, a.attnum]
                           2 - condition: c.oid = a.attrelid
@@ -893,7 +893,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                         |* 5 |       └─Filter          |            |       1 |
                         |  6 |         └─Function Scan | pg_class   |       1 |
                         -------------------------------------------------------
-
+                        
                           0 - keys: [adnum]
                           1 - columns: [d.adnum, d.adbin]
                           2 - condition: d.adrelid = c.oid
@@ -924,7 +924,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                         |* 2 |   └─Filter          |         |       1 |
                         |  3 |     └─Function Scan | pg_proc |       1 |
                         ------------------------------------------------
-
+                        
                           0 - keys: [proname]
                               limit: 3
                           1 - columns: [proname, prosrc]
@@ -958,7 +958,7 @@ public class CatalogueQueryTest extends AbstractCairoTest {
                         |  4 |   └─Hash Build      |          |       1 |
                         |  5 |     └─Function Scan | pg_class |       1 |
                         -------------------------------------------------
-
+                        
                           0 - columns: [a.relname, b.relname AS relname1]
                           1 - condition: a.oid = b.oid
                           2 - filter: a.relname = 'lp_catalogue_a'

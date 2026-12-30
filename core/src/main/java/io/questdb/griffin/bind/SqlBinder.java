@@ -1271,8 +1271,8 @@ public final class SqlBinder implements Mutable {
             final OutputSchema correlationScope = grouping != null
                     ? lateralBinder.groupingCorrelationScope(grouping, correlationAlias)
                     : inputOutput.hasColumnQualifiers()
-                    ? inputOutput
-                    : lateralBinder.correlationScope(inputOutput, inputAlias);
+                      ? inputOutput
+                      : lateralBinder.correlationScope(inputOutput, inputAlias);
             JoinPlan join = null;
             for (int i = base, n = selectScalarNodes.size(); i < n; i++) {
                 final ExpressionNode queryNode = selectScalarNodes.getQuick(i);

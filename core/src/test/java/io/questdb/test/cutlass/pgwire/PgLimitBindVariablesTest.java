@@ -81,9 +81,9 @@ public class PgLimitBindVariablesTest extends AbstractBootstrapTest {
                                 -------------------------------------------------
                                 |  2 | S1  |   └─Table Scan   | tab   |       2 |
                                 -------------------------------------------------
-
+                                
                                   0 - limit: $1
-
+                                
                                 Note
                                   - operation 1 restores scan order for Limit
                                   - output ordered by ts
@@ -382,12 +382,12 @@ public class PgLimitBindVariablesTest extends AbstractBootstrapTest {
                                             |  4 | S3  |       └─Partial Group By |       |       2 |
                                             |  5 | S3  |         └─Table Scan     | tab   |       2 |
                                             ---------------------------------------------------------
-
+                                            
                                               1 - keys: [col1 desc]
                                                   limit: 4, -3
                                               3 - keys: [col1]
                                                   values: [sum(status), last(ts)]
-
+                                            
                                             Note
                                               - operation 0 restores sort order for the result
                                               - operation 3 merges partial groups
@@ -504,12 +504,12 @@ public class PgLimitBindVariablesTest extends AbstractBootstrapTest {
                                 |  3 | S2  |     └─Partial Group By |       |       2 |
                                 |  4 | S2  |       └─Table Scan     | tab   |       2 |
                                 -------------------------------------------------------
-
+                                
                                   0 - keys: [sum desc]
                                       limit: $1, $2
                                   2 - keys: [col1]
                                       values: [sum(status), last(ts)]
-
+                                
                                 Note
                                   - operation 2 merges partial groups
                                 """;
@@ -595,10 +595,10 @@ public class PgLimitBindVariablesTest extends AbstractBootstrapTest {
                                 -------------------------------------------------
                                 |  2 | S1  |   └─Table Scan   | tab   |       2 |
                                 -------------------------------------------------
-
+                                
                                   0 - limit: $1
                                   2 - order: ts desc
-
+                                
                                 Note
                                   - operation 1 restores scan order for Limit
                                   - output ordered by ts desc

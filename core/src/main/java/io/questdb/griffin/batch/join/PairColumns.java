@@ -75,7 +75,7 @@ public final class PairColumns {
      * {@code slave}, whose columns are the others, at {@code places}, or in their order when that is null.
      */
     public PairColumns(@Nullable BoundExpression residual, ObjList<FunctionExpression> calls, OutputSchema scope, int masterColumnCount, RecordMetadata master,
-                RecordMetadata slave, @Nullable IntList places) throws SqlException {
+                       RecordMetadata slave, @Nullable IntList places) throws SqlException {
         this(residual, master, slave);
         final IntList ids = new IntList();
         if (residual != null) {

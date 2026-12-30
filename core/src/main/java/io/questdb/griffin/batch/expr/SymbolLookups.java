@@ -67,7 +67,9 @@ final class SymbolLookups {
     private int symbolCount;
     private @Nullable MemoryTracker tracker;
 
-    /** The first {@code count} values of {@code values}, a column of STRINGs. */
+    /**
+     * The first {@code count} values of {@code values}, a column of STRINGs.
+     */
     static ObjList<String> textsOf(ColumnView values, int count) {
         final ObjList<String> texts = new ObjList<>(count);
         final DirectString text = new DirectString();
@@ -77,7 +79,9 @@ final class SymbolLookups {
         return texts;
     }
 
-    /** Has the keys of {@code lookup}, whose slot is one of {@code values}, looked up until the next {@link #release}. */
+    /**
+     * Has the keys of {@code lookup}, whose slot is one of {@code values}, looked up until the next {@link #release}.
+     */
     void add(SymbolLookup lookup, NativeExecutionValues values) {
         lookups.add(lookup);
         this.values.add(values);
@@ -127,7 +131,9 @@ final class SymbolLookups {
         return lookup.constants() != null ? lookup.constants().size() : values.getQuick(index).getValueCount(lookup.slot());
     }
 
-    /** The key of value {@code row} of the slot in {@code view}. */
+    /**
+     * The key of value {@code row} of the slot in {@code view}.
+     */
     private int keyAt(StaticSymbolTable dictionary, int row) {
         sink.clear();
         return switch (view.getLayout()) {
@@ -154,7 +160,9 @@ final class SymbolLookups {
         };
     }
 
-    /** Looks up the values of each lookup of at most {@code maxCount} of them. */
+    /**
+     * Looks up the values of each lookup of at most {@code maxCount} of them.
+     */
     private void lookUp(StaticSymbolTable dictionary, int maxCount, @Nullable MemoryTracker tracker) {
         final int n = lookups.size();
         long size = (long) n * NativeExpressions.LOOKUP_DESC_SIZE;

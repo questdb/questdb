@@ -102,12 +102,12 @@ public class VwemaWindowFunctionTest extends AbstractCairoTest {
                         |  1 | └─Window       |       |       1 |
                         |  2 |   └─Table Scan | tab   |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [ts, price, volume, vwema]
                           1 - functions: [avg(price, 'alpha', 0.5, volume) AS vwema]
                               order by: [ts]
                               frame: range between unbounded preceding and current row
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -218,13 +218,13 @@ public class VwemaWindowFunctionTest extends AbstractCairoTest {
                         |  1 | └─Window       |       |       1 |
                         |  2 |   └─Table Scan | tab   |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [ts, sym, price, volume, vwema]
                           1 - functions: [avg(price, 'alpha', 0.5, volume) AS vwema]
                               partition by: [sym]
                               order by: [ts]
                               frame: range between unbounded preceding and current row
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -638,12 +638,12 @@ public class VwemaWindowFunctionTest extends AbstractCairoTest {
                         |  1 | └─Window       |       |       1 |
                         |  2 |   └─Table Scan | tab   |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [ts, price, volume, vwema]
                           1 - functions: [avg(price, 'second', 1, volume) AS vwema]
                               order by: [ts]
                               frame: range between unbounded preceding and current row
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -1008,13 +1008,13 @@ public class VwemaWindowFunctionTest extends AbstractCairoTest {
                         |  1 | └─Window       |       |       1 |
                         |  2 |   └─Table Scan | tab   |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [ts, sym, price, volume, vwema]
                           1 - functions: [avg(price, 'second', 1, volume) AS vwema]
                               partition by: [sym]
                               order by: [ts]
                               frame: range between unbounded preceding and current row
-
+                        
                         Note
                           - output ordered by ts
                         """)

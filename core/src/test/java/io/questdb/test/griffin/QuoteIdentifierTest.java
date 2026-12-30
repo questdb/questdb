@@ -148,11 +148,11 @@ public class QuoteIdentifierTest extends AbstractCairoTest {
                             |  1 | └─Projection    |       |       1 |
                             |  2 |   └─Table Scan  | x     |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [t.s]
                                   values: [count() AS c]
                               1 - columns: [ts AS t.s]
-
+                            
                             Note
                               - output ordered by t.s
                             """)

@@ -160,10 +160,12 @@ public class BatchAggregateBenchmark {
             case "GROUP_BY_LOW" -> "SELECT k16, sum(v), count(*) FROM t";
             case "GROUP_BY_HIGH" -> "SELECT k1m, sum(v), count(*) FROM t";
             // the join's rows reach the aggregate, which partitions its groups by key
-            case "PARTITIONED_GROUP_BY" -> "SELECT r.k, sum(t.v), count(*) FROM t LEFT JOIN r ON r.k = t.k1m GROUP BY r.k";
+            case "PARTITIONED_GROUP_BY" ->
+                    "SELECT r.k, sum(t.v), count(*) FROM t LEFT JOIN r ON r.k = t.k1m GROUP BY r.k";
             // every row of t builds the hash table that the rows of r probe
             case "HASH_JOIN_BUILD" -> "SELECT count(*), sum(t.v) FROM r JOIN t ON t.k1m = r.k";
-            case "SAMPLE_BY_LAST_COMPUTED" -> "SELECT ts, last(p) FROM (SELECT ts, v * k16 p FROM t) SAMPLE BY 1s ALIGN TO FIRST OBSERVATION";
+            case "SAMPLE_BY_LAST_COMPUTED" ->
+                    "SELECT ts, last(p) FROM (SELECT ts, v * k16 p FROM t) SAMPLE BY 1s ALIGN TO FIRST OBSERVATION";
             case "GROUP_BY_BOOL_AND" -> "SELECT k16, count(*), bool_and(v > 0) FROM t";
             // a decimal cast can fail
             case "GROUP_BY_BOOL_AND_FALLIBLE" -> "SELECT k16, count(*), bool_and((v % 100)::DECIMAL(2, 0) > 0m) FROM t";

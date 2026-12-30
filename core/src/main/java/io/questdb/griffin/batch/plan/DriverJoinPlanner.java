@@ -444,7 +444,7 @@ final class DriverJoinPlanner {
             // a filter that waits evaluates no row that its consumer does not read
             final PlanRules.SplitPredicate split = rows.isSerial() || isParallelFilter(step) ? new PlanRules.SplitPredicate(filter, null)
                     : SqlExecutionRequirements.requiresLiveWalProgress(filter) ? new PlanRules.SplitPredicate(null, filter)
-                    : PlanRules.split(filter, true, generator.expressionRewriter);
+                      : PlanRules.split(filter, true, generator.expressionRewriter);
             if (split.parallel() != null) {
                 rows.addFilter(split.parallel());
             }

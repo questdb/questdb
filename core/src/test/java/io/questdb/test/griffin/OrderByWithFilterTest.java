@@ -466,12 +466,12 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
                             |  2 |   └─Sort         |       |       1 |
                             |* 3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [month, uid]
                               1 - columns: [timestamp_floor('m', ts) AS month, concat(address, workspace) AS uid, address]
                               2 - keys: [address]
                               3 - filter: workspace = 'a' AND method_id = 'd'
-
+                            
                             Note
                               - operation 1 computes the rows the sort below it emits
                             """)
@@ -530,7 +530,7 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
                             |  2 |   └─Projection   |       |       1 |
                             |* 3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [month, uid]
                               1 - keys: [ts, month, method_id]
                               2 - columns: [timestamp_floor('m', ts) AS month, concat(address, workspace) AS uid, ts, method_id]
@@ -603,7 +603,7 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
                             |  5 |       └─Hash Build   |       |       1 |
                             |* 6 |         └─Table Scan | tab   |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [month, ts1, uid]
                               1 - keys: [ts desc]
                               2 - columns: [timestamp_floor('m', t2.ts) AS month, t1.ts AS ts1, concat(t1.address, t2.workspace) AS uid, t2.ts]
@@ -668,7 +668,7 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |       |       1 |
                             |* 3 |     └─Interval Scan | trips |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [vendor_id]
                               1 - keys: [mta_tax]
                               2 - columns: [vendor_id, mta_tax]
@@ -744,7 +744,7 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
                             |  5 |       └─Hash Build    |       |       1 |
                             |* 6 |         └─Table Scan  | t2    |       1 |
                             ------------------------------------------------
-
+                            
                               0 - columns: [vendor_id]
                               1 - keys: [mta_tax]
                               2 - columns: [a.vendor_id, b.mta_tax]
@@ -784,7 +784,7 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
                             |  1 | └─Top K        |       |       1 |
                             |* 2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [key]
                               1 - keys: [ts, key]
                                   limit: 10

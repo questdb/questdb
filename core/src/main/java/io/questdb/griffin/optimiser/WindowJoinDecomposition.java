@@ -280,7 +280,8 @@ final class WindowJoinDecomposition implements OptimiserPass {
 
     private static boolean isAllowedNumericOperand(int operandType, int opType) {
         return switch (opType) {
-            case ColumnType.INT -> operandType == ColumnType.BYTE || operandType == ColumnType.SHORT || operandType == ColumnType.INT;
+            case ColumnType.INT ->
+                    operandType == ColumnType.BYTE || operandType == ColumnType.SHORT || operandType == ColumnType.INT;
             case ColumnType.LONG -> operandType == ColumnType.BYTE || operandType == ColumnType.SHORT
                     || operandType == ColumnType.INT || operandType == ColumnType.LONG;
             case ColumnType.FLOAT -> operandType == ColumnType.BYTE || operandType == ColumnType.SHORT
@@ -372,8 +373,10 @@ final class WindowJoinDecomposition implements OptimiserPass {
         }
         return switch (toType) {
             case ColumnType.INT -> fromType == ColumnType.BYTE || fromType == ColumnType.SHORT;
-            case ColumnType.LONG -> fromType == ColumnType.BYTE || fromType == ColumnType.SHORT || fromType == ColumnType.INT;
-            case ColumnType.FLOAT -> fromType == ColumnType.BYTE || fromType == ColumnType.SHORT || fromType == ColumnType.INT;
+            case ColumnType.LONG ->
+                    fromType == ColumnType.BYTE || fromType == ColumnType.SHORT || fromType == ColumnType.INT;
+            case ColumnType.FLOAT ->
+                    fromType == ColumnType.BYTE || fromType == ColumnType.SHORT || fromType == ColumnType.INT;
             case ColumnType.DOUBLE -> fromType == ColumnType.BYTE || fromType == ColumnType.SHORT
                     || fromType == ColumnType.INT || fromType == ColumnType.LONG || fromType == ColumnType.FLOAT;
             default -> false;
@@ -383,7 +386,8 @@ final class WindowJoinDecomposition implements OptimiserPass {
     private static int kernelArgCount(AggregateLowering.Family family, FunctionExpression call, int baseArgCount) {
         return switch (family) {
             case COUNT_STAR, GROUPING -> 0;
-            case GEOMEAN -> baseArgCount > 0 && (call.argumentAt(0).getFunctionFlags() & BoundExpression.CONSTANT) != 0 ? 0 : 1;
+            case GEOMEAN ->
+                    baseArgCount > 0 && (call.argumentAt(0).getFunctionFlags() & BoundExpression.CONSTANT) != 0 ? 0 : 1;
             case ARG_MAX, ARG_MIN, CORR, COVAR_POP, COVAR_SAMP, REGR_INTERCEPT, REGR_R2, REGR_SLOPE, TWAP, VWAP,
                  WEIGHTED_AVG, WEIGHTED_STDDEV_FREQ, WEIGHTED_STDDEV_REL -> 2;
             case HAVERSINE_DIST_DEG -> 3;
@@ -1507,17 +1511,21 @@ final class WindowJoinDecomposition implements OptimiserPass {
 
         if (isAdd || isSub) {
             return switch (family) {
-                case SUM -> bindAdditiveSum(scalarOp, opType, x, l, isSlaveOnLeft, slaveFilter, targetType, pos, depth, isUnderConditional);
+                case SUM ->
+                        bindAdditiveSum(scalarOp, opType, x, l, isSlaveOnLeft, slaveFilter, targetType, pos, depth, isUnderConditional);
                 case AVG -> bindAdditiveAvg(scalarOp, x, l, isSlaveOnLeft, slaveFilter, pos, depth, isUnderConditional);
-                case MIN, MAX -> bindAdditiveMinMax(family, scalarOp, opType, x, l, isSlaveOnLeft, slaveFilter, targetType, pos, depth, isUnderConditional);
+                case MIN, MAX ->
+                        bindAdditiveMinMax(family, scalarOp, opType, x, l, isSlaveOnLeft, slaveFilter, targetType, pos, depth, isUnderConditional);
                 default -> null;
             };
         }
         // Multiplication or floating-point division.
         return switch (family) {
-            case SUM -> bindMultiplicativeOrDivSum(isDiv, opType, x, l, slaveFilter, targetType, pos, depth, isUnderConditional);
+            case SUM ->
+                    bindMultiplicativeOrDivSum(isDiv, opType, x, l, slaveFilter, targetType, pos, depth, isUnderConditional);
             case AVG -> bindMultiplicativeOrDivAvg(isDiv, x, l, slaveFilter, pos, depth, isUnderConditional);
-            case MIN, MAX -> bindMultiplicativeOrDivMinMax(family, isDiv, opType, x, l, slaveFilter, targetType, pos, depth, isUnderConditional);
+            case MIN, MAX ->
+                    bindMultiplicativeOrDivMinMax(family, isDiv, opType, x, l, slaveFilter, targetType, pos, depth, isUnderConditional);
             default -> null;
         };
     }

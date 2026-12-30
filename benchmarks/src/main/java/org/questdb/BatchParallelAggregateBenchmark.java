@@ -180,8 +180,10 @@ public class BatchParallelAggregateBenchmark {
             case "SAMPLE_BY_KEYED" -> "SELECT ts, k16, avg(d) FROM t SAMPLE BY 1s";
             // ordered partitioned aggregation over the lanes of a UNION ALL: an INT key, which partitioned before, and a
             // LONG key, which aggregated on one driver
-            case "UNION_KEYED_INT" -> "SELECT k16, sum(d), count(*) FROM (SELECT * FROM t WHERE v <= 2_000_000 UNION ALL SELECT * FROM t WHERE v > 2_000_000)";
-            case "UNION_KEYED_LONG" -> "SELECT k1k, sum(d), count(*) FROM (SELECT * FROM t WHERE v <= 2_000_000 UNION ALL SELECT * FROM t WHERE v > 2_000_000)";
+            case "UNION_KEYED_INT" ->
+                    "SELECT k16, sum(d), count(*) FROM (SELECT * FROM t WHERE v <= 2_000_000 UNION ALL SELECT * FROM t WHERE v > 2_000_000)";
+            case "UNION_KEYED_LONG" ->
+                    "SELECT k1k, sum(d), count(*) FROM (SELECT * FROM t WHERE v <= 2_000_000 UNION ALL SELECT * FROM t WHERE v > 2_000_000)";
             default -> throw new IllegalArgumentException(shape);
         };
     }

@@ -1559,7 +1559,7 @@ public class JsonUnnestTest extends AbstractCairoTest {
                             |  1 | └─Unnest       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [u.val]
                               1 - expressions: [t.payload]
                                   columns: [val]
@@ -1593,7 +1593,7 @@ public class JsonUnnestTest extends AbstractCairoTest {
                             |  1 | └─Unnest       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [u.val, u.pos]
                               1 - expressions: [t.payload]
                                   columns: [val, pos]
@@ -2791,7 +2791,7 @@ public class JsonUnnestTest extends AbstractCairoTest {
                             |  1 | └─Unnest       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [u.val]
                               1 - expressions: [t.payload]
                                   columns: [val]

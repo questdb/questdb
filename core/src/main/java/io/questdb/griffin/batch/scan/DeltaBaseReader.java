@@ -261,7 +261,9 @@ final class DeltaBaseReader {
         return total;
     }
 
-    long getDedupSortVersion() { return dedupSortVersion; }
+    long getDedupSortVersion() {
+        return dedupSortVersion;
+    }
 
     long getNeededBytes() {
         if (isParquet) {
@@ -274,9 +276,13 @@ final class DeltaBaseReader {
         return total;
     }
 
-    @Nullable ParquetDecodeProgress getParquetProgress() { return isParquet ? progress : null; }
+    @Nullable ParquetDecodeProgress getParquetProgress() {
+        return isParquet ? progress : null;
+    }
 
-    @Nullable ChunkStorage getParquetStorage() { return isParquet ? storage : null; }
+    @Nullable ChunkStorage getParquetStorage() {
+        return isParquet ? storage : null;
+    }
 
     long getReadBytes() {
         if (isParquet) {
@@ -289,7 +295,9 @@ final class DeltaBaseReader {
         return total;
     }
 
-    boolean isNativeSelectedMode() { return !isParquet && isSelectedMode; }
+    boolean isNativeSelectedMode() {
+        return !isParquet && isSelectedMode;
+    }
 
     @Nullable Throwable resetForPool(@Nullable Throwable failure) {
         for (int i = 0, n = windows.size(); i < n; i++) {

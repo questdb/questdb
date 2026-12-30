@@ -140,10 +140,12 @@ public class BatchLatestByBenchmark {
         }
         ctx.setQueryEngine(QueryEngine.BATCH);
         final String sql = switch (shape) {
-            case "DERIVED", "PARTITIONED" -> "SELECT x, k, payload, ts FROM (SELECT * FROM t WHERE x > 0) LATEST ON ts PARTITION BY k";
+            case "DERIVED", "PARTITIONED" ->
+                    "SELECT x, k, payload, ts FROM (SELECT * FROM t WHERE x > 0) LATEST ON ts PARTITION BY k";
             case "TABLE" -> "SELECT x, k, payload, ts FROM t LATEST ON ts PARTITION BY k";
             case "INDEX" -> "SELECT x, s, payload, ts FROM t LATEST ON ts PARTITION BY s";
-            default -> "SELECT * FROM (SELECT x, k, (payload || '')::VARCHAR payload, ts FROM t) LATEST ON ts PARTITION BY k";
+            default ->
+                    "SELECT * FROM (SELECT x, k, (payload || '')::VARCHAR payload, ts FROM t) LATEST ON ts PARTITION BY k";
         };
         factory = compiler.compile(sql, ctx).getRecordCursorFactory();
     }

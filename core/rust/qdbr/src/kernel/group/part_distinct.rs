@@ -4643,28 +4643,23 @@ mod tests {
             let mut task = ActiveDistinctTask::new(buffers, &alloc);
             let mut scratch = None;
             let mut yields = 0usize;
-            loop {
-                match step_distinct_task(
-                    &mut task,
-                    &spec,
-                    pd,
-                    part,
-                    s1,
-                    &target,
-                    &mut scratch,
-                    0,
-                    tier,
-                    &alloc,
-                )
-                .unwrap()
-                {
-                    DistinctStepOutcome::NotDone => {
-                        // M4: 1,000 unique pairs <= 1,900 must NOT resplit.
-                        assert!(task.sub.is_none(), "low-unique partition must not resplit");
-                        yields += 1;
-                    }
-                    DistinctStepOutcome::Done => break,
-                }
+            while let DistinctStepOutcome::NotDone = step_distinct_task(
+                &mut task,
+                &spec,
+                pd,
+                part,
+                s1,
+                &target,
+                &mut scratch,
+                0,
+                tier,
+                &alloc,
+            )
+            .unwrap()
+            {
+                // M4: 1,000 unique pairs <= 1,900 must NOT resplit.
+                assert!(task.sub.is_none(), "low-unique partition must not resplit");
+                yields += 1;
             }
             assert!(
                 yields >= 3,

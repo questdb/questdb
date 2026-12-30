@@ -139,9 +139,9 @@ public class DesignatedTimestampIntervalLiteralTest extends AbstractCairoTest {
                     ----------------------------------------
                     |* 0 | Interval Scan | x     |       1 |
                     ----------------------------------------
-
+                    
                       0 - intervals: ts in [-inf, 2014-01-02T12:30:00Z), [2014-01-02T12:30:00.000001Z, +inf)
-
+                    
                     Note
                       - output ordered by ts
                     """).assertsPlan("""

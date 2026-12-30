@@ -2270,7 +2270,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
                             |  3 | └─Projection      |       |       1 |
                             |* 4 |   └─Interval Scan | b     |       1 |
                             --------------------------------------------
-
+                            
                               1 - columns: [ts AS v, k AS id]
                               2 - intervals: ts in [2024-01-02T05:00:00.000001Z, +inf)
                               3 - columns: [ts AS v1, k AS id1]
@@ -2303,7 +2303,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
                             |  5 |     └─Projection   |       |       1 |
                             |  6 |       └─Table Scan | b     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - filter: v > '2024-01-02T05:00:00.000000Z'::TIMESTAMP
                               1 - limit: 1000000
                               3 - columns: [ts AS v, k AS id]
@@ -2335,7 +2335,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
                             |  4 | └─Projection        |       |       1 |
                             |* 5 |   └─Interval Scan   | b     |       1 |
                             ----------------------------------------------
-
+                            
                               1 - columns: [v::TIMESTAMP_NS, id]
                               2 - columns: [ts AS v, k AS id]
                               3 - intervals: ts in [2024-01-02T05:00:00.000001Z, +inf)
@@ -2372,7 +2372,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
                             |  6 |     └─Projection     |       |       1 |
                             |  7 |       └─Table Scan   | b     |       1 |
                             -----------------------------------------------
-
+                            
                               0 - filter: v > '2024-01-02T05:00:00.000000Z'::TIMESTAMP_NS
                               1 - limit: 1000000
                               3 - columns: [v::TIMESTAMP_NS, id]
@@ -2423,7 +2423,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
                             |  10 |   └─Hash Build           |       |       1 |
                             |  11 |     └─Table Scan         | b     |       1 |
                             ----------------------------------------------------
-
+                            
                                0 - columns: [u.v, u.id, x.ts]
                                1 - condition: u.id = x.k
                                2 - filter: u.v > '2024-01-02T05:00:00.000000Z'::TIMESTAMP_NS
@@ -2974,7 +2974,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
                             ------------------------------------------
                             |  0 | Empty Scan | bind_short |       1 |
                             ------------------------------------------
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3034,7 +3034,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
                             ---------------------------------------------
                             |  0 | Empty Scan | short_primary |       1 |
                             ---------------------------------------------
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3072,7 +3072,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
                             |  0 | Group By     |               |       1 |
                             |  1 | └─Empty Scan | short_primary |       1 |
                             -----------------------------------------------
-
+                            
                               0 - values: [count()]
                             """)
                     .withPlan("Count\n    Empty table\n")
@@ -3282,6 +3282,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
             sqlExecutionContext.setQueryEngine(previousEngine);
         }
     }
+
     private static boolean[] parallelFlags(SqlExecutionContext context) {
         return new boolean[]{
                 context.isParallelFilterEnabled(),
@@ -4104,6 +4105,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
         void run(PlanOrderOracle.Captured cut, @Nullable Exception failure) throws Exception;
     }
 
-    private record PlannedQuery(GeneratedQuery query, boolean isLatestByJit, FaultType faultType, int faultTrigger, boolean isSerial) {
+    private record PlannedQuery(GeneratedQuery query, boolean isLatestByJit, FaultType faultType, int faultTrigger,
+                                boolean isSerial) {
     }
 }

@@ -649,7 +649,7 @@ public class CopyExportTest extends AbstractCairoTest {
                             |  5 |       └─Build           |               |       1 |
                             |  6 |         └─Function Scan | long_sequence |       1 |
                             ----------------------------------------------------------
-
+                            
                               0 - columns: [a, concat(a, 'x') AS c, vp]
                               1 - limit: 100
                               2 - columns: [sym_src.sym AS a, sym_src.v + 1 AS vp]
@@ -1076,9 +1076,9 @@ public class CopyExportTest extends AbstractCairoTest {
                                     ---------------------------------------
                                     |* 0 | Table Scan | sym_src |       1 |
                                     ---------------------------------------
-
+                                    
                                       0 - filter: sym = '😀' OR v = 3
-
+                                    
                                     Note
                                       - output ordered by ts
                                     """)
@@ -1167,14 +1167,14 @@ public class CopyExportTest extends AbstractCairoTest {
                             |  0 | Sample By    |       |       1 |
                             |* 1 | └─Frame Scan | fl    |       1 |
                             ---------------------------------------
-
+                            
                               0 - stride: 1h
                                   keys: [ts]
                                   values: [first(s) AS f, last(s) AS l]
                                   align: first observation
                               1 - filter: k = 'x'
                                   selectivity: at least 3 of 4 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1204,14 +1204,14 @@ public class CopyExportTest extends AbstractCairoTest {
                             |  0 | Sample By    |       |       1 |
                             |* 1 | └─Frame Scan | fl    |       1 |
                             ---------------------------------------
-
+                            
                               0 - stride: 1h
                                   keys: [ts, k]
                                   values: [first(s) AS f, last(s) AS l, last(late) AS ll]
                                   align: first observation
                               1 - filter: k = 'x'
                                   selectivity: at least 3 of 4 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1243,14 +1243,14 @@ public class CopyExportTest extends AbstractCairoTest {
                             |  0 | Sample By    |       |       1 |
                             |* 1 | └─Frame Scan | fl    |       1 |
                             ---------------------------------------
-
+                            
                               0 - stride: 1h
                                   keys: [ts]
                                   values: [first(s) AS f, last(s) AS l]
                                   align: first observation
                               1 - filter: k = 'x'
                                   selectivity: at least 3 of 4 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1542,7 +1542,7 @@ public class CopyExportTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |         |       1 |
                             |  4 |     └─Table Scan | sym_dim |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [t.sym]
                                   values: [count() AS c]
                               1 - condition: t.sym = d.sym
@@ -2120,7 +2120,7 @@ public class CopyExportTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |  1 | └─Table Scan    | kt    |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [ts]
                                   values: [first(w) AS fw]
                             """)
@@ -2152,7 +2152,7 @@ public class CopyExportTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | d     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [d.gi]
                                   values: [sum(f.x) AS s]
                               1 - condition: f.k = d.k
@@ -2174,7 +2174,7 @@ public class CopyExportTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | d     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [column AS g, s]
                               1 - keys: [d.gi + 1 AS column]
                                   values: [sum(f.x) AS s]
@@ -2299,7 +2299,7 @@ public class CopyExportTest extends AbstractCairoTest {
                                 |  0 | Projection   |       |       1 |
                                 |* 1 | └─Index Scan | tm    |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - columns: [price, dbl]
                                   1 - keys: sym IN ('A', 'C')
                                       covering index: sym
@@ -9181,6 +9181,7 @@ public class CopyExportTest extends AbstractCairoTest {
         Arrays.sort(lines, 1, lines.length);
         return String.join("\n", lines);
     }
+
     private synchronized static void testCopyExport(CopyExportRunnable statement, CopyExportRunnable test, boolean blocked, int waitCount) throws Exception {
         testCopyExport(statement, test, blocked, waitCount, null);
     }

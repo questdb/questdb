@@ -121,7 +121,9 @@ public class NativeArrayExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** A variable whose type does not tell the dimensions of its values. */
+    /**
+     * A variable whose type does not tell the dimensions of its values.
+     */
     @Test
     public void testBindVariablesOfUnknownDimensions() throws Exception {
         assertArrays((rnd, t) -> {
@@ -161,7 +163,9 @@ public class NativeArrayExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** The WHEN values of a CASE over an array are calls in the plan, and the first equal one picks the arm. */
+    /**
+     * The WHEN values of a CASE over an array are calls in the plan, and the first equal one picks the arm.
+     */
     @Test
     public void testChoicesByKey() throws Exception {
         assertArrays((rnd, t) -> {
@@ -246,7 +250,9 @@ public class NativeArrayExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** The server limits the elements of an array that an operation computes, not those of a view. */
+    /**
+     * The server limits the elements of an array that an operation computes, not those of a view.
+     */
     @Test
     public void testElementLimit() throws Exception {
         assertArrays((rnd, t) -> {
@@ -285,7 +291,9 @@ public class NativeArrayExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** A builder reads a view with gaps through its strides, unlike the Java function, which copies its first elements. */
+    /**
+     * A builder reads a view with gaps through its strides, unlike the Java function, which copies its first elements.
+     */
     @Test
     public void testFillersWithGaps() throws Exception {
         assertArrays((rnd, t) -> {
@@ -299,7 +307,9 @@ public class NativeArrayExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** Texts on which the Java parser fails an assertion or reads past its numbers: they are no arrays, thus NULL. */
+    /**
+     * Texts on which the Java parser fails an assertion or reads past its numbers: they are no arrays, thus NULL.
+     */
     @Test
     public void testMalformedTexts() throws Exception {
         assertArrays((rnd, t) -> {
@@ -403,7 +413,9 @@ public class NativeArrayExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** The lowering rejects what the batch kernels reject as they compile, with the same error. */
+    /**
+     * The lowering rejects what the batch kernels reject as they compile, with the same error.
+     */
     @Test
     public void testRejectedExpressions() throws Exception {
         assertArrays((rnd, t) -> {
@@ -521,7 +533,9 @@ public class NativeArrayExpressionTest extends AbstractCairoTest {
         ), names);
     }
 
-    /** An array of {@code shape}, or NULL when it is null, whose elements are often ascending. */
+    /**
+     * An array of {@code shape}, or NULL when it is null, whose elements are often ascending.
+     */
     private static DirectArray array(Rnd rnd, int[] shape) {
         final DirectArray array = new DirectArray(configuration);
         fill(array, rnd, shape);
@@ -611,12 +625,15 @@ public class NativeArrayExpressionTest extends AbstractCairoTest {
         }
     }
 
-    /** Small whole numbers, which repeat, numbers whose sums round, and the special values. */
+    /**
+     * Small whole numbers, which repeat, numbers whose sums round, and the special values.
+     */
     private static double number(Rnd rnd) {
         final double sign = rnd.nextInt(3) == 0 ? -1 : 1;
         return sign * switch (rnd.nextInt(12)) {
             case 0 -> Double.NaN;
-            case 1 -> new double[]{0, Double.MIN_VALUE, Double.MAX_VALUE, Double.POSITIVE_INFINITY, 1e16, 1e22, 0.1, 2.5, 1e-5, 123_456.785}[rnd.nextInt(10)];
+            case 1 ->
+                    new double[]{0, Double.MIN_VALUE, Double.MAX_VALUE, Double.POSITIVE_INFINITY, 1e16, 1e22, 0.1, 2.5, 1e-5, 123_456.785}[rnd.nextInt(10)];
             case 2, 3, 4, 5 -> rnd.nextInt(6);
             case 6, 7 -> rnd.nextInt(100_000) / 1000.0;
             case 8 -> rnd.nextDouble() * 1e15;
@@ -643,14 +660,17 @@ public class NativeArrayExpressionTest extends AbstractCairoTest {
         return shape;
     }
 
-    /** A text that reads as an array of up to three dimensions, or fails to. */
+    /**
+     * A text that reads as an array of up to three dimensions, or fails to.
+     */
     private static String text(Rnd rnd) {
         return switch (rnd.nextInt(16)) {
             case 0 -> null;
             case 1 -> "";
             case 2 -> "{}";
-            case 3 -> new String[]{"{", "abc", "{1,2", "{1,x}", "{1,,2}", "{1 2}", "{{1},{2,3}}", "[1,2]", "{\"1\",\"2\"}", " {1}", "{ 1 , 2 }", "{1,{2}}",
-                    "{{}}", "{1}x", "{1e400,1e-400}"}[rnd.nextInt(15)];
+            case 3 ->
+                    new String[]{"{", "abc", "{1,2", "{1,x}", "{1,,2}", "{1 2}", "{{1},{2,3}}", "[1,2]", "{\"1\",\"2\"}", " {1}", "{ 1 , 2 }", "{1,{2}}",
+                            "{{}}", "{1}x", "{1e400,1e-400}"}[rnd.nextInt(15)];
             case 4, 5, 6, 7, 8 -> list(rnd, 1);
             case 9, 10, 11, 12 -> list(rnd, 2);
             default -> list(rnd, 3);

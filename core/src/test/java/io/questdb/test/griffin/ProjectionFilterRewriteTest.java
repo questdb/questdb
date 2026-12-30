@@ -197,7 +197,7 @@ public class ProjectionFilterRewriteTest extends AbstractCairoTest {
                             |  0 | Projection      |            |       1 |
                             |* 1 | └─Interval Scan | lp_cast_ts |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [id]
                               1 - intervals: ts in [2020-01-01T12:00:00.000001Z, +inf)
                                   filter: id > 2
@@ -227,7 +227,7 @@ public class ProjectionFilterRewriteTest extends AbstractCairoTest {
                             |  1 | └─Sort            |            |       1 |
                             |* 2 |   └─Interval Scan | lp_cast_ts |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [id, ts AS renamed]
                               1 - keys: [id desc]
                               2 - intervals: ts in [2020-01-01T12:00:00.000001Z, +inf)
@@ -256,13 +256,13 @@ public class ProjectionFilterRewriteTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |            |       1 |
                             |* 3 |     └─Interval Scan | lp_cast_ts |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [id]
                               1 - filter: rnd_int(1, 2, 0) > 0
                               2 - columns: [id]
                               3 - intervals: ts in [2020-01-01T12:00:00.000001Z, +inf)
                                   filter: id > 2
-
+                            
                             Note
                               - operation 1 computes each value when an operation above it first reads it
                             """)
@@ -345,12 +345,12 @@ public class ProjectionFilterRewriteTest extends AbstractCairoTest {
                             |  2 |   └─Sort         |             |       1 |
                             |* 3 |     └─Table Scan | lp_pushdown |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [id]
                               1 - filter: rnd_int(1, 2, 0) > 0
                               2 - keys: [id]
                               3 - filter: id > 1
-
+                            
                             Note
                               - operation 1 computes each value when an operation above it first reads it
                             """)
@@ -455,7 +455,7 @@ public class ProjectionFilterRewriteTest extends AbstractCairoTest {
                             |  0 | Sort            |            |       1 |
                             |* 1 | └─Interval Scan | lp_runtime |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [x desc]
                               1 - intervals: ts > dateadd('d', -1, now())
                             """)
@@ -482,10 +482,10 @@ public class ProjectionFilterRewriteTest extends AbstractCairoTest {
                             |  0 | Projection      |            |       1 |
                             |* 1 | └─Interval Scan | lp_runtime |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [x + 1 AS y, ts]
                               1 - intervals: ts > dateadd('d', -1, now())
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -514,10 +514,10 @@ public class ProjectionFilterRewriteTest extends AbstractCairoTest {
                             |  0 | Projection      |            |       1 |
                             |* 1 | └─Interval Scan | lp_runtime |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [x + 1 AS y, ts]
                               1 - intervals: ts > $1
-
+                            
                             Note
                               - output ordered by ts
                             """)

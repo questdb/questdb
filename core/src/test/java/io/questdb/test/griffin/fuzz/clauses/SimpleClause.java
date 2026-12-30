@@ -145,7 +145,8 @@ public final class SimpleClause {
         }
         sink.put(tsColumn);
         switch (rnd.nextInt(4)) {
-            case 0 -> sink.put(" IN '").put(LocalDate.parse(FuzzConfig.TS_START).plusDays(rnd.nextInt(INTERVAL_DAYS)).toString()).put('\'');
+            case 0 ->
+                    sink.put(" IN '").put(LocalDate.parse(FuzzConfig.TS_START).plusDays(rnd.nextInt(INTERVAL_DAYS)).toString()).put('\'');
             case 1 -> {
                 final int a = rnd.nextInt(INTERVAL_STEPS);
                 final int b = rnd.nextInt(INTERVAL_STEPS);
@@ -170,6 +171,7 @@ public final class SimpleClause {
         sink.put('\'').put(LocalDate.parse(FuzzConfig.TS_START).atStartOfDay().plusMinutes((long) step * INTERVAL_STEP_MINUTES).toString())
                 .put(":00.000000Z'");
     }
+
     private static void appendOrderBy(
             StringSink sink,
             Rnd rnd,

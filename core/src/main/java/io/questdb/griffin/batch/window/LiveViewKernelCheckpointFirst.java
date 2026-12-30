@@ -32,7 +32,9 @@ import io.questdb.std.Unsafe;
 import static io.questdb.griffin.batch.window.WindowValueKernels.RunningValue.CAPTURED_VALUE;
 import static io.questdb.griffin.batch.window.WindowValueKernels.RunningValue.SEEN;
 
-/** The native-width value captured by running FIRST_VALUE, followed by legacy's one-byte captured flag. */
+/**
+ * The native-width value captured by running FIRST_VALUE, followed by legacy's one-byte captured flag.
+ */
 final class LiveViewKernelCheckpointFirst implements LiveViewKernelCheckpoint {
     private final int width;
 

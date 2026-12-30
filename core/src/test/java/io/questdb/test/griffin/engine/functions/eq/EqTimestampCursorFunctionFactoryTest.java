@@ -356,11 +356,11 @@ public class EqTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  3 |     └─Projection   |       |       1 |
                             |  4 |       └─Table Scan | x     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - filter: ts = (subquery #1)
                               2 - limit: 1
                               3 - columns: [ts::VARCHAR]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -623,11 +623,11 @@ public class EqTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  3 |     └─Projection   |       |       1 |
                             |  4 |       └─Table Scan | x     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - filter: ts = (subquery #1)
                               2 - limit: 1
                               3 - columns: [ts::VARCHAR]
-
+                            
                             Note
                               - output ordered by ts
                             """)

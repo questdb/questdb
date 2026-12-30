@@ -205,7 +205,7 @@ public class ScalarSubqueryDecimalTest extends AbstractCairoTest {
                         |  3 |     └─Group By     |       |       1 |
                         |  4 |       └─Table Scan | t     |       1 |
                         ---------------------------------------------
-
+                        
                           0 - columns: [k]
                           1 - filter: d8 > (subquery #1)
                           3 - values: [avg(d8)]

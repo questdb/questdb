@@ -243,7 +243,7 @@ public class PlaceGroupByHintTest extends AbstractBatchPlanTest {
                     |  5 |       └─Group By     |       |       1 |
                     |  6 |         └─Table Scan | fact  |       1 |
                     -----------------------------------------------
-
+                    
                       0 - columns: [name, s, c, a / sum::DOUBLE AS a]
                       1 - keys: [d.name]
                           values: [sum(f.sum) AS s, sum(f.count) AS c, sum(f.sum1) AS a, sum(f.count1)]

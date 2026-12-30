@@ -1215,7 +1215,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                                 |  0 | Projection   |       |       1 |
                                 |  1 | └─Table Scan | t     |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - columns: [x, #b]
                                 """.replace("#b", row[5]))
                         .withPlan("""
@@ -1592,7 +1592,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                                 |  0 | Projection   |       |       1 |
                                 |  1 | └─Table Scan | t     |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - columns: [#b]
                                 """.replace("#b", row[3]))
                         .assertsPlan("""
@@ -2015,7 +2015,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                                 |  0 | Projection   |       |       1 |
                                 |  1 | └─Table Scan | t     |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - columns: [x, 'match' AS k]
                                 """)
                         .withPlan("""
@@ -2314,7 +2314,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                                 |  0 | Projection   |       |       1 |
                                 |  1 | └─Table Scan | t     |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - columns: [#b]
                                 """.replace("#b", row[2]))
                         .assertsPlan("""
@@ -2354,7 +2354,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             |* 0 | Filter       |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - filter: switch($1::UUID, '11111111-1111-1111-1111-111111111111', true, false)
                             """)
                     .withPlan(plan)
@@ -2386,7 +2386,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             |* 0 | Filter       |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - filter: switch(now()::LONG::DECIMAL(18,0), 1, true, false)
                             """)
                     .withPlan("""
@@ -2573,7 +2573,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [k]
                               1 - keys: [switch(d, DECIMAL(4,3) constant, concat(s, '')::SYMBOL, sym) AS k]
                                   values: [count() AS c]
@@ -3562,7 +3562,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [switch(b, false, 'x', 'y') AS c]
                             """)
                     .assertsPlan("""
@@ -4085,7 +4085,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tanc  |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [x, a, b, c, switch(x, 'b2', a, 'd4', c, null, 'Z', b) AS k]
                             """)
                     .assertsPlan("""
@@ -4144,7 +4144,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [side, switch(side, 'BUY', 1, -1) AS dir]
                             """)
                     .assertsPlan("""
@@ -4400,7 +4400,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tanc  |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [x, a, b, c, switch(x, 'b2', a, 'd4', c, 'a1', 'Z', b) AS k]
                             """)
                     .assertsPlan("""
@@ -4513,7 +4513,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tanc  |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [x, a, b, c, switch(x, 'b2', a, null, 'Z', b) AS k]
                             """)
                     .assertsPlan("""
@@ -4604,7 +4604,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tanc  |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [x, a, b, c, switch(x, 'b2', a, b) AS k]
                             """)
                     .assertsPlan("""

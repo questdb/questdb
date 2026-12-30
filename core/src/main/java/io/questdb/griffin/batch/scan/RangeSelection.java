@@ -1073,7 +1073,7 @@ final class RangeSelection extends RowSelection {
      * an indexed selection over only the matching rows; dense windows fall back to contiguous range emission.
      *
      * @return {@code true} when this method advanced {@link #row}/{@link #rowHi} or armed a prefilter emission state
-     *         (caller should loop); {@code false} when the prefilter is unsupported and caller should fall through.
+     * (caller should loop); {@code false} when the prefilter is unsupported and caller should fall through.
      */
     private boolean scanNativePrefilterWindow() {
         final MorselSource source = this.source;

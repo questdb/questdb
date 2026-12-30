@@ -64,7 +64,7 @@ public final class ScanInput implements SegmentInput {
      * null. {@code hasFixedMorsels}: the morsels do not depend on the drivers, see {@link PhysicalSegmentInput#fixMorsels}.
      */
     public ScanInput(CairoConfiguration configuration, MorselScan scan, @Nullable ObjList<BatchLatestPredicate> predicates, int batchRowCount,
-              boolean hasFixedMorsels) {
+                     boolean hasFixedMorsels) {
         this.configuration = configuration;
         this.scan = scan;
         this.predicates = predicates;

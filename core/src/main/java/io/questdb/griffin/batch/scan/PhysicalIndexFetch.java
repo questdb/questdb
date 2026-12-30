@@ -29,6 +29,7 @@ import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.ExecutionScope;
 import io.questdb.griffin.batch.Handle;
 import io.questdb.griffin.batch.plan.PhysicalOperator;
+
 /**
  * The description of a {@link BatchIndexFetch}: each execution finds, under {@code scan}, the scan of the driver segment
  * whose index read delivers its rows in key order, and builds the fetch that keeps the rows the read defers and reads

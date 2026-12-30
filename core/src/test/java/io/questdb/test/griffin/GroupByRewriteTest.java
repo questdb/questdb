@@ -46,7 +46,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |  2 |   └─Table Scan    | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [ts, price, price / sum AS column]
                               1 - keys: [ts, price]
                                   values: [sum(amount)]
@@ -73,7 +73,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |  2 |   └─Table Scan    | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [ts, price0, price0 / sum AS column]
                               1 - keys: [ts, price AS price0]
                                   values: [sum(amount)]
@@ -100,7 +100,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |  2 |   └─Table Scan    | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [ts, price, (price + price) / sum AS column]
                               1 - keys: [ts, price]
                                   values: [sum(amount)]
@@ -127,7 +127,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |  2 |   └─Table Scan    | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [ts, price, price AS price0, (price + price) / sum AS column]
                               1 - keys: [ts, price]
                                   values: [sum(amount)]
@@ -154,7 +154,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |  2 |   └─Table Scan    | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [ts, price0, (price0 + price0) / sum AS column]
                               1 - keys: [ts, price AS price0]
                                   values: [sum(amount)]
@@ -182,7 +182,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |  2 |   └─Table Scan    | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [ts, price / sum AS column, price]
                               1 - keys: [ts, price]
                                   values: [sum(amount)]
@@ -209,7 +209,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |  2 |   └─Table Scan    | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [ts, price / sum AS column, price AS price0]
                               1 - keys: [ts, price]
                                   values: [sum(amount)]
@@ -236,7 +236,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |  2 |   └─Table Scan    | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [ts, price, price1 / sum AS column, price1]
                               1 - keys: [ts, sym AS price, price AS price1]
                                   values: [sum(amount)]
@@ -263,7 +263,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |  2 |   └─Table Scan    | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [ts, (price + price) / sum AS column, price]
                               1 - keys: [ts, price]
                                   values: [sum(amount)]
@@ -290,7 +290,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |  2 |   └─Table Scan    | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [ts, (price + price) / sum AS column, price, price AS price0]
                               1 - keys: [ts, price]
                                   values: [sum(amount)]
@@ -317,7 +317,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |  2 |   └─Table Scan    | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [ts, (price + price) / sum AS column, price AS price0]
                               1 - keys: [ts, price]
                                   values: [sum(amount)]
@@ -348,7 +348,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |         |       1 |
                             |  5 |       └─Table Scan | trades2 |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [ts, price, price1 / sum AS column]
                               1 - keys: [t1.ts, t1.price, t2.price AS price1]
                                   values: [sum(t1.amount)]
@@ -393,7 +393,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             |  1 | └─Group By     |        |       1 |
                             |  2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [42 AS 42, 'foobar' AS foobar, amount, sum]
                               1 - keys: [amount]
                                   values: [sum(price)]
@@ -507,7 +507,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum * 2 AS a, sum1 + COUNT * 2 AS b]
                               1 - values: [sum(x + 1), sum(x) AS sum1, count(x) AS COUNT]
                             """)
@@ -545,7 +545,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum + count * 1 AS sum, sum * 2 AS sum1, count * 2 - sum AS sum2, count]
                               1 - values: [sum(b), count()]
                             """)
@@ -583,7 +583,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum + COUNT * 1 AS s, s * 2 AS d]
                               1 - values: [sum(x + 1) AS s, sum(x), count(x) AS COUNT]
                             """)
@@ -634,7 +634,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             |  6 |         └─Group By     |       |       1 |
                             |  7 |           └─Table Scan | tab   |       1 |
                             -------------------------------------------------
-
+                            
                               0 - keys: [k]
                               1 - columns: [t1.k, l.s]
                               2 - condition: t1.k = l.__qdb_outer_ref__0_k
@@ -681,7 +681,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [COUNT, sum + COUNT1 * 1 AS a, sum2 + COUNT2 * 1 AS sum1, sum1 - COUNT3 * 1 AS b, sum2 * 2 AS Sum2]
                               1 - values: [count() AS COUNT, sum(x), sum(y) AS sum2, sum(z) AS sum1, count(x) AS COUNT1, count(y) AS COUNT2, count(z) AS COUNT3]
                             """)
@@ -719,7 +719,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [b + COUNT * 1 AS a, b]
                               1 - values: [sum(x) AS b, count(x) AS COUNT]
                             """)
@@ -757,7 +757,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [sum + COUNT * 1 AS sum, COUNT * 2 - sum AS sum1, sum * 3 AS sum2, sum - COUNT * 4 AS sum3, 3 * sum AS sum4]
                               1 - values: [sum(x), count(x) AS COUNT]
                             """)
@@ -792,7 +792,7 @@ public class GroupByRewriteTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [sum(x + 1)]
                             """)
                     .returns("""

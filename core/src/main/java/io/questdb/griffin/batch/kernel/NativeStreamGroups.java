@@ -84,7 +84,9 @@ public final class NativeStreamGroups {
         }
     }
 
-    /** What the drivers of an execution share. */
+    /**
+     * What the drivers of an execution share.
+     */
     public static long create(long spec, long allocator) {
         try {
             return NativeCalls.check((long) CREATE.invokeExact(spec, allocator));
@@ -104,7 +106,9 @@ public final class NativeStreamGroups {
         }
     }
 
-    /** The specification that the {@link NativeGroups#SPEC_SIZE description} asks for, which the call reads. */
+    /**
+     * The specification that the {@link NativeGroups#SPEC_SIZE description} asks for, which the call reads.
+     */
     public static long createSpec(long description, long allocator) {
         try {
             return NativeCalls.check((long) CREATE_SPEC.invokeExact(description, allocator));

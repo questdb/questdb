@@ -683,6 +683,7 @@ public class CastToSymbolTableTest extends AbstractCairoTest {
             }
         }));
     }
+
     @Test
     public void testViewFollowsTheCachedFactoryAcrossExecutions() throws Exception {
         // A cached factory keeps its cast between executions, and each execution mints its keys anew.

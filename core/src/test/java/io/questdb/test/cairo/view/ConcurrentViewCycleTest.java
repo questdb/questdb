@@ -133,7 +133,7 @@ public class ConcurrentViewCycleTest extends AbstractViewTest {
                             --------------------------------------
                             |  0 | Table Scan | table1 |       1 |
                             --------------------------------------
-
+                            
                             Note
                               - output ordered by ts
                             """

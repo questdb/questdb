@@ -128,7 +128,7 @@ public class UnionTest extends AbstractCairoTest {
                             |  2 |   ├─Table Scan | a     |       1 |
                             |  3 |   └─Table Scan | b     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [sum(v)]
                             """)
                     .returns("""
@@ -990,7 +990,7 @@ public class UnionTest extends AbstractCairoTest {
                             |  5 |   └─Projection      |               |       1 |
                             |  6 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               1 - columns: [b]
                               2 - columns: [x + 1 AS a, a + 1 AS b]
                               3 - count: 3
@@ -1039,7 +1039,7 @@ public class UnionTest extends AbstractCairoTest {
                             |  5 |   └─Projection      |               |       1 |
                             |  6 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               1 - columns: [c]
                               2 - columns: [x + 1 AS b, b * 10 AS c]
                               3 - count: 3
@@ -2374,7 +2374,7 @@ public class UnionTest extends AbstractCairoTest {
                             |  8 |     ├─Table Scan    | t             |       1 |
                             |  9 |     └─Table Scan    | t             |       1 |
                             ------------------------------------------------------
-
+                            
                               2 - columns: [-1 AS v]
                               3 - count: 1
                               4 - columns: [-2 AS column]
@@ -2642,7 +2642,7 @@ public class UnionTest extends AbstractCairoTest {
                             |  11 | └─Projection          |               |       1 |
                             |  12 |   └─Function Scan     | long_sequence |       1 |
                             ---------------------------------------------------------
-
+                            
                                3 - columns: [-1 AS v]
                                4 - count: 1
                                5 - columns: [-2 AS column]
@@ -2793,7 +2793,7 @@ public class UnionTest extends AbstractCairoTest {
                             |   9 |         ├─Table Scan | t     |       1 |
                             |  10 |         └─Table Scan | t     |       1 |
                             ------------------------------------------------
-
+                            
                                0 - columns: [t1.v, t2.v AS v1, t3.v AS v2]
                                1 - condition: t1.v = t3.v
                                2 - condition: t1.v = t2.v
@@ -3089,7 +3089,7 @@ public class UnionTest extends AbstractCairoTest {
                             |  3 | └─Limit        |        |       1 |
                             |  4 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               1 - limit: 1
                               3 - limit: -1
                             """)
@@ -3125,7 +3125,7 @@ public class UnionTest extends AbstractCairoTest {
                             |  5 |   └─Limit        |        |       1 |
                             |  6 |     └─Table Scan | trades |       1 |
                             --------------------------------------------
-
+                            
                               1 - values: [min(timestamp) AS timestamp]
                               2 - limit: 1
                               4 - values: [max(timestamp)]

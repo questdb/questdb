@@ -136,7 +136,7 @@ public class SubqueryDistributionTest extends AbstractCairoTest {
                             |  6 |     └─Projection      |               |       1 |
                             |  7 |       └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------------
-
+                            
                               0 - values: [count_distinct(ts) AS distinct_ts, count() AS matched]
                               1 - filter: ts::LONG = (subquery #1)
                               6 - columns: [rnd_long(1, 30, 0)]
@@ -177,7 +177,7 @@ public class SubqueryDistributionTest extends AbstractCairoTest {
                             |  6 |     └─Projection      |               |       1 |
                             |  7 |       └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------------
-
+                            
                               0 - values: [count_distinct(ts) AS distinct_ts, count() AS matched]
                               1 - filter: ts = (subquery #1)
                               6 - columns: [rnd_long(1, 30, 0)::TIMESTAMP]
@@ -215,7 +215,7 @@ public class SubqueryDistributionTest extends AbstractCairoTest {
                             |  5 | │       └─Table Scan | c     |       1 |
                             |* 6 | └─Interval Scan      | b     |       1 |
                             -----------------------------------------------
-
+                            
                               1 - intervals: ts > (subquery #1)
                               3 - values: [max(ts)]
                               4 - limit: 1
@@ -268,7 +268,7 @@ public class SubqueryDistributionTest extends AbstractCairoTest {
                             |  8 |         └─Group By     |       |       1 |
                             |  9 |           └─Table Scan | a     |       1 |
                             -------------------------------------------------
-
+                            
                               0 - filter: ts > (subquery #1)
                               5 - values: [max(last_ts)]
                               6 - keys: [last_ts]

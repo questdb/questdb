@@ -136,7 +136,7 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                     |  8 |   └─Hash Build          |       |       1 |
                     |  9 |     └─Table Scan        | b     |       1 |
                     --------------------------------------------------
-
+                    
                       0 - columns: [u.v, u.id]
                       1 - condition: u.id = x.k
                       3 - columns: [v::TIMESTAMP_NS, id]
@@ -202,7 +202,7 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                             |* 2 | │ └─Interval Scan | lp_sp_micro |       1 |
                             |* 3 | └─Interval Scan   | lp_sp_nano  |       1 |
                             --------------------------------------------------
-
+                            
                               1 - columns: [ts::TIMESTAMP_NS, id]
                               2 - intervals: ts in [2024-01-01T00:00:00.000002Z, +inf)
                               3 - intervals: ts in [2024-01-01T00:00:00.000001002Z, +inf)
@@ -230,7 +230,7 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                             |* 2 | │ └─Interval Scan | lp_sp_micro |       1 |
                             |* 3 | └─Interval Scan   | lp_sp_nano  |       1 |
                             --------------------------------------------------
-
+                            
                               1 - columns: [ts::TIMESTAMP_NS, id]
                               2 - intervals: ts in [2024-01-01T00:00:00.000002Z, +inf)
                               3 - intervals: ts in [2024-01-01T00:00:00.000001001Z, +inf)
@@ -259,7 +259,7 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                                 |* 2 | │ └─Interval Scan | lp_sp_micro |       1 |
                                 |* 3 | └─Interval Scan   | lp_sp_nano  |       1 |
                                 --------------------------------------------------
-
+                                
                                   1 - columns: [ts::TIMESTAMP_NS, id]
                                   2 - intervals: ts in [-inf, 2024-01-01T00:00:00.000001Z)
                                   3 - intervals: ts in [-inf, 2024-01-01T00:00:00.00000""" + (operator.length() == 1 ? "0999" : "1") + "Z)\n")
@@ -285,7 +285,7 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                             |* 2 | │ └─Interval Scan | lp_sp_micro |       1 |
                             |* 3 | └─Interval Scan   | lp_sp_nano  |       1 |
                             --------------------------------------------------
-
+                            
                               1 - columns: [ts::TIMESTAMP_NS, id]
                               2 - intervals: ts in 2024-01-01T00:00:00.000001Z
                               3 - intervals: ts in [2024-01-01T00:00:00.000000999Z, 2024-01-01T00:00:00.000001002Z)
@@ -313,7 +313,7 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                             |* 2 | │ └─Interval Scan | lp_sp_micro |       1 |
                             |* 3 | └─Interval Scan   | lp_sp_nano  |       1 |
                             --------------------------------------------------
-
+                            
                               1 - columns: [ts::TIMESTAMP_NS, id]
                               2 - intervals: ts in 2024-01-01T00:00:00.000001Z
                               3 - intervals: ts in 2024-01-01T00:00:00.000000999Z, 2024-01-01T00:00:00.000001Z
@@ -943,7 +943,7 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                                 |* 3 | │   └─Table Scan | lp_sp_dates |       1 |
                                 |* 4 | └─Interval Scan  | lp_sp_micro |       1 |
                                 -------------------------------------------------
-
+                                
                                   1 - columns: [c::TIMESTAMP, id]
                                   2 - columns: [d AS c, id]
                                   3 - filter: d >= timestamp_text_ceil($1, TIMESTAMP)
@@ -977,7 +977,7 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                                 |* 6 | │     └─Table Scan    | lp_sp_dates |       1 |
                                 |* 7 | └─Interval Scan       | lp_sp_nano  |       1 |
                                 ------------------------------------------------------
-
+                                
                                   1 - columns: [c::TIMESTAMP_NS, id]
                                   3 - columns: [ts AS c, id]
                                   4 - intervals: ts >= timestamp_text_ceil($1, TIMESTAMP_NS)
@@ -1017,7 +1017,7 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                                 |* 3 | │   └─Table Scan | lp_sp_micro |       1 |
                                 |* 4 | └─Interval Scan  | lp_sp_nano  |       1 |
                                 -------------------------------------------------
-
+                                
                                   1 - columns: [c::TIMESTAMP_NS, id]
                                   2 - columns: [ts::DATE AS c, id]
                                   3 - filter: ts::DATE >= timestamp_text_ceil($1, TIMESTAMP_NS)
@@ -1276,8 +1276,8 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .returns("""
                             s
-
-
+                            
+                            
                             a
                             b
                             c
@@ -1289,7 +1289,7 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .returns("""
                             s
-
+                            
                             a
                             b
                             c
@@ -1301,7 +1301,7 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .returns("""
                             s
-
+                            
                             1
                             2
                             a
@@ -1313,9 +1313,9 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .returns("""
                             s
-
-
-
+                            
+                            
+                            
                             a
                             a
                             b

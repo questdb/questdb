@@ -466,7 +466,7 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [null AS k]
                                   values: [count() AS c]
                             """)
@@ -2797,7 +2797,7 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [LONG128 constant AS c]
                           1 - count: 1
                         """)
@@ -3283,7 +3283,7 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
                         |  1 | └─Projection   |       |       1 |
                         |  2 |   └─Table Scan | tt    |       1 |
                         -----------------------------------------
-
+                        
                           0 - columns: [case(cse, null, ts) AS a, case(cse, ts, null) AS b, switch(v, 1, null, tn) AS c]
                           1 - columns: [v, ts, tn, v < 3 AS cse]
                         """)

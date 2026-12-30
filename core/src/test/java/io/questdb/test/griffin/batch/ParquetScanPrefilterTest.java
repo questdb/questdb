@@ -99,15 +99,15 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
                 //    the cap set); partitions 2..6 hold keys 10_000..49_999 (0 surviving rows in later RGs!).
                 engine.execute(
                         """
-                        CREATE TABLE pq_disjoint AS (
-                            SELECT
-                                CASE WHEN x <= 8_000 THEN (x % 500)::LONG ELSE (10_000 + (x % 20_000))::LONG END UserID,
-                                rpad(('disjoint_phrase_' || (x % 1_000))::VARCHAR, 256, 'p')::VARCHAR SearchPhrase,
-                                rpad(('https://example.test/disjoint/' || x::VARCHAR)::VARCHAR, 256, 'u')::VARCHAR URL,
-                                ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
-                            FROM long_sequence(48_000)
-                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                        """,
+                                CREATE TABLE pq_disjoint AS (
+                                    SELECT
+                                        CASE WHEN x <= 8_000 THEN (x % 500)::LONG ELSE (10_000 + (x % 20_000))::LONG END UserID,
+                                        rpad(('disjoint_phrase_' || (x % 1_000))::VARCHAR, 256, 'p')::VARCHAR SearchPhrase,
+                                        rpad(('https://example.test/disjoint/' || x::VARCHAR)::VARCHAR, 256, 'u')::VARCHAR URL,
+                                        ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
+                                    FROM long_sequence(48_000)
+                                ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                                """,
                         context
                 );
                 engine.execute("ALTER TABLE pq_disjoint CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01'", context);
@@ -115,15 +115,15 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
                 // 2. Sparse survival across all partitions (~0.5% survival per frozen key set -> OffsetIndex page skipping).
                 engine.execute(
                         """
-                        CREATE TABLE pq_sparse AS (
-                            SELECT
-                                ((x * 6364136223846793005L + 1442695040888963407L) % 4_000) UserID,
-                                rpad(('sparse_phrase_' || (x % 2_000))::VARCHAR, 256, 's')::VARCHAR SearchPhrase,
-                                rpad(('https://example.test/sparse/' || x::VARCHAR)::VARCHAR, 256, 'q')::VARCHAR URL,
-                                ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
-                            FROM long_sequence(48_000)
-                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                        """,
+                                CREATE TABLE pq_sparse AS (
+                                    SELECT
+                                        ((x * 6364136223846793005L + 1442695040888963407L) % 4_000) UserID,
+                                        rpad(('sparse_phrase_' || (x % 2_000))::VARCHAR, 256, 's')::VARCHAR SearchPhrase,
+                                        rpad(('https://example.test/sparse/' || x::VARCHAR)::VARCHAR, 256, 'q')::VARCHAR URL,
+                                        ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
+                                    FROM long_sequence(48_000)
+                                ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                                """,
                         context
                 );
                 engine.execute("ALTER TABLE pq_sparse CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01'", context);
@@ -131,14 +131,14 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
                 // 3. Skewed high-hit-rate (UserID constant 7 -> MATCH_ALL / adaptive dense fallback).
                 engine.execute(
                         """
-                        CREATE TABLE pq_dense AS (
-                            SELECT
-                                7L UserID,
-                                rpad(('dense_phrase_' || (x % 500))::VARCHAR, 192, 'd')::VARCHAR SearchPhrase,
-                                ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
-                            FROM long_sequence(32_000)
-                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                        """,
+                                CREATE TABLE pq_dense AS (
+                                    SELECT
+                                        7L UserID,
+                                        rpad(('dense_phrase_' || (x % 500))::VARCHAR, 192, 'd')::VARCHAR SearchPhrase,
+                                        ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
+                                    FROM long_sequence(32_000)
+                                ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                                """,
                         context
                 );
                 engine.execute("ALTER TABLE pq_dense CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01'", context);
@@ -223,15 +223,15 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
             try {
                 engine.execute(
                         """
-                        CREATE TABLE ext_q17_src AS (
-                            SELECT
-                                CASE WHEN x <= 4_000 THEN (x % 400)::LONG ELSE (50_000 + (x % 30_000))::LONG END UserID,
-                                concat('ext_phrase_', (x * 2_654_435_761L)::VARCHAR, '_', ((x * 4_294_967_291L) % 999_999_937L)::VARCHAR, '_', (x % 50_000)::VARCHAR, '_', ((x * 6_364_136_223_846_793_005L) % 999_999_929L)::VARCHAR)::VARCHAR SearchPhrase,
-                                rpad(('https://ext.test/' || x::VARCHAR)::VARCHAR, 256, 'w')::VARCHAR URL,
-                                ('2024-01-01'::TIMESTAMP + (x - 1) * 1_000L)::TIMESTAMP ts
-                            FROM long_sequence(64_000)
-                        )
-                        """,
+                                CREATE TABLE ext_q17_src AS (
+                                    SELECT
+                                        CASE WHEN x <= 4_000 THEN (x % 400)::LONG ELSE (50_000 + (x % 30_000))::LONG END UserID,
+                                        concat('ext_phrase_', (x * 2_654_435_761L)::VARCHAR, '_', ((x * 4_294_967_291L) % 999_999_937L)::VARCHAR, '_', (x % 50_000)::VARCHAR, '_', ((x * 6_364_136_223_846_793_005L) % 999_999_929L)::VARCHAR)::VARCHAR SearchPhrase,
+                                        rpad(('https://ext.test/' || x::VARCHAR)::VARCHAR, 256, 'w')::VARCHAR URL,
+                                        ('2024-01-01'::TIMESTAMP + (x - 1) * 1_000L)::TIMESTAMP ts
+                                    FROM long_sequence(64_000)
+                                )
+                                """,
                         context
                 );
                 final String multiRgFile = "ext_q17_multi_rg.parquet";
@@ -288,28 +288,28 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
                 // 1. NULL keys + column_top (ALTER TABLE ADD COLUMN on Parquet partition).
                 engine.execute(
                         """
-                        CREATE TABLE pq_coltop AS (
-                            SELECT
-                                rpad(('top_p1_' || (x % 500))::VARCHAR, 192, 't')::VARCHAR SearchPhrase,
-                                (x % 100)::LONG v,
-                                ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
-                            FROM long_sequence(16_000)
-                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                        """,
+                                CREATE TABLE pq_coltop AS (
+                                    SELECT
+                                        rpad(('top_p1_' || (x % 500))::VARCHAR, 192, 't')::VARCHAR SearchPhrase,
+                                        (x % 100)::LONG v,
+                                        ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
+                                    FROM long_sequence(16_000)
+                                ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                                """,
                         context
                 );
                 engine.execute("ALTER TABLE pq_coltop CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01'", context);
                 engine.execute("ALTER TABLE pq_coltop ADD COLUMN UserID LONG", context);
                 engine.execute(
                         """
-                        INSERT INTO pq_coltop
-                        SELECT
-                            rpad(('top_p3_' || (x % 500))::VARCHAR, 192, 'z')::VARCHAR,
-                            (x % 100)::LONG,
-                            ('2024-01-03'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP,
-                            CASE WHEN x % 37 = 0 THEN NULL::LONG ELSE (x % 3_000)::LONG END
-                        FROM long_sequence(16_000)
-                        """,
+                                INSERT INTO pq_coltop
+                                SELECT
+                                    rpad(('top_p3_' || (x % 500))::VARCHAR, 192, 'z')::VARCHAR,
+                                    (x % 100)::LONG,
+                                    ('2024-01-03'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP,
+                                    CASE WHEN x % 37 = 0 THEN NULL::LONG ELSE (x % 3_000)::LONG END
+                                FROM long_sequence(16_000)
+                                """,
                         context
                 );
                 engine.execute("ALTER TABLE pq_coltop CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-03'", context);
@@ -317,27 +317,27 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
                 // 2. ALTER COLUMN TYPE (INT -> LONG lazy conversion on Parquet partition -> safe fallback).
                 engine.execute(
                         """
-                        CREATE TABLE pq_typecast AS (
-                            SELECT
-                                (x % 2_000)::INT UserID,
-                                rpad(('cast_phrase_' || (x % 500))::VARCHAR, 160, 'c')::VARCHAR SearchPhrase,
-                                ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
-                            FROM long_sequence(16_000)
-                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                        """,
+                                CREATE TABLE pq_typecast AS (
+                                    SELECT
+                                        (x % 2_000)::INT UserID,
+                                        rpad(('cast_phrase_' || (x % 500))::VARCHAR, 160, 'c')::VARCHAR SearchPhrase,
+                                        ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
+                                    FROM long_sequence(16_000)
+                                ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                                """,
                         context
                 );
                 engine.execute("ALTER TABLE pq_typecast CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01'", context);
                 engine.execute("ALTER TABLE pq_typecast ALTER COLUMN UserID TYPE LONG", context);
                 engine.execute(
                         """
-                        INSERT INTO pq_typecast
-                        SELECT
-                            (100_000L + (x % 2_000))::LONG,
-                            rpad(('cast_p3_' || (x % 500))::VARCHAR, 160, 'k')::VARCHAR,
-                            ('2024-01-03'::TIMESTAMP + (x - 1) * 1_000L)::TIMESTAMP
-                        FROM long_sequence(8_000)
-                        """,
+                                INSERT INTO pq_typecast
+                                SELECT
+                                    (100_000L + (x % 2_000))::LONG,
+                                    rpad(('cast_p3_' || (x % 500))::VARCHAR, 160, 'k')::VARCHAR,
+                                    ('2024-01-03'::TIMESTAMP + (x - 1) * 1_000L)::TIMESTAMP
+                                FROM long_sequence(8_000)
+                                """,
                         context
                 );
                 engine.execute("ALTER TABLE pq_typecast CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-03'", context);
@@ -345,14 +345,14 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
                 // 3. Mixed Native + Parquet table.
                 engine.execute(
                         """
-                        CREATE TABLE pq_mixed AS (
-                            SELECT
-                                ((x * 6364136223846793005L + 1442695040888963407L) % 3_000) UserID,
-                                rpad(('mix_phrase_' || (x % 1_000))::VARCHAR, 256, 'm')::VARCHAR SearchPhrase,
-                                ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
-                            FROM long_sequence(32_000)
-                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                        """,
+                                CREATE TABLE pq_mixed AS (
+                                    SELECT
+                                        ((x * 6364136223846793005L + 1442695040888963407L) % 3_000) UserID,
+                                        rpad(('mix_phrase_' || (x % 1_000))::VARCHAR, 256, 'm')::VARCHAR SearchPhrase,
+                                        ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
+                                    FROM long_sequence(32_000)
+                                ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                                """,
                         context
                 );
                 engine.execute("ALTER TABLE pq_mixed CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-03'", context);
@@ -360,14 +360,14 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
                 // 4. Skewed dense Parquet table for chunked decodeFullPayload under tight MemoryTracker limits.
                 engine.execute(
                         """
-                        CREATE TABLE pq_oom_dense AS (
-                            SELECT
-                                42L UserID,
-                                rpad(('oom_dense_' || (x % 300))::VARCHAR, 320, 'o')::VARCHAR SearchPhrase,
-                                ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
-                            FROM long_sequence(32_000)
-                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                        """,
+                                CREATE TABLE pq_oom_dense AS (
+                                    SELECT
+                                        42L UserID,
+                                        rpad(('oom_dense_' || (x % 300))::VARCHAR, 320, 'o')::VARCHAR SearchPhrase,
+                                        ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
+                                    FROM long_sequence(32_000)
+                                ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                                """,
                         context
                 );
                 engine.execute("ALTER TABLE pq_oom_dense CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01'", context);
@@ -468,36 +468,36 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
                 //    so only OffsetIndex page skipping (not whole-RG skipping) cuts DECOMPRESSED_PAGES & READ_BYTES.
                 engine.execute(
                         """
-                        CREATE TABLE pq_oi_sparse AS (
-                            SELECT
-                                CASE
-                                    WHEN x <= 1_000 THEN (x % 10)::LONG
-                                    WHEN x % 32_000 = 1_500 THEN 1L
-                                    ELSE (50_000 + x)::LONG
-                                END UserID,
-                                CASE
-                                    WHEN x <= 1_000 THEN ('seed_' || (x % 10))::VARCHAR
-                                    WHEN x % 32_000 = 1_500 THEN 'seed_1'::VARCHAR
-                                    ELSE concat(
-                                        'oi_', (x * 2_654_435_761L)::VARCHAR, '_',
-                                        ((x * 4_294_967_291L) % 999_999_937L)::VARCHAR, '_',
-                                        ((x * 6_364_136_223_846_793_005L) % 999_999_929L)::VARCHAR, '_',
-                                        rpad('', 192, 'a')
-                                    )::VARCHAR
-                                END SearchPhrase,
-                                CASE
-                                    WHEN x <= 1_000 THEN ('url_' || (x % 10))::VARCHAR
-                                    WHEN x % 32_000 = 1_500 THEN 'url_1'::VARCHAR
-                                    ELSE concat(
-                                        'https://oi.test/', ((x * 1_103_515_245L + 12_345L) % 999_999_893L)::VARCHAR, '/',
-                                        ((x * 1_664_525L + 1_013_904_223L) % 999_999_797L)::VARCHAR, '/',
-                                        rpad('', 192, 'u')
-                                    )::VARCHAR
-                                END URL,
-                                ('2024-01-01'::TIMESTAMP + ((x - 1) / 32_000) * 86_400_000_000L + ((x - 1) % 32_000) * 1_000L)::TIMESTAMP ts
-                            FROM long_sequence(96_000)
-                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                        """,
+                                CREATE TABLE pq_oi_sparse AS (
+                                    SELECT
+                                        CASE
+                                            WHEN x <= 1_000 THEN (x % 10)::LONG
+                                            WHEN x % 32_000 = 1_500 THEN 1L
+                                            ELSE (50_000 + x)::LONG
+                                        END UserID,
+                                        CASE
+                                            WHEN x <= 1_000 THEN ('seed_' || (x % 10))::VARCHAR
+                                            WHEN x % 32_000 = 1_500 THEN 'seed_1'::VARCHAR
+                                            ELSE concat(
+                                                'oi_', (x * 2_654_435_761L)::VARCHAR, '_',
+                                                ((x * 4_294_967_291L) % 999_999_937L)::VARCHAR, '_',
+                                                ((x * 6_364_136_223_846_793_005L) % 999_999_929L)::VARCHAR, '_',
+                                                rpad('', 192, 'a')
+                                            )::VARCHAR
+                                        END SearchPhrase,
+                                        CASE
+                                            WHEN x <= 1_000 THEN ('url_' || (x % 10))::VARCHAR
+                                            WHEN x % 32_000 = 1_500 THEN 'url_1'::VARCHAR
+                                            ELSE concat(
+                                                'https://oi.test/', ((x * 1_103_515_245L + 12_345L) % 999_999_893L)::VARCHAR, '/',
+                                                ((x * 1_664_525L + 1_013_904_223L) % 999_999_797L)::VARCHAR, '/',
+                                                rpad('', 192, 'u')
+                                            )::VARCHAR
+                                        END URL,
+                                        ('2024-01-01'::TIMESTAMP + ((x - 1) / 32_000) * 86_400_000_000L + ((x - 1) % 32_000) * 1_000L)::TIMESTAMP ts
+                                    FROM long_sequence(96_000)
+                                ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                                """,
                         context
                 );
                 // Insert a trailing day so all three 32k-row partitions are inactive and convert to Parquet.
@@ -511,23 +511,23 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 16_384);
                 engine.execute(
                         """
-                        CREATE TABLE pq_transition AS (
-                            SELECT
-                                CASE
-                                    WHEN x <= 500 THEN (x % 10)::LONG
-                                    WHEN x <= 8_000 THEN (100_000 + x)::LONG
-                                    ELSE (x % 10)::LONG
-                                END UserID,
-                                CASE
-                                    WHEN x <= 500 THEN rpad(('tr_seed_' || (x % 10))::VARCHAR, 384, 't')::VARCHAR
-                                    WHEN x <= 8_000 THEN rpad(('tr_miss_' || x::VARCHAR)::VARCHAR, 384, 'm')::VARCHAR
-                                    ELSE rpad(('tr_seed_' || (x % 10))::VARCHAR, 384, 't')::VARCHAR
-                                END SearchPhrase,
-                                rpad(('https://transition.test/' || x::VARCHAR)::VARCHAR, 384, 'u')::VARCHAR URL,
-                                ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
-                            FROM long_sequence(40_000)
-                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                        """,
+                                CREATE TABLE pq_transition AS (
+                                    SELECT
+                                        CASE
+                                            WHEN x <= 500 THEN (x % 10)::LONG
+                                            WHEN x <= 8_000 THEN (100_000 + x)::LONG
+                                            ELSE (x % 10)::LONG
+                                        END UserID,
+                                        CASE
+                                            WHEN x <= 500 THEN rpad(('tr_seed_' || (x % 10))::VARCHAR, 384, 't')::VARCHAR
+                                            WHEN x <= 8_000 THEN rpad(('tr_miss_' || x::VARCHAR)::VARCHAR, 384, 'm')::VARCHAR
+                                            ELSE rpad(('tr_seed_' || (x % 10))::VARCHAR, 384, 't')::VARCHAR
+                                        END SearchPhrase,
+                                        rpad(('https://transition.test/' || x::VARCHAR)::VARCHAR, 384, 'u')::VARCHAR URL,
+                                        ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
+                                    FROM long_sequence(40_000)
+                                ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                                """,
                         context
                 );
                 engine.execute("INSERT INTO pq_transition VALUES (999_999L, 'tail', 'tail_url', '2024-01-06T00:00:00.000000Z')", context);
@@ -597,38 +597,38 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
                 // 1. Backward scan sparse & dense Parquet tables (isBackward == true via ORDER BY ts DESC + first()).
                 engine.execute(
                         """
-                        CREATE TABLE pq_bwd_sparse AS (
-                            SELECT
-                                CASE
-                                    WHEN x > 31_000 THEN (x % 10)::LONG
-                                    WHEN x % 200 = 0 THEN ((x / 200) % 10)::LONG
-                                    ELSE (50_000 + x)::LONG
-                                END UserID,
-                                CASE
-                                    WHEN x > 31_000 THEN rpad(('bwd_seed_' || (x % 10))::VARCHAR, 256, 'b')::VARCHAR
-                                    WHEN x % 200 = 0 THEN rpad(('bwd_seed_' || ((x / 200) % 10))::VARCHAR, 256, 'b')::VARCHAR
-                                    ELSE rpad(('bwd_miss_' || x::VARCHAR)::VARCHAR, 256, 'm')::VARCHAR
-                                END SearchPhrase,
-                                x::LONG v,
-                                ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
-                            FROM long_sequence(32_000)
-                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                        """,
+                                CREATE TABLE pq_bwd_sparse AS (
+                                    SELECT
+                                        CASE
+                                            WHEN x > 31_000 THEN (x % 10)::LONG
+                                            WHEN x % 200 = 0 THEN ((x / 200) % 10)::LONG
+                                            ELSE (50_000 + x)::LONG
+                                        END UserID,
+                                        CASE
+                                            WHEN x > 31_000 THEN rpad(('bwd_seed_' || (x % 10))::VARCHAR, 256, 'b')::VARCHAR
+                                            WHEN x % 200 = 0 THEN rpad(('bwd_seed_' || ((x / 200) % 10))::VARCHAR, 256, 'b')::VARCHAR
+                                            ELSE rpad(('bwd_miss_' || x::VARCHAR)::VARCHAR, 256, 'm')::VARCHAR
+                                        END SearchPhrase,
+                                        x::LONG v,
+                                        ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
+                                    FROM long_sequence(32_000)
+                                ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                                """,
                         context
                 );
                 engine.execute("ALTER TABLE pq_bwd_sparse CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01'", context);
 
                 engine.execute(
                         """
-                        CREATE TABLE pq_bwd_dense AS (
-                            SELECT
-                                7L UserID,
-                                rpad(('bwd_dense_' || (x % 10))::VARCHAR, 256, 'd')::VARCHAR SearchPhrase,
-                                x::LONG v,
-                                ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
-                            FROM long_sequence(32_000)
-                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                        """,
+                                CREATE TABLE pq_bwd_dense AS (
+                                    SELECT
+                                        7L UserID,
+                                        rpad(('bwd_dense_' || (x % 10))::VARCHAR, 256, 'd')::VARCHAR SearchPhrase,
+                                        x::LONG v,
+                                        ('2024-01-01'::TIMESTAMP + ((x - 1) / 8_000) * 86_400_000_000L + ((x - 1) % 8_000) * 1_000L)::TIMESTAMP ts
+                                    FROM long_sequence(32_000)
+                                ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                                """,
                         context
                 );
                 engine.execute("ALTER TABLE pq_bwd_dense CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01'", context);
@@ -691,22 +691,22 @@ public class ParquetScanPrefilterTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 16_384);
                 engine.execute(
                         """
-                        CREATE TABLE pq_big_single_rg AS (
-                            SELECT
-                                CASE
-                                    WHEN x <= 8_000 THEN (x % 10)::LONG
-                                    WHEN x % 50 = 0 THEN ((x / 50) % 10)::LONG
-                                    ELSE (200_000 + x)::LONG
-                                END UserID,
-                                CASE
-                                    WHEN x <= 8_000 THEN rpad(('nr_seed_' || (x % 10))::VARCHAR, 128, 'n')::VARCHAR
-                                    WHEN x % 50 = 0 THEN rpad(('nr_seed_' || ((x / 50) % 10))::VARCHAR, 128, 'n')::VARCHAR
-                                    ELSE rpad(('nr_miss_' || x::VARCHAR)::VARCHAR, 128, 'x')::VARCHAR
-                                END SearchPhrase,
-                                ('2024-01-01'::TIMESTAMP + (x - 1) * 1_000L)::TIMESTAMP ts
-                            FROM long_sequence(100_000)
-                        ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
-                        """,
+                                CREATE TABLE pq_big_single_rg AS (
+                                    SELECT
+                                        CASE
+                                            WHEN x <= 8_000 THEN (x % 10)::LONG
+                                            WHEN x % 50 = 0 THEN ((x / 50) % 10)::LONG
+                                            ELSE (200_000 + x)::LONG
+                                        END UserID,
+                                        CASE
+                                            WHEN x <= 8_000 THEN rpad(('nr_seed_' || (x % 10))::VARCHAR, 128, 'n')::VARCHAR
+                                            WHEN x % 50 = 0 THEN rpad(('nr_seed_' || ((x / 50) % 10))::VARCHAR, 128, 'n')::VARCHAR
+                                            ELSE rpad(('nr_miss_' || x::VARCHAR)::VARCHAR, 128, 'x')::VARCHAR
+                                        END SearchPhrase,
+                                        ('2024-01-01'::TIMESTAMP + (x - 1) * 1_000L)::TIMESTAMP ts
+                                    FROM long_sequence(100_000)
+                                ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                                """,
                         context
                 );
                 final String singleRgFile = "non_windowed_sparse_slice.parquet";

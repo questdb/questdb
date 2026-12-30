@@ -611,12 +611,12 @@ public final class WindowSpec implements PlanFactSource {
     ) {
         final byte loKind = rowsLo == Long.MIN_VALUE ? BOUND_UNBOUNDED_PRECEDING
                 : rowsLoKind == WindowExpression.PRECEDING ? BOUND_PRECEDING
-                : rowsLoKind == WindowExpression.FOLLOWING ? BOUND_FOLLOWING
-                : BOUND_CURRENT_ROW;
+                  : rowsLoKind == WindowExpression.FOLLOWING ? BOUND_FOLLOWING
+                    : BOUND_CURRENT_ROW;
         final byte hiKind = rowsHi == Long.MAX_VALUE ? BOUND_UNBOUNDED_FOLLOWING
                 : rowsHiKind == WindowExpression.PRECEDING ? BOUND_PRECEDING
-                : rowsHiKind == WindowExpression.FOLLOWING ? BOUND_FOLLOWING
-                : BOUND_CURRENT_ROW;
+                  : rowsHiKind == WindowExpression.FOLLOWING ? BOUND_FOLLOWING
+                    : BOUND_CURRENT_ROW;
         return ofFrame(
                 windowName,
                 framingMode,

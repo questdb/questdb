@@ -74,7 +74,7 @@ public final class PhysicalSort extends PhysicalOperator<BatchOperator> {
      * columns {@code payloadMetadata} describes, or null. Takes the payload.
      */
     public PhysicalSort(RecordMetadata metadata, IntList keys, @Nullable LimitPlan limit, PhysicalSortedInput.InputOrder inputOrder, PhysicalSortedInput.TieOrder ties,
-                   @Nullable Handle<DriverSegment> scan, @Nullable PhysicalOperator<?> payload, @Nullable RecordMetadata payloadMetadata) throws SqlException {
+                        @Nullable Handle<DriverSegment> scan, @Nullable PhysicalOperator<?> payload, @Nullable RecordMetadata payloadMetadata) throws SqlException {
         super(limit != null ? BatchSort.LIMITED_TRAITS : BatchTraits.BLOCKING);
         assert (payload == null) == (payloadMetadata == null);
         if (limit != null) {

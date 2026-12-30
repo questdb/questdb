@@ -133,12 +133,12 @@ public class ServerMainWorkStealingTest extends AbstractBootstrapTest {
                             |  4 | S2  |     └─Hash Build   |       |       1 |
                             |* 5 | S2  |       └─Table Scan | s     |       1 |
                             ---------------------------------------------------
-
+                            
                               1 - columns: [t.k]
                               2 - condition: t.k = s.k
                               3 - filter: t.vt IS NULL
                               5 - filter: s.ct = 'u'
-
+                            
                             Note
                               - operation 0 restores scan order for the result
                             """);
@@ -173,13 +173,13 @@ public class ServerMainWorkStealingTest extends AbstractBootstrapTest {
                             |  5 | S1  |     └─Projection   |       |       1 |
                             |* 6 | S1  |       └─Table Scan | t     |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - values: [sum(k) AS sum(k)]
                               3 - columns: [k]
                               4 - filter: ct = 'u'
                               5 - columns: [k]
                               6 - filter: vt IS NULL
-
+                            
                             Note
                               - operation 0 merges partial groups
                             """);

@@ -755,17 +755,23 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
         }
     }
 
-    /** The place among {@link #getSpecs()} of the join of the open execution. */
+    /**
+     * The place among {@link #getSpecs()} of the join of the open execution.
+     */
     int getCurrent() {
         return current;
     }
 
-    /** The address of the specification of the open execution. */
+    /**
+     * The address of the specification of the open execution.
+     */
     long getNativeSpec() {
         return nativeSpecs.getQuick(current);
     }
 
-    /** The address of the build of the open execution, which the probes read once it is complete. */
+    /**
+     * The address of the build of the open execution, which the probes read once it is complete.
+     */
     public long getRows() {
         final long currentRows = rows;
         return currentRows != 0 ? currentRows : createEmptyRows();
@@ -816,12 +822,16 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
         }
     }
 
-    /** Runtime filters produced by this join build, or null when none are planned. */
+    /**
+     * Runtime filters produced by this join build, or null when none are planned.
+     */
     @Nullable ObjList<RuntimeFilter> getRuntimeFilters() {
         return runtimeFilters;
     }
 
-    /** The join of the open execution. */
+    /**
+     * The join of the open execution.
+     */
     JoinSpec getSpec() {
         return specs.getQuick(current);
     }

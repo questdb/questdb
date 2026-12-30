@@ -233,7 +233,8 @@ public final class PhysicalSpliceInput extends PhysicalSegmentInput {
     /**
      * A side reading a table directly in place through {@code stages}, its filter and projection. Owns the table and stages.
      */
-    public record TableSide(TimeSide.Table table, ObjList<PhysicalOperator<?>> stages, SweepSide sweep) implements Side {
+    public record TableSide(TimeSide.Table table, ObjList<PhysicalOperator<?>> stages,
+                            SweepSide sweep) implements Side {
 
         @Override
         public void addTo(PipelineGraph graph, int reader) {

@@ -532,7 +532,7 @@ public class QueryAssertionQueryEngineTest extends AbstractCairoTest {
                 -------------------------------------
                 |  0 | Table Scan | t     |       1 |
                 -------------------------------------
-
+                
                   0 - read: io
                 """;
         final String bareTable = """
@@ -551,7 +551,7 @@ public class QueryAssertionQueryEngineTest extends AbstractCairoTest {
                 --------------------------------------
                 |* 0 | Table Scan  | t     |       1 |
                 --------------------------------------
-
+                
                   0 - filter: x > 1
                       read: direct_io
                       read after filter: y, z
@@ -562,7 +562,7 @@ public class QueryAssertionQueryEngineTest extends AbstractCairoTest {
                 --------------------------------------
                 |* 0 | Table Scan  | t     |       1 |
                 --------------------------------------
-
+                
                   0 - filter: x > 1
                 """;
         TestUtils.assertEquals(expectedFilter, QueryAssertion.stripBatchReadDetails(withFilter));
@@ -574,7 +574,7 @@ public class QueryAssertionQueryEngineTest extends AbstractCairoTest {
                 -------------------------------------
                 |  0 | Table Scan | t     |       1 |
                 -------------------------------------
-
+                
                   0 - read: io
                       output: [v LONG]
                 """;
@@ -584,7 +584,7 @@ public class QueryAssertionQueryEngineTest extends AbstractCairoTest {
                 -------------------------------------
                 |  0 | Table Scan | t     |       1 |
                 -------------------------------------
-
+                
                   0 - output: [v LONG]
                 """;
         TestUtils.assertEquals(expectedOutput, QueryAssertion.stripBatchReadDetails(readFirst));
@@ -596,9 +596,9 @@ public class QueryAssertionQueryEngineTest extends AbstractCairoTest {
                 -------------------------------------
                 |  0 | Table Scan | t     |       1 |
                 -------------------------------------
-
+                
                   0 - read: direct_io
-
+                
                   - runs on one thread as parallel(1) says
                 """;
         final String expectedNotes = """
@@ -607,7 +607,7 @@ public class QueryAssertionQueryEngineTest extends AbstractCairoTest {
                 -------------------------------------
                 |  0 | Table Scan | t     |       1 |
                 -------------------------------------
-
+                
                   - runs on one thread as parallel(1) says
                 """;
         TestUtils.assertEquals(expectedNotes, QueryAssertion.stripBatchReadDetails(withNotes));
@@ -842,7 +842,7 @@ public class QueryAssertionQueryEngineTest extends AbstractCairoTest {
                 ------------------------------------
                 |  0 | Table Scan | t     |       1 |
                 ------------------------------------
-
+                
                   0 - filter: x > 1
                       read: io
                 """;
@@ -852,7 +852,7 @@ public class QueryAssertionQueryEngineTest extends AbstractCairoTest {
                 ------------------------------------
                 |  0 | Table Scan | t     |       1 |
                 ------------------------------------
-
+                
                   0 - filter: x > 1
                 """;
         TestUtils.assertEquals(expectedKeptWithNewline, QueryAssertion.stripBatchReadDetails(withKeptAndNewline));
@@ -869,7 +869,7 @@ public class QueryAssertionQueryEngineTest extends AbstractCairoTest {
                 ------------------------------------
                 |  0 | Table Scan | t     |       1 |
                 ------------------------------------
-
+                
                   0 - read: direct_io
                 """;
         final String expectedTableOnlyWithNewline = """

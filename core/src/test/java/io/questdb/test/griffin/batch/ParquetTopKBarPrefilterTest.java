@@ -799,99 +799,99 @@ public class ParquetTopKBarPrefilterTest extends AbstractBatchEngineTest {
         setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 2);
         try {
             runParallel(4, (engine, compiler, context) -> {
-            // 16 overlapping RGs with only fixed-width columns projected in a 2-column Top-K query:
-            // RangeSelection skips 2-phase bar prefiltering (LATE_WINDOWS == 0), and BOTH IoParquetScan
-            // and IoTableScan must keep async row-group read-ahead prefetch active (zero seesaw).
-            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 2_000);
-            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 16_384);
-            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "snappy");
-            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_MIN_COMPRESSION_RATIO, "0.0");
-            try {
-                engine.execute(
-                        "CREATE TABLE fixed_two_col_pq ("
-                                + "event_time LONG, "
-                                + "id INT"
-                                + ")",
-                        context
-                );
-                engine.execute(
-                        "INSERT INTO fixed_two_col_pq "
-                                + "SELECT CASE WHEN (x - 1) % 2_000 = 0 THEN 10L ELSE (x % 500)::LONG + 100L END, "
-                                + "x::INT "
-                                + "FROM long_sequence(32_000)",
-                        context
-                );
-                writeSnappyParquet(engine, "fixed_two_col_pq", "fixed_two_col.parquet", 2_000, 16_384);
-                engine.execute(
-                        "CREATE TABLE fixed_two_col ("
-                                + "ts TIMESTAMP, "
-                                + "event_time LONG, "
-                                + "id INT, "
-                                + "extra VARCHAR"
-                                + ") TIMESTAMP(ts) PARTITION BY YEAR",
-                        context
-                );
-                engine.execute(
-                        "INSERT INTO fixed_two_col "
-                                + "SELECT timestamp_sequence('2024-01-01T00:00:00', 1_000_000L), "
-                                + "CASE WHEN (x - 1) % 2_000 = 0 THEN 10L ELSE (x % 500)::LONG + 100L END, "
-                                + "x::INT, "
-                                + "'unused_' || x::VARCHAR "
-                                + "FROM long_sequence(32_000)",
-                        context
-                );
-                engine.execute(
-                        "INSERT INTO fixed_two_col VALUES ('2025-01-01T00:00:00', 999_999L, 999_999, 'tail')",
-                        context
-                );
-                engine.execute("ALTER TABLE fixed_two_col CONVERT PARTITION TO PARQUET WHERE ts < '2025-01-01'", context);
-            } finally {
-                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100_000);
-                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 1_048_576);
-                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "lz4_raw");
-                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_MIN_COMPRESSION_RATIO, "1.2");
-            }
+                // 16 overlapping RGs with only fixed-width columns projected in a 2-column Top-K query:
+                // RangeSelection skips 2-phase bar prefiltering (LATE_WINDOWS == 0), and BOTH IoParquetScan
+                // and IoTableScan must keep async row-group read-ahead prefetch active (zero seesaw).
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 2_000);
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 16_384);
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "snappy");
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_MIN_COMPRESSION_RATIO, "0.0");
+                try {
+                    engine.execute(
+                            "CREATE TABLE fixed_two_col_pq ("
+                                    + "event_time LONG, "
+                                    + "id INT"
+                                    + ")",
+                            context
+                    );
+                    engine.execute(
+                            "INSERT INTO fixed_two_col_pq "
+                                    + "SELECT CASE WHEN (x - 1) % 2_000 = 0 THEN 10L ELSE (x % 500)::LONG + 100L END, "
+                                    + "x::INT "
+                                    + "FROM long_sequence(32_000)",
+                            context
+                    );
+                    writeSnappyParquet(engine, "fixed_two_col_pq", "fixed_two_col.parquet", 2_000, 16_384);
+                    engine.execute(
+                            "CREATE TABLE fixed_two_col ("
+                                    + "ts TIMESTAMP, "
+                                    + "event_time LONG, "
+                                    + "id INT, "
+                                    + "extra VARCHAR"
+                                    + ") TIMESTAMP(ts) PARTITION BY YEAR",
+                            context
+                    );
+                    engine.execute(
+                            "INSERT INTO fixed_two_col "
+                                    + "SELECT timestamp_sequence('2024-01-01T00:00:00', 1_000_000L), "
+                                    + "CASE WHEN (x - 1) % 2_000 = 0 THEN 10L ELSE (x % 500)::LONG + 100L END, "
+                                    + "x::INT, "
+                                    + "'unused_' || x::VARCHAR "
+                                    + "FROM long_sequence(32_000)",
+                            context
+                    );
+                    engine.execute(
+                            "INSERT INTO fixed_two_col VALUES ('2025-01-01T00:00:00', 999_999L, 999_999, 'tail')",
+                            context
+                    );
+                    engine.execute("ALTER TABLE fixed_two_col CONVERT PARTITION TO PARQUET WHERE ts < '2025-01-01'", context);
+                } finally {
+                    setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100_000);
+                    setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 1_048_576);
+                    setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_COMPRESSION_CODEC, "lz4_raw");
+                    setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_MIN_COMPRESSION_RATIO, "1.2");
+                }
 
-            final String prevMode = configuration.getBatchReadMode().getName();
-            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
-            try {
-                // 1. IoParquetScan (read_parquet) with 2 fixed-width columns (computed secondary projection keeps
-                //    retainer == null while wiring topKOrderBy onto event_time -> exercises copyPrefetchColumns()).
-                AbstractTableScan.resetGlobalIoRowGroupPrefetches();
-                final PlanAnalysis pqMetrics = assertMatchesLegacyWithToTopAndReuse(
-                        compiler,
-                        context,
-                        "SELECT event_time, id + 1 AS id1 FROM read_parquet('fixed_two_col.parquet', true) ORDER BY event_time ASC, id1 ASC LIMIT 10"
-                );
-                Assert.assertEquals(
-                        "2-fixed-width-column Top-K must stay single-phase (LATE_WINDOWS == 0)",
-                        0L,
-                        pqMetrics.getMetric(PlanAnalysis.Metric.LATE_WINDOWS)
-                );
-                Assert.assertTrue(
-                        "IoParquetScan must keep async row-group read-ahead enabled on 2 fixed-width columns",
-                        AbstractTableScan.getGlobalIoRowGroupPrefetches() > 0
-                );
+                final String prevMode = configuration.getBatchReadMode().getName();
+                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
+                try {
+                    // 1. IoParquetScan (read_parquet) with 2 fixed-width columns (computed secondary projection keeps
+                    //    retainer == null while wiring topKOrderBy onto event_time -> exercises copyPrefetchColumns()).
+                    AbstractTableScan.resetGlobalIoRowGroupPrefetches();
+                    final PlanAnalysis pqMetrics = assertMatchesLegacyWithToTopAndReuse(
+                            compiler,
+                            context,
+                            "SELECT event_time, id + 1 AS id1 FROM read_parquet('fixed_two_col.parquet', true) ORDER BY event_time ASC, id1 ASC LIMIT 10"
+                    );
+                    Assert.assertEquals(
+                            "2-fixed-width-column Top-K must stay single-phase (LATE_WINDOWS == 0)",
+                            0L,
+                            pqMetrics.getMetric(PlanAnalysis.Metric.LATE_WINDOWS)
+                    );
+                    Assert.assertTrue(
+                            "IoParquetScan must keep async row-group read-ahead enabled on 2 fixed-width columns",
+                            AbstractTableScan.getGlobalIoRowGroupPrefetches() > 0
+                    );
 
-                // 2. IoTableScan (native FORMAT PARQUET in io mode) with 2 fixed-width columns.
-                AbstractTableScan.resetGlobalIoRowGroupPrefetches();
-                final PlanAnalysis tblMetrics = assertMatchesLegacyWithToTopAndReuse(
-                        compiler,
-                        context,
-                        "SELECT event_time, id FROM fixed_two_col ORDER BY event_time ASC, id ASC LIMIT 10"
-                );
-                Assert.assertEquals(
-                        "native 2-fixed-width-column Top-K must stay single-phase (LATE_WINDOWS == 0)",
-                        0L,
-                        tblMetrics.getMetric(PlanAnalysis.Metric.LATE_WINDOWS)
-                );
-                Assert.assertTrue(
-                        "IoTableScan must keep async row-group read-ahead enabled on 2 fixed-width columns",
-                        AbstractTableScan.getGlobalIoRowGroupPrefetches() > 0
-                );
-            } finally {
-                setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, prevMode);
-            }
+                    // 2. IoTableScan (native FORMAT PARQUET in io mode) with 2 fixed-width columns.
+                    AbstractTableScan.resetGlobalIoRowGroupPrefetches();
+                    final PlanAnalysis tblMetrics = assertMatchesLegacyWithToTopAndReuse(
+                            compiler,
+                            context,
+                            "SELECT event_time, id FROM fixed_two_col ORDER BY event_time ASC, id ASC LIMIT 10"
+                    );
+                    Assert.assertEquals(
+                            "native 2-fixed-width-column Top-K must stay single-phase (LATE_WINDOWS == 0)",
+                            0L,
+                            tblMetrics.getMetric(PlanAnalysis.Metric.LATE_WINDOWS)
+                    );
+                    Assert.assertTrue(
+                            "IoTableScan must keep async row-group read-ahead enabled on 2 fixed-width columns",
+                            AbstractTableScan.getGlobalIoRowGroupPrefetches() > 0
+                    );
+                } finally {
+                    setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, prevMode);
+                }
             });
         } finally {
             setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, prevReadWorkers);

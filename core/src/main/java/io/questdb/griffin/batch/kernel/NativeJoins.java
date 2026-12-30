@@ -37,24 +37,40 @@ import static java.lang.foreign.ValueLayout.JAVA_LONG;
  * a build outlives whatever reads it.
  */
 public final class NativeJoins {
-    /** The residual, which reads both sides, decides which rows have no match. */
+    /**
+     * The residual, which reads both sides, decides which rows have no match.
+     */
     public static final int EXTENSION_BY_BOTH = 1;
-    /** As above, by a residual that reads the build side alone. */
+    /**
+     * As above, by a residual that reads the build side alone.
+     */
     public static final int EXTENSION_BY_BUILD = 3;
-    /** A row that no key matches is one without a match. */
+    /**
+     * A row that no key matches is one without a match.
+     */
     public static final int EXTENSION_BY_KEYS = 0;
-    /** As above, by a residual that reads the probing side alone. */
+    /**
+     * As above, by a residual that reads the probing side alone.
+     */
     public static final int EXTENSION_BY_PROBE = 2;
     public static final int KIND_ANTI = 5;
-    /** The build rows without a match, which the readers return. */
+    /**
+     * The build rows without a match, which the readers return.
+     */
     public static final int KIND_BUILD_ANTI = 8;
-    /** The build rows that match, which the readers return. */
+    /**
+     * The build rows that match, which the readers return.
+     */
     public static final int KIND_BUILD_SEMI = 7;
     public static final int KIND_FULL = 3;
     public static final int KIND_INNER = 0;
-    /** The probing rows without a match come with NULL build columns. */
+    /**
+     * The probing rows without a match come with NULL build columns.
+     */
     public static final int KIND_LEFT = 1;
-    /** The build rows without a match come last, from the readers. */
+    /**
+     * The build rows without a match come last, from the readers.
+     */
     public static final int KIND_RIGHT = 2;
     public static final int KIND_SEMI = 4;
     public static final int PAIR_COLUMN_INDEX_OFFSET = 4;
@@ -66,12 +82,16 @@ public final class NativeJoins {
     public static final int SPEC_EXTREMES_OFFSET = 88;
     public static final int SPEC_IS_COUNTING_OFFSET = 12;
     public static final int SPEC_IS_MARKED_OFFSET = 8;
-    /** Whether the rows follow those of the probing batch, for a join without keys: any other does so anyway. */
+    /**
+     * Whether the rows follow those of the probing batch, for a join without keys: any other does so anyway.
+     */
     public static final int SPEC_IS_ORDERED_OFFSET = 96;
     public static final int SPEC_KEYS_OFFSET = 16;
     public static final int SPEC_KEY_COUNT_OFFSET = 24;
     public static final int SPEC_KIND_OFFSET = 0;
-    /** Whether the build rows have numbers for the deferred columns where their keys lie near each other too. */
+    /**
+     * Whether the build rows have numbers for the deferred columns where their keys lie near each other too.
+     */
     public static final int SPEC_NUMBERS_NEAR_KEYS_OFFSET = 120;
     public static final int SPEC_OUTPUT_COUNT_OFFSET = 56;
     public static final int SPEC_OUTPUT_OFFSET = 48;
@@ -81,7 +101,9 @@ public final class NativeJoins {
     public static final int SPEC_SIZE = 128;
     public static final int SPEC_STORED_COUNT_OFFSET = 40;
     public static final int SPEC_STORED_OFFSET = 32;
-    /** Return value of {@link #nextRoundStep} when a bounded planning quantum yielded for cancellation checks. */
+    /**
+     * Return value of {@link #nextRoundStep} when a bounded planning quantum yielded for cancellation checks.
+     */
     public static final int ROUND_NOT_DONE = -1;
     private static final MethodHandle BEGIN = NativeCalls.bind("qdb_join_begin", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT);
     private static final MethodHandle BEGIN_UNIT = NativeCalls.bind("qdb_join_reader_begin", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
@@ -137,7 +159,9 @@ public final class NativeJoins {
         }
     }
 
-    /** Starts to read a unit of the build rows, once every probe ended. */
+    /**
+     * Starts to read a unit of the build rows, once every probe ended.
+     */
     public static void beginUnit(long reader, long build, long unit) {
         try {
             NativeCalls.check((long) BEGIN_UNIT.invokeExact(reader, build, unit));
@@ -209,7 +233,9 @@ public final class NativeJoins {
         }
     }
 
-    /** The specification that the {@link #SPEC_SIZE description} asks for, which the call reads. */
+    /**
+     * The specification that the {@link #SPEC_SIZE description} asks for, which the call reads.
+     */
     public static long createSpec(long description, long allocator) {
         try {
             return NativeCalls.check((long) CREATE_SPEC.invokeExact(description, allocator));
@@ -278,7 +304,9 @@ public final class NativeJoins {
         }
     }
 
-    /** Ends the input of a driver of the build side. Threads may do so at once. */
+    /**
+     * Ends the input of a driver of the build side. Threads may do so at once.
+     */
     public static void finish(long build, long driver) {
         try {
             NativeCalls.check((long) FINISH.invokeExact(build, driver));
@@ -287,7 +315,9 @@ public final class NativeJoins {
         }
     }
 
-    /** Frees bulk part {@code part} of a completed build after all probes and readers stop. */
+    /**
+     * Frees bulk part {@code part} of a completed build after all probes and readers stop.
+     */
     public static void freePart(long build, long part) {
         try {
             NativeCalls.check((long) FREE_PART.invokeExact(build, part));
@@ -296,7 +326,9 @@ public final class NativeJoins {
         }
     }
 
-    /** Number of independently freeable bulk parts in a completed build, or 0 before completion. */
+    /**
+     * Number of independently freeable bulk parts in a completed build, or 0 before completion.
+     */
     public static long freePartCount(long build) {
         try {
             return NativeCalls.check((long) FREE_PART_COUNT.invokeExact(build));
@@ -316,7 +348,9 @@ public final class NativeJoins {
         }
     }
 
-    /** Whether the join returns nothing, whatever probes the build. */
+    /**
+     * Whether the join returns nothing, whatever probes the build.
+     */
     public static boolean isDoneEarly(long build) {
         try {
             return NativeCalls.check((long) IS_DONE_EARLY.invokeExact(build)) != 0;
@@ -325,7 +359,9 @@ public final class NativeJoins {
         }
     }
 
-    /** Runs a task of the round to its end, on any thread, with a driver that no other thread uses. */
+    /**
+     * Runs a task of the round to its end, on any thread, with a driver that no other thread uses.
+     */
     public static void merge(long build, long driver, long task) {
         try {
             NativeCalls.check((long) MERGE.invokeExact(build, driver, task));
@@ -377,7 +413,9 @@ public final class NativeJoins {
         }
     }
 
-    /** The batch of pairs that {@link NativeRowBatch#PROGRESS_EVALUATE} asks Java to test. */
+    /**
+     * The batch of pairs that {@link NativeRowBatch#PROGRESS_EVALUATE} asks Java to test.
+     */
     public static long pairs(long probe) {
         try {
             return NativeCalls.check((long) PAIRS.invokeExact(probe));
@@ -386,7 +424,9 @@ public final class NativeJoins {
         }
     }
 
-    /** Total bulk native bytes held across all freeable parts of a completed build. */
+    /**
+     * Total bulk native bytes held across all freeable parts of a completed build.
+     */
     public static long partBytes(long build) {
         try {
             return NativeCalls.check((long) PART_BYTES.invokeExact(build));
@@ -419,7 +459,9 @@ public final class NativeJoins {
         }
     }
 
-    /** Writes the next rows of the unit to {@code batch}, and returns the progress. */
+    /**
+     * Writes the next rows of the unit to {@code batch}, and returns the progress.
+     */
     public static int readUnit(long reader, long build, long batch) {
         try {
             return (int) NativeCalls.check((long) READ_UNIT.invokeExact(reader, build, batch));
@@ -465,7 +507,9 @@ public final class NativeJoins {
         }
     }
 
-    /** Tells the positions of the pairs that pass, in ascending order, and the errors of those that fail. */
+    /**
+     * Tells the positions of the pairs that pass, in ascending order, and the errors of those that fail.
+     */
     public static void resolve(long probe, long build, long passing, int passingCount, long errors, long errorCount) {
         try {
             NativeCalls.check((long) RESOLVE.invokeExact(probe, build, passing, passingCount, errors, errorCount));
@@ -474,7 +518,9 @@ public final class NativeJoins {
         }
     }
 
-    /** The rows of a complete build. */
+    /**
+     * The rows of a complete build.
+     */
     public static long rowCount(long build) {
         try {
             return NativeCalls.check((long) ROW_COUNT.invokeExact(build));
@@ -495,7 +541,9 @@ public final class NativeJoins {
         }
     }
 
-    /** The units in which readers take the build rows. */
+    /**
+     * The units in which readers take the build rows.
+     */
     public static long units(long build) {
         try {
             return NativeCalls.check((long) UNITS.invokeExact(build));

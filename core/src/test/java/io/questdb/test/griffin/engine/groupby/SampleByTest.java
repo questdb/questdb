@@ -5365,12 +5365,12 @@ public class SampleByTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |* 2 |   └─Interval Scan | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [min, max, ts]
                               1 - keys: [timestamp_floor_utc('17m', ts, null, '00:00', 'Europe/Berlin') AS ts]
                                   values: [min(i), max(i)]
                               2 - intervals: ts in [2021-03-27T23:00:00Z, 2021-03-28T01:43:00Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -6752,7 +6752,7 @@ public class SampleByTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |* 2 |   └─Table Scan    | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [tstmp, sym, first, avg, last, max]
                               1 - keys: [ts2 AS tstmp, sym, timestamp_floor_utc('1m', ts1, null, '00:00', null) AS ts1]
                                   values: [first(val), avg(val), last(val), max(val)]
@@ -7701,7 +7701,7 @@ public class SampleByTest extends AbstractCairoTest {
                             |  2 |   └─Sample By    |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - filter: s = 'B'
                               1 - stride: 30m
                                   fill: [PREV]
@@ -7709,7 +7709,7 @@ public class SampleByTest extends AbstractCairoTest {
                                   keys: [ts, s]
                                   values: [first(v)]
                                   align: first observation
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -7760,7 +7760,7 @@ public class SampleByTest extends AbstractCairoTest {
                             |  2 |   └─Sample By    |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - filter: ts > '2022-12-01T01:10:00.000000Z'::TIMESTAMP
                               1 - stride: 30m
                                   fill: [PREV]
@@ -7768,7 +7768,7 @@ public class SampleByTest extends AbstractCairoTest {
                                   keys: [ts]
                                   values: [first(v)]
                                   align: first observation
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -8078,14 +8078,14 @@ public class SampleByTest extends AbstractCairoTest {
                     assertion.withBatchPlanContaining("Fill", expectedFill);
                 }
                 assertion.returns("""
-                                ts\tc\tf\tl
-                                2021-10-30T22:00:00.000000Z\t2\t101.0\t102.0
-                                2021-10-30T23:00:00.000000Z\t1\t103.0\t103.0
-                                2021-10-31T00:00:00.000000Z\t2\t104.0\t105.0
-                                2021-10-31T01:00:00.000000Z\t2\t106.0\t100.0
-                                2021-10-31T02:00:00.000000Z\t1\t101.0\t101.0
-                                2021-10-31T03:00:00.000000Z\t1\t102.0\t102.0
-                                """);
+                        ts\tc\tf\tl
+                        2021-10-30T22:00:00.000000Z\t2\t101.0\t102.0
+                        2021-10-30T23:00:00.000000Z\t1\t103.0\t103.0
+                        2021-10-31T00:00:00.000000Z\t2\t104.0\t105.0
+                        2021-10-31T01:00:00.000000Z\t2\t106.0\t100.0
+                        2021-10-31T02:00:00.000000Z\t1\t101.0\t101.0
+                        2021-10-31T03:00:00.000000Z\t1\t102.0\t102.0
+                        """);
             }
         });
     }
@@ -8760,13 +8760,13 @@ public class SampleByTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |        |       1 |
                             |  3 |     └─Table Scan    | trades |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [ts2 AS ts, ts2, total]
                               1 - stride: 30m
                                   fill: [NULL]
                               2 - keys: [timestamp_floor_utc('30m', ts, null, '00:00', null) AS ts2]
                                   values: [sum(qty) AS total]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -8817,14 +8817,14 @@ public class SampleByTest extends AbstractCairoTest {
                             |  3 |     └─Stream Group By |        |       1 |
                             |  4 |       └─Table Scan    | trades |       1 |
                             -------------------------------------------------
-
+                            
                               0 - limit: 2
                               1 - columns: [dateadd('m', 1, ts1) AS ts, total]
                               2 - stride: 30m
                                   fill: [NULL]
                               3 - keys: [timestamp_floor_utc('30m', ts, null, '00:00', null) AS ts1]
                                   values: [sum(qty) AS total]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -9060,11 +9060,11 @@ public class SampleByTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Index Scan    | pos   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('15m', time, null, '00:00', null) AS time]
                                   values: [last(lat) AS lat, last(lon) AS lon]
                               1 - keys: id = 'A'
-
+                            
                             Note
                               - output ordered by time
                             """)
@@ -9107,11 +9107,11 @@ public class SampleByTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Index Scan    | pos   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [id, timestamp_floor_utc('15m', time, null, '00:00', null) AS time, ts]
                                   values: [last(lat) AS lat, last(lon) AS lon]
                               1 - keys: id = 'A'
-
+                            
                             Note
                               - output ordered by time
                             """)
@@ -9155,11 +9155,11 @@ public class SampleByTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Index Scan    | pos   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('15m', time, null, '00:00', null) AS time, type]
                                   values: [last(lat) AS lat, last(lon) AS lon]
                               1 - keys: id = 'A'
-
+                            
                             Note
                               - output ordered by time
                             """)
@@ -9186,11 +9186,11 @@ public class SampleByTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Index Scan    | pos   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [id, timestamp_floor_utc('15m', time, null, '00:00', null) AS time, type]
                                   values: [last(lat) AS lat, last(lon) AS lon]
                               1 - keys: id = 'A'
-
+                            
                             Note
                               - output ordered by time
                             """)
@@ -9233,11 +9233,11 @@ public class SampleByTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Index Scan    | pos   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [id, timestamp_floor_utc('15m', time, null, '00:00', null) AS time, geo6]
                                   values: [last(lat) AS lat, last(lon) AS lon]
                               1 - keys: id = 'A'
-
+                            
                             Note
                               - output ordered by time
                             """)
@@ -9264,11 +9264,11 @@ public class SampleByTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Index Scan    | pos   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [id, timestamp_floor_utc('15m', time, null, '00:00', null) AS time, lat]
                                   values: [last(lat) AS lastlat, last(lon) AS lon]
                               1 - keys: id = 'A'
-
+                            
                             Note
                               - output ordered by time
                             """)
@@ -10625,11 +10625,11 @@ public class SampleByTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Interval Scan | tbl   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('5m', ts, '2018-01-01'::TIMESTAMP, '10:00', null) AS ts]
                                   values: [avg(price)]
                               1 - intervals: ts in [2018-01-01, 2019-01-01)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -10653,11 +10653,11 @@ public class SampleByTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Interval Scan | tbl   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('5m', ts, '2018-01-01'::TIMESTAMP, '10:00', null) AS ts]
                                   values: [avg(price)]
                               1 - intervals: ts in [2018-01-01, +inf)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -10681,11 +10681,11 @@ public class SampleByTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Interval Scan | tbl   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('5m', ts, null, '10:00', null) AS ts]
                                   values: [avg(price)]
                               1 - intervals: ts in [-inf, 2019-01-01)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -10709,10 +10709,10 @@ public class SampleByTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |  1 | └─Table Scan    | tbl   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('5m', ts, null, '10:00', null) AS ts]
                                   values: [avg(price)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -15055,14 +15055,14 @@ public class SampleByTest extends AbstractCairoTest {
                             |  3 |     └─Projection   |       |       1 |
                             |  4 |       └─Table Scan | e     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - stride: 1h
                                   fill: [NULL, NULL]
                               1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts, k]
                                   values: [count() AS c, sum(v) AS s]
                               2 - columns: [k, v, ts]
                               3 - columns: [k, v, case(v < 3, null, ts) AS ts]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -15388,7 +15388,7 @@ public class SampleByTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | b     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - stride: 1h
                                   keys: []
                                   values: [count() AS c, sum(r.c1) AS s]
@@ -15424,7 +15424,7 @@ public class SampleByTest extends AbstractCairoTest {
                             |  5 |       └─Limit        |       |       1 |
                             |  6 |         └─Table Scan | b     |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [c, s]
                               1 - keys: [timestamp_floor_utc('1h', l.ts, null, '00:00', null) AS ts]
                                   values: [count() AS c, sum(r.c1) AS s]
@@ -15728,7 +15728,7 @@ public class SampleByTest extends AbstractCairoTest {
                             |  7 |       └─Stream Group By |       |       1 |
                             |  8 |         └─Table Scan    | x     |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [a.sym, a.first, a.avg, a.last, a.max, b.sym AS sym1, b.first AS first1, b.avg AS avg1, b.last AS last1, b.max AS max1]
                               1 - condition: a.sym = b.sym
                               2 - columns: [sym, first, avg, last, max]
@@ -15794,13 +15794,13 @@ public class SampleByTest extends AbstractCairoTest {
                             |  4 |   └─Stream Group By |       |       1 |
                             |  5 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [a.ts1, a.sym, a.first, a.avg, a.last, a.max, b.ts1 AS ts11, b.sym AS sym1, b.first AS first1, b.avg AS avg1, b.last AS last1, b.max AS max1]
                               2 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS ts1, sym]
                                   values: [first(val), avg(val), last(val), max(val)]
                               4 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS ts1, sym]
                                   values: [first(val), avg(val), last(val), max(val)]
-
+                            
                             Note
                               - output ordered by ts1
                             """)
@@ -15888,11 +15888,11 @@ public class SampleByTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [b AS a, b, sym, first, avg, last, max]
                               1 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS b, sym]
                                   values: [first(val), avg(val), last(val), max(val)]
-
+                            
                             Note
                               - output ordered by b
                             """)
@@ -15929,11 +15929,11 @@ public class SampleByTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [b AS a, b, first, avg, last, max]
                               1 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS b]
                                   values: [first(val), avg(val), last(val), max(val)]
-
+                            
                             Note
                               - output ordered by b
                             """)
@@ -15969,11 +15969,11 @@ public class SampleByTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [d AS a, d AS b, sym, first, avg, d AS e, last, max, d AS c, d]
                               1 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS d, sym]
                                   values: [first(val), avg(val), last(val), max(val)]
-
+                            
                             Note
                               - output ordered by d
                             """)
@@ -16027,11 +16027,11 @@ public class SampleByTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts1, ts2, ts1 - ts2 AS ts_diff, count]
                               1 - keys: [timestamp_floor_utc('2m', ts1, null, '00:00', null) AS ts1, ts2]
                                   values: [count()]
-
+                            
                             Note
                               - output ordered by ts1
                             """)
@@ -16070,11 +16070,11 @@ public class SampleByTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts1, ts1 - ts2 AS ts_diff, count]
                               1 - keys: [timestamp_floor_utc('2m', ts1, null, '00:00', null) AS ts1, ts2]
                                   values: [count()]
-
+                            
                             Note
                               - output ordered by ts1
                             """)
@@ -16132,12 +16132,12 @@ public class SampleByTest extends AbstractCairoTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | x     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [ts]
                               1 - columns: [ts, count::DOUBLE / datediff('h', ts, dateadd('d', 1, ts, 'Europe/Copenhagen')) AS Coverage]
                               2 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', 'Europe/Copenhagen') AS ts]
                                   values: [count()]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -16181,11 +16181,11 @@ public class SampleByTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts, count, max::LONG / count AS ts_divided]
                               1 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
                                   values: [count(), max(ts)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -16226,11 +16226,11 @@ public class SampleByTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts, datediff('h', ts, '2010-01-01'::TIMESTAMP) / max AS diff1, datediff('d', ts, '2010-01-01'::TIMESTAMP) / max AS diff2]
                               1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [max(i)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -16272,12 +16272,12 @@ public class SampleByTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [ts, cse AS diff1, cse AS diff2]
                               1 - columns: [ts, max + datediff('m', ts, '2010-01-01'::TIMESTAMP) AS cse]
                               2 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [max(i)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -16318,11 +16318,11 @@ public class SampleByTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts, max, datediff('h', ts, '2010-01-01'::TIMESTAMP) / max AS diff1, datediff('d', ts, '2010-01-01'::TIMESTAMP) / max AS diff2]
                               1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [max(i)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -16363,11 +16363,11 @@ public class SampleByTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts, datediff('h', ts2, ts) / count AS diff]
                               1 - keys: [timestamp_floor_utc('12h', ts, null, '00:00', null) AS ts, ts2]
                                   values: [count()]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -16409,11 +16409,11 @@ public class SampleByTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts, datediff('h', ts2, ts) / count AS diff1, datediff('M', ts2, '2010-01-01T01'::TIMESTAMP) / count AS diff2]
                               1 - keys: [timestamp_floor_utc('12h', ts, null, '00:00', null) AS ts, ts2]
                                   values: [count()]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -16450,10 +16450,10 @@ public class SampleByTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |  1 | └─Table Scan    | x     |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS ts1, sym]
                                   values: [min(val), avg(val), max(val)]
-
+                            
                             Note
                               - output ordered by ts1
                             """)
@@ -16499,7 +16499,7 @@ public class SampleByTest extends AbstractCairoTest {
                             |  7 |     └─Stream Group By |       |       1 |
                             |  8 |       └─Table Scan    | x     |       1 |
                             ------------------------------------------------
-
+                            
                               1 - columns: [sym::SYMBOL, first, avg, last, max]
                               2 - columns: [sym, first, avg, last, max]
                               3 - keys: [sym, timestamp_floor_utc('1m', ts1, null, '00:00', null) AS ts1]
@@ -16562,7 +16562,7 @@ public class SampleByTest extends AbstractCairoTest {
                             |  5 |   └─Stream Group By |       |       1 |
                             |  6 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               1 - columns: [tstmp, sym::SYMBOL, first, avg, last, max]
                               2 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS tstmp, sym]
                                   values: [first(val), avg(val), last(val), max(val)]
@@ -16613,11 +16613,11 @@ public class SampleByTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [d AS a, d AS b, sym, first, avg, d AS e, last, max, d AS c, d]
                               1 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS d, sym]
                                   values: [first(val), avg(val), last(val), max(val)]
-
+                            
                             Note
                               - output ordered by d
                             """)
@@ -16668,7 +16668,7 @@ public class SampleByTest extends AbstractCairoTest {
                             |  1 | └─Sample By       |        |       1 |
                             |* 2 |   └─Interval Scan | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - stride: 1m
                                   fill: [NULL]
                                   range: [date_trunc('day', now()), +inf)
@@ -16679,7 +16679,7 @@ public class SampleByTest extends AbstractCairoTest {
                                   offset: '00:00'
                                   range: [date_trunc('day', now()), +inf)
                               2 - intervals: timestamp >= date_trunc('day', now())
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -19669,7 +19669,7 @@ public class SampleByTest extends AbstractCairoTest {
                             |  1 | └─Sample By       |       |       1 |
                             |* 2 |   └─Interval Scan | tab   |       1 |
                             --------------------------------------------
-
+                            
                               0 - stride: 30m
                                   fill: [PREV]
                               1 - stride: 30m
@@ -19678,7 +19678,7 @@ public class SampleByTest extends AbstractCairoTest {
                                   align: first observation
                               2 - intervals: ts in [2022-12-01T00:00:00.000001Z, +inf)
                                   filter: s = 'B'
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -23715,7 +23715,7 @@ public class SampleByTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [s]
                               1 - stride: 30m
                                   fill: [NULL]
@@ -28043,13 +28043,13 @@ public class SampleByTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [sum, k]
                               1 - stride: 30m
                                   fill: [20.56]
                               2 - keys: [timestamp_floor_utc('30m', k, null, '00:00', 'Europe/Berlin') AS k]
                                   values: [sum(a)]
-
+                            
                             Note
                               - output ordered by k
                             """)
@@ -28183,7 +28183,7 @@ public class SampleByTest extends AbstractCairoTest {
                             |  4 |       └─Group By     |       |       1 |
                             |  5 |         └─Table Scan | x     |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [s, k, to_timezone(k, 'Europe/Riga') AS kz]
                               1 - columns: [s, k]
                               2 - stride: 30m
@@ -28191,7 +28191,7 @@ public class SampleByTest extends AbstractCairoTest {
                               3 - keys: [k]
                               4 - keys: [timestamp_floor_utc('30m', k, null, '00:40', 'Europe/Riga') AS k]
                                   values: [count() AS s]
-
+                            
                             Note
                               - output ordered by k
                             """)
@@ -28245,7 +28245,7 @@ public class SampleByTest extends AbstractCairoTest {
                             |  4 |       └─Group By     |       |       1 |
                             |  5 |         └─Table Scan | x     |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [s, k, to_timezone(k, 'Asia/Kathmandu') AS kz]
                               1 - columns: [s, k]
                               2 - stride: 30m
@@ -28253,7 +28253,7 @@ public class SampleByTest extends AbstractCairoTest {
                               3 - keys: [k]
                               4 - keys: [timestamp_floor_utc('30m', k, null, '00:40', 'Asia/Kathmandu') AS k]
                                   values: [count() AS s]
-
+                            
                             Note
                               - output ordered by k
                             """)
@@ -29126,11 +29126,11 @@ public class SampleByTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |              |       1 |
                             |  2 |   └─Table Scan    | t_fv_no_fill |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [sum - COUNT * 1000 AS s, ts]
                               1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [sum(c), count() AS COUNT]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -29809,7 +29809,7 @@ public class SampleByTest extends AbstractCairoTest {
                     |  1 | └─Projection   |        |       1 |
                     |  2 |   └─Table Scan | trades |       1 |
                     ------------------------------------------
-
+                    
                       0 - stride: 1h
                           keys: [sym]
                           values: [sum(price)]
@@ -29832,7 +29832,7 @@ public class SampleByTest extends AbstractCairoTest {
                 |  3 |     └─Projection   |        |       1 |
                 |  4 |       └─Table Scan | trades |       1 |
                 ----------------------------------------------
-
+                
                   0 - columns: [sym, sum]
                   1 - stride: 1h
                       fill: [%s]
@@ -31032,12 +31032,12 @@ public class SampleByTest extends AbstractCairoTest {
                         |  0 | Stream Group By |       |       1 |
                         |* 1 | └─Interval Scan | #TABLE#     |       1 |
                         ------------------------------------------
-
+                        
                           0 - keys: [timestamp_floor_utc('1m', ts, null, '00:00', null) AS tstmp, sym]
                               values: [first(val), avg(val), last(val), max(val)]
                           1 - intervals: ts in [2022-12-01, +inf)
                               filter: sym = 'B' AND length(sym) * timestamp_floor_utc('1m', ts, null, '00:00', null)::LONG > 0
-
+                        
                         Note
                           - output ordered by tstmp
                         """;
@@ -31050,12 +31050,12 @@ public class SampleByTest extends AbstractCairoTest {
                     |  1 | └─Sort          |       |       1 |
                     |* 2 |   └─Table Scan  | #TABLE#     |       1 |
                     ------------------------------------------
-
+                    
                       0 - keys: [timestamp_floor_utc('1m', ts, null, '00:00', null) AS tstmp, sym]
                           values: [first(val), avg(val), last(val), max(val)]
                       1 - keys: [ts]
                       2 - filter: timestamp_floor_utc('1m', ts, null, '00:00', null) >= '2022-12-01T00:00:00.000000Z'::TIMESTAMP AND sym = 'B' AND length(sym) * timestamp_floor_utc('1m', ts, null, '00:00', null)::LONG > 0
-
+                    
                     Note
                       - output ordered by tstmp
                     """;
@@ -31073,14 +31073,14 @@ public class SampleByTest extends AbstractCairoTest {
                         |  2 |   └─Stream Group By |       |       1 |
                         |* 3 |     └─Table Scan    | #TABLE#     |       1 |
                         ----------------------------------------------
-
+                        
                           0 - filter: tstmp >= '2022-12-01T00:00:00.000000Z'::TIMESTAMP AND length(sym) * tstmp::LONG > 0
                           1 - stride: 1m
                               fill: [%s]
                           2 - keys: [timestamp_floor_utc('1m', ts, null, '00:00', null) AS tstmp, sym]
                               values: [first(val), avg(val), last(val), max(val)]
                           3 - filter: sym = 'B'
-
+                        
                         Note
                           - output ordered by tstmp
                         """.formatted(fillList);
@@ -31095,7 +31095,7 @@ public class SampleByTest extends AbstractCairoTest {
                     |  3 |     └─Sort          |       |       1 |
                     |* 4 |       └─Table Scan  | #TABLE#     |       1 |
                     ----------------------------------------------
-
+                    
                       0 - filter: tstmp >= '2022-12-01T00:00:00.000000Z'::TIMESTAMP AND length(sym) * tstmp::LONG > 0
                       1 - stride: 1m
                           fill: [%s]
@@ -31103,7 +31103,7 @@ public class SampleByTest extends AbstractCairoTest {
                           values: [first(val), avg(val), last(val), max(val)]
                       3 - keys: [ts]
                       4 - filter: sym = 'B'
-
+                    
                     Note
                       - output ordered by tstmp
                     """.formatted(fillList);
@@ -31121,7 +31121,7 @@ public class SampleByTest extends AbstractCairoTest {
                         |  1 | └─Sample By    |       |       1 |
                         |  2 |   └─Table Scan | #TABLE#     |       1 |
                         -----------------------------------------
-
+                        
                           0 - filter: tstmp >= '2022-12-01T00:00:00.000000Z'::TIMESTAMP AND sym = 'B' AND length(sym) * tstmp::LONG > 0
                           1 - stride: 1m
                               keys: [ts AS tstmp, sym]
@@ -31140,13 +31140,13 @@ public class SampleByTest extends AbstractCairoTest {
                     |  2 |   └─Sort         |       |       1 |
                     |  3 |     └─Table Scan | #TABLE#     |       1 |
                     -------------------------------------------
-
+                    
                       0 - filter: tstmp >= '2022-12-01T00:00:00.000000Z'::TIMESTAMP AND sym = 'B' AND length(sym) * tstmp::LONG > 0
                       1 - stride: 1m
                           keys: [ts AS tstmp, sym]
                           values: [first(val), avg(val), last(val), max(val)]
                     %s  2 - keys: [ts]
-
+                    
                     Note
                       - output ordered by tstmp
                     """.formatted(alignLines);
@@ -31168,7 +31168,7 @@ public class SampleByTest extends AbstractCairoTest {
                     |  2 |   └─Sample By    |       |       1 |
                     |  3 |     └─Table Scan | #TABLE#     |       1 |
                     -------------------------------------------
-
+                    
                       0 - filter: tstmp >= '2022-12-01T00:00:00.000000Z'::TIMESTAMP AND sym = 'B' AND length(sym) * tstmp::LONG > 0
                     %s  2 - stride: 1m
                           keys: [ts AS tstmp, sym]
@@ -31188,13 +31188,13 @@ public class SampleByTest extends AbstractCairoTest {
                 |  3 |     └─Sort         |       |       1 |
                 |  4 |       └─Table Scan | #TABLE#     |       1 |
                 ---------------------------------------------
-
+                
                   0 - filter: tstmp >= '2022-12-01T00:00:00.000000Z'::TIMESTAMP AND sym = 'B' AND length(sym) * tstmp::LONG > 0
                 %s  2 - stride: 1m
                       keys: [ts AS tstmp, sym]
                       values: [first(val), avg(val), last(val), max(val)]
                 %s  3 - keys: [ts]
-
+                
                 Note
                   - output ordered by tstmp
                 """.formatted(fillSpec, alignLines);

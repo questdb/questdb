@@ -35,19 +35,29 @@ import static java.lang.foreign.ValueLayout.JAVA_LONG;
  * {@link NativeFills} reads the same description.
  */
 public final class NativeSampleBy {
-    /** How far the clock of the buckets runs ahead of UTC, without a time zone. */
+    /**
+     * How far the clock of the buckets runs ahead of UTC, without a time zone.
+     */
     public static final int GRID_AHEAD_OFFSET = 16;
-    /** No bucket that a fill adds starts at this instant or after it. */
+    /**
+     * No bucket that a fill adds starts at this instant or after it.
+     */
     public static final int GRID_END_OFFSET = 40;
-    /** The first bucket, which the rows before it fall into as well, or NULL for a grid that has none. */
+    /**
+     * The first bucket, which the rows before it fall into as well, or NULL for a grid that has none.
+     */
     public static final int GRID_FIRST_OFFSET = 32;
     public static final int GRID_IS_NANO_OFFSET = 60;
-    /** The start of a bucket on the clock of the buckets, or NULL where the calendar has them start. */
+    /**
+     * The start of a bucket on the clock of the buckets, or NULL where the calendar has them start.
+     */
     public static final int GRID_ORIGIN_OFFSET = 24;
     public static final int GRID_SIZE = 64;
     public static final int GRID_STRIDE_OFFSET = 48;
     public static final int GRID_UNIT_OFFSET = 56;
-    /** The address of the name of the time zone in UTF-8, or 0. */
+    /**
+     * The address of the name of the time zone in UTF-8, or 0.
+     */
     public static final int GRID_ZONE_OFFSET = 0;
     public static final int GRID_ZONE_SIZE_OFFSET = 8;
     private static final MethodHandle CREATE = NativeCalls.bind("qdb_sample_by_create", JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_LONG);

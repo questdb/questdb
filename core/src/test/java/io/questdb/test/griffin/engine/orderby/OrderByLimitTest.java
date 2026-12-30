@@ -636,7 +636,7 @@ public class OrderByLimitTest extends AbstractCairoTest {
                             |* 2 |   ├─Table Scan | t     |       1 |
                             |* 3 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [k desc, id]
                                   limit: 4
                               2 - filter: id > 5

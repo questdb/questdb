@@ -85,12 +85,16 @@ public class NativeEncodingExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** Compares the engine with the batch engine's kernels on {@code SELECT <projection> FROM t}. */
+    /**
+     * Compares the engine with the batch engine's kernels on {@code SELECT <projection> FROM t}.
+     */
     private static void compare(String projection) throws Exception {
         new NativeExpressionComparison(sqlExecutionContext, COLUMNS, "t").compare(projection);
     }
 
-    /** As {@link #compare}, for a statement that fails as a whole, with the same error at the same position in both. */
+    /**
+     * As {@link #compare}, for a statement that fails as a whole, with the same error at the same position in both.
+     */
     private static void compareFailure(String projection) throws Exception {
         final NativeExpressionComparison comparison = new NativeExpressionComparison(sqlExecutionContext, COLUMNS, "t");
         comparison.compare(projection);

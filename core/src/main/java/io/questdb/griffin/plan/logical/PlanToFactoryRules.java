@@ -1615,6 +1615,7 @@ public final class PlanToFactoryRules {
     private static boolean isNullKeyRead(int reads) {
         return (reads & KEY_TABLE_PER_MASTER_ROW) != 0 && (reads & KEY_TABLE_PER_SLAVE_ROW) != 0;
     }
+
     /**
      * Whether the input yields the same values each time a join reads a row of it again by its row id: the input holds
      * copies of its rows, or every computation in it is stable, see {@link LogicalPlans#isResultStable}, as a factory
@@ -1854,6 +1855,7 @@ public final class PlanToFactoryRules {
         return step.getAlgorithm() == JoinInput.Algorithm.LIGHT_HASH && step.getBuildSide() == BuildSide.SMALLER
                 ? KEY_TABLE_PER_MASTER_ROW | KEY_TABLE_PER_SLAVE_ROW : KEY_TABLE_PER_MASTER_ROW;
     }
+
     private static LogicalPlan timestampDeclarationBase(LogicalPlan plan) {
         return LogicalPlans.isTimestampDeclarationOnly(plan) ? plan.inputAt(0) : plan;
     }

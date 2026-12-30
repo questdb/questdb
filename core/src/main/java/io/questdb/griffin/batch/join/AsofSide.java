@@ -37,7 +37,8 @@ import org.jetbrains.annotations.Nullable;
  * The left side of an ASOF or LT join as the kernels read it, see {@link NativeTimeJoins}, and how far a match may lie from
  * its row.
  */
-public record AsofSide(RecordMetadata metadata, int checkColumn, boolean isLt, long tolerance, Reach before, @Nullable PairLayout pairs) {
+public record AsofSide(RecordMetadata metadata, int checkColumn, boolean isLt, long tolerance, Reach before,
+                       @Nullable PairLayout pairs) {
 
     /**
      * {@code metadata}: the rows of the side with what the join reads of them. {@code checkColumn}: see

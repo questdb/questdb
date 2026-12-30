@@ -899,7 +899,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                 |  0 | Projection      |               |       1 |
                 |  1 | └─Function Scan | long_sequence |       1 |
                 --------------------------------------------------
-
+                
                   0 - columns: [5 AS 5]
                   1 - count: 1
                 """;
@@ -1592,7 +1592,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                             |  2 |   └─Window       |                |       1 |
                             |* 3 |     └─Table Scan | AAPL_orderbook |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - limit: 10
                               1 - columns: [timestamp, bid_px_00, avg_5min, updates_100ms, volume_2sec]
                               2 - functions: [avg(bid_px_00) AS avg_5min]
@@ -1605,7 +1605,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                                   order by: [timestamp]
                                   frame: range between 2s preceding and current row
                               3 - filter: bid_px_00 > 0
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -2105,7 +2105,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                                 |  0 | Projection      |               |       1 |
                                 |  1 | └─Function Scan | long_sequence |       1 |
                                 --------------------------------------------------
-
+                                
                                   0 - columns: [1 AS 1]
                                   1 - count: 1
                                 """)
@@ -5212,7 +5212,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                     |  0 | Stream Group By |        |       1 |
                     |* 1 | └─Interval Scan | trades |       1 |
                     -------------------------------------------
-
+                    
                       0 - keys: [timestamp]
                           values: [count()]
                       1 - intervals: timestamp in [2024-01-01T00:00:00.000001Z, +inf)
@@ -5249,7 +5249,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                     |  0 | Stream Group By |        |       1 |
                     |* 1 | └─Interval Scan | trades |       1 |
                     -------------------------------------------
-
+                    
                       0 - keys: [timestamp]
                           values: [count()]
                       1 - intervals: timestamp in [2024-01-01T00:00:00.000001Z, 2024-08-23)
@@ -5286,7 +5286,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                     |  0 | Stream Group By |        |       1 |
                     |* 1 | └─Interval Scan | trades |       1 |
                     -------------------------------------------
-
+                    
                       0 - keys: [timestamp]
                           values: [count()]
                       1 - intervals: timestamp in [-inf, 2024-08-23)
@@ -5323,7 +5323,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                     |  0 | Stream Group By |        |       1 |
                     |* 1 | └─Interval Scan | trades |       1 |
                     -------------------------------------------
-
+                    
                       0 - keys: [timestamp]
                           values: [count()]
                       1 - intervals: timestamp in [2024-01-01T00:00:00.000001Z, +inf)
@@ -5360,7 +5360,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                     |  0 | Stream Group By |        |       1 |
                     |* 1 | └─Interval Scan | trades |       1 |
                     -------------------------------------------
-
+                    
                       0 - keys: [timestamp]
                           values: [count()]
                       1 - intervals: timestamp in [2024-01-01, 2024-08-23T00:00:00.000001Z)
@@ -5397,7 +5397,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                     |  0 | Stream Group By |        |       1 |
                     |* 1 | └─Interval Scan | trades |       1 |
                     -------------------------------------------
-
+                    
                       0 - keys: [timestamp]
                           values: [count()]
                       1 - intervals: timestamp in [-inf, 2024-08-23T00:00:00.000001Z)
@@ -5434,7 +5434,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                     |  0 | Stream Group By |        |       1 |
                     |* 1 | └─Interval Scan | trades |       1 |
                     -------------------------------------------
-
+                    
                       0 - keys: [timestamp]
                           values: [count()]
                       1 - intervals: timestamp in [2024-01-01, +inf)
@@ -5472,7 +5472,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                     |  0 | Stream Group By |        |       1 |
                     |* 1 | └─Interval Scan | trades |       1 |
                     -------------------------------------------
-
+                    
                       0 - keys: [timestamp]
                           values: [count()]
                       1 - intervals: timestamp in [2024-01-01, 2024-08-23T00:00:00.000001Z)
@@ -5509,7 +5509,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                     |  0 | Stream Group By |        |       1 |
                     |* 1 | └─Interval Scan | trades |       1 |
                     -------------------------------------------
-
+                    
                       0 - keys: [timestamp]
                           values: [count()]
                       1 - intervals: timestamp in 2024-01-01T00:00:00Z, 2024-08-23T00:00:00Z
@@ -5548,9 +5548,9 @@ public class DeclareTest extends AbstractSqlParserTest {
                     -------------------------------------
                     |* 0 | Table Scan | x     |       1 |
                     -------------------------------------
-
+                    
                       0 - filter: id < 4
-
+                    
                     Note
                       - output ordered by ts
                     """;
@@ -6068,7 +6068,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                     -------------------------------------
                     |* 0 | Table Scan | k     |       1 |
                     -------------------------------------
-
+                    
                       0 - filter: l IN (2)
                     """;
             assertQuery("SELECT l FROM k WHERE l IN (2)").noLeakCheck().withBatchPlan(longBatchPlan).assertsPlan(longPlan);
@@ -6088,7 +6088,7 @@ public class DeclareTest extends AbstractSqlParserTest {
                     -------------------------------------
                     |* 0 | Table Scan | k     |       1 |
                     -------------------------------------
-
+                    
                       0 - filter: s IN ('a')
                     """;
             assertQuery("SELECT s FROM k WHERE s IN ('a')").noLeakCheck().withBatchPlan(symbolBatchPlan).assertsPlan(symbolPlan);

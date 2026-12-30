@@ -308,10 +308,10 @@ public class IntervalExtractionTest extends AbstractCairoTest {
                                     ----------------------------------------------
                                     |* 0 | Interval Scan | lp_interval |       1 |
                                     ----------------------------------------------
-
+                                    
                                       0 - intervals: ts in\s""" + batchIntervals[i / 2] + """
-
-
+                                    
+                                    
                                     Note
                                       - output ordered by ts
                                     """)
@@ -1392,10 +1392,10 @@ public class IntervalExtractionTest extends AbstractCairoTest {
                         -------------------------------------------
                         |* 0 | Interval Scan | lp_epoch |       1 |
                         -------------------------------------------
-
+                        
                           0 - intervals: ts in\s""" + batchIntervals + """
-
-
+                        
+                        
                         Note
                           - output ordered by ts
                         """)

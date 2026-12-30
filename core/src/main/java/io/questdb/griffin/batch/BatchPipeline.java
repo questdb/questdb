@@ -74,7 +74,9 @@ public final class BatchPipeline extends StageChain implements BatchSource {
         this(source, operators, ownedCount, null);
     }
 
-    /** {@code memory}: see {@link StageChain}. */
+    /**
+     * {@code memory}: see {@link StageChain}.
+     */
     public BatchPipeline(BatchSource source, ObjList<BatchOperator> operators, int ownedCount, @Nullable ExecutionMemory memory) {
         super(source, operators, ownedCount, true, memory);
         this.traits = ChainTraits.ofOperators(operators, operators.size());

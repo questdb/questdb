@@ -675,9 +675,7 @@ impl Case {
                                             MorselBatchStep::DoneStreaming => {
                                                 let right_rows = outputs.take();
                                                 assert_eq!(right_rows.len(), left_slice.len());
-                                                for (l, r) in
-                                                    left_slice.iter().zip(right_rows.into_iter())
-                                                {
+                                                for (l, r) in left_slice.iter().zip(right_rows) {
                                                     let mut combined = l.clone();
                                                     combined.extend(r);
                                                     morsel_rows.push(combined);

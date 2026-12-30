@@ -3430,7 +3430,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                         .noLeakCheck()
                         .timestamp("ts")
                         .withPlanContaining("Frame forward scan on: mv")
-                    .withBatchPlanContaining("Table Scan", "mv")
+                        .withBatchPlanContaining("Table Scan", "mv")
                         .returns(printAlterAsFuzzHours(expectedSql, hours, true));
             } catch (AssertionError e) {
                 throw new AssertionError(context, e);

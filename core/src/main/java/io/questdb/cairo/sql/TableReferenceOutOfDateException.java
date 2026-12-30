@@ -85,6 +85,7 @@ public class TableReferenceOutOfDateException extends RuntimeException implement
                 .put(tableToken.getTableName()).put(']');
         return ex;
     }
+
     public static TableReferenceOutOfDateException ofOutdatedView(TableToken tableToken, long expectedTxn, long actualTxn) {
         TableReferenceOutOfDateException ex = new TableReferenceOutOfDateException();
         // This is to have correct stack trace in local debugging with -ea option

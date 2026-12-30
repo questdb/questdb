@@ -743,16 +743,16 @@ public class ProjectionReferenceTest extends AbstractCairoTest {
                             |  4 |     └─Projection   |       |       1 |
                             |  5 |       └─Table Scan | u     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [t.id, q.xx, q.yy]
                               1 - condition: t.k = q.__qdb_outer_ref__0_k
                               4 - columns: [a + 1 AS xx, q.xx * 2 AS yy, k AS __qdb_outer_ref__0_k]
                             """)
                     .assertsPlanContaining("""
-                    Hash
-                                SelectedRecord
-                                    VirtualRecord
-                    """);
+                            Hash
+                                        SelectedRecord
+                                            VirtualRecord
+                            """);
         });
     }
 
@@ -1082,7 +1082,7 @@ public class ProjectionReferenceTest extends AbstractCairoTest {
                 |  1 | └─Projection   |       |       1 |
                 |  2 |   └─Table Scan | items |       1 |
                 -----------------------------------------
-
+                
                   0 - keys: [doubled]
                   1 - columns: [name, %s AS val, val * 2 AS doubled]
                 """.formatted(batchExtract);

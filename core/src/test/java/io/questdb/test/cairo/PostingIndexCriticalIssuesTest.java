@@ -2117,11 +2117,11 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Index Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [ts, val]
                               1 - keys: sym = 'b'
                                   covering index: sym
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4888,11 +4888,11 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             |  0 | Group By     |             |       1 |
                             |* 1 | └─Index Scan | t_o3_reseal |       1 |
                             ---------------------------------------------
-
+                            
                               0 - values: [count(), sum(price)]
                               1 - keys: sym = 'A'
                                   covering index: sym
-
+                            
                             Note
                               - operation 0 merges the partial states of the morsels in scan order
                             """)
@@ -4915,11 +4915,11 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             |  0 | Group By     |             |       1 |
                             |* 1 | └─Index Scan | t_o3_reseal |       1 |
                             ---------------------------------------------
-
+                            
                               0 - values: [count(), sum(price)]
                               1 - keys: sym = 'B'
                                   covering index: sym
-
+                            
                             Note
                               - operation 0 merges the partial states of the morsels in scan order
                             """)
@@ -5004,11 +5004,11 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             |  0 | Group By     |                 |       1 |
                             |* 1 | └─Index Scan | t_pq_cov_reseal |       1 |
                             -------------------------------------------------
-
+                            
                               0 - values: [count() AS rows, sum(price) AS sum_price, first(tag) AS first_tag]
                               1 - keys: sym = 'A'
                                   covering index: sym
-
+                            
                             Note
                               - operation 0 merges the partial states of the morsels in scan order
                             """)
@@ -5033,11 +5033,11 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             |  0 | Group By     |                 |       1 |
                             |* 1 | └─Index Scan | t_pq_cov_reseal |       1 |
                             -------------------------------------------------
-
+                            
                               0 - values: [count() AS rows, sum(price) AS sum_price, first(tag) AS first_tag]
                               1 - keys: sym = 'B'
                                   covering index: sym
-
+                            
                             Note
                               - operation 0 merges the partial states of the morsels in scan order
                             """)
@@ -10566,7 +10566,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             |  0 | Group By     |               |       1 |
                             |* 1 | └─Index Scan | t_rb_var_seal |       1 |
                             -----------------------------------------------
-
+                            
                               0 - values: [count() AS total, count(label) AS non_null]
                               1 - keys: sym = 'k0'
                                   covering index: sym
@@ -10594,7 +10594,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             |  0 | Group By     |               |       1 |
                             |* 1 | └─Index Scan | t_rb_var_seal |       1 |
                             -----------------------------------------------
-
+                            
                               0 - values: [count() AS total, count(label) AS non_null]
                               1 - keys: sym = 'k257'
                                   covering index: sym
@@ -12015,11 +12015,11 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             |  0 | Group By     |                |       1 |
                             |* 1 | └─Index Scan | t_squash_spill |       1 |
                             ------------------------------------------------
-
+                            
                               0 - values: [count(), sum(price)]
                               1 - keys: sym = 'A'
                                   covering index: sym
-
+                            
                             Note
                               - operation 0 merges the partial states of the morsels in scan order
                             """)
@@ -12113,11 +12113,11 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             |  0 | Group By     |             |       1 |
                             |* 1 | └─Index Scan | t_manysplit |       1 |
                             ---------------------------------------------
-
+                            
                               0 - values: [count(), sum(price)]
                               1 - keys: sym = 'A'
                                   covering index: sym
-
+                            
                             Note
                               - operation 0 merges the partial states of the morsels in scan order
                             """)
@@ -12591,11 +12591,11 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             |  0 | Group By     |              |       1 |
                             |* 1 | └─Index Scan | t_multisplit |       1 |
                             ----------------------------------------------
-
+                            
                               0 - values: [count(), sum(price)]
                               1 - keys: sym = 'A'
                                   covering index: sym
-
+                            
                             Note
                               - operation 0 merges the partial states of the morsels in scan order
                             """)
@@ -12807,11 +12807,11 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             |  0 | Group By     |                    |       1 |
                             |* 1 | └─Index Scan | t_wal_squash_spill |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - values: [count(), sum(price)]
                               1 - keys: sym = 'A'
                                   covering index: sym
-
+                            
                             Note
                               - operation 0 merges the partial states of the morsels in scan order
                             """)
@@ -12849,11 +12849,11 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Index Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [ts, val]
                               1 - keys: sym = 'zzz'
                                   covering index: sym
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -12880,11 +12880,11 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Index Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [ts, val]
                               1 - keys: sym = 'zzz'
                                   covering index: sym
-
+                            
                             Note
                               - output ordered by ts
                             """)

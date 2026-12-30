@@ -74,7 +74,9 @@ public final class NativeRowFetch {
         }
     }
 
-    /** The bytes of memory that the fetch holds for the ids and the places of its rows. */
+    /**
+     * The bytes of memory that the fetch holds for the ids and the places of its rows.
+     */
     public static long allocatedBytes(long fetch) {
         return Unsafe.getLong(fetch + ALLOCATED_OFFSET);
     }
@@ -111,12 +113,16 @@ public final class NativeRowFetch {
         }
     }
 
-    /** The first of the frames that the rows added lie in, before {@link #begin} lists these. */
+    /**
+     * The first of the frames that the rows added lie in, before {@link #begin} lists these.
+     */
     public static int firstFrame(long fetch) {
         return (int) Unsafe.getLong(fetch + FIRST_FRAME_OFFSET);
     }
 
-    /** The frame of the {@code index}-th list of rows, which ascend from one list to the next. */
+    /**
+     * The frame of the {@code index}-th list of rows, which ascend from one list to the next.
+     */
     public static int frame(long fetch, int index) {
         return (int) Unsafe.getLong(frameAddress(fetch, index) + FRAME_OFFSET);
     }
@@ -125,22 +131,30 @@ public final class NativeRowFetch {
         return (int) Unsafe.getLong(fetch + FRAME_COUNT_OFFSET);
     }
 
-    /** The place of the first row of the {@code index}-th list. */
+    /**
+     * The place of the first row of the {@code index}-th list.
+     */
     public static int frameFirst(long fetch, int index) {
         return (int) Unsafe.getLong(frameAddress(fetch, index) + FRAME_FIRST_OFFSET);
     }
 
-    /** The number of the rows of the {@code index}-th list. */
+    /**
+     * The number of the rows of the {@code index}-th list.
+     */
     public static int frameRows(long fetch, int index) {
         return (int) Unsafe.getLong(frameAddress(fetch, index) + FRAME_ROWS_OFFSET);
     }
 
-    /** The id of the row at {@code place}. */
+    /**
+     * The id of the row at {@code place}.
+     */
     public static long id(long fetch, int place) {
         return Unsafe.getLong(Unsafe.getLong(fetch + IDS_OFFSET) + (long) place * ID_SIZE);
     }
 
-    /** The last of the frames that the rows added lie in, as {@link #firstFrame}. */
+    /**
+     * The last of the frames that the rows added lie in, as {@link #firstFrame}.
+     */
     public static int lastFrame(long fetch) {
         return (int) Unsafe.getLong(fetch + LAST_FRAME_OFFSET);
     }

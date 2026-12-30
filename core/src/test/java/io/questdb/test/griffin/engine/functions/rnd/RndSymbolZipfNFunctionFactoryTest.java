@@ -98,7 +98,7 @@ public class RndSymbolZipfNFunctionFactoryTest extends AbstractFunctionFactoryTe
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [rnd_symbol_zipf(10, 1.5)]
                           1 - count: 100
                         """)
@@ -119,7 +119,7 @@ public class RndSymbolZipfNFunctionFactoryTest extends AbstractFunctionFactoryTe
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [rnd_symbol_zipf(3, 0.5)]
                           1 - count: 10
                         """)
@@ -140,7 +140,7 @@ public class RndSymbolZipfNFunctionFactoryTest extends AbstractFunctionFactoryTe
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [rnd_symbol_zipf(2, 2.0)]
                           1 - count: 5
                         """)

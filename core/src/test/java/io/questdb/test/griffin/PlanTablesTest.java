@@ -535,12 +535,12 @@ public class PlanTablesTest extends AbstractCairoTest {
                             |  0 | Latest By    |       |       1 |
                             |* 1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [s]
                                   timestamp: ts
                               1 - filter: k = 'x' AND v > 0
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)

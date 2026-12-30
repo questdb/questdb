@@ -1257,7 +1257,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
             final boolean sourceRetained = operators.size() == 0
                     ? isOutputRetained
                     : operators.getQuick(0).retainsInput()
-                            || (isRetained && operators.getQuick(0).traits().rows() != BatchTraits.Rows.BLOCKING);
+                      || (isRetained && operators.getQuick(0).traits().rows() != BatchTraits.Rows.BLOCKING);
             source.setOutputRetained(sourceRetained);
         }
     }

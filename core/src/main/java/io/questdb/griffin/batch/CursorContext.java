@@ -1063,7 +1063,7 @@ public final class CursorContext implements SqlExecutionContext {
         this.consumer = consumer;
         metrics = analysis != null ? analysis
                 : consumer instanceof CursorContext parent ? parent.metrics
-                : BatchTestHooks.activeMetrics();
+                  : BatchTestHooks.activeMetrics();
         queryEngine = QueryEngine.BATCH;
         executionResources = consumer.getExecutionResources();
         queryRegistryOwnerId = consumer.getQueryRegistryOwnerId();

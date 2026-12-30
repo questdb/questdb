@@ -39,17 +39,29 @@ import static java.lang.foreign.ValueLayout.JAVA_LONG;
  */
 public final class NativeRowBatch {
     public static final int DESC_SIZE = 56;
-    /** No further input changes the result: the input ends here. There may be output. */
+    /**
+     * No further input changes the result: the input ends here. There may be output.
+     */
     public static final int PROGRESS_DONE_EARLY = 5;
-    /** The caller evaluates an expression that the kernel cannot, and passes the result on before it calls again. */
+    /**
+     * The caller evaluates an expression that the kernel cannot, and passes the result on before it calls again.
+     */
     public static final int PROGRESS_EVALUATE = 3;
-    /** A cell failed, and the batch is done; the kernel tells which. */
+    /**
+     * A cell failed, and the batch is done; the kernel tells which.
+     */
     public static final int PROGRESS_FAILED = 4;
-    /** There is output, and more to do: call again. */
+    /**
+     * There is output, and more to do: call again.
+     */
     public static final int PROGRESS_HAS_OUTPUT = 1;
-    /** The batch or the part is done: begin another one. There may be output. */
+    /**
+     * The batch or the part is done: begin another one. There may be output.
+     */
     public static final int PROGRESS_NEEDS_INPUT = 0;
-    /** The work of a call is bounded, and this one gave no output: call again. */
+    /**
+     * The work of a call is bounded, and this one gave no output: call again.
+     */
     public static final int PROGRESS_NOT_DONE = 2;
     private static final int ALLOCATED_OFFSET = 32;
     private static final MethodHandle CLEAR = NativeCalls.bind("qdb_batch_clear", JAVA_LONG, JAVA_LONG);
@@ -67,7 +79,9 @@ public final class NativeRowBatch {
     private NativeRowBatch() {
     }
 
-    /** The bytes the batch allocated. */
+    /**
+     * The bytes the batch allocated.
+     */
     public static long allocatedBytes(long batch) {
         return Unsafe.getLong(batch + ALLOCATED_OFFSET);
     }
@@ -146,7 +160,9 @@ public final class NativeRowBatch {
         return (int) Unsafe.getLong(batch + ROWS_OFFSET);
     }
 
-    /** The bytes the rows take of those the batch allocated. */
+    /**
+     * The bytes the rows take of those the batch allocated.
+     */
     public static long writtenBytes(long batch) {
         return Unsafe.getLong(batch + WRITTEN_OFFSET);
     }

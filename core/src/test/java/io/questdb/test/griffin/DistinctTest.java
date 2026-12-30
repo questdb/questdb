@@ -124,7 +124,7 @@ public class DistinctTest extends AbstractCairoTest {
                         |  2 |   └─Window       |       |       1 |
                         |  3 |     └─Table Scan | x     |       1 |
                         -------------------------------------------
-
+                        
                           0 - limit: 5
                           1 - keys: [sym, origin, lag]
                               values: []
@@ -164,7 +164,7 @@ public class DistinctTest extends AbstractCairoTest {
                         |  2 |   └─Window       |       |       1 |
                         |  3 |     └─Table Scan | x     |       1 |
                         -------------------------------------------
-
+                        
                           0 - limit: 20, 28
                           1 - keys: [sym, origin, lag]
                               values: []
@@ -207,7 +207,7 @@ public class DistinctTest extends AbstractCairoTest {
                         |  2 |   └─Window       |       |       1 |
                         |  3 |     └─Table Scan | x     |       1 |
                         -------------------------------------------
-
+                        
                           0 - limit: -5
                           1 - keys: [sym, origin, lag]
                               values: []
@@ -248,7 +248,7 @@ public class DistinctTest extends AbstractCairoTest {
                         |  2 |   └─Window       |       |       1 |
                         |  3 |     └─Table Scan | x     |       1 |
                         -------------------------------------------
-
+                        
                           0 - keys: [sym]
                               limit: 5
                           1 - keys: [sym, origin, lag]
@@ -296,7 +296,7 @@ public class DistinctTest extends AbstractCairoTest {
                     |  2 |   └─Stream Group By |               |       1 |
                     |  3 |     └─Function Scan | long_sequence |       1 |
                     ------------------------------------------------------
-
+                    
                       0 - columns: [-1 AS e0, e1, e4]
                       1 - keys: [e1 desc]
                           limit: 2
@@ -332,7 +332,7 @@ public class DistinctTest extends AbstractCairoTest {
                     |  2 |   └─Stream Group By |               |       1 |
                     |  3 |     └─Function Scan | long_sequence |       1 |
                     ------------------------------------------------------
-
+                    
                       0 - keys: [e0 desc]
                           limit: 2
                       1 - columns: [-1 AS e0, e1, e4]
@@ -386,7 +386,7 @@ public class DistinctTest extends AbstractCairoTest {
                     |  2 |   └─Stream Group By |               |       1 |
                     |  3 |     └─Function Scan | long_sequence |       1 |
                     ------------------------------------------------------
-
+                    
                       0 - columns: [-1 AS e0, x, e4]
                       1 - keys: [x desc]
                           limit: 2

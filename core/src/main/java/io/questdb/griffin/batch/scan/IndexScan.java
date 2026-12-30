@@ -198,7 +198,9 @@ public final class IndexScan implements QuietCloseable {
         Misc.free(missingKeys);
     }
 
-    /** The preceding rows of one partition key, already resolved against the applied-base snapshot. */
+    /**
+     * The preceding rows of one partition key, already resolved against the applied-base snapshot.
+     */
     public static IndexScan backwardKey(int columnIndex, int symbolKey) {
         final IndexScan index = new IndexScan(columnIndex, false, null, KEYS_BOUND, new ObjList<>(0), null,
                 false, null, false, false, true, false, null);
@@ -206,7 +208,9 @@ public final class IndexScan implements QuietCloseable {
         return index;
     }
 
-    /** The rows of the given partition keys in forward table order, already resolved against the applied-base snapshot. */
+    /**
+     * The rows of the given partition keys in forward table order, already resolved against the applied-base snapshot.
+     */
     public static IndexScan forwardKeys(int columnIndex, IntList symbolKeys) {
         final IndexScan index = new IndexScan(columnIndex, false, null, KEYS_BOUND, new ObjList<>(0), null,
                 false, null, false, false, false, false, null);

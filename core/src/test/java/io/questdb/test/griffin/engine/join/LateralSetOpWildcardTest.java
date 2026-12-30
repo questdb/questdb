@@ -740,7 +740,7 @@ public class LateralSetOpWildcardTest extends AbstractCairoTest {
                     |  18 |             └─Group By       |       |       1 |
                     |  19 |               └─Table Scan   | o     |       1 |
                     --------------------------------------------------------
-
+                    
                        0 - columns: [o.ok, s.tk, s.tval, s.uid, s.uval]
                        1 - condition: o.ok = s.__qdb_outer_ref__0_ok
                        5 - columns: [t.tk, t.tval, u.uid, u.uval, t.tk AS __qdb_outer_ref__0_ok]
@@ -819,7 +819,7 @@ public class LateralSetOpWildcardTest extends AbstractCairoTest {
                     |  14 |           ├─Table Scan         | t2    |       1 |
                     |  15 |           └─Shared Read #1     |       |       1 |
                     ----------------------------------------------------------
-
+                    
                        0 - columns: [o.ok, s.tk, s.tval]
                        1 - condition: o.ok = s.__qdb_outer_ref__0_ok
                        5 - columns: [tk, tval, __qdb_outer_ref__0.__qdb_outer_ref__0_ok]
@@ -828,7 +828,7 @@ public class LateralSetOpWildcardTest extends AbstractCairoTest {
                       10 - keys: [ok AS __qdb_outer_ref__0_ok]
                            values: []
                       12 - columns: [tk, tval, __qdb_outer_ref__0_1.__qdb_outer_ref__0_ok]
-
+                    
                     Note
                       - operation 13 builds the input that reports fewer rows when it executes and probes the other
                     """).assertsPlan("""

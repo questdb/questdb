@@ -60,7 +60,9 @@ public final class ResumableSubquery extends CursorFunction {
         this.rows = rows;
     }
 
-    /** The rows of the sub-query of {@code factory}, which they own, for the functions that read them. */
+    /**
+     * The rows of the sub-query of {@code factory}, which they own, for the functions that read them.
+     */
     public static Rows rowsOf(RecordCursorFactory factory) throws SqlException {
         try {
             return new Rows(factory);
@@ -75,7 +77,9 @@ public final class ResumableSubquery extends CursorFunction {
         CairoException.rethrowCleanupFailure(rows.release(null));
     }
 
-    /** Returns the rows read so far, and then those the sub-query has yet to return. */
+    /**
+     * Returns the rows read so far, and then those the sub-query has yet to return.
+     */
     private static final class Cursor implements RecordCursor {
         private final BatchRecord record = new BatchRecord();
         private final Rows rows;
@@ -182,7 +186,9 @@ public final class ResumableSubquery extends CursorFunction {
         }
     }
 
-    /** The values of the first column of the sub-query, the one a predicate reads. */
+    /**
+     * The values of the first column of the sub-query, the one a predicate reads.
+     */
     public static final class Rows {
         private final BatchView batch = new BatchView(1, 1);
         private final Function column;
@@ -232,7 +238,9 @@ public final class ResumableSubquery extends CursorFunction {
             }
         }
 
-        /** Keeps the next row of the sub-query, or returns false after the last one. */
+        /**
+         * Keeps the next row of the sub-query, or returns false after the last one.
+         */
         private boolean read() {
             if (source == null) {
                 return false;

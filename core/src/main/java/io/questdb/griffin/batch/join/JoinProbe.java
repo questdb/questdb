@@ -596,7 +596,9 @@ final class JoinProbe implements BatchOperator {
         isProbeOpen = true;
     }
 
-    /** Whether the residual tests no pair in advance, see {@link BatchPredicate#isByRow}. */
+    /**
+     * Whether the residual tests no pair in advance, see {@link BatchPredicate#isByRow}.
+     */
     private boolean hasObservedTests() {
         return residual != null && residual.isByRow();
     }

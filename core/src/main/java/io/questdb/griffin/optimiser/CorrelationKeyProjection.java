@@ -122,7 +122,8 @@ final class CorrelationKeyProjection implements OptimiserPass {
             yield read(input > -1 ? input : MIXED);
         }
         case CursorExpression _ -> read(MIXED);
-        case BindVariableExpression _, ConstantExpression _, FunctionExpression _, TypeExpression _ -> TreeWalk.CONTINUE;
+        case BindVariableExpression _, ConstantExpression _, FunctionExpression _, TypeExpression _ ->
+                TreeWalk.CONTINUE;
     };
 
     CorrelationKeyProjection(OptimiserContext context, PlanNodePools planNodes, JoinRegrouping regrouping, KeyColumns keyColumns) {

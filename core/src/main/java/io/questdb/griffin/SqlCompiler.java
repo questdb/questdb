@@ -103,6 +103,7 @@ public interface SqlCompiler extends QuietCloseable, Mutable {
             SqlExecutionContext executionContext,
             LowerCaseCharSequenceHashSet sink
     ) throws SqlException;
+
     CompiledQuery compile(CharSequence sqlText, SqlExecutionContext ctx) throws SqlException;
 
     /**
@@ -232,7 +233,9 @@ public interface SqlCompiler extends QuietCloseable, Mutable {
      */
     ExpressionNode parseExpression(CharSequence expression) throws SqlException;
 
-    /** Collects the bound model's table tokens and visits its prepared table-function sources without opening them. */
+    /**
+     * Collects the bound model's table tokens and visits its prepared table-function sources without opening them.
+     */
     void collectTableDependencies(ObjList<TableToken> tables, Consumer<RecordCursorFactory> visitSource);
 
     /**

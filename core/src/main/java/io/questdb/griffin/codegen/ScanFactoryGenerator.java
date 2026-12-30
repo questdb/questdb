@@ -232,6 +232,7 @@ public final class ScanFactoryGenerator {
         }
         return true;
     }
+
     private static int frameOrder(ScanPlan scan) {
         return scan.getScanDirection() == SortDirection.DESCENDING ? PartitionFrameCursorFactory.ORDER_DESC : PartitionFrameCursorFactory.ORDER_ASC;
     }
@@ -257,6 +258,7 @@ public final class ScanFactoryGenerator {
         return expression instanceof ColumnExpression column && column.isDirectReference()
                 ? keyIds.indexOf(column.getColumnId(), 0, keyIds.size()) : -1;
     }
+
     private static SortDirection requestedDirection(ScanPlan scan) {
         final SortKeys requestedOrder = scan.getRequestedOrder();
         return requestedOrder.isEmpty() ? SortDirection.ASCENDING : requestedOrder.getDirections().getQuick(0);
@@ -328,6 +330,7 @@ public final class ScanFactoryGenerator {
             frames.setPushdownFilterCondition(partitionTableVersion, conditions);
         }
     }
+
     /**
      * Ends the interval extraction of the scan, which the scan's factory holds the result of: clears the extractor and
      * frees the declined sub-query bounds the residual of the scan did not adopt, see

@@ -353,7 +353,7 @@ public class BarFunctionFactoryTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [val, bar(val, 0, 100, 10)]
                             """)
                     .assertsPlan("""

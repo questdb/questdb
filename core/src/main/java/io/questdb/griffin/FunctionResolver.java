@@ -1374,8 +1374,8 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             function = overload.isSwitch()
                     ? ((SwitchFunctionFactory) factory).newInstance(position, args, argPositions, configuration, equalityFactory(), executionContext)
                     : factory instanceof AbstractWindowFunctionFactory.RowsFrames
-                    ? FollowingRowsFrame.newInstance(factory, position, args, argPositions, configuration, executionContext)
-                    : factory.newInstance(position, args, argPositions, configuration, executionContext);
+                      ? FollowingRowsFrame.newInstance(factory, position, args, argPositions, configuration, executionContext)
+                      : factory.newInstance(position, args, argPositions, configuration, executionContext);
         } catch (SqlException | ImplicitCastException e) {
             // Best-effort cleanup: keep closing args even if one close() throws, and fold any
             // close failure into the original error as suppressed instead of masking it.
@@ -1555,6 +1555,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                 argTypes, argTraits, false, false, argDistancesA, argDistancesB);
         return overload != null && overload.isIntrinsic();
     }
+
     /**
      * The first call or SHOW statement admitted since the capture {@code mark} began that needs the Enterprise
      * security context of the caller, see {@link #beginRequirementCapture()}, or null.

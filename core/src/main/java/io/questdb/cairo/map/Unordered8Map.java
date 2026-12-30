@@ -354,7 +354,9 @@ public class Unordered8Map implements Map, Reopenable {
         }
     }
 
-    /** Probes only when the current table can accept the entire batch without changing its layout. */
+    /**
+     * Probes only when the current table can accept the entire batch without changing its layout.
+     */
     public long tryProbeLongBatch(long columnAddress, int rowCount, long output) {
         return free > rowCount ? probeBatchUnsafe(columnAddress, 0, rowCount, output) : 0;
     }

@@ -46,7 +46,7 @@ public final class ExplainSampling {
      * A sub-query is included only if the execution built a copy.
      */
     public ExplainSampling(ObjList<Handle<TableScan>> adaptiveHandles, ObjList<TableScan> adaptiveScans,
-                    ObjList<Handle<BatchExecution>> subqueryHandles, ObjList<BatchExecution> subqueryExecutions) {
+                           ObjList<Handle<BatchExecution>> subqueryHandles, ObjList<BatchExecution> subqueryExecutions) {
         assert adaptiveHandles.size() == adaptiveScans.size() && subqueryHandles.size() == subqueryExecutions.size();
         this.adaptiveHandles = adaptiveHandles;
         this.adaptiveScans = adaptiveScans;

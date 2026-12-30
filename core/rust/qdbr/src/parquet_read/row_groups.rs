@@ -6329,6 +6329,27 @@ pub(crate) fn maybe_prefetch_filtered_row_group(
     issue_madvise_willneed(file_data, &ctx.prefetch_ranges_scratch);
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn insert_coalesced_range(
+    committed: &mut std::collections::BTreeMap<usize, usize>,
+    start: usize,
+    end: usize,
+) {
+    debug_assert!(start < end);
+    let mut merged_start = start;
+    let mut merged_end = end;
+    if let Some((&prev_s, &prev_e)) = committed.range(..=start).next_back() {
+        if prev_e >= start {
+            merged_start = prev_s;
+            merged_end = merged_end.max(prev_e);
+        }
+    }
+    if let Some(next_e) = committed.remove(&merged_end) {
+        merged_end = next_e;
+    }
+    committed.insert(merged_start, merged_end);
+}
+
 /// Plans coalesced `MADV_WILLNEED` byte ranges for a half-open row-group range `[rg_lo, rg_hi)`
 /// across projected `columns`, including small column chunks (`min_chunk_bytes = 1`) and capping
 /// total planned bytes at `max_bytes.min(PREFETCH_MAX_COORDINATED_BYTES)`. Iterates in descending
@@ -6349,7 +6370,13 @@ pub(crate) fn plan_mmap_prefetch_rg_range(
     out: &mut Vec<(usize, usize)>,
 ) -> usize {
     out.clear();
-    if file_len == 0 || columns.is_empty() || row_group_count == 0 || max_bytes == 0 {
+    if file_len == 0
+        || columns.is_empty()
+        || row_group_count == 0
+        || max_bytes == 0
+        || page_size == 0
+        || !page_size.is_power_of_two()
+    {
         return 0;
     }
     let lo = rg_lo.min(row_group_count);
@@ -6357,10 +6384,13 @@ pub(crate) fn plan_mmap_prefetch_rg_range(
     if lo >= hi {
         return 0;
     }
-    let cap = max_bytes.min(PREFETCH_MAX_COORDINATED_BYTES);
+    let cap = max_bytes.min(PREFETCH_MAX_COORDINATED_BYTES).min(file_len);
     let mut remaining = cap;
     let mut total_added = 0usize;
     let count = hi - lo;
+    let page_mask = !(page_size - 1);
+    let mut committed: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    let mut rg_ranges: Vec<(usize, usize)> = Vec::with_capacity(columns.len());
     for step in 0..count {
         if remaining == 0 {
             break;
@@ -6370,21 +6400,77 @@ pub(crate) fn plan_mmap_prefetch_rg_range(
         } else {
             lo + step
         };
-        let added = collect_coalesced_prefetch_ranges_with_min(
-            file_len,
-            page_size,
-            1,
-            1,
-            columns.iter().filter_map(|&(col, _)| {
-                usize::try_from(col).ok().and_then(|c| get_rg_chunk(rg, c))
-            }),
-            remaining,
-            out,
-        );
-        total_added = total_added.saturating_add(added);
-        remaining = remaining.saturating_sub(added);
+        rg_ranges.clear();
+        for &(col, _) in columns {
+            let Ok(c) = usize::try_from(col) else {
+                continue;
+            };
+            let Some((chunk_start, chunk_len)) = get_rg_chunk(rg, c) else {
+                continue;
+            };
+            let Ok(offset) = usize::try_from(chunk_start) else {
+                continue;
+            };
+            let Ok(len) = usize::try_from(chunk_len) else {
+                continue;
+            };
+            if len == 0 {
+                continue;
+            }
+            let Some(end_offset) = offset.checked_add(len) else {
+                continue;
+            };
+            if end_offset > file_len {
+                continue;
+            }
+            let aligned_start = offset & page_mask;
+            let end = end_offset.min(file_len);
+            if end > aligned_start {
+                rg_ranges.push((aligned_start, end));
+            }
+        }
+        coalesce_sorted_ranges(&mut rg_ranges, 0);
+        for &(s, e) in &rg_ranges {
+            if remaining == 0 {
+                break;
+            }
+            let mut cur = s;
+            if let Some((_, &prev_e)) = committed.range(..=s).next_back() {
+                if prev_e > cur {
+                    cur = prev_e;
+                }
+            }
+            while cur < e && remaining > 0 {
+                let next_overlap = committed.range(cur..e).next().map(|(&ks, &ke)| (ks, ke));
+                match next_overlap {
+                    Some((ks, ke)) if ks == cur => {
+                        cur = ke;
+                    }
+                    Some((ks, ke)) => {
+                        let gap = ks - cur;
+                        let take = gap.min(remaining);
+                        insert_coalesced_range(&mut committed, cur, cur + take);
+                        total_added += take;
+                        remaining -= take;
+                        if take == gap {
+                            cur = ke;
+                        } else {
+                            break;
+                        }
+                    }
+                    None => {
+                        let gap = e - cur;
+                        let take = gap.min(remaining);
+                        insert_coalesced_range(&mut committed, cur, cur + take);
+                        total_added += take;
+                        remaining -= take;
+                        break;
+                    }
+                }
+            }
+        }
     }
-    coalesce_sorted_ranges(out, 0);
+    out.extend(committed);
     total_added
 }
 
@@ -10379,7 +10465,8 @@ mod range_bounds_tests {
             ]
         );
 
-        // H4 regression: hostile `rg_hi = usize::MAX / 2` clamps safely with zero panic/OOM.
+        // H4 regression: hostile `rg_hi = usize::MAX / 2` clamps safely with zero panic/OOM,
+        // and overlapping/duplicate RG ranges never double-count planned bytes on any OS page size.
         let dummy = [0u8; 4096];
         let hostile_planned = prefetch_mmap_rg_range(
             &dummy,
@@ -10392,6 +10479,90 @@ mod range_bounds_tests {
             |rg, _| if rg < 2 { Some((0, 4096)) } else { None },
         );
         assert!(hostile_planned <= 4096);
+
+        // Verify cross-RG deduplication directly across 4 KiB, 16 KiB, and 64 KiB OS page sizes
+        // (exercises the Linux planner on all hosts, including macOS).
+        for page_size in [4096usize, 16384, 65536] {
+            // Identical overlapping chunks across multiple RGs in a 4 KiB file and an 8 KiB file.
+            for host_file_len in [4096usize, 8192] {
+                let p = plan_mmap_prefetch_rg_range(
+                    host_file_len,
+                    page_size,
+                    0,
+                    usize::MAX / 2,
+                    4,
+                    false,
+                    &cols,
+                    PREFETCH_MAX_COORDINATED_BYTES,
+                    |rg, _| if rg < 4 { Some((0, 4096)) } else { None },
+                    &mut out,
+                );
+                assert_eq!(p, 4096, "page_size={page_size} file_len={host_file_len}");
+                assert_eq!(out, vec![(0, 4096)]);
+            }
+
+            // Adjacent/page-sharing RGs: RG 0 = [0, 2048), RG 1 = [2048, 6144), RG 2 = [page_size, page_size + 2048).
+            // Under 16 KiB / 64 KiB pages, RG 1 aligns down to 0 and overlaps RG 0; under 4 KiB pages,
+            // RG 1 [2048, 6144) also aligns down to 0 and overlaps RG 0. Neither may double-count.
+            for is_backward in [false, true] {
+                let planned_shared = plan_mmap_prefetch_rg_range(
+                    256 * 1024,
+                    page_size,
+                    0,
+                    3,
+                    3,
+                    is_backward,
+                    &[(0, long_ty)],
+                    PREFETCH_MAX_COORDINATED_BYTES,
+                    |rg, _| match rg {
+                        0 => Some((0, 2048)),
+                        1 => Some((2048, 4096)),
+                        2 => Some((page_size as u64, 2048)),
+                        _ => None,
+                    },
+                    &mut out,
+                );
+                let span_sum: usize = out.iter().map(|&(s, e)| e - s).sum();
+                assert_eq!(planned_shared, span_sum);
+                for w in out.windows(2) {
+                    assert!(
+                        w[0].1 < w[1].0,
+                        "ranges must be disjoint and coalesced: {out:?}"
+                    );
+                }
+                for &(s, e) in &out {
+                    assert_eq!(
+                        s & (page_size - 1),
+                        0,
+                        "start must be page-aligned: {out:?}"
+                    );
+                    assert!(s < e && e <= 256 * 1024);
+                }
+            }
+
+            // Tight budget truncation across an existing committed island:
+            // backward order commits RG 1 [page_size, page_size + 2048) first, then RG 0 spans
+            // [0, 2 * page_size) with only 2048 bytes of remaining budget -> takes [0, 2048).
+            let cap = 4096usize;
+            let planned_cap = plan_mmap_prefetch_rg_range(
+                256 * 1024,
+                page_size,
+                0,
+                2,
+                2,
+                true,
+                &[(0, long_ty)],
+                cap,
+                |rg, _| match rg {
+                    0 => Some((0, (2 * page_size) as u64)),
+                    1 => Some((page_size as u64, 2048)),
+                    _ => None,
+                },
+                &mut out,
+            );
+            assert_eq!(planned_cap, cap);
+            assert_eq!(out, vec![(0, 2048), (page_size, page_size + 2048)]);
+        }
 
         // Out-of-bounds rg range clamps cleanly and empty/reversed range returns 0.
         assert_eq!(

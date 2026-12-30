@@ -55,7 +55,7 @@ public final class PhysicalWindowJoin extends PhysicalOperator<BatchOperator> {
     private final WindowSide slave;
 
     private PhysicalWindowJoin(WindowJoinPlan plan, int stepIndex, RecordMetadata master, WindowJoinLayout layout,
-                                 ObjList<PhysicalOperator<?>> pairStages, WindowSide slave) {
+                               ObjList<PhysicalOperator<?>> pairStages, WindowSide slave) {
         super(BatchWindowJoin.TRAITS);
         this.layout = layout;
         this.pairStages = pairStages;
@@ -69,7 +69,7 @@ public final class PhysicalWindowJoin extends PhysicalOperator<BatchOperator> {
      * fails.
      */
     public static PhysicalWindowJoin of(WindowJoinPlan plan, int stepIndex, RecordMetadata master, WindowJoinLayout layout, WindowSide slave,
-                                   ExecutionScope scope) throws SqlException {
+                                        ExecutionScope scope) throws SqlException {
         final ObjList<PhysicalOperator<?>> pairStages = new ObjList<>();
         try {
             if (layout.getPairs() != null) {

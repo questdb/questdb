@@ -43,7 +43,9 @@ public interface AssociativeCache<V> extends QuietCloseable, Mutable {
 
     V poll(@NotNull CharSequence key);
 
-    /** A non-null lease keeps the cached value resident. Returning null transfers ownership of the value. */
+    /**
+     * A non-null lease keeps the cached value resident. Returning null transfers ownership of the value.
+     */
     V poll(@NotNull CharSequence key, Function<V, V> acquire);
 
     /**

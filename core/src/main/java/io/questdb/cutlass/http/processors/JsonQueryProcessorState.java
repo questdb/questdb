@@ -254,7 +254,9 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         }
     }
 
-    /** Drops the factory of a query whose cursor did not open: it does not return to the cache. */
+    /**
+     * Drops the factory of a query whose cursor did not open: it does not return to the cache.
+     */
     public void clearFactory() {
         columnSkewList.clear();
         columnTypesAndFlags.clear();

@@ -29,6 +29,7 @@ import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.RetainedRows;
+
 /**
  * Reads the located columns of retained rows by their locators, a batch at a time, for one thread; the {@link RetainedRows}
  * that made it owns it.

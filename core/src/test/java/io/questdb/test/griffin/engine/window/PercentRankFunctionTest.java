@@ -142,9 +142,9 @@ public class PercentRankFunctionTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [ts, 0.0 AS percent_rank]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -166,9 +166,9 @@ public class PercentRankFunctionTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [ts, 0.0 AS percent_rank]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -191,12 +191,12 @@ public class PercentRankFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, percent_rank]
                               1 - functions: [percent_rank()]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -219,13 +219,13 @@ public class PercentRankFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, percent_rank]
                               1 - functions: [percent_rank()]
                                   partition by: [s]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -250,12 +250,12 @@ public class PercentRankFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, percent_rank]
                               1 - functions: [percent_rank()]
                                   order by: [i]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -277,13 +277,13 @@ public class PercentRankFunctionTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | tab   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, percent_rank]
                               1 - functions: [percent_rank()]
                                   partition by: [s]
                                   order by: [i]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)

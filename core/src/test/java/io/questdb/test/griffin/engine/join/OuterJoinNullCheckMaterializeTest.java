@@ -586,11 +586,11 @@ public class OuterJoinNullCheckMaterializeTest extends AbstractCairoTest {
     private void assertPlanContains(String plan, String expected) {
         final String marker = isBatchEngine()
                 ? switch (expected) {
-                    case "Hash Right Outer Join Light", "Hash Right Outer Join\n" -> "Hash Right Join";
-                    case "Hash Full Outer Join Light", "Hash Full Outer Join\n" -> "Hash Full Join";
-                    case "Filter filter: 0<$0::int" -> "filter: $1 > 0";
-                    default -> expected;
-                }
+            case "Hash Right Outer Join Light", "Hash Right Outer Join\n" -> "Hash Right Join";
+            case "Hash Full Outer Join Light", "Hash Full Outer Join\n" -> "Hash Full Join";
+            case "Filter filter: 0<$0::int" -> "filter: $1 > 0";
+            default -> expected;
+        }
                 : expected;
         Assert.assertTrue("Expected '" + marker + "' in plan:\n" + plan, plan.contains(marker));
     }

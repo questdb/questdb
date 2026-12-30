@@ -116,29 +116,29 @@ public class QueryRegistryTest extends AbstractTest {
             assertGet(
                     isBatch
                             ? "{\"query\":\"explain tab\"," +
-                            "\"columns\":[{\"name\":\"QUERY PLAN\",\"type\":\"STRING\"}]," +
-                            "\"timestamp\":-1," +
-                            "\"dataset\":[[\"-------------------------------------\"],[\"| Id | Operation  | Table | Workers |\"],[\"-------------------------------------\"],[\"|  0 | Table Scan | tab   |       1 |\"],[\"-------------------------------------\"]]," +
-                            "\"count\":5}"
+                              "\"columns\":[{\"name\":\"QUERY PLAN\",\"type\":\"STRING\"}]," +
+                              "\"timestamp\":-1," +
+                              "\"dataset\":[[\"-------------------------------------\"],[\"| Id | Operation  | Table | Workers |\"],[\"-------------------------------------\"],[\"|  0 | Table Scan | tab   |       1 |\"],[\"-------------------------------------\"]]," +
+                              "\"count\":5}"
                             : "{\"query\":\"explain tab\"," +
-                            "\"columns\":[{\"name\":\"QUERY PLAN\",\"type\":\"STRING\"}]," +
-                            "\"timestamp\":-1," +
-                            "\"dataset\":[[\"PageFrame\"],[\"    Row forward scan\"],[\"    Frame forward scan on: tab\"]]," +
-                            "\"count\":3}",
+                              "\"columns\":[{\"name\":\"QUERY PLAN\",\"type\":\"STRING\"}]," +
+                              "\"timestamp\":-1," +
+                              "\"dataset\":[[\"PageFrame\"],[\"    Row forward scan\"],[\"    Frame forward scan on: tab\"]]," +
+                              "\"count\":3}",
                     "explain tab"
             );
             assertGet(
                     isBatch
                             ? "{\"query\":\"explain select '&nbsp;', '&lt;', '&gt;', '<', '>'\"," +
-                            "\"columns\":[{\"name\":\"QUERY PLAN\",\"type\":\"STRING\"}]," +
-                            "\"timestamp\":-1," +
-                            "\"dataset\":[[\"--------------------------------------------------\"],[\"| Id | Operation       | Table         | Workers |\"],[\"--------------------------------------------------\"],[\"|  0 | Projection      |               |       1 |\"],[\"|  1 | └─Function Scan | long_sequence |       1 |\"],[\"--------------------------------------------------\"],[\"\"],[\"  0 - columns: ['&nbsp;' AS &nbsp;, '&lt;' AS &lt;, '&gt;' AS &gt;, '<' AS column, '>' AS column1]\"],[\"  1 - count: 1\"]]," +
-                            "\"count\":9}"
+                              "\"columns\":[{\"name\":\"QUERY PLAN\",\"type\":\"STRING\"}]," +
+                              "\"timestamp\":-1," +
+                              "\"dataset\":[[\"--------------------------------------------------\"],[\"| Id | Operation       | Table         | Workers |\"],[\"--------------------------------------------------\"],[\"|  0 | Projection      |               |       1 |\"],[\"|  1 | └─Function Scan | long_sequence |       1 |\"],[\"--------------------------------------------------\"],[\"\"],[\"  0 - columns: ['&nbsp;' AS &nbsp;, '&lt;' AS &lt;, '&gt;' AS &gt;, '<' AS column, '>' AS column1]\"],[\"  1 - count: 1\"]]," +
+                              "\"count\":9}"
                             : "{\"query\":\"explain select '&nbsp;', '&lt;', '&gt;', '<', '>'\"," +
-                            "\"columns\":[{\"name\":\"QUERY PLAN\",\"type\":\"STRING\"}]," +
-                            "\"timestamp\":-1," +
-                            "\"dataset\":[[\"VirtualRecord\"],[\"  functions: ['&nbsp;','&lt;','&gt;','<','>']\"],[\"    long_sequence count: 1\"]]," +
-                            "\"count\":3}",
+                              "\"columns\":[{\"name\":\"QUERY PLAN\",\"type\":\"STRING\"}]," +
+                              "\"timestamp\":-1," +
+                              "\"dataset\":[[\"VirtualRecord\"],[\"  functions: ['&nbsp;','&lt;','&gt;','<','>']\"],[\"    long_sequence count: 1\"]]," +
+                              "\"count\":3}",
                     "explain select '&nbsp;', '&lt;', '&gt;', '<', '>'"
             );
             assertQueryRegistry();

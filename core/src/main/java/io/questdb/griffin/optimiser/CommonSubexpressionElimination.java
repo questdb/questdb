@@ -216,7 +216,8 @@ final class CommonSubexpressionElimination implements OptimiserPass {
             }
             case SUBSTRING -> call.getArgumentCount() >= 3
                     && !(call.argumentAt(2) instanceof ConstantExpression c && !c.isNull() && c.getLongValue() >= 0);
-            case LIKE, ILIKE, GLOB -> call.getArgumentCount() < 2 || !(call.argumentAt(1) instanceof ConstantExpression);
+            case LIKE, ILIKE, GLOB ->
+                    call.getArgumentCount() < 2 || !(call.argumentAt(1) instanceof ConstantExpression);
             case DATE_TRUNC, TIMESTAMP_FLOOR, TIMESTAMP_CEIL, EXTRACT ->
                     call.getArgumentCount() < 1 || !(call.argumentAt(0) instanceof ConstantExpression);
             case CASE, SWITCH, COALESCE ->

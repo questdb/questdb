@@ -294,7 +294,7 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | l     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [rk]
                               1 - columns: [l.k AS lk, r.k AS rk]
                               2 - condition: r.k = l.k

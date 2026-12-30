@@ -33,7 +33,9 @@ import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
-/** A compiled window stage. Its functions retain their partition state across refreshes. */
+/**
+ * A compiled window stage. Its functions retain their partition state across refreshes.
+ */
 public interface IncrementalWindowFactory extends RecordCursorFactory {
     @Nullable ObjList<WindowFunction> getAnchorableWindowFunctions();
 
@@ -61,7 +63,9 @@ public interface IncrementalWindowFactory extends RecordCursorFactory {
 
     ObjList<WindowFunction> getWindowFunctions();
 
-    /** Whether a window function advanced during this open, even if a later function on the same row failed. */
+    /**
+     * Whether a window function advanced during this open, even if a later function on the same row failed.
+     */
     boolean hasAdvancedWindowState();
 
     void openForLiveViewRestore(SqlExecutionContext context);

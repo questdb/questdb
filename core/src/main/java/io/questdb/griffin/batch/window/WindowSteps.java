@@ -140,7 +140,7 @@ public final class WindowSteps {
      * reads then, see {@link LateColumns}.
      */
     public static WindowSteps of(WindowPlan plan, RecordMetadata base, boolean isStreamed, boolean canReadLate,
-                          @Nullable IntHashSet usedOutputs) throws SqlException {
+                                 @Nullable IntHashSet usedOutputs) throws SqlException {
         for (int i = 0, n = plan.getFunctions().size(); i < n; i++) {
             final FunctionExpression call = plan.getFunctions().getQuick(i);
             // the function of an extension names no family of the engine, see WindowLowering

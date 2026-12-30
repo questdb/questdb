@@ -53,7 +53,9 @@ public abstract class KeptLists implements ExecutionMemory.Kept, QuietCloseable 
         count(0);
     }
 
-    /** Opens the lists to an execution, whose {@code memory}, or null, keeps them, and whose {@code tracker}, or null, pays for them. */
+    /**
+     * Opens the lists to an execution, whose {@code memory}, or null, keeps them, and whose {@code tracker}, or null, pays for them.
+     */
     public void open(@Nullable ExecutionMemory memory, @Nullable MemoryTracker tracker) {
         assert idleBytes == 0 || this.memory == memory : "lists belong to one execution";
         this.memory = memory;
@@ -66,7 +68,9 @@ public abstract class KeptLists implements ExecutionMemory.Kept, QuietCloseable 
         }
     }
 
-    /** Ends the execution, again if it has ended. */
+    /**
+     * Ends the execution, again if it has ended.
+     */
     public void release() {
         if (memory == null) {
             free();
@@ -90,16 +94,24 @@ public abstract class KeptLists implements ExecutionMemory.Kept, QuietCloseable 
         // the next execution finds the lists empty
     }
 
-    /** Drops the content of the lists, and what else belongs to the execution. */
+    /**
+     * Drops the content of the lists, and what else belongs to the execution.
+     */
     protected abstract void clear();
 
-    /** Frees the lists, which their tracker no longer pays for, and drops what {@link #clear} does. */
+    /**
+     * Frees the lists, which their tracker no longer pays for, and drops what {@link #clear} does.
+     */
     protected abstract void free();
 
-    /** The bytes that {@link #setTracker} has a tracker pay for. */
+    /**
+     * The bytes that {@link #setTracker} has a tracker pay for.
+     */
     protected abstract long getBytes();
 
-    /** Has {@code tracker}, or none, pay for the lists, those that they have included. */
+    /**
+     * Has {@code tracker}, or none, pay for the lists, those that they have included.
+     */
     protected abstract void setTracker(@Nullable MemoryTracker tracker);
 
     private void count(long bytes) {

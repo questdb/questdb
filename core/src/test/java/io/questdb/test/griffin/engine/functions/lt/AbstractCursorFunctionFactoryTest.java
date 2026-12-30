@@ -193,11 +193,11 @@ abstract class AbstractCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  5 | S3  |         └─Partial Group By |        |       4 |
                             |  6 | S3  |           └─Table Scan     | trades |       4 |
                             ------------------------------------------------------------
-
+                            
                               1 - filter: qty < (subquery #1)
                               3 - columns: [max / 2 AS column]
                               4 - values: [max(qty)]
-
+                            
                             Note
                               - operation 0 restores scan order for the result
                               - operation 4 merges partial groups
@@ -212,11 +212,11 @@ abstract class AbstractCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  3 |     └─Group By     |        |       1 |
                             |  4 |       └─Table Scan | trades |       1 |
                             ----------------------------------------------
-
+                            
                               0 - filter: qty < (subquery #1)
                               2 - columns: [max / 2 AS column]
                               3 - values: [max(qty)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -270,14 +270,14 @@ abstract class AbstractCursorFunctionFactoryTest extends AbstractCairoTest {
                             |   9 | S5  |                 └─Partial Group By |        |       4 |
                             |  10 | S5  |                   └─Table Scan     | trades |       4 |
                             ---------------------------------------------------------------------
-
+                            
                                1 - keys: [grp]
                                3 - keys: [grp]
                                    values: [sum(qty) AS s]
                                5 - filter: qty < (subquery #1)
                                7 - columns: [max / 2 AS column]
                                8 - values: [max(qty)]
-
+                            
                             Note
                               - operation 0 restores sort order for the result
                               - operation 3 merges partial groups
@@ -294,7 +294,7 @@ abstract class AbstractCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  5 |         └─Group By     |        |       1 |
                             |  6 |           └─Table Scan | trades |       1 |
                             --------------------------------------------------
-
+                            
                               0 - keys: [grp]
                               1 - keys: [grp]
                                   values: [sum(qty) AS s]
@@ -384,14 +384,14 @@ abstract class AbstractCursorFunctionFactoryTest extends AbstractCairoTest {
                             |   9 | S5  |                 └─Partial Group By |        |       4 |
                             |  10 | S5  |                   └─Table Scan     | trades |       4 |
                             ---------------------------------------------------------------------
-
+                            
                                1 - keys: [grp]
                                3 - keys: [grp]
                                    values: [count() AS c]
                                5 - filter: qty > (subquery #1)
                                7 - columns: [max / 2 AS column]
                                8 - values: [max(qty)]
-
+                            
                             Note
                               - operation 0 restores sort order for the result
                               - operation 3 merges partial groups
@@ -408,7 +408,7 @@ abstract class AbstractCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  5 |         └─Group By     |        |       1 |
                             |  6 |           └─Table Scan | trades |       1 |
                             --------------------------------------------------
-
+                            
                               0 - keys: [grp]
                               1 - keys: [grp]
                                   values: [count() AS c]
@@ -477,7 +477,7 @@ abstract class AbstractCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - filter: %s > (subquery #1)
                               2 - values: [max(%s)]
                             """.formatted(columnName, columnName))

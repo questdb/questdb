@@ -386,27 +386,27 @@ public class ParquetSubFrameAsyncTest extends AbstractCairoTest {
         Assert.assertEquals(
                 ctx.getQueryEngine() == QueryEngine.BATCH
                         ? """
-                                i\tv
-                                5\t1
-                                5\t2
-                                5\t3
-                                2000\t5
-                                2001\t6
-                                4000\t7
-                                6500\t8
-                                9999\t9
-                                """
+                        i\tv
+                        5\t1
+                        5\t2
+                        5\t3
+                        2000\t5
+                        2001\t6
+                        4000\t7
+                        6500\t8
+                        9999\t9
+                        """
                         : """
-                                i\tv
-                                5\t3
-                                5\t2
-                                5\t1
-                                2000\t5
-                                2001\t6
-                                4000\t7
-                                6500\t8
-                                9999\t9
-                                """,
+                        i\tv
+                        5\t3
+                        5\t2
+                        5\t1
+                        2000\t5
+                        2001\t6
+                        4000\t7
+                        6500\t8
+                        9999\t9
+                        """,
                 all[0]
         );
         Assert.assertEquals("i\tv\n10\t1\n3000\t2\n", all[1]);

@@ -60,7 +60,7 @@ public final class PhysicalSortedInput extends PhysicalSegmentInput {
      * sort, or null for one driver. Takes {@code segment}.
      */
     public PhysicalSortedInput(PhysicalSegment segment, RecordMetadata metadata, IntList keys, @Nullable LimitPlan limit,
-                          InputOrder inputOrder, TieOrder ties, @Nullable ExplainNode partialNode) throws SqlException {
+                               InputOrder inputOrder, TieOrder ties, @Nullable ExplainNode partialNode) throws SqlException {
         if (limit != null) {
             try {
                 PhysicalLimit.checkBounds(limit);

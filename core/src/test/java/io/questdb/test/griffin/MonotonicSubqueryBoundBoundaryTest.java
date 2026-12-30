@@ -71,10 +71,10 @@ public class MonotonicSubqueryBoundBoundaryTest extends AbstractCairoTest {
                             |  1 | └─Subquery #1  |        |       1 |
                             |  2 |   └─Table Scan | bounds |       1 |
                             ------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -92,10 +92,10 @@ public class MonotonicSubqueryBoundBoundaryTest extends AbstractCairoTest {
                             |  1 | └─Subquery #1  |        |       1 |
                             |  2 |   └─Table Scan | bounds |       1 |
                             ------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) <= (subquery #1)
                                   filter: dateadd('h', 1, ts) <= (subquery #1)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -129,10 +129,10 @@ public class MonotonicSubqueryBoundBoundaryTest extends AbstractCairoTest {
                             |  1 | └─Subquery #1  |       |       1 |
                             |  2 |   └─Table Scan | nb    |       1 |
                             -----------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -149,10 +149,10 @@ public class MonotonicSubqueryBoundBoundaryTest extends AbstractCairoTest {
                             |  1 | └─Subquery #1  |       |       1 |
                             |  2 |   └─Table Scan | nb    |       1 |
                             -----------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) <= (subquery #1)
                                   filter: dateadd('h', 1, ts) <= (subquery #1)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -256,11 +256,11 @@ public class MonotonicSubqueryBoundBoundaryTest extends AbstractCairoTest {
                             |  3 |     └─Subquery #1  |          |       1 |
                             |  4 |       └─Table Scan | bounds   |       1 |
                             ------------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #2)
                                   filter: dateadd('h', 1, ts) >= (subquery #2)
                               2 - intervals: ts <= '2024-01-02'::TIMESTAMP AND ts >= (subquery #1)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -291,13 +291,13 @@ public class MonotonicSubqueryBoundBoundaryTest extends AbstractCairoTest {
                             |  4 |       └─Projection      |               |       1 |
                             |  5 |         └─Function Scan | long_sequence |       1 |
                             ----------------------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #2)
                                   filter: dateadd('h', 1, ts) >= (subquery #2)
                               2 - intervals: ts <= '2024-01-02'::TIMESTAMP AND ts >= (subquery #1)
                               4 - columns: [$1 AS cast]
                               5 - count: 1
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -332,13 +332,13 @@ public class MonotonicSubqueryBoundBoundaryTest extends AbstractCairoTest {
                             |  4 |       └─Projection      |               |       1 |
                             |  5 |         └─Function Scan | long_sequence |       1 |
                             ----------------------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #2)
                                   filter: dateadd('h', 1, ts) >= (subquery #2)
                               2 - intervals: ts <= '2024-01-02'::TIMESTAMP AND ts >= (subquery #1)
                               4 - columns: [rnd_timestamp(1577836800000000::TIMESTAMP, 1577923200000000::TIMESTAMP, 0)]
                               5 - count: 1
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -377,12 +377,12 @@ public class MonotonicSubqueryBoundBoundaryTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
                               2 - columns: [$1 AS cast]
                               3 - count: 1
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -409,12 +409,12 @@ public class MonotonicSubqueryBoundBoundaryTest extends AbstractCairoTest {
                                 |  2 |   └─Projection      |               |       1 |
                                 |  3 |     └─Function Scan | long_sequence |       1 |
                                 ------------------------------------------------------
-
+                                
                                   0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                       filter: dateadd('h', 1, ts) >= (subquery #1)
                                   2 - columns: [now()]
                                   3 - count: 1
-
+                                
                                 Note
                                   - output ordered by ts
                                 """)
@@ -438,12 +438,12 @@ public class MonotonicSubqueryBoundBoundaryTest extends AbstractCairoTest {
                                 |  2 |   └─Projection      |               |       1 |
                                 |  3 |     └─Function Scan | long_sequence |       1 |
                                 ------------------------------------------------------
-
+                                
                                   0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                       filter: dateadd('h', 1, ts) >= (subquery #1)
                                   2 - columns: [now_ns()]
                                   3 - count: 1
-
+                                
                                 Note
                                   - output ordered by ts
                                 """)
@@ -487,12 +487,12 @@ public class MonotonicSubqueryBoundBoundaryTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
                               2 - columns: [rnd_timestamp(1577836800000000::TIMESTAMP, 1577923200000000::TIMESTAMP, 0)]
                               3 - count: 1
-
+                            
                             Note
                               - output ordered by ts
                             """)

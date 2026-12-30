@@ -164,7 +164,7 @@ public class CastDecimalToStrFunctionFactoryTest extends AbstractCairoTest {
                                     |  0 | Projection      |               |       1 |
                                     |  1 | └─Function Scan | long_sequence |       1 |
                                     --------------------------------------------------
-
+                                    
                                       0 - columns: ['123.45' AS cast]
                                       1 - count: 1
                                     """)
@@ -185,7 +185,7 @@ public class CastDecimalToStrFunctionFactoryTest extends AbstractCairoTest {
                                     |  1 | └─Projection      |               |       1 |
                                     |  2 |   └─Function Scan | long_sequence |       1 |
                                     ----------------------------------------------------
-
+                                    
                                       0 - columns: [value::STRING]
                                       1 - columns: [DECIMAL(5,2) constant AS value]
                                       2 - count: 1

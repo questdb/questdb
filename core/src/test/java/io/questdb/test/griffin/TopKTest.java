@@ -204,7 +204,7 @@ public class TopKTest extends AbstractCairoTest {
                                 |  1 | └─Projection   |               |       1 |
                                 |  2 |   └─Table Scan | lp_top_nested |       1 |
                                 -------------------------------------------------
-
+                                
                                   0 - keys: [x, y]
                                       limit: 2
                                   1 - columns: [b AS x, a AS y]
@@ -232,7 +232,7 @@ public class TopKTest extends AbstractCairoTest {
                                 |  2 |   └─Projection   |               |       1 |
                                 |  3 |     └─Table Scan | lp_top_nested |       1 |
                                 ---------------------------------------------------
-
+                                
                                   0 - columns: [y, x]
                                   1 - keys: [x, y]
                                       limit: 2
@@ -273,7 +273,7 @@ public class TopKTest extends AbstractCairoTest {
                                 |  1 | └─Projection   |               |       1 |
                                 |  2 |   └─Table Scan | lp_top_pruned |       1 |
                                 -------------------------------------------------
-
+                                
                                   0 - keys: [a, b]
                                       limit: 2
                                   1 - columns: [b, a]

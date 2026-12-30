@@ -186,17 +186,23 @@ public final class JoinSpec {
         };
     }
 
-    /** Whether the build has the joined column {@code joinedColumn}. */
+    /**
+     * Whether the build has the joined column {@code joinedColumn}.
+     */
     boolean isBuildColumn(int joinedColumn) {
         return isMasterBuilt == joinedColumn < master.getColumnCount();
     }
 
-    /** The place in its side of a joined column. */
+    /**
+     * The place in its side of a joined column.
+     */
     int sideColumn(int joinedColumn) {
         return joinedColumn < master.getColumnCount() ? joinedColumn : joinedColumn - master.getColumnCount();
     }
 
-    /** The place among the columns that the kernel keeps of column {@code column} of the build. */
+    /**
+     * The place among the columns that the kernel keeps of column {@code column} of the build.
+     */
     private int store(int column) {
         final int index = stored.indexOf(column, 0, stored.size());
         if (index >= 0) {
@@ -515,7 +521,8 @@ public final class JoinSpec {
      */
     boolean returnsBuildRows() {
         return switch (nativeKind) {
-            case NativeJoins.KIND_RIGHT, NativeJoins.KIND_FULL, NativeJoins.KIND_BUILD_SEMI, NativeJoins.KIND_BUILD_ANTI -> true;
+            case NativeJoins.KIND_RIGHT, NativeJoins.KIND_FULL, NativeJoins.KIND_BUILD_SEMI,
+                 NativeJoins.KIND_BUILD_ANTI -> true;
             default -> false;
         };
     }

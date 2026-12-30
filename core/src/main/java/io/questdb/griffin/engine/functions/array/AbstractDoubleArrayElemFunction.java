@@ -435,6 +435,7 @@ public abstract class AbstractDoubleArrayElemFunction extends WeakDimsArrayFunct
      */
     protected void postProcess(int totalFlatLen) {
     }
+
     public interface Factory {
         AbstractDoubleArrayElemFunction newKernel(CairoConfiguration configuration, int position, int type, MemoryTracker tracker);
     }

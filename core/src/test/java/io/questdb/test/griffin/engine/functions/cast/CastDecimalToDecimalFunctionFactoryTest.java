@@ -126,7 +126,7 @@ public class CastDecimalToDecimalFunctionFactoryTest extends BaseFunctionFactory
                         |  1 | └─Projection      |               |       1 |
                         |  2 |   └─Function Scan | long_sequence |       1 |
                         ----------------------------------------------------
-
+                        
                           0 - columns: [value::DECIMAL(4,0)]
                           1 - columns: [DECIMAL(2,0) constant AS value]
                           2 - count: 1
@@ -147,7 +147,7 @@ public class CastDecimalToDecimalFunctionFactoryTest extends BaseFunctionFactory
                         |  1 | └─Projection      |               |       1 |
                         |  2 |   └─Function Scan | long_sequence |       1 |
                         ----------------------------------------------------
-
+                        
                           0 - columns: [value::DECIMAL(4,2)]
                           1 - columns: [DECIMAL(2,0) constant AS value]
                           2 - count: 1
@@ -168,7 +168,7 @@ public class CastDecimalToDecimalFunctionFactoryTest extends BaseFunctionFactory
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [DECIMAL(4,2) constant AS cast]
                           1 - count: 1
                         """)

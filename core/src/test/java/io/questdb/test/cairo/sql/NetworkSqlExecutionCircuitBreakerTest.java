@@ -534,6 +534,56 @@ public class NetworkSqlExecutionCircuitBreakerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSetTimeoutFailOnFirstCheckAndNegativeEdges() throws Exception {
+        assertMemoryLeak(() -> {
+            TestMillisecondClock clock = new TestMillisecondClock(1_000);
+            try (TestNetworkSqlExecutionCircuitBreaker breaker = newBreaker(clock, 100_000)) {
+                breaker.resetTimer();
+                Assert.assertFalse(breaker.checkIfTripped());
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_OK, breaker.getState());
+
+                // TIMEOUT_FAIL_ON_FIRST_CHECK (Long.MIN_VALUE) via setTimeout must not overflow now - timeout.
+                breaker.setTimeout(SqlExecutionCircuitBreaker.TIMEOUT_FAIL_ON_FIRST_CHECK);
+                Assert.assertTrue(breaker.checkIfTripped());
+                Assert.assertTrue(breaker.checkIfTrippedNoThrottle());
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_TIMEOUT, breaker.getState());
+                Assert.assertEquals(0, breaker.getRemainingTimeoutMillis());
+                CairoException ex = Assert.assertThrows(CairoException.class, breaker::statefulThrowExceptionIfTrippedNoThrottle);
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_TIMEOUT, ex.getInterruptionReason());
+
+                // Also must remain 0 remaining after clock advances (no Long.MIN_VALUE - elapsed underflow).
+                clock.millis += 50;
+                Assert.assertEquals(0, breaker.getRemainingTimeoutMillis());
+                Assert.assertTrue(breaker.checkIfTrippedNoThrottle());
+
+                // Negative timeout (-100) must trip immediately when now >= start and under small backward clock skew,
+                // but not when clock jumps backward past |timeout|.
+                breaker.resetTimer();
+                breaker.setTimeout(-100);
+                Assert.assertEquals(0, breaker.getRemainingTimeoutMillis());
+                Assert.assertTrue(breaker.checkIfTrippedNoThrottle());
+                clock.millis -= 50;
+                Assert.assertTrue(breaker.checkIfTrippedNoThrottle());
+                clock.millis -= 100;
+                Assert.assertFalse(breaker.checkIfTrippedNoThrottle());
+
+                // Zero timeout trips strictly when now > start.
+                breaker.resetTimer();
+                breaker.setTimeout(0);
+                Assert.assertFalse(breaker.checkIfTrippedNoThrottle());
+                clock.millis += 1;
+                Assert.assertTrue(breaker.checkIfTrippedNoThrottle());
+
+                // Unset timer never trips even with TIMEOUT_FAIL_ON_FIRST_CHECK.
+                breaker.unsetTimer();
+                breaker.setTimeout(SqlExecutionCircuitBreaker.TIMEOUT_FAIL_ON_FIRST_CHECK);
+                Assert.assertFalse(breaker.checkIfTrippedNoThrottle());
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_OK, breaker.getState());
+            }
+        });
+    }
+
+    @Test
     public void testRemainingTimeoutMillisUnlimited() throws Exception {
         assertMemoryLeak(() -> {
             TestMillisecondClock clock = new TestMillisecondClock(1_000);

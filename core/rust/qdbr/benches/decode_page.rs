@@ -2208,6 +2208,7 @@ fn bench_decode_page_top_rows(c: &mut Criterion) {
                         buffer: &case.page.buffer,
                         descriptor: &case.page.descriptor,
                         position: None,
+                        delta_resume: None,
                     };
                     let page: &'static page::DataPage = Box::leak(Box::new(page));
                     let col_info = case.col_info;
@@ -2255,6 +2256,7 @@ pub fn decode_page_ref(
         buffer: &page.buffer,
         descriptor: &page.descriptor,
         position: None,
+        delta_resume: None,
     };
 
     let dict = dict.map(|d| page::DictPage {

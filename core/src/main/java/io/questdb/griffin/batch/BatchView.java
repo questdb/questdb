@@ -598,7 +598,9 @@ public final class BatchView implements QuietCloseable {
         CairoException.rethrowCleanupFailure(release(keepFixedColumns, null));
     }
 
-    /** Releases the execution storage and folds any owner failures into the primary failure. */
+    /**
+     * Releases the execution storage and folds any owner failures into the primary failure.
+     */
     public @Nullable Throwable release(@Nullable Throwable failure) {
         return release(false, failure);
     }
@@ -786,7 +788,9 @@ public final class BatchView implements QuietCloseable {
         select(input, selection, output, mappingKeys, output.getColumnCount());
     }
 
-    /** Selects the input columns before any values the operator appends to the output. */
+    /**
+     * Selects the input columns before any values the operator appends to the output.
+     */
     public static void select(BatchView input, BatchMapping selection, BatchView output, LongList mappingKeys, int columns) {
         selectRowsFrom(input, selection, output, mappingKeys);
         if (selection.size() > 0) {
@@ -796,7 +800,9 @@ public final class BatchView implements QuietCloseable {
         }
     }
 
-    /** Selects the input columns {@code columns}, in their order. */
+    /**
+     * Selects the input columns {@code columns}, in their order.
+     */
     public static void select(BatchView input, BatchMapping selection, BatchView output, LongList mappingKeys, IntList columns) {
         selectRowsFrom(input, selection, output, mappingKeys);
         if (selection.size() > 0) {

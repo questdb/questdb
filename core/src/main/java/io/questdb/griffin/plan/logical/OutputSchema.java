@@ -306,6 +306,7 @@ public final class OutputSchema implements Mutable {
         }
         isFrozen = true;
     }
+
     public void copyFrom(OutputSchema that) {
         checkMutable();
         if (that != this) {
@@ -335,6 +336,7 @@ public final class OutputSchema implements Mutable {
     public int getCapacity() {
         return columnIds.capacity();
     }
+
     public int getColumnCount() {
         return columnIds.size();
     }

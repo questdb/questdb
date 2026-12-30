@@ -934,8 +934,7 @@ public final class PhysicalProperties {
             case ProjectPlan project -> switch (PlanToFactoryRules.projectionFactory(project)) {
                 case WINDOW, VIRTUAL -> null;
                 case WINDOW_JOIN -> windowJoinTableToken((WindowJoinPlan) project.getChild());
-                case SELECTION ->
-                        isPassThroughProjection(project) ? tableToken(project.getChild()) : null;
+                case SELECTION -> isPassThroughProjection(project) ? tableToken(project.getChild()) : null;
             };
             case SortPlan sort ->
                     sort.getAlgorithm() == SortPlan.Algorithm.INPUT_ORDER ? tableToken(sort.getChild()) : null;
@@ -952,7 +951,8 @@ public final class PhysicalProperties {
                 yield scan != null ? scanTableToken(scan) : null;
             }
             case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _, GuardedReadPlan _,
-                 HorizonJoinPlan _, SampleByPlan _, SetOperationPlan _, SharedReadPlan _, SourceReadPlan _, WindowPlan _ -> null;
+                 HorizonJoinPlan _, SampleByPlan _, SetOperationPlan _, SharedReadPlan _, SourceReadPlan _,
+                 WindowPlan _ -> null;
         };
     }
 
@@ -1003,6 +1003,7 @@ public final class PhysicalProperties {
             }
         }
     }
+
     private static int aggregate(AggregatePlan aggregate) {
         final Capability isKeyed = Capability.of(aggregate.getGroupingExpressions().size() > 0 && !aggregate.hasGroupingSets());
         final HorizonJoinPlan horizon = PlanToFactoryRules.horizonRead(aggregate);
@@ -2272,7 +2273,8 @@ public final class PhysicalProperties {
                 case null -> Capability.UNKNOWN;
             };
             case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _, GuardedReadPlan _,
-                 HorizonJoinPlan _, LatestByPlan _, SampleByPlan _, SetOperationPlan _, SharedReadPlan _, WindowPlan _ -> Capability.NO;
+                 HorizonJoinPlan _, LatestByPlan _, SampleByPlan _, SetOperationPlan _, SharedReadPlan _,
+                 WindowPlan _ -> Capability.NO;
         };
     }
 

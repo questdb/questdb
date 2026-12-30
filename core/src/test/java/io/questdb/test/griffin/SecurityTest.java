@@ -411,14 +411,14 @@ public class SecurityTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |* 2 |   └─Table Scan | base  |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, x, rn]
                               1 - functions: [count() AS rn]
                                   partition by: [x]
                                   order by: [ts]
                                   frame: rows between 1 preceding and current row
                               2 - filter: x > 0
-
+                            
                             Note
                               - output ordered by ts
                             """)

@@ -773,7 +773,9 @@ public class QueryProgress extends AbstractRecordCursorFactory {
             return pageFrameCursor;
         }
 
-        /** Logs the end of the execution, {@code failure} when it failed, and unregisters it. Returns {@code cleanup}. */
+        /**
+         * Logs the end of the execution, {@code failure} when it failed, and unregisters it. Returns {@code cleanup}.
+         */
         private @Nullable Throwable unregisterAndCleanup(@Nullable Throwable failure, @Nullable Throwable cleanup) {
             final SqlExecutionContext context = executionContext;
             if (context == null) {
@@ -1283,7 +1285,9 @@ public class QueryProgress extends AbstractRecordCursorFactory {
                 base().toTop();
             }
 
-            /** Closes a cursor whose open or read failed with {@code th}. */
+            /**
+             * Closes a cursor whose open or read failed with {@code th}.
+             */
             void closeFailed(Throwable th) {
                 final Throwable cleanup = close0(th);
                 if (cleanup != null) {

@@ -81,7 +81,8 @@ final class JoinKeyProjection implements OptimiserPass {
             readSource = MANY_SOURCES;
             yield TreeWalk.STOP;
         }
-        case BindVariableExpression _, ConstantExpression _, FunctionExpression _, TypeExpression _ -> TreeWalk.CONTINUE;
+        case BindVariableExpression _, ConstantExpression _, FunctionExpression _, TypeExpression _ ->
+                TreeWalk.CONTINUE;
     };
     private int rightId;
     private int rightSource;

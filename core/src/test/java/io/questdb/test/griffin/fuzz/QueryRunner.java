@@ -833,8 +833,8 @@ public class QueryRunner {
             final boolean discardedEarly = outcome.isBatchPlan
                     ? outcome.hasBatchLimitStop || query.hasEarlyStop()
                     : parallel && (outcome.hasPushedLimit
-                    || outcome.hasEarlyExitGroupBy
-                    || (Chars.containsLowerCase(sql, "limit") && !outcome.hasBlockingAggregation));
+                                   || outcome.hasEarlyExitGroupBy
+                                   || (Chars.containsLowerCase(sql, "limit") && !outcome.hasBlockingAggregation));
             if (faultFired && type != FaultType.FILE && !discardedEarly) {
                 return Result.failed(sql, new AssertionError(
                         "fault " + type + " fired but the query returned a result (swallowed): " + sql));
@@ -3636,7 +3636,9 @@ public class QueryRunner {
         }
     }
 
-    /** Includes the final empty line when the encoding ends in a newline. */
+    /**
+     * Includes the final empty line when the encoding ends in a newline.
+     */
     private static final class EncodedLines {
         private final FlyweightCharSequence line = new FlyweightCharSequence();
         private final CharSequence rows;

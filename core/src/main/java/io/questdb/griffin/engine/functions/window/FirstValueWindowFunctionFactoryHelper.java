@@ -143,6 +143,7 @@ public class FirstValueWindowFunctionFactoryHelper {
         }
         throw SqlException.$(position, "function not implemented for given window parameters");
     }
+
     static Function newInstance(
             int position,
             ObjList<Function> args,

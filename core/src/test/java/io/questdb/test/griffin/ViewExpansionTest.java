@@ -101,7 +101,7 @@ public class ViewExpansionTest extends AbstractCairoTest {
                             |  0 | Projection   |              |       1 |
                             |* 1 | └─Table Scan | lp_view_base |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [id]
                               1 - filter: active AND id > 1
                             """ : """
@@ -304,7 +304,7 @@ public class ViewExpansionTest extends AbstractCairoTest {
                                 |  0 | Projection   |              |       1 |
                                 |* 1 | └─Table Scan | lp_view_base |       1 |
                                 ----------------------------------------------
-
+                                
                                   0 - columns: [id]
                                   1 - filter: active
                                 """ : """
@@ -408,7 +408,8 @@ public class ViewExpansionTest extends AbstractCairoTest {
                     // Translate legacy operator names to BATCH equivalents; BATCH uses Asof Join Frame Lookup
                     // regardless of legacy asof_dense/asof_linear hints.
                     switch (algorithm) {
-                        case "AsOf Join Fast", "AsOf Join Dense", "AsOf Join Light" -> TestUtils.assertContains(planText, "Asof Join Frame Lookup");
+                        case "AsOf Join Fast", "AsOf Join Dense", "AsOf Join Light" ->
+                                TestUtils.assertContains(planText, "Asof Join Frame Lookup");
                         case "GroupBy vectorized" -> TestUtils.assertContains(planText, "Group By");
                         case "Interval backward scan" -> {
                             TestUtils.assertContains(planText, "Interval Scan");

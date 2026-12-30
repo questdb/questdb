@@ -257,12 +257,12 @@ public class ScalarSubqueryBoundNestingDepthTest extends AbstractCairoTest {
                             |  3 |     └─Limit        |       |       1 |
                             |  4 |       └─Table Scan | t     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - intervals: dateadd('h', 1, ts) >= (subquery #1)
                                   filter: dateadd('h', 1, ts) >= (subquery #1)
                               2 - values: [min(ts)]
                               3 - limit: 1
-
+                            
                             Note
                               - output ordered by ts
                             """)

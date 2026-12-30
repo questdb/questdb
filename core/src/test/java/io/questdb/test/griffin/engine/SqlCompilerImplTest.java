@@ -3055,7 +3055,7 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                             |  0 | Projection      |               |       1 |
                             |  1 | └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: ['d' < rnd_varchar('d', 'cd', null) AS column]
                               1 - count: 5
                             """)
@@ -3074,7 +3074,7 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                             |  0 | Projection      |               |       1 |
                             |  1 | └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: ['d' <= rnd_varchar('d', 'cd', null) AS column]
                               1 - count: 5
                             """)
@@ -3093,7 +3093,7 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                             |  0 | Projection      |               |       1 |
                             |  1 | └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: ['d' > rnd_varchar('d', 'cd', null) AS column]
                               1 - count: 5
                             """)
@@ -3112,7 +3112,7 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                             |  0 | Projection      |               |       1 |
                             |  1 | └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: ['d' >= rnd_varchar('d', 'cd', null) AS column]
                               1 - count: 5
                             """)
@@ -3131,7 +3131,7 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                             |  0 | Projection      |               |       1 |
                             |  1 | └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [rnd_varchar('d', 'cd', null) > 'd' AS column]
                               1 - count: 5
                             """)
@@ -3150,7 +3150,7 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                             |  0 | Projection      |               |       1 |
                             |  1 | └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [rnd_varchar('d', 'cd', null) >= 'd' AS column]
                               1 - count: 5
                             """)
@@ -3169,7 +3169,7 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                             |  0 | Projection      |               |       1 |
                             |  1 | └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [rnd_varchar('d', 'cd', null) > rnd_varchar('d', 'cd', null) AS column]
                               1 - count: 5
                             """)
@@ -3188,7 +3188,7 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                             |  0 | Projection      |               |       1 |
                             |  1 | └─Function Scan | long_sequence |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [rnd_varchar('d', 'cd', null) >= rnd_varchar('d', 'cd', null) AS column]
                               1 - count: 5
                             """)
@@ -5549,13 +5549,13 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                             |  6 |   └─Hash Build             |       |       1 |
                             |  7 |     └─Table Scan           | tab   |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - condition: T2.created = T3.created
                               2 - filter: T1.created < T2.created
                               3 - limit: 0
                               5 - filter: T2.created IN (now(), now())
-
+                            
                             Note
                               - operation 2 builds the input that reports fewer rows when it executes and probes the other
                               - operation 6 counts matches per key
@@ -7556,7 +7556,7 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                             |  8 |       └─Limit        |       |       1 |
                             |  9 |         └─Table Scan | tab   |       1 |
                             -----------------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - filter: T1.created < T2.created
                               3 - condition: T2.created = T3.created
@@ -7622,12 +7622,12 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                             |  5 |     └─Build               |       |       1 |
                             |  6 |       └─Table Scan        | tab   |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - columns: [T1.created]
                               1 - filter: T2.created IS NULL OR T2.created::LONG > 0
                               2 - filter: T1.created < T2.created
                               3 - limit: -1
-
+                            
                             Note
                               - output ordered by created
                             """)
@@ -7797,7 +7797,7 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                             |  13 |       └─Limit                 |       |       1 |
                             |  14 |         └─Table Scan          | tab   |       1 |
                             ---------------------------------------------------------
-
+                            
                                0 - columns: [T1.value, T2.value AS value1, T3.value AS value2, T4.value AS value3]
                                1 - filter: T4.created IS NULL
                                2 - filter: T3.created < T4.created
@@ -8324,13 +8324,13 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                             |  6 |   └─Hash Build             |       |       1 |
                             |  7 |     └─Table Scan           | tab   |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - condition: T2.created = T3.created
                               2 - filter: T1.created < T2.created
                               3 - limit: 0
                               5 - filter: T2.created IN (now(), now())
-
+                            
                             Note
                               - operation 2 builds the input that reports fewer rows when it executes and probes the other
                               - operation 6 counts matches per key
@@ -8393,7 +8393,7 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                             |  4 |     └─Limit             |       |       1 |
                             |  5 |       └─Table Scan      | tab   |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [T1.created]
                               1 - filter: T1.created < T2.created
                               2 - filter: T2.created IS NULL OR T2.created::LONG > 0
@@ -8572,7 +8572,7 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                             |  13 |         └─Limit               |       |       1 |
                             |  14 |           └─Table Scan        | tab   |       1 |
                             ---------------------------------------------------------
-
+                            
                                0 - columns: [T1.value, T2.value AS value1, T3.value AS value2, T4.value AS value3]
                                1 - filter: T3.created < T4.created
                                2 - filter: T4.created IS NULL

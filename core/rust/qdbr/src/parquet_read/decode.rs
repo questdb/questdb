@@ -7852,10 +7852,7 @@ mod tests {
         // So does a corrupt one.
         let corrupt = codec_page(Compression::Zstd, &zstd[..zstd.len() / 2], 1000, None);
         let err = decompress_sliced_data(&corrupt, &mut buffer, &mut None).unwrap_err();
-        assert!(
-            err.to_string().contains("could not decompress ZSTD page"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("zstd: "), "{err}");
 
         // A size no allocation can hold fails cleanly instead of aborting.
         for codec in [Compression::Zstd, Compression::Lz4Raw] {

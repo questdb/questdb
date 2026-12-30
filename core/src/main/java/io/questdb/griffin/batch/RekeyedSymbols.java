@@ -52,7 +52,9 @@ public final class RekeyedSymbols extends CastStrToSymbolFunctionFactory.Func {
         super(StrConstant.NULL);
     }
 
-    /** The operator computes the key of each row, and a key has its text without the row. */
+    /**
+     * The operator computes the key of each row, and a key has its text without the row.
+     */
     @Override
     public boolean supportsKeyValueAccess() {
         return true;

@@ -253,7 +253,9 @@ public class SqlFilterGenerationOwnershipTest extends AbstractCairoTest {
                     final RuntimeException failure = new RuntimeException("visit source");
                     compiler.generateExecutionModel(sql, sqlExecutionContext);
                     final RuntimeException actual = Assert.assertThrows(RuntimeException.class, () ->
-                            compiler.collectTableDependencies(dependencies, source -> { throw failure; }));
+                            compiler.collectTableDependencies(dependencies, source -> {
+                                throw failure;
+                            }));
                     Assert.assertSame(failure, actual);
                     Assert.assertTrue(OwnershipFixture.hasSuppressed(actual, table.closeFailure));
                     fixture.assertNoTableCursorOpened();

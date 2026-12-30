@@ -45,7 +45,9 @@ import java.util.regex.Pattern;
  * value, to nothing and into documents that are no JSON.
  */
 public class NativeJsonExpressionTest extends AbstractCairoTest {
-    /** A string that is ASCII but for a character it writes as an escape. */
+    /**
+     * A string that is ASCII but for a character it writes as an escape.
+     */
     private static final Pattern ASCII_ESCAPE = Pattern.compile("\"[\\p{ASCII}&&[^\"]]*\\\\u(?!00[0-7]|[dD][89a-fA-F])[0-9a-fA-F]{4}");
     private static final String COLUMNS = "v, s, n";
     private static final String[] TYPES = {
@@ -138,12 +140,16 @@ public class NativeJsonExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** Compares the engine with the batch engine's kernels on {@code SELECT <projection> FROM t}. */
+    /**
+     * Compares the engine with the batch engine's kernels on {@code SELECT <projection> FROM t}.
+     */
     private static void compare(String projection) throws Exception {
         new NativeExpressionComparison(sqlExecutionContext, COLUMNS, "t").compare(projection);
     }
 
-    /** Compares the engine with {@code expected}, the value of the only row, where the batch engine's kernel has another. */
+    /**
+     * Compares the engine with {@code expected}, the value of the only row, where the batch engine's kernel has another.
+     */
     private static void compareWith(String projection, String expected) throws Exception {
         final ObjList<ObjList<String>> rows = new ObjList<>();
         rows.add(new ObjList<>(expected));

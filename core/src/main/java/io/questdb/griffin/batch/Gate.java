@@ -45,7 +45,9 @@ final class Gate implements SegmentPreparation, QuietCloseable {
     private boolean isPassable;
     private boolean isPredicateStarted;
 
-    /** Takes {@code predicate}, which reads no column. */
+    /**
+     * Takes {@code predicate}, which reads no column.
+     */
     Gate(Function predicate, boolean waitsForWal) {
         this.predicate = predicate;
         this.waitsForWal = waitsForWal;

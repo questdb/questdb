@@ -3339,14 +3339,15 @@ public class FunctionBinderTest extends AbstractCairoTest {
             return Constants.getTypeConstant(FunctionFactoryDescriptor.toTypeTag(flags) == ColumnType.VAR_ARG ? ColumnType.INT : type);
         }
         return switch (ColumnType.tagOf(type)) {
-            case ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL -> new StrConstant(switch (descriptor.getName()) {
-                case "=" -> "1";
-                case "date_trunc" -> "day";
-                case "extract" -> "year";
-                case "timestamp_ceil", "timestamp_floor" -> "d";
-                case "to_date", "to_timestamp", "to_timestamp_ns", "to_str" -> "yyyy-MM-dd";
-                default -> "a";
-            });
+            case ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL ->
+                    new StrConstant(switch (descriptor.getName()) {
+                        case "=" -> "1";
+                        case "date_trunc" -> "day";
+                        case "extract" -> "year";
+                        case "timestamp_ceil", "timestamp_floor" -> "d";
+                        case "to_date", "to_timestamp", "to_timestamp_ns", "to_str" -> "yyyy-MM-dd";
+                        default -> "a";
+                    });
             case ColumnType.BOOLEAN -> BooleanConstant.TRUE;
             case ColumnType.INT -> new IntConstant(1);
             case ColumnType.LONG -> new LongConstant(1);

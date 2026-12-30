@@ -623,7 +623,7 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - filter: ts > (subquery #1)
                               2 - columns: [null AS null]
                               3 - count: 1
@@ -650,7 +650,7 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - filter: ts <= (subquery #1)
                               2 - columns: [null AS null]
                               3 - count: 1
@@ -677,7 +677,7 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - filter: ts > (subquery #1)
                               2 - columns: [1773100800000000::TIMESTAMP AS cast]
                               3 - count: 1
@@ -704,7 +704,7 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - filter: ts <= (subquery #1)
                               2 - columns: ['2014-09-03' AS cast]
                               3 - count: 1
@@ -731,7 +731,7 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - filter: ts > (subquery #1)
                               2 - columns: ['2020-02-21' AS cast]
                               3 - count: 1
@@ -758,7 +758,7 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - filter: ts <= (subquery #1)
                               2 - columns: ['2020-02-21' AS cast]
                               3 - count: 1
@@ -786,7 +786,7 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - filter: ts::VARCHAR::TIMESTAMP > (subquery #1)
                               2 - columns: [null AS null]
                               3 - count: 1
@@ -813,7 +813,7 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - filter: ts::VARCHAR::TIMESTAMP > (subquery #1)
                               2 - columns: [1773100800000000::TIMESTAMP AS cast]
                               3 - count: 1
@@ -840,7 +840,7 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - filter: ts::VARCHAR::TIMESTAMP > (subquery #1)
                               2 - columns: ['2014-09-03' AS cast]
                               3 - count: 1
@@ -867,7 +867,7 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - filter: ts::VARCHAR::TIMESTAMP > (subquery #1)
                               2 - columns: ['2020-02-21' AS cast]
                               3 - count: 1

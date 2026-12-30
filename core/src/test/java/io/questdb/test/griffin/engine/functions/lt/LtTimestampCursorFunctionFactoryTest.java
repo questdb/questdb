@@ -647,7 +647,7 @@ public class LtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - filter: ts::STRING::TIMESTAMP < (subquery #1)
                               2 - columns: [null AS null]
                               3 - count: 1
@@ -674,7 +674,7 @@ public class LtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - filter: ts::STRING::TIMESTAMP < (subquery #1)
                               2 - columns: [1::TIMESTAMP AS cast]
                               3 - count: 1
@@ -701,7 +701,7 @@ public class LtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - filter: ts::STRING::TIMESTAMP < (subquery #1)
                               2 - columns: ['2015-03-11' AS cast]
                               3 - count: 1
@@ -728,7 +728,7 @@ public class LtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - filter: ts::STRING::TIMESTAMP < (subquery #1)
                               2 - columns: ['2015-03-12' AS cast]
                               3 - count: 1
@@ -757,7 +757,7 @@ public class LtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - filter: ts < (subquery #1)
                               2 - columns: [null AS null]
                               3 - count: 1
@@ -784,7 +784,7 @@ public class LtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - filter: ts < (subquery #1)
                               2 - columns: [1::TIMESTAMP AS cast]
                               3 - count: 1
@@ -811,7 +811,7 @@ public class LtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - filter: ts < (subquery #1)
                               2 - columns: ['2015-03-11' AS cast]
                               3 - count: 1
@@ -838,7 +838,7 @@ public class LtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - filter: ts < (subquery #1)
                               2 - columns: ['2015-03-12' AS cast]
                               3 - count: 1

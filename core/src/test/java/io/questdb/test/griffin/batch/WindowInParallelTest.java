@@ -188,7 +188,9 @@ public class WindowInParallelTest extends AbstractCairoTest {
         assertOnWorkers((compiler, context) -> assertFailures(failing, compiler, context), 5_000);
     }
 
-    /** The first row that fails is one of many morsels, whose partitions the drivers compute one after another or side by side. */
+    /**
+     * The first row that fails is one of many morsels, whose partitions the drivers compute one after another or side by side.
+     */
     @Test
     public void testFailuresOfStreamsAreThoseOfLegacy() throws Exception {
         final String[] failing = {
@@ -295,7 +297,9 @@ public class WindowInParallelTest extends AbstractCairoTest {
         assertOnWorkers((compiler, context) -> assertRunsOutOfMemory(sql, new long[]{1 << 20, 8 << 20}, compiler, context), 300_000);
     }
 
-    /** Partitions that lttb cuts into ranges, which the drivers share, and whose points sdt follows in several rounds. */
+    /**
+     * Partitions that lttb cuts into ranges, which the drivers share, and whose points sdt follows in several rounds.
+     */
     @Test
     public void testSubsampleOfLargePartitions() throws Exception {
         final int rows = 1_200_000;

@@ -243,7 +243,7 @@ public class UuidTest extends AbstractCairoTest {
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [UUID constant AS u, UUID constant AS n]
                           1 - count: 1
                         """)

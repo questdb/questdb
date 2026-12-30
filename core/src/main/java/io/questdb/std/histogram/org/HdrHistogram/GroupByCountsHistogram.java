@@ -27,7 +27,9 @@ package io.questdb.std.histogram.org.HdrHistogram;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.griffin.engine.groupby.GroupByLongArray;
 
-/** The ordinary HDR bins backed by the query's group-by arena. */
+/**
+ * The ordinary HDR bins backed by the query's group-by arena.
+ */
 final class GroupByCountsHistogram extends Histogram {
     private final GroupByLongArray bins;
 

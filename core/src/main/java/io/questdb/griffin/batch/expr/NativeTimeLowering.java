@@ -70,17 +70,23 @@ import io.questdb.std.str.StringSink;
  * </ul>
  */
 final class NativeTimeLowering {
-    /** A longer list of constants is a list the execution sets: it takes no instructions of the program. */
+    /**
+     * A longer list of constants is a list the execution sets: it takes no instructions of the program.
+     */
     private static final int MAX_CONSTANT_RANGES = 1024;
     private static final int READ_CEIL = 2;
-    /** Not the reading of a comparison: the text converts implicitly. */
+    /**
+     * Not the reading of a comparison: the text converts implicitly.
+     */
     private static final int READ_CONVERSION = 0;
     private static final int READ_FLOOR = 1;
 
     private NativeTimeLowering() {
     }
 
-    /** Writes {@code call} and returns its instruction, or -1 when it lowers as any other call. */
+    /**
+     * Writes {@code call} and returns its instruction, or -1 when it lowers as any other call.
+     */
     static int lower(FunctionExpression call, NativeLoweringScope scope) throws SqlException {
         final FunctionFactory implementation = call.getOverload().getImplementation();
         final int type = call.getDataType();
@@ -133,7 +139,9 @@ final class NativeTimeLowering {
         return write("BETWEEN", call, call.getDataType(), 3, scope);
     }
 
-    /** A comparison of an instant with text that reads as the values around the instant it spells, or -1 for any other. */
+    /**
+     * A comparison of an instant with text that reads as the values around the instant it spells, or -1 for any other.
+     */
     private static int comparison(FunctionExpression call, ScalarLowering.Operation operation, NativeLoweringScope scope) throws SqlException {
         final boolean isSwapped = call.getOverload().isSwapped();
         final BoundExpression left = call.argumentAt(isSwapped ? 1 : 0);
@@ -183,7 +191,9 @@ final class NativeTimeLowering {
         scope.argument(scope.writer().bind(slot, ColumnType.INTERVAL_RAW, BoundExpression.RUNTIME_CONSTANT));
     }
 
-    /** The day of TODAY, TOMORROW or YESTERDAY in the precision of {@code intervalType}. */
+    /**
+     * The day of TODAY, TOMORROW or YESTERDAY in the precision of {@code intervalType}.
+     */
     private static int day(FunctionExpression call, int intervalType, NativeLoweringScope scope) throws SqlException {
         now(IntervalUtils.getTimestampTypeByIntervalType(intervalType), scope);
         final int count = call.getArgumentCount();
@@ -337,7 +347,9 @@ final class NativeTimeLowering {
         return scope.writer().constant(type, 0, 0, start, end, BoundExpression.CONSTANT);
     }
 
-    /** Whether {@code expression} is TODAY, TOMORROW or YESTERDAY. */
+    /**
+     * Whether {@code expression} is TODAY, TOMORROW or YESTERDAY.
+     */
     private static boolean isDay(BoundExpression expression) {
         if (!(expression instanceof FunctionExpression call) || call.getOverload().getScalarLowering() == null) {
             return false;
@@ -348,7 +360,9 @@ final class NativeTimeLowering {
         };
     }
 
-    /** Whether {@code element}, an element of an IN, has one value for all rows. */
+    /**
+     * Whether {@code element}, an element of an IN, has one value for all rows.
+     */
     private static boolean isFixed(BoundExpression element) {
         return (element.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) != 0
                 && PlanRules.hasNoInputRow(element);
@@ -359,13 +373,17 @@ final class NativeTimeLowering {
         return implementation instanceof InTimestampTimestampFunctionFactory && implementation.getPolicyVariant() == implementation;
     }
 
-    /** Whether the value is text that a comparison with a value of {@code otherType} reads when the expression opens. */
+    /**
+     * Whether the value is text that a comparison with a value of {@code otherType} reads when the expression opens.
+     */
     private static boolean isRuntimeText(BoundExpression e, int otherType) {
         return ColumnType.isTimestamp(otherType) && ColumnType.isVarcharOrString(e.getDataType())
                 && (e.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0 && PlanRules.hasNoInputRow(e);
     }
 
-    /** Whether {@code constant} is text whose intervals follow the clock. */
+    /**
+     * Whether {@code constant} is text whose intervals follow the clock.
+     */
     private static boolean isTickText(ConstantExpression constant, Function value) {
         if (!ColumnType.isVarcharOrString(constant.getDataType())) {
             return false;
@@ -378,7 +396,9 @@ final class NativeTimeLowering {
         return text != null && InTimestampTimestampFunctionFactory.containsDateVariable(text);
     }
 
-    /** Adds the clock of the execution as the next argument, a timestamp of {@code type}. */
+    /**
+     * Adds the clock of the execution as the next argument, a timestamp of {@code type}.
+     */
     private static void now(int type, NativeLoweringScope scope) {
         scope.argument(scope.writer().bind(scope.bindings().slot(NativeSlot.now(type)), type, BoundExpression.RUNTIME_CONSTANT));
     }
@@ -402,7 +422,9 @@ final class NativeTimeLowering {
         return range("TEMPORAL_RANGE", text, operandType, comparedType, position, isLenient, scope);
     }
 
-    /** As the range above, for text that is no constant, by the operation {@code name}. */
+    /**
+     * As the range above, for text that is no constant, by the operation {@code name}.
+     */
     private static int range(String name, BoundExpression text, int operandType, int comparedType, int position, boolean isLenient, NativeLoweringScope scope) throws SqlException {
         argument(text, scope);
         scope.writer().immediate(position);
@@ -471,7 +493,9 @@ final class NativeTimeLowering {
         return write("EQ_TEMPORAL", call, call.getDataType(), 2, scope);
     }
 
-    /** Adds a side of an equality or an endpoint of a BETWEEN that compares in {@code comparedType}. */
+    /**
+     * Adds a side of an equality or an endpoint of a BETWEEN that compares in {@code comparedType}.
+     */
     private static void temporalSide(BoundExpression side, int comparedType, NativeLoweringScope scope) throws SqlException {
         if (hasTemporalCeil(side)) {
             final FunctionExpression call = (FunctionExpression) side;
@@ -483,7 +507,9 @@ final class NativeTimeLowering {
         }
     }
 
-    /** Text a comparison or a parameter reads as one value. */
+    /**
+     * Text a comparison or a parameter reads as one value.
+     */
     private static int temporalText(FunctionExpression call, NativeLoweringScope scope) throws SqlException {
         final FunctionFactory factory = call.getOverload().getImplementation();
         final boolean isCeil = factory.getSignature().contains("_ceil(");
@@ -508,7 +534,9 @@ final class NativeTimeLowering {
         return write("TEMPORAL_TEXT", text, type, 1, scope);
     }
 
-    /** The ranges of the only text of an IN, which it searches as intervals. */
+    /**
+     * The ranges of the only text of an IN, which it searches as intervals.
+     */
     private static void textRanges(
             BoundExpression text,
             Function value,
@@ -569,7 +597,9 @@ final class NativeTimeLowering {
         return signature.contains("_exact(") || signature.contains("_floor(") || signature.contains("_symmetric(");
     }
 
-    /** The value of {@code type} that a comparison reads constant text as, see {@link #temporalText}. */
+    /**
+     * The value of {@code type} that a comparison reads constant text as, see {@link #temporalText}.
+     */
     static long readConstantTemporal(ConstantExpression constant, int type, int position, boolean isCeil, boolean isLenient) throws SqlException {
         final boolean isVarchar = ColumnType.isVarchar(constant.getDataType());
         return readConstantTemporal(constant, isVarchar, ComparedInstant.getDriver(type), position, isCeil, isLenient, new ComparedInstant());

@@ -58,7 +58,9 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicInteger;
 
-/** Checks the aggregate declarations of the registered factories and their SQL results. */
+/**
+ * Checks the aggregate declarations of the registered factories and their SQL results.
+ */
 public class AggregateLoweringTest extends AbstractCairoTest {
     // the tests that share the calls of the routed signatures, which run for minutes
     private static final int ROUTED_PARTS = 4;
@@ -328,9 +330,11 @@ public class AggregateLoweringTest extends AbstractCairoTest {
                             + "RANGE BETWEEN 3 seconds PRECEDING AND 1 second PRECEDING EXCLUDE PREVAILING";
                     legacyCalls.set(0);
                     switch (entry.getValue()) {
-                        case SPARKLINE -> assertRejected(window, call, "sparkline() requires the base query to provide ascending designated timestamp order");
+                        case SPARKLINE ->
+                                assertRejected(window, call, "sparkline() requires the base query to provide ascending designated timestamp order");
                         // A WINDOW JOIN designates the master's time. The aggregate takes the slave's timestamp.
-                        case TWAP -> assertRejected(window, call, "twap() requires the table's designated timestamp as the second argument");
+                        case TWAP ->
+                                assertRejected(window, call, "twap() requires the table's designated timestamp as the second argument");
                         default -> assertBatchMatchesLegacy(window, isAdding(entry.getValue()));
                     }
                     Assert.assertEquals(window, 0, legacyCalls.get());
@@ -455,8 +459,10 @@ public class AggregateLoweringTest extends AbstractCairoTest {
      */
     private static boolean isAdding(AggregateLowering.Family family) {
         return switch (family) {
-            case AVG, CORR, COVAR_POP, COVAR_SAMP, GEOMEAN, KSUM, KURTOSIS_POP, KURTOSIS_SAMP, NSUM, REGR_INTERCEPT, REGR_R2, REGR_SLOPE,
-                 SKEWNESS_POP, SKEWNESS_SAMP, STDDEV_POP, STDDEV_SAMP, SUM, VAR_POP, VAR_SAMP, VWAP, WEIGHTED_AVG -> true;
+            case AVG, CORR, COVAR_POP, COVAR_SAMP, GEOMEAN, KSUM, KURTOSIS_POP, KURTOSIS_SAMP, NSUM, REGR_INTERCEPT,
+                 REGR_R2, REGR_SLOPE,
+                 SKEWNESS_POP, SKEWNESS_SAMP, STDDEV_POP, STDDEV_SAMP, SUM, VAR_POP, VAR_SAMP, VWAP, WEIGHTED_AVG ->
+                    true;
             default -> false;
         };
     }

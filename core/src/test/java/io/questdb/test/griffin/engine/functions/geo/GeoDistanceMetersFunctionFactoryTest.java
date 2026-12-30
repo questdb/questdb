@@ -154,7 +154,7 @@ public class GeoDistanceMetersFunctionFactoryTest extends AbstractCairoTest {
                             |  0 | Projection   |        |       1 |
                             |  1 | └─Table Scan | points |       1 |
                             ----------------------------------------
-
+                            
                               0 - columns: [lat, lon, geo_distance_meters(40.0, -73.0, lat, lon)]
                             """)
                     .assertsPlan("""
@@ -335,10 +335,10 @@ public class GeoDistanceMetersFunctionFactoryTest extends AbstractCairoTest {
                                         |  1 | S1  | └─Partial Group By |        |       4 |
                                         |* 2 | S1  |   └─Table Scan     | points |       4 |
                                         ----------------------------------------------------
-
+                                        
                                           0 - values: [count()]
                                           2 - filter: geo_distance_meters(40.0, -73.0, lat, lon) < 5000.0
-
+                                        
                                         Note
                                           - operation 0 merges partial groups
                                         """ : """
@@ -348,7 +348,7 @@ public class GeoDistanceMetersFunctionFactoryTest extends AbstractCairoTest {
                                         |  0 | Group By     |        |       1 |
                                         |* 1 | └─Table Scan | points |       1 |
                                         ----------------------------------------
-
+                                        
                                           0 - values: [count()]
                                           1 - filter: geo_distance_meters(40.0, -73.0, lat, lon) < 5000.0
                                         """)

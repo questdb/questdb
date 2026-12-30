@@ -106,6 +106,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongPredicate;
+
 /**
  * Shared driver helpers for the live view tests. Every test in this package advances a live view by
  * hand-driving a {@link LiveViewRefreshJob} rather than running a worker pool, so each of them needs

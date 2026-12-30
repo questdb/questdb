@@ -148,7 +148,7 @@ public class Long256ImplicitConversionTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [k]
                               1 - filter: l IN (1)
                             """)

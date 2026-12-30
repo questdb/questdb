@@ -69,8 +69,8 @@ use crate::parquet_write::schema::{
     ParquetEncodingConfig, Partition,
 };
 use crate::parquet_write::spill::{
-    ActiveBlockSlice, MergeColScratch, RowPick, SpillColKind, SpillColSlice, SpillFileHandle,
-    SpillMergeCursor, SpillRunMeta, SpillWriter, SPILL_MAX_BLOCK_RAW_BYTES,
+    ActiveBlockSlice, GroupedPicks, MergeColScratch, RowPick, SpillColKind, SpillColSlice,
+    SpillFileHandle, SpillMergeCursor, SpillRunMeta, SpillWriter, SPILL_MAX_BLOCK_RAW_BYTES,
 };
 use crate::parquet_write::varchar::{
     HEADER_FLAGS_WIDTH, HEADER_FLAG_ASCII, HEADER_FLAG_INLINED, HEADER_FLAG_NULL,
@@ -3419,8 +3419,9 @@ impl DirectParquetSink {
     }
 
     /// Streams K-way merged sorted chunks across spilled per-worker sinks directly into
-    /// native `.attachable` column files (`<col>.d` and `<col>.i`) in parallel, holding at
-    /// most 2 open FDs and ~25 MiB RAM per active partition.
+    /// native `.attachable` column files (`<col>.d` and `<col>.i`) in parallel across both
+    /// partitions (LPT-ordered) and columns, holding at most 1 open output FD per active Rayon
+    /// worker thread (`<= num_threads` output FDs total, independent of column count).
     pub(crate) fn write_merged_spilled_native(
         mut workers: Vec<DirectParquetSink>,
         worker_sym_remaps: &[Vec<Option<AcVec<i32>>>],
@@ -3449,31 +3450,87 @@ impl DirectParquetSink {
         let num_cols = specs.len();
         let col_kinds: Vec<SpillColKind> = specs.iter().map(spill_col_kind_of).collect();
         let col_remaps = transpose_worker_sym_remaps(worker_sym_remaps, num_cols)?;
+        let is_tight_budget = spill_threshold > 0 && spill_threshold < 8 * 1024 * 1024;
+        let parallel_cols = !is_tight_budget && num_cols >= 2;
 
-        type NativeSpillWorkItem = (i64, PathBuf, Vec<(usize, SpillRunMeta)>);
+        struct NativeSpillWorkItem {
+            dest_dir: PathBuf,
+            runs: Vec<(usize, SpillRunMeta)>,
+            total_rows: usize,
+        }
+
+        struct NativeColWorkerScratch {
+            out_data: AcVec<u8>,
+            out_aux: AcVec<u8>,
+            out_aux_i64: AcVec<i64>,
+            scratch: MergeColScratch,
+            shifted_i64_buf: AcVec<u8>,
+        }
+
+        impl NativeColWorkerScratch {
+            fn new(allocator: &QdbAllocator) -> Self {
+                Self {
+                    out_data: AcVec::new_in(allocator.clone()),
+                    out_aux: AcVec::new_in(allocator.clone()),
+                    out_aux_i64: AcVec::new_in(allocator.clone()),
+                    scratch: MergeColScratch::new(allocator.clone()),
+                    shifted_i64_buf: AcVec::new_in(allocator.clone()),
+                }
+            }
+        }
+
         let mut work_items: Vec<NativeSpillWorkItem> = Vec::with_capacity(part_ts_order.len());
         for (&part_ts, dest_dir) in part_ts_order.iter().zip(part_dest_dirs.iter()) {
             let runs = by_part_ts.remove(&part_ts).unwrap_or_default();
-            work_items.push((part_ts, dest_dir.clone(), runs));
-        }
-
-        let write_one = |(_part_ts, dest_dir, runs): NativeSpillWorkItem| -> ParquetResult<()> {
             let total_rows: usize = runs.iter().map(|(_, r)| r.total_rows).sum();
+            work_items.push(NativeSpillWorkItem { dest_dir: dest_dir.clone(), runs, total_rows });
+        }
+        // LPT (Longest Processing Time first): launch the heaviest partitions first so skewed
+        // workloads start them at t=0 and avoid single-partition tail stragglers.
+        work_items.sort_by_key(|a| std::cmp::Reverse(a.total_rows));
+
+        let write_one = |item: NativeSpillWorkItem| -> ParquetResult<()> {
+            if let Some(flag) = cancel_flag {
+                if flag.load(Ordering::Relaxed) {
+                    return Err(fmt_err!(Unsupported, "native spill write cancelled"));
+                }
+            }
+            let total_rows = item.total_rows;
             if total_rows == 0 {
                 return Ok(());
             }
             const NATIVE_STREAM_CHUNK_ROWS: usize = 65_536;
             let part_chunk_rows = total_rows.min(NATIVE_STREAM_CHUNK_ROWS);
-            let mut cursor =
-                SpillMergeCursor::new(&handles, num_cols, ts_col_idx, runs, allocator.clone())?;
+            let mut cursor = SpillMergeCursor::new(
+                &handles,
+                num_cols,
+                ts_col_idx,
+                item.runs,
+                allocator.clone(),
+            )?;
+            let col_d_paths: Vec<PathBuf> = specs
+                .iter()
+                .map(|s| item.dest_dir.join(format!("{}.d", s.name)))
+                .collect();
+            let col_i_paths: Vec<Option<PathBuf>> = specs
+                .iter()
+                .zip(col_kinds.iter())
+                .map(|(s, kind)| match kind {
+                    SpillColKind::Varchar | SpillColKind::String | SpillColKind::Binary => {
+                        Some(item.dest_dir.join(format!("{}.i", s.name)))
+                    }
+                    SpillColKind::Timestamps | SpillColKind::Fixed { .. } => None,
+                })
+                .collect();
             let mut out_ts = AcVec::new_in(allocator.clone());
             let mut picks: Vec<RowPick> = Vec::new();
             let mut active_slices: Vec<ActiveBlockSlice> = Vec::new();
-            let mut out_data = AcVec::new_in(allocator.clone());
-            let mut out_aux = AcVec::new_in(allocator.clone());
-            let mut out_aux_i64 = AcVec::new_in(allocator.clone());
-            let mut scratch = MergeColScratch::new(allocator.clone());
-            let mut shifted_i64_buf: Vec<u8> = Vec::new();
+            let mut grouped_picks = GroupedPicks::new();
+            let mut seq_scratch = if !parallel_cols {
+                Some(NativeColWorkerScratch::new(&allocator))
+            } else {
+                None
+            };
             let mut cum_data_offsets = vec![0u64; num_cols];
             let mut chunk_idx = 0usize;
             let mut remaining = total_rows;
@@ -3494,8 +3551,7 @@ impl DirectParquetSink {
 
                 // Write designated timestamp column `.d`.
                 {
-                    let ts_path = dest_dir.join(format!("{}.d", specs[ts_col_idx].name));
-                    let mut f = open_append_or_create(&ts_path, chunk_idx == 0)?;
+                    let mut f = open_append_or_create(&col_d_paths[ts_col_idx], chunk_idx == 0)?;
                     // SAFETY: `[i64]` is a contiguous POD byte slice.
                     let ts_bytes = unsafe {
                         slice::from_raw_parts(
@@ -3506,10 +3562,15 @@ impl DirectParquetSink {
                     f.write_all(ts_bytes).map_err(ParquetError::from)?;
                 }
 
-                // Materialize and append each non-timestamp column one at a time (max 2 open FDs).
-                for c in 0..num_cols {
+                // Group row picks ONCE per chunk and share read-only across all columns.
+                grouped_picks.build(&picks, &active_slices)?;
+
+                let write_one_col = |c: usize,
+                                     cum_off: &mut u64,
+                                     ws: &mut NativeColWorkerScratch|
+                 -> ParquetResult<()> {
                     if c == ts_col_idx {
-                        continue;
+                        return Ok(());
                     }
                     if let Some(flag) = cancel_flag {
                         if flag.load(Ordering::Relaxed) {
@@ -3520,38 +3581,37 @@ impl DirectParquetSink {
                     cursor.materialize_column(
                         c,
                         col_kinds[c],
-                        &picks,
+                        &grouped_picks,
                         &active_slices,
                         remaps_for_col,
-                        &mut out_data,
-                        &mut out_aux,
-                        &mut out_aux_i64,
-                        &mut scratch,
+                        &mut ws.out_data,
+                        &mut ws.out_aux,
+                        &mut ws.out_aux_i64,
+                        &mut ws.scratch,
+                        cancel_flag,
                     )?;
 
-                    let d_path = dest_dir.join(format!("{}.d", specs[c].name));
-                    let mut df = open_append_or_create(&d_path, chunk_idx == 0)?;
-                    if !out_data.is_empty() {
-                        df.write_all(&out_data).map_err(ParquetError::from)?;
+                    let mut df = open_append_or_create(&col_d_paths[c], chunk_idx == 0)?;
+                    if !ws.out_data.is_empty() {
+                        df.write_all(&ws.out_data).map_err(ParquetError::from)?;
                     }
                     drop(df);
 
                     match col_kinds[c] {
                         SpillColKind::Varchar => {
-                            let base_off = cum_data_offsets[c];
+                            let base_off = *cum_off;
                             if base_off > 0 {
-                                shift_varchar_aux_in_place(&mut out_aux, base_off)?;
+                                shift_varchar_aux_in_place(&mut ws.out_aux, base_off)?;
                             }
-                            let i_path = dest_dir.join(format!("{}.i", specs[c].name));
-                            let mut inf = open_append_or_create(&i_path, chunk_idx == 0)?;
-                            if !out_aux.is_empty() {
-                                inf.write_all(&out_aux).map_err(ParquetError::from)?;
+                            let i_path = col_i_paths[c].as_deref().unwrap();
+                            let mut inf = open_append_or_create(i_path, chunk_idx == 0)?;
+                            if !ws.out_aux.is_empty() {
+                                inf.write_all(&ws.out_aux).map_err(ParquetError::from)?;
                             }
-                            cum_data_offsets[c] =
-                                base_off.checked_add(out_data.len() as u64).ok_or_else(|| {
-                                    fmt_err!(InvalidLayout, "varchar data offset overflow")
-                                })?;
-                            if cum_data_offsets[c] >= VARCHAR_MAX_COLUMN_SIZE as u64 {
+                            *cum_off = base_off.checked_add(ws.out_data.len() as u64).ok_or_else(
+                                || fmt_err!(InvalidLayout, "varchar data offset overflow"),
+                            )?;
+                            if *cum_off >= VARCHAR_MAX_COLUMN_SIZE as u64 {
                                 return Err(fmt_err!(
                                     InvalidLayout,
                                     "varchar column data size exceeds 48-bit limit"
@@ -3559,25 +3619,60 @@ impl DirectParquetSink {
                             }
                         }
                         SpillColKind::String | SpillColKind::Binary => {
-                            let base_off = cum_data_offsets[c] as i64;
-                            let i_path = dest_dir.join(format!("{}.i", specs[c].name));
-                            let mut inf = open_append_or_create(&i_path, chunk_idx == 0)?;
-                            shifted_i64_buf.clear();
+                            let base_off = i64::try_from(*cum_off).map_err(|_| {
+                                fmt_err!(InvalidLayout, "varlen data offset overflow")
+                            })?;
+                            let i_path = col_i_paths[c].as_deref().unwrap();
+                            let mut inf = open_append_or_create(i_path, chunk_idx == 0)?;
+                            ws.shifted_i64_buf.clear();
+                            let out_entries = if chunk_idx == 0 {
+                                ws.out_aux_i64.len()
+                            } else {
+                                ws.out_aux_i64.len().saturating_sub(1)
+                            };
+                            ws.shifted_i64_buf
+                                .reserve(out_entries * std::mem::size_of::<i64>())
+                                .map_err(|_| oom_err())?;
                             if chunk_idx == 0 {
-                                shifted_i64_buf.extend_from_slice(&0i64.to_le_bytes());
+                                ws.shifted_i64_buf
+                                    .extend_from_slice(&0i64.to_le_bytes())
+                                    .map_err(|_| oom_err())?;
                             }
-                            for &off in out_aux_i64.iter().skip(1) {
-                                shifted_i64_buf.extend_from_slice(&(off + base_off).to_le_bytes());
+                            for &off in ws.out_aux_i64.iter().skip(1) {
+                                let shifted = off.checked_add(base_off).ok_or_else(|| {
+                                    fmt_err!(InvalidLayout, "varlen data offset overflow")
+                                })?;
+                                ws.shifted_i64_buf
+                                    .extend_from_slice(&shifted.to_le_bytes())
+                                    .map_err(|_| oom_err())?;
                             }
-                            inf.write_all(&shifted_i64_buf)
+                            inf.write_all(&ws.shifted_i64_buf)
                                 .map_err(ParquetError::from)?;
-                            cum_data_offsets[c] = cum_data_offsets[c]
-                                .checked_add(out_data.len() as u64)
+                            *cum_off = (*cum_off)
+                                .checked_add(ws.out_data.len() as u64)
                                 .ok_or_else(|| {
                                     fmt_err!(InvalidLayout, "varlen data offset overflow")
                                 })?;
                         }
                         SpillColKind::Timestamps | SpillColKind::Fixed { .. } => {}
+                    }
+                    Ok(())
+                };
+
+                if parallel_cols {
+                    // Already running inside `POOL.install`; Rayon steals idle threads across
+                    // columns for both 1-partition tables and skewed multi-partition tails.
+                    cum_data_offsets
+                        .par_iter_mut()
+                        .enumerate()
+                        .try_for_each_init(
+                            || NativeColWorkerScratch::new(&allocator),
+                            |ws, (c, cum_off)| write_one_col(c, cum_off, ws),
+                        )?;
+                } else {
+                    let ws = seq_scratch.as_mut().unwrap();
+                    for (c, cum_off) in cum_data_offsets.iter_mut().enumerate() {
+                        write_one_col(c, cum_off, ws)?;
                     }
                 }
                 chunk_idx += 1;
@@ -3585,9 +3680,14 @@ impl DirectParquetSink {
             Ok(())
         };
 
-        let is_tight_budget = spill_threshold > 0 && spill_threshold < 8 * 1024 * 1024;
-        if work_items.len() >= 2 && !is_tight_budget {
-            POOL.install(|| work_items.into_par_iter().try_for_each(write_one))
+        if !is_tight_budget && !work_items.is_empty() {
+            POOL.install(|| {
+                if work_items.len() >= 2 {
+                    work_items.into_par_iter().try_for_each(write_one)
+                } else {
+                    work_items.into_iter().try_for_each(write_one)
+                }
+            })
         } else {
             work_items.into_iter().try_for_each(write_one)
         }
@@ -3789,25 +3889,57 @@ fn encode_spilled_runs_parquet(
         .row_group_size
         .unwrap_or(crate::parquet_write::DEFAULT_ROW_GROUP_SIZE)
         .clamp(4_096, 250_000);
-    let num_threads = POOL.current_num_threads().max(1);
-    let inner_parallel = !is_tight_budget && num_parts < num_threads;
+    // Enable nested column-level parallelism whenever not under a tight memory budget:
+    // Rayon's work-stealing pool naturally keeps outer partitions saturated while lending
+    // idle cores to remaining large partitions during a skewed tail (and gives 1-partition
+    // tables full-core materialization + Parquet encoding).
+    let inner_parallel = !is_tight_budget;
+    let parallel_cols = inner_parallel && num_cols >= 2;
 
-    type ParquetSpillWorkItem = (i64, (usize, String, i32), Vec<(usize, SpillRunMeta)>);
-    let mut work_items: Vec<ParquetSpillWorkItem> = Vec::with_capacity(num_parts);
-    for (p_idx, &part_ts) in part_ts_order.iter().enumerate() {
-        let target = target_for_part[p_idx].take().unwrap();
-        let runs = by_part_ts.remove(&part_ts).unwrap_or_default();
-        work_items.push((part_ts, target, runs));
+    struct ParquetSpillWorkItem {
+        part_ts: i64,
+        out_pos: usize,
+        dest_path: String,
+        meta_fd: i32,
+        runs: Vec<(usize, SpillRunMeta)>,
+        total_rows: usize,
     }
 
-    let encode_one = |(part_ts, (out_pos, dest_path, meta_fd), runs): ParquetSpillWorkItem|
-     -> ParquetResult<(usize, PartitionEncodeResult)> {
+    let mut work_items: Vec<ParquetSpillWorkItem> = Vec::with_capacity(num_parts);
+    for (p_idx, &part_ts) in part_ts_order.iter().enumerate() {
+        let (out_pos, dest_path, meta_fd) = target_for_part[p_idx].take().unwrap();
+        let runs = by_part_ts.remove(&part_ts).unwrap_or_default();
+        let total_rows: usize = runs.iter().map(|(_, r)| r.total_rows).sum();
+        work_items.push(ParquetSpillWorkItem {
+            part_ts,
+            out_pos,
+            dest_path,
+            meta_fd,
+            runs,
+            total_rows,
+        });
+    }
+    // LPT (Longest Processing Time first): start heaviest partitions at t=0 to eliminate tail
+    // stragglers; `out_pos` restores exact caller target order after parallel completion.
+    work_items.sort_by_key(|a| std::cmp::Reverse(a.total_rows));
+
+    let encode_one = |item: ParquetSpillWorkItem| -> ParquetResult<(usize, PartitionEncodeResult)> {
         if let Some(flag) = cancel_flag {
             if flag.load(Ordering::Relaxed) {
-                return Err(fmt_err!(Unsupported, "direct parquet spill encode cancelled"));
+                return Err(fmt_err!(
+                    Unsupported,
+                    "direct parquet spill encode cancelled"
+                ));
             }
         }
-        let total_rows: usize = runs.iter().map(|(_, r)| r.total_rows).sum();
+        let ParquetSpillWorkItem {
+            part_ts,
+            out_pos,
+            dest_path,
+            meta_fd,
+            runs,
+            total_rows,
+        } = item;
         let min_ts = runs.iter().map(|(_, r)| r.min_ts).min().unwrap_or(i64::MAX);
         let max_ts = runs.iter().map(|(_, r)| r.max_ts).max().unwrap_or(i64::MIN);
         if total_rows == 0 {
@@ -3828,9 +3960,16 @@ fn encode_spilled_runs_parquet(
         let mut chunk_part = PartitionBuffer::new(part_ts, specs, allocator)?;
         let mut picks: Vec<RowPick> = Vec::new();
         let mut active_slices: Vec<ActiveBlockSlice> = Vec::new();
-        let mut scratch = MergeColScratch::new(allocator.clone());
-        let mut dummy_aux = AcVec::new_in(allocator.clone());
-        let mut dummy_aux_i64 = AcVec::new_in(allocator.clone());
+        let mut grouped_picks = GroupedPicks::new();
+        let mut seq_scratch = if !parallel_cols {
+            Some((
+                MergeColScratch::new(allocator.clone()),
+                AcVec::new_in(allocator.clone()),
+                AcVec::new_in(allocator.clone()),
+            ))
+        } else {
+            None
+        };
         let part_chunk_rows = total_rows.min(chunk_rows);
         let mut remaining = total_rows;
         let mut sw_opt: Option<StreamedPartitionWriter> = None;
@@ -3855,52 +3994,90 @@ fn encode_spilled_runs_parquet(
             }
             remaining = remaining.saturating_sub(got);
 
-            for c in 0..num_cols {
+            // Group row picks ONCE per chunk and share read-only across all columns.
+            grouped_picks.build(&picks, &active_slices)?;
+
+            let materialize_one_col = |c: usize,
+                                       col_buf: &mut ColBuffer,
+                                       scratch: &mut MergeColScratch,
+                                       dummy_aux: &mut AcVec<u8>,
+                                       dummy_aux_i64: &mut AcVec<i64>|
+             -> ParquetResult<()> {
                 if c == ts_col_idx {
-                    continue;
+                    return Ok(());
+                }
+                if let Some(flag) = cancel_flag {
+                    if flag.load(Ordering::Relaxed) {
+                        return Err(fmt_err!(
+                            Unsupported,
+                            "direct parquet spill encode cancelled"
+                        ));
+                    }
                 }
                 let remaps_for_col = col_remaps.as_ref().and_then(|cr| cr[c].as_deref());
-                match &mut chunk_part.cols[c] {
-                    ColBuffer::Fixed { data, .. } => {
-                        cursor.materialize_column(
+                match col_buf {
+                    ColBuffer::Fixed { data, .. } => cursor.materialize_column(
+                        c,
+                        col_kinds[c],
+                        &grouped_picks,
+                        &active_slices,
+                        remaps_for_col,
+                        data,
+                        dummy_aux,
+                        dummy_aux_i64,
+                        scratch,
+                        cancel_flag,
+                    ),
+                    ColBuffer::Varchar { aux, data } => cursor.materialize_column(
+                        c,
+                        col_kinds[c],
+                        &grouped_picks,
+                        &active_slices,
+                        None,
+                        data,
+                        aux,
+                        dummy_aux_i64,
+                        scratch,
+                        cancel_flag,
+                    ),
+                    ColBuffer::String { aux, data } | ColBuffer::Binary { aux, data } => cursor
+                        .materialize_column(
                             c,
                             col_kinds[c],
-                            &picks,
-                            &active_slices,
-                            remaps_for_col,
-                            data,
-                            &mut dummy_aux,
-                            &mut dummy_aux_i64,
-                            &mut scratch,
-                        )?;
-                    }
-                    ColBuffer::Varchar { aux, data } => {
-                        cursor.materialize_column(
-                            c,
-                            col_kinds[c],
-                            &picks,
-                            &active_slices,
-                            None,
-                            data,
-                            aux,
-                            &mut dummy_aux_i64,
-                            &mut scratch,
-                        )?;
-                    }
-                    ColBuffer::String { aux, data } | ColBuffer::Binary { aux, data } => {
-                        cursor.materialize_column(
-                            c,
-                            col_kinds[c],
-                            &picks,
+                            &grouped_picks,
                             &active_slices,
                             None,
                             data,
-                            &mut dummy_aux,
+                            dummy_aux,
                             aux,
-                            &mut scratch,
-                        )?;
-                    }
+                            scratch,
+                            cancel_flag,
+                        ),
                     ColBuffer::Timestamps(_) => unreachable!(),
+                }
+            };
+
+            if parallel_cols {
+                chunk_part
+                    .cols
+                    .par_iter_mut()
+                    .enumerate()
+                    .try_for_each_init(
+                        || {
+                            (
+                                MergeColScratch::new(allocator.clone()),
+                                AcVec::new_in(allocator.clone()),
+                                AcVec::new_in(allocator.clone()),
+                            )
+                        },
+                        |(scratch, dummy_aux, dummy_aux_i64), (c, col_buf)| {
+                            materialize_one_col(c, col_buf, scratch, dummy_aux, dummy_aux_i64)
+                        },
+                    )?;
+            } else {
+                let (scratch, dummy_aux, dummy_aux_i64) = seq_scratch.as_mut().unwrap();
+                for (c, col_buf) in chunk_part.cols.iter_mut().enumerate() {
+                    materialize_one_col(c, col_buf, scratch, dummy_aux, dummy_aux_i64)?;
                 }
             }
 
@@ -3956,12 +4133,20 @@ fn encode_spilled_runs_parquet(
         ))
     };
 
-    let paired: Vec<(usize, PartitionEncodeResult)> = if work_items.len() >= 2 && !is_tight_budget {
+    let paired: Vec<(usize, PartitionEncodeResult)> = if !is_tight_budget && !work_items.is_empty()
+    {
         POOL.install(|| {
-            work_items
-                .into_par_iter()
-                .map(encode_one)
-                .collect::<ParquetResult<Vec<_>>>()
+            if work_items.len() >= 2 {
+                work_items
+                    .into_par_iter()
+                    .map(encode_one)
+                    .collect::<ParquetResult<Vec<_>>>()
+            } else {
+                work_items
+                    .into_iter()
+                    .map(encode_one)
+                    .collect::<ParquetResult<Vec<_>>>()
+            }
         })?
     } else {
         work_items
@@ -6750,5 +6935,623 @@ mod tests {
         while !unsafe { (*job).poll(5) } {}
         let spins = unsafe { AsyncJob::finish::<u64>(job) }.unwrap();
         assert!(spins < 1_000_000);
+    }
+
+    struct SpillTestFixture {
+        specs: Vec<ColSpec>,
+        sym_vals_bytes: Vec<u8>,
+        sym_offsets: Vec<u64>,
+        worker_sym_remaps: Vec<Vec<Option<AcVec<i32>>>>,
+        part_ts_order: Vec<i64>,
+    }
+
+    /// Builds `num_workers` spilled `DirectParquetSink` instances fed with identical deterministic
+    /// out-of-order multi-run data across `part_row_counts` partitions, covering TIMESTAMP,
+    /// remapped SYMBOL (with NULLs), INT (with NULLs), LONG (with NULLs), DOUBLE (with NaN),
+    /// VARCHAR (NULL / empty / inline / out-of-line UTF-8), STRING (NULL / empty / UTF-16), and
+    /// BINARY (NULL / empty / variable bytes).
+    fn build_spilled_workers(
+        alloc: &QdbAllocator,
+        spill_dir: &Path,
+        spill_threshold_bytes: usize,
+        num_workers: usize,
+        part_row_counts: &[usize],
+    ) -> (Vec<DirectParquetSink>, SpillTestFixture) {
+        let ts_type = make_ts_micro_type();
+        let sym_type = ColumnType::new(ColumnTypeTag::Symbol, 0);
+        let int_type = ColumnType::new(ColumnTypeTag::Int, 0);
+        let long_type = ColumnType::new(ColumnTypeTag::Long, 0);
+        let dbl_type = ColumnType::new(ColumnTypeTag::Double, 0);
+        let vc_type = ColumnType::new(ColumnTypeTag::Varchar, 0);
+        let str_type = ColumnType::new(ColumnTypeTag::String, 0);
+        let bin_type = ColumnType::new(ColumnTypeTag::Binary, 0);
+
+        let specs = vec![
+            ColSpec {
+                name: "ts".into(),
+                col_id: 0,
+                col_type: ts_type,
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: true,
+                fixed_size: 8,
+            },
+            ColSpec {
+                name: "sym".into(),
+                col_id: 1,
+                col_type: sym_type,
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+                fixed_size: 4,
+            },
+            ColSpec {
+                name: "ival".into(),
+                col_id: 2,
+                col_type: int_type,
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+                fixed_size: 4,
+            },
+            ColSpec {
+                name: "lval".into(),
+                col_id: 3,
+                col_type: long_type,
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+                fixed_size: 8,
+            },
+            ColSpec {
+                name: "dval".into(),
+                col_id: 4,
+                col_type: dbl_type,
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+                fixed_size: 8,
+            },
+            ColSpec {
+                name: "vc".into(),
+                col_id: 5,
+                col_type: vc_type,
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+                fixed_size: 0,
+            },
+            ColSpec {
+                name: "sval".into(),
+                col_id: 6,
+                col_type: str_type,
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+                fixed_size: 0,
+            },
+            ColSpec {
+                name: "bval".into(),
+                col_id: 7,
+                col_type: bin_type,
+                parquet_encoding_config: 0,
+                is_bloom_filter: false,
+                is_designated_timestamp: false,
+                fixed_size: 0,
+            },
+        ];
+
+        // Global symbol table with 12 distinct values; each worker maps local keys 0..4 to a
+        // distinct permuted slice so per-worker symbol remapping is thoroughly exercised.
+        let mut sym_vals_bytes = Vec::<u8>::new();
+        let mut sym_offsets = Vec::<u64>::new();
+        for g in 0..(num_workers * 4) {
+            sym_offsets.push(sym_vals_bytes.len() as u64);
+            let s = format!("sym_{g:02}");
+            let utf16: Vec<u16> = s.encode_utf16().collect();
+            sym_vals_bytes.extend_from_slice(&(utf16.len() as i32).to_le_bytes());
+            for ch in utf16 {
+                sym_vals_bytes.extend_from_slice(&ch.to_le_bytes());
+            }
+        }
+
+        let mut worker_sym_remaps: Vec<Vec<Option<AcVec<i32>>>> = Vec::with_capacity(num_workers);
+        let mut workers: Vec<DirectParquetSink> = Vec::with_capacity(num_workers);
+        let base_day = 19_723i64 * DAY_MICROS as i64;
+        let part_ts_order: Vec<i64> = (0..part_row_counts.len())
+            .map(|p| base_day + (p as i64) * (DAY_MICROS as i64))
+            .collect();
+
+        for w in 0..num_workers {
+            let mut sink = DirectParquetSink::new(
+                alloc.clone(),
+                "spill_par_test".into(),
+                specs.clone(),
+                0,
+                PARTITION_BY_DAY,
+                false,
+                TS_SCALE_IDENTITY,
+                HashSet::new(),
+            )
+            .unwrap();
+            sink.configure_spill(spill_dir.to_path_buf(), spill_threshold_bytes, w as u32);
+
+            let mut remap = AcVec::new_in(alloc.clone());
+            for k in 0..4i32 {
+                // Reverse within each worker's block so remap is non-identity.
+                remap.push((w as i32) * 4 + (3 - k)).unwrap();
+            }
+            let mut per_col: Vec<Option<AcVec<i32>>> = (0..specs.len()).map(|_| None).collect();
+            per_col[1] = Some(remap);
+            worker_sym_remaps.push(per_col);
+
+            // Feed 2 interleaved runs per worker so every partition merges >= 2*num_workers runs.
+            for run in 0..2usize {
+                let mut ts_vals = Vec::new();
+                let mut sym_vals = Vec::new();
+                let mut i_vals = Vec::new();
+                let mut l_vals = Vec::new();
+                let mut d_vals = Vec::new();
+                let mut vc_owned: Vec<Vec<u8>> = Vec::new();
+                let mut vc_null_flags: Vec<bool> = Vec::new();
+                let mut str_data = Vec::<u8>::new();
+                let mut str_aux = vec![0i64];
+                let mut bin_data = Vec::<u8>::new();
+                let mut bin_aux = vec![0i64];
+
+                for (p_idx, &p_rows) in part_row_counts.iter().enumerate() {
+                    let part_ts = part_ts_order[p_idx];
+                    // Partition rows split across workers and runs in reverse-scrambled order.
+                    let start = (p_rows * (w * 2 + run)) / (num_workers * 2);
+                    let end = (p_rows * (w * 2 + run + 1)) / (num_workers * 2);
+                    for seq in (start..end).rev() {
+                        // Deterministic interleaved timestamps with occasional ties across workers.
+                        let t = part_ts + ((seq as i64) * 17 + ((seq % 5) as i64)) * 10;
+                        ts_vals.push(t);
+                        let local_sym = if seq % 9 == 0 {
+                            -1i32
+                        } else {
+                            (seq % 4) as i32
+                        };
+                        sym_vals.push(local_sym);
+                        i_vals.push(if seq % 11 == 0 {
+                            nulls::INT
+                        } else {
+                            (p_idx as i32) * 100_000 + (seq as i32)
+                        });
+                        l_vals.push(if seq % 13 == 0 {
+                            nulls::LONG
+                        } else {
+                            (w as i64) * 1_000_000 + (seq as i64) * 3
+                        });
+                        d_vals.push(if seq % 17 == 0 {
+                            f64::NAN
+                        } else {
+                            100.0 + (seq as f64) * 0.25 + (p_idx as f64)
+                        });
+
+                        match seq % 4 {
+                            0 => {
+                                vc_null_flags.push(true);
+                                vc_owned.push(Vec::new());
+                            }
+                            1 => {
+                                vc_null_flags.push(false);
+                                vc_owned.push(Vec::new());
+                            }
+                            2 => {
+                                vc_null_flags.push(false);
+                                vc_owned.push(format!("v{w}_{seq}").into_bytes());
+                            }
+                            _ => {
+                                vc_null_flags.push(false);
+                                vc_owned.push(
+                                    format!("long_varchar_p{p_idx}_w{w}_r{run}_s{seq}_🦀")
+                                        .into_bytes(),
+                                );
+                            }
+                        }
+
+                        match seq % 3 {
+                            0 => str_data.extend_from_slice(&(-1i32).to_le_bytes()),
+                            1 => str_data.extend_from_slice(&0i32.to_le_bytes()),
+                            _ => {
+                                let s = format!("str_p{p_idx}_{seq}_€");
+                                let utf16: Vec<u16> = s.encode_utf16().collect();
+                                str_data.extend_from_slice(&(utf16.len() as i32).to_le_bytes());
+                                for ch in utf16 {
+                                    str_data.extend_from_slice(&ch.to_le_bytes());
+                                }
+                            }
+                        }
+                        str_aux.push(str_data.len() as i64);
+
+                        match seq % 4 {
+                            0 => bin_data.extend_from_slice(&(-1i64).to_le_bytes()),
+                            1 => bin_data.extend_from_slice(&0i64.to_le_bytes()),
+                            2 => {
+                                let b = [(p_idx & 0xFF) as u8, (seq & 0xFF) as u8, w as u8];
+                                bin_data.extend_from_slice(&(b.len() as i64).to_le_bytes());
+                                bin_data.extend_from_slice(&b);
+                            }
+                            _ => {
+                                let b = [(seq % 251) as u8; 24];
+                                bin_data.extend_from_slice(&(b.len() as i64).to_le_bytes());
+                                bin_data.extend_from_slice(&b);
+                            }
+                        }
+                        bin_aux.push(bin_data.len() as i64);
+                    }
+                }
+
+                let n = ts_vals.len();
+                if n == 0 {
+                    continue;
+                }
+                let mut vc_slice_aux: Vec<[u8; 16]> = Vec::with_capacity(n);
+                for (is_null, bytes) in vc_null_flags.iter().zip(vc_owned.iter()) {
+                    let mut entry = [0u8; 16];
+                    if *is_null {
+                        entry[0] = HEADER_FLAG_NULL;
+                    } else {
+                        let flags = if bytes.is_ascii() {
+                            HEADER_FLAG_ASCII as u32
+                        } else {
+                            0
+                        };
+                        let hdr = ((bytes.len() as u32) << HEADER_FLAGS_WIDTH) | flags;
+                        entry[0..4].copy_from_slice(&hdr.to_le_bytes());
+                        entry[8..16].copy_from_slice(&(bytes.as_ptr() as u64).to_le_bytes());
+                    }
+                    vc_slice_aux.push(entry);
+                }
+
+                let descs = [
+                    fixed_desc(ts_type, ts_vals.as_ptr() as *const u8, n * 8),
+                    fixed_desc(sym_type, sym_vals.as_ptr() as *const u8, n * 4),
+                    fixed_desc(int_type, i_vals.as_ptr() as *const u8, n * 4),
+                    fixed_desc(long_type, l_vals.as_ptr() as *const u8, n * 8),
+                    fixed_desc(dbl_type, d_vals.as_ptr() as *const u8, n * 8),
+                    ColumnDesc {
+                        layout: LAYOUT_VARCHAR_SLICE,
+                        col_type: vc_type.code(),
+                        data_ptr: 0,
+                        data_size: 0,
+                        aux_ptr: vc_slice_aux.as_ptr() as u64,
+                        aux_size: (n * 16) as u64,
+                        index_ptr: 0,
+                        identity_start: 0,
+                        identity_step: 1,
+                        errors_ptr: 0,
+                        error_count: 0,
+                        symbols_or_dict: 0,
+                        slice_pages: 0,
+                        slice_pages_count: 0,
+                    },
+                    ColumnDesc {
+                        layout: LAYOUT_STRING,
+                        col_type: str_type.code(),
+                        data_ptr: str_data.as_ptr() as u64,
+                        data_size: str_data.len() as u64,
+                        aux_ptr: str_aux.as_ptr() as u64,
+                        aux_size: (str_aux.len() * 8) as u64,
+                        index_ptr: 0,
+                        identity_start: 0,
+                        identity_step: 1,
+                        errors_ptr: 0,
+                        error_count: 0,
+                        symbols_or_dict: 0,
+                        slice_pages: 0,
+                        slice_pages_count: 0,
+                    },
+                    ColumnDesc {
+                        layout: LAYOUT_BINARY,
+                        col_type: bin_type.code(),
+                        data_ptr: bin_data.as_ptr() as u64,
+                        data_size: bin_data.len() as u64,
+                        aux_ptr: bin_aux.as_ptr() as u64,
+                        aux_size: (bin_aux.len() * 8) as u64,
+                        index_ptr: 0,
+                        identity_start: 0,
+                        identity_step: 1,
+                        errors_ptr: 0,
+                        error_count: 0,
+                        symbols_or_dict: 0,
+                        slice_pages: 0,
+                        slice_pages_count: 0,
+                    },
+                ];
+                assert_eq!(sink.append_batch(&descs, n).unwrap(), APPEND_OK);
+                sink.spill_all_buffered_partitions(None).unwrap();
+            }
+            workers.push(sink);
+        }
+
+        (
+            workers,
+            SpillTestFixture {
+                specs,
+                sym_vals_bytes,
+                sym_offsets,
+                worker_sym_remaps,
+                part_ts_order,
+            },
+        )
+    }
+
+    fn compare_parquet_and_native_parallel_vs_serial(
+        part_row_counts: &[usize],
+        row_group_size: usize,
+    ) {
+        let state = TestAllocatorState::new();
+        let alloc = state.allocator();
+        let tmp = tempfile::tempdir().unwrap();
+        let num_workers = 3usize;
+        let num_parts = part_row_counts.len();
+
+        let opts = DirectEncodeOptions {
+            compression_codec: 7, // LZ4_RAW
+            statistics_enabled: true,
+            raw_array_encoding: false,
+            row_group_size: Some(row_group_size),
+            data_page_size: Some(64 * 1024),
+            version: 1,
+            bloom_filter_fpp: 0.01,
+            min_compression_ratio: 0.0,
+            seq_txn: 42,
+        };
+
+        // 1. Parquet spill: parallel (`spill_threshold = 16 MiB` -> `is_tight_budget = false`)
+        //    vs tight-budget/serial (`spill_threshold = 1 MiB` -> `is_tight_budget = true`).
+        let run_parquet = |label: &str,
+                           threshold: usize|
+         -> (Vec<PartitionEncodeResult>, Vec<PathBuf>) {
+            let spill_dir = tmp.path().join(format!("pq_spill_{label}"));
+            let out_dir = tmp.path().join(format!("pq_out_{label}"));
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let (workers, fx) =
+                build_spilled_workers(&alloc, &spill_dir, threshold, num_workers, part_row_counts);
+            let mut dest_strs = Vec::with_capacity(num_parts);
+            let mut part_dirs = Vec::with_capacity(num_parts);
+            for p in 0..num_parts {
+                let pdir = out_dir.join(format!("p{p}"));
+                std::fs::create_dir_all(&pdir).unwrap();
+                let pq_path = pdir.join("data.parquet");
+                dest_strs.push(pq_path.to_string_lossy().into_owned());
+                part_dirs.push(pdir);
+            }
+            let targets: Vec<PartitionEncodeTarget> = dest_strs
+                .iter()
+                .enumerate()
+                .map(|(p, s)| PartitionEncodeTarget {
+                    partition_idx: p as i32,
+                    parquet_meta_fd: META_FD_CREATE_BESIDE_DATA,
+                    dest_path_ptr: s.as_ptr() as u64,
+                    dest_path_len: s.len() as i32,
+                    _pad: 0,
+                })
+                .collect();
+            let sym_desc = SymbolEncodeDesc {
+                col_idx: 1,
+                not_null_hint: 0,
+                values_ptr: fx.sym_vals_bytes.as_ptr() as u64,
+                values_size: fx.sym_vals_bytes.len() as u64,
+                offsets_ptr: fx.sym_offsets.as_ptr() as u64,
+                symbol_count: fx.sym_offsets.len() as u64,
+                remap_ptr: 0,
+                remap_len: 0,
+            };
+            let results = DirectParquetSink::encode_merged_spilled_parquet(
+                workers,
+                &fx.worker_sym_remaps,
+                &fx.part_ts_order,
+                &targets,
+                &[sym_desc],
+                opts,
+                None,
+            )
+            .unwrap();
+            (results, part_dirs)
+        };
+
+        let (res_par, dirs_par) = run_parquet("par", 16 * 1024 * 1024);
+        let (res_ser, dirs_ser) = run_parquet("ser", 1024 * 1024);
+        assert_eq!(res_par.len(), num_parts);
+        assert_eq!(res_ser.len(), num_parts);
+        for p in 0..num_parts {
+            assert_eq!(res_par[p].partition_ts, res_ser[p].partition_ts);
+            assert_eq!(res_par[p].row_count, part_row_counts[p] as i64);
+            assert_eq!(res_par[p].row_count, res_ser[p].row_count);
+            assert_eq!(res_par[p].min_ts, res_ser[p].min_ts);
+            assert_eq!(res_par[p].max_ts, res_ser[p].max_ts);
+            assert_eq!(res_par[p].parquet_file_size, res_ser[p].parquet_file_size);
+            let pq_par = std::fs::read(dirs_par[p].join("data.parquet")).unwrap();
+            let pq_ser = std::fs::read(dirs_ser[p].join("data.parquet")).unwrap();
+            assert_eq!(pq_par, pq_ser, "parquet data mismatch on partition {p}");
+            let pm_par = std::fs::read(dirs_par[p].join("_pm")).unwrap();
+            let pm_ser = std::fs::read(dirs_ser[p].join("_pm")).unwrap();
+            assert_eq!(pm_par, pm_ser, "parquet _pm mismatch on partition {p}");
+        }
+
+        // 2. Native spill: parallel (`16 MiB`) vs tight-budget/serial (`1 MiB`).
+        let run_native = |label: &str, threshold: usize| -> (Vec<ColSpec>, Vec<PathBuf>) {
+            let spill_dir = tmp.path().join(format!("nat_spill_{label}"));
+            let out_dir = tmp.path().join(format!("nat_out_{label}"));
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let (workers, fx) =
+                build_spilled_workers(&alloc, &spill_dir, threshold, num_workers, part_row_counts);
+            let mut part_dirs = Vec::with_capacity(num_parts);
+            for p in 0..num_parts {
+                let pdir = out_dir.join(format!("p{p}"));
+                std::fs::create_dir_all(&pdir).unwrap();
+                part_dirs.push(pdir);
+            }
+            DirectParquetSink::write_merged_spilled_native(
+                workers,
+                &fx.worker_sym_remaps,
+                &fx.part_ts_order,
+                &part_dirs,
+                None,
+            )
+            .unwrap();
+            (fx.specs, part_dirs)
+        };
+
+        let (specs, nat_par_dirs) = run_native("par", 16 * 1024 * 1024);
+        let (_, nat_ser_dirs) = run_native("ser", 1024 * 1024);
+        for p in 0..num_parts {
+            for spec in &specs {
+                let d_name = format!("{}.d", spec.name);
+                let d_par = std::fs::read(nat_par_dirs[p].join(&d_name)).unwrap();
+                let d_ser = std::fs::read(nat_ser_dirs[p].join(&d_name)).unwrap();
+                assert_eq!(d_par, d_ser, "native {d_name} mismatch on partition {p}");
+                if matches!(
+                    spec.col_type.tag(),
+                    ColumnTypeTag::Varchar | ColumnTypeTag::String | ColumnTypeTag::Binary
+                ) {
+                    let i_name = format!("{}.i", spec.name);
+                    let i_par = std::fs::read(nat_par_dirs[p].join(&i_name)).unwrap();
+                    let i_ser = std::fs::read(nat_ser_dirs[p].join(&i_name)).unwrap();
+                    assert_eq!(i_par, i_ser, "native {i_name} mismatch on partition {p}");
+                }
+            }
+        }
+
+        assert_eq!(
+            state.rss_mem_used(),
+            0,
+            "parallel and serial spill paths must leak 0 bytes"
+        );
+    }
+
+    #[test]
+    fn test_spilled_skewed_multi_partition_parquet_and_native_parallel_matches_serial() {
+        // Ensure `num_parts >= POOL.current_num_threads()` with a heavily skewed partition placed
+        // in the middle of `part_ts_order` so LPT reorders it to t=0 while preserving `out_pos`.
+        let num_parts = POOL.current_num_threads().max(4) + 4;
+        let mut part_row_counts = vec![120usize; num_parts];
+        let heavy_idx = num_parts / 2;
+        part_row_counts[heavy_idx] = 10_500;
+        part_row_counts[num_parts - 1] = 2_400;
+        compare_parquet_and_native_parallel_vs_serial(&part_row_counts, 4_096);
+    }
+
+    #[test]
+    fn test_spilled_single_partition_parallel_columns_matches_serial_multi_chunk() {
+        // Single partition (`num_parts == 1`) with > 65_536 rows so:
+        // - Both Parquet and Native enter `POOL.install` for 1-partition full-core column execution.
+        // - Native hits >= 2 streaming chunks (exercising multi-chunk Varchar/String/Binary offset
+        //   shifting under parallel column execution).
+        compare_parquet_and_native_parallel_vs_serial(&[66_500], 32_768);
+    }
+
+    #[test]
+    fn test_spilled_parallel_parquet_and_native_cancellation_no_leak() {
+        let state = TestAllocatorState::new();
+        let alloc = state.allocator();
+        let tmp = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(true);
+
+        // 1. Parquet spill cancellation (pre-spilled workers cancelled at Phase 2).
+        {
+            let spill_dir = tmp.path().join("cancel_pq_spill");
+            let out_dir = tmp.path().join("cancel_pq_out");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let (mut workers, fx) =
+                build_spilled_workers(&alloc, &spill_dir, 16 * 1024 * 1024, 2, &[500, 1_200]);
+            let (handles, by_part_ts) = finalize_workers_to_spill_runs(&mut workers, None).unwrap();
+            drop(workers);
+
+            let dest_strs: Vec<String> = (0..2)
+                .map(|p| {
+                    out_dir
+                        .join(format!("p{p}.parquet"))
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            let targets: Vec<PartitionEncodeTarget> = dest_strs
+                .iter()
+                .enumerate()
+                .map(|(p, s)| PartitionEncodeTarget {
+                    partition_idx: p as i32,
+                    parquet_meta_fd: META_FD_CREATE_BESIDE_DATA,
+                    dest_path_ptr: s.as_ptr() as u64,
+                    dest_path_len: s.len() as i32,
+                    _pad: 0,
+                })
+                .collect();
+            let sym_desc = SymbolEncodeDesc {
+                col_idx: 1,
+                not_null_hint: 0,
+                values_ptr: fx.sym_vals_bytes.as_ptr() as u64,
+                values_size: fx.sym_vals_bytes.len() as u64,
+                offsets_ptr: fx.sym_offsets.as_ptr() as u64,
+                symbol_count: fx.sym_offsets.len() as u64,
+                remap_ptr: 0,
+                remap_len: 0,
+            };
+            let opts = DirectEncodeOptions {
+                compression_codec: 7,
+                statistics_enabled: true,
+                raw_array_encoding: false,
+                row_group_size: Some(4_096),
+                data_page_size: None,
+                version: 1,
+                bloom_filter_fpp: 0.01,
+                min_compression_ratio: 0.0,
+                seq_txn: 0,
+            };
+            let err = encode_spilled_runs_parquet(
+                &alloc,
+                "cancel_pq",
+                &fx.specs,
+                0,
+                &handles,
+                by_part_ts,
+                &fx.part_ts_order,
+                Some(&fx.worker_sym_remaps),
+                &targets,
+                &[sym_desc],
+                opts,
+                false,
+                Some(&cancel),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("cancelled"),
+                "expected cancellation error, got: {err}"
+            );
+        }
+
+        // 2. Native spill cancellation.
+        {
+            let spill_dir = tmp.path().join("cancel_nat_spill");
+            let out_dir = tmp.path().join("cancel_nat_out");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let (workers, fx) =
+                build_spilled_workers(&alloc, &spill_dir, 16 * 1024 * 1024, 2, &[500, 1_200]);
+            let part_dirs: Vec<PathBuf> = (0..2)
+                .map(|p| {
+                    let d = out_dir.join(format!("p{p}"));
+                    std::fs::create_dir_all(&d).unwrap();
+                    d
+                })
+                .collect();
+            let err = DirectParquetSink::write_merged_spilled_native(
+                workers,
+                &fx.worker_sym_remaps,
+                &fx.part_ts_order,
+                &part_dirs,
+                Some(&cancel),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("cancelled"),
+                "expected cancellation error, got: {err}"
+            );
+        }
+
+        assert_eq!(state.rss_mem_used(), 0, "cancelled spill must leak 0 bytes");
     }
 }

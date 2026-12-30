@@ -119,6 +119,7 @@ public class LeadLagWindowFunctionFactoryHelper {
 
         return offset;
     }
+
     static Function newInstance(int position,
                                 ObjList<Function> args,
                                 IntList argPositions,

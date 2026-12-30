@@ -531,7 +531,7 @@ public class MultiApproxPercentileDoubleGroupByFunctionFactoryTest extends Abstr
                         |  0 | Group By     |       |       1 |
                         |  1 | └─Table Scan | t     |       1 |
                         ---------------------------------------
-
+                        
                           0 - values: [approx_percentile(d, array(0.5, 0.9)) AS d1, approx_percentile(d, array(0.5, 0.9), 4) AS d4, approx_percentile(l, array(0.5, 0.9)) AS l1, approx_percentile(l, array(0.5, 0.9), 4) AS l4]
                         """)
                 .assertsPlan("""

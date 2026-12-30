@@ -656,15 +656,15 @@ final class WindowTopN implements OptimiserPass {
                 } else {
                     ltExpr = isDesc
                             ? context.getRewriter().combineConjunction(
-                                    bindIsNotNull(aId, type, joinOut, pos),
-                                    context.bindCall("or", pos, bindIsNull(bId, type, joinOut, pos), strictCmp, joinOut),
-                                    pos
-                            )
+                            bindIsNotNull(aId, type, joinOut, pos),
+                            context.bindCall("or", pos, bindIsNull(bId, type, joinOut, pos), strictCmp, joinOut),
+                            pos
+                    )
                             : context.getRewriter().combineConjunction(
-                                    bindIsNotNull(bId, type, joinOut, pos),
-                                    context.bindCall("or", pos, bindIsNull(aId, type, joinOut, pos), strictCmp, joinOut),
-                                    pos
-                            );
+                            bindIsNotNull(bId, type, joinOut, pos),
+                            context.bindCall("or", pos, bindIsNull(aId, type, joinOut, pos), strictCmp, joinOut),
+                            pos
+                    );
                     final BoundExpression bothNull = context.getRewriter().combineConjunction(
                             bindIsNull(aId, type, joinOut, pos),
                             bindIsNull(bId, type, joinOut, pos),
@@ -814,8 +814,10 @@ final class WindowTopN implements OptimiserPass {
                      GuardedReadPlan _, LimitPlan _ -> true;
                 case AggregatePlan aggregate -> !LogicalPlans.isAggregateOrderIndependent(aggregate);
                 case SortPlan _ -> false;
-                case ProjectPlan project -> isEffectiveOrderObserved || !LogicalPlans.areOrderIndependent(project.getExpressions());
-                case FilterPlan filter -> isEffectiveOrderObserved || !LogicalPlans.isOrderIndependent(filter.getPredicate());
+                case ProjectPlan project ->
+                        isEffectiveOrderObserved || !LogicalPlans.areOrderIndependent(project.getExpressions());
+                case FilterPlan filter ->
+                        isEffectiveOrderObserved || !LogicalPlans.isOrderIndependent(filter.getPredicate());
                 case WindowPlan window -> isEffectiveOrderObserved || !LogicalPlans.isInputOrderIgnored(window);
                 case JoinPlan _, DistinctPlan _, SetOperationPlan _ -> isEffectiveOrderObserved;
                 default -> true;

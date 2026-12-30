@@ -240,7 +240,8 @@ final class PlanMatcher implements Mutable {
         }
         for (int i = 0, n = fill.getModes().size(); i < n; i++) {
             final boolean isSameValue = switch (fill.getModes().getQuick(i)) {
-                case PREV_COLUMN -> isTwin(fill.getSourceColumnIds().getQuick(i), other.getSourceColumnIds().getQuick(i));
+                case PREV_COLUMN ->
+                        isTwin(fill.getSourceColumnIds().getQuick(i), other.getSourceColumnIds().getQuick(i));
                 case VALUE -> isSameNullable(fill.getValues().getQuick(i), other.getValues().getQuick(i));
                 default -> true;
             };
@@ -683,23 +684,31 @@ final class PlanMatcher implements Mutable {
             return isSame(plan.inputAt(0), other) && pairPassed((ProjectPlan) plan, other.getOutput());
         }
         return switch (plan) {
-            case AggregatePlan aggregate -> other instanceof AggregatePlan otherAggregate && isSameAggregate(aggregate, otherAggregate);
-            case DistinctPlan distinct -> other instanceof DistinctPlan otherDistinct && isSameDistinct(distinct.getChild(), otherDistinct.getChild());
+            case AggregatePlan aggregate ->
+                    other instanceof AggregatePlan otherAggregate && isSameAggregate(aggregate, otherAggregate);
+            case DistinctPlan distinct ->
+                    other instanceof DistinctPlan otherDistinct && isSameDistinct(distinct.getChild(), otherDistinct.getChild());
             case FillPlan fill -> other instanceof FillPlan otherFill && isSameFill(fill, otherFill);
-            case FilterPlan filter -> other instanceof FilterPlan otherFilter && isSame(filter.getChild(), otherFilter.getChild())
-                    && isSameConjunction(filter.getPredicate(), otherFilter.getPredicate())
-                    && isSameNullable(filter.getLimitCount(), otherFilter.getLimitCount());
-            case FunctionSourcePlan source -> other instanceof FunctionSourcePlan otherSource && isSameFunctionSource(source, otherSource);
+            case FilterPlan filter ->
+                    other instanceof FilterPlan otherFilter && isSame(filter.getChild(), otherFilter.getChild())
+                            && isSameConjunction(filter.getPredicate(), otherFilter.getPredicate())
+                            && isSameNullable(filter.getLimitCount(), otherFilter.getLimitCount());
+            case FunctionSourcePlan source ->
+                    other instanceof FunctionSourcePlan otherSource && isSameFunctionSource(source, otherSource);
             case JoinPlan join -> other instanceof JoinPlan otherJoin && isSameJoin(join, otherJoin);
-            case LatestByPlan latest -> other instanceof LatestByPlan otherLatest && isSame(latest.getChild(), otherLatest.getChild())
-                    && isTwin(latest.getTimestampColumnId(), otherLatest.getTimestampColumnId())
-                    && areTwins(latest.getKeyColumnIds(), otherLatest.getKeyColumnIds());
-            case LimitPlan limit -> other instanceof LimitPlan otherLimit && isSame(limit.getChild(), otherLimit.getChild())
-                    && isSameNullable(limit.getLo(), otherLimit.getLo()) && isSameNullable(limit.getHi(), otherLimit.getHi());
-            case ProjectPlan project -> other instanceof ProjectPlan otherProject && isSameProjection(project, otherProject);
+            case LatestByPlan latest ->
+                    other instanceof LatestByPlan otherLatest && isSame(latest.getChild(), otherLatest.getChild())
+                            && isTwin(latest.getTimestampColumnId(), otherLatest.getTimestampColumnId())
+                            && areTwins(latest.getKeyColumnIds(), otherLatest.getKeyColumnIds());
+            case LimitPlan limit ->
+                    other instanceof LimitPlan otherLimit && isSame(limit.getChild(), otherLimit.getChild())
+                            && isSameNullable(limit.getLo(), otherLimit.getLo()) && isSameNullable(limit.getHi(), otherLimit.getHi());
+            case ProjectPlan project ->
+                    other instanceof ProjectPlan otherProject && isSameProjection(project, otherProject);
             case SampleByPlan sample -> other instanceof SampleByPlan otherSample && isSameSample(sample, otherSample);
             case ScanPlan scan -> other instanceof ScanPlan otherScan && isSameScan(scan, otherScan);
-            case SetOperationPlan operation -> other instanceof SetOperationPlan otherOperation && isSameSetOperation(operation, otherOperation);
+            case SetOperationPlan operation ->
+                    other instanceof SetOperationPlan otherOperation && isSameSetOperation(operation, otherOperation);
             case SortPlan sort -> other instanceof SortPlan otherSort && isSameSort(sort, otherSort);
             case WindowPlan window -> other instanceof WindowPlan otherWindow && isSameWindow(window, otherWindow);
             default -> false;

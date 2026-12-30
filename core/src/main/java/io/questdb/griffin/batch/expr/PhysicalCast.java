@@ -73,8 +73,8 @@ public final class PhysicalCast extends PhysicalOperator<BatchOperator> {
     private final OutputSchema schema;
 
     private PhysicalCast(ExpressionPlanData planData, BatchTraits traits, boolean canFailMergeOrder, RecordMetadata base, RecordMetadata metadata,
-                           int position, OutputSchema schema, ObjList<FunctionExpression> casts,
-                           @Nullable ObjList<Handle<SharedDictionaries.Common>> dictionaries, @Nullable Computed computed) {
+                         int position, OutputSchema schema, ObjList<FunctionExpression> casts,
+                         @Nullable ObjList<Handle<SharedDictionaries.Common>> dictionaries, @Nullable Computed computed) {
         super(planData, traits);
         this.canFailMergeOrder = canFailMergeOrder;
         this.base = base;
@@ -92,7 +92,7 @@ public final class PhysicalCast extends PhysicalOperator<BatchOperator> {
      * the SYMBOL column its keys, or null for another column; null when no column has one, as in a deferred projection.
      */
     public static PhysicalCast of(RecordMetadata base, RecordMetadata metadata, int position, boolean isDeferred,
-                             @Nullable ObjList<Handle<SharedDictionaries.Common>> dictionaries, ExecutionScope scope) throws SqlException {
+                                  @Nullable ObjList<Handle<SharedDictionaries.Common>> dictionaries, ExecutionScope scope) throws SqlException {
         assert dictionaries == null || !isDeferred;
         final FunctionInstantiator instantiator = scope.getFunctionInstantiator();
         final SqlExecutionContext context = scope.getExecutionContext();
@@ -171,7 +171,9 @@ public final class PhysicalCast extends PhysicalOperator<BatchOperator> {
         return new NativeProjection(computed.inputIndexes, state, traits());
     }
 
-    /** The deferred projection, which computes each cast through its function when a reader reads it. */
+    /**
+     * The deferred projection, which computes each cast through its function when a reader reads it.
+     */
     private BatchLazyProjection deferred(ExecutionScope scope) throws SqlException {
         final FunctionInstantiator instantiator = scope.getFunctionInstantiator();
         final SqlExecutionContext context = scope.getExecutionContext();
@@ -208,7 +210,9 @@ public final class PhysicalCast extends PhysicalOperator<BatchOperator> {
         }
     }
 
-    /** Has {@code state}, that of the computed columns, take the keys of the SYMBOL columns from the dictionaries of {@code scope}. */
+    /**
+     * Has {@code state}, that of the computed columns, take the keys of the SYMBOL columns from the dictionaries of {@code scope}.
+     */
     private void shareDictionaries(NativeExpressionState state, ExecutionScope scope) throws SqlException {
         assert computed != null;
         for (int i = 0, expression = 0, n = dictionaries != null ? dictionaries.size() : 0; i < n; i++) {

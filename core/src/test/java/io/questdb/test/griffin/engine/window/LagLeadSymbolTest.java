@@ -554,7 +554,7 @@ public class LagLeadSymbolTest extends AbstractCairoTest {
                             |  2 |   └─Projection      |               |       1 |
                             |  3 |     └─Function Scan | long_sequence |       1 |
                             ------------------------------------------------------
-
+                            
                               0 - columns: [ts, l1::VARCHAR AS l1, l2::VARCHAR AS l2, l1 = l2 AS eq, l1 = trim(l2) AS eq_trim]
                               1 - functions: [lag(s, 1) AS l1, lag(s, 2) AS l2]
                                   frame: range between unbounded preceding and current row
@@ -563,14 +563,14 @@ public class LagLeadSymbolTest extends AbstractCairoTest {
                                   seed: 42, 42
                             """)
                     .assertsPlan("""
-                    VirtualRecord
-                      functions: [ts,l1::varchar,l2::varchar,l1=l2,l1=trim(l2)]
-                        Window
-                          functions: [lag(s, 1, NULL) over (),lag(s, 2, NULL) over ()]
                             VirtualRecord
-                              functions: [memoize(timestamp_sequence(0,1000)),memoize(rnd_symbol(4,4,4,0))]
-                                long_sequence count: 8 seedLo: 42 seedHi: 42
-                    """);
+                              functions: [ts,l1::varchar,l2::varchar,l1=l2,l1=trim(l2)]
+                                Window
+                                  functions: [lag(s, 1, NULL) over (),lag(s, 2, NULL) over ()]
+                                    VirtualRecord
+                                      functions: [memoize(timestamp_sequence(0,1000)),memoize(rnd_symbol(4,4,4,0))]
+                                        long_sequence count: 8 seedLo: 42 seedHi: 42
+                            """);
             // returnsOnce(): toTop() makes the streaming window read the rnd_symbol() base again,
             // and long_sequence() reseeds only in getCursor(), so a second pass draws other values
             assertQuery(streaming).returnsOnce(expectedAscending);

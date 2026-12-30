@@ -69,7 +69,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -114,7 +114,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -159,7 +159,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -204,7 +204,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -249,7 +249,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -295,7 +295,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -341,7 +341,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -387,7 +387,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -433,7 +433,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -479,7 +479,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -525,7 +525,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -570,7 +570,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -615,7 +615,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -660,7 +660,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -705,7 +705,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -750,7 +750,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -795,7 +795,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -840,7 +840,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -915,7 +915,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -960,7 +960,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -1005,7 +1005,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -1050,7 +1050,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -1095,7 +1095,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -1140,7 +1140,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -1186,7 +1186,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x, v]
                             """)
@@ -1236,7 +1236,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, a]
                               1 - columns: [(a + b) * (c + d) AS x, a]
                             """)
@@ -1284,7 +1284,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x desc]
                               1 - columns: [(a + b) * (c + d) AS x]
                             """)
@@ -1330,7 +1330,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x]
                             """)
@@ -1369,7 +1369,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x]
                             """)
@@ -1410,7 +1410,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x]
                             """)
@@ -1457,7 +1457,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, a]
                               1 - columns: [(a + b) * (c + d) AS x, a]
                             """)
@@ -1505,7 +1505,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, a]
                               1 - columns: [(a + b) * (c + d) AS x, a]
                             """)
@@ -1554,7 +1554,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, y]
                               1 - columns: [(a + b) * (c + d) AS x, a * c + b * d AS y]
                             """)
@@ -1596,7 +1596,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x]
                             """)
@@ -1641,7 +1641,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, a]
                               1 - columns: [(a + b) * (c + d) AS x, a]
                             """)
@@ -1690,7 +1690,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, s]
                               1 - columns: [(a + b) * (c + d) AS x, s]
                             """)
@@ -1721,7 +1721,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [a + 1 AS x]
                             """)
@@ -1770,7 +1770,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [concat(a, b) AS x]
                             """)
@@ -1817,7 +1817,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, e]
                               1 - columns: [case(e > 0, a, b) AS x, e]
                             """)
@@ -1864,7 +1864,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, e]
                               1 - columns: [case(e > 0, a, b) AS x, e]
                             """)
@@ -1911,7 +1911,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, e]
                               1 - columns: [case(e > 0, a, b) AS x, e]
                             """)
@@ -1958,7 +1958,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, e]
                               1 - columns: [case(e > 0, d1, d2) AS x, e]
                             """)
@@ -2005,7 +2005,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, e]
                               1 - columns: [case(e > 0, a, b) AS x, e]
                             """)
@@ -2051,7 +2051,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, e]
                               1 - columns: [case(e > 0, a, b) AS x, e]
                             """)
@@ -2098,7 +2098,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, e]
                               1 - columns: [case(e > 0, a, b) AS x, e]
                             """)
@@ -2144,7 +2144,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, e]
                               1 - columns: [case(e > 0, a, b) AS x, e]
                             """)
@@ -2191,7 +2191,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, e]
                               1 - columns: [case(e > 0, a, b) AS x, e]
                             """)
@@ -2237,7 +2237,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, e]
                               1 - columns: [case(e > 0, a, b) AS x, e]
                             """)
@@ -2286,7 +2286,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, e]
                               1 - columns: [make_geohash(a + b, c + d, 5) AS x, e]
                             """)
@@ -2321,7 +2321,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, e]
                               1 - columns: [make_geohash(a + b, c + d, 30) AS x, e]
                             """)
@@ -2370,7 +2370,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, e]
                               1 - columns: [make_geohash(a + b, c + d, 60) AS x, e]
                             """)
@@ -2419,7 +2419,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, e]
                               1 - columns: [make_geohash(a + b, c + d, 15) AS x, e]
                             """)
@@ -2479,7 +2479,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, e]
                               1 - columns: [case(e > 0, ip1, ip2) AS x, e]
                             """)
@@ -2526,7 +2526,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, e]
                               1 - columns: [case(e > 0, a, b) AS x, e]
                             """)
@@ -2572,7 +2572,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, e]
                               1 - columns: [case(e > 0, s1, s2) AS x, e]
                             """)
@@ -2622,10 +2622,10 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, e]
                               1 - columns: [case(e > 0, t1, t2) AS x, e]
-
+                            
                             Note
                               - output ordered by x
                             """)
@@ -2671,7 +2671,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x, e]
                               1 - columns: [case(e > 0, u1, u2) AS x, e]
                             """)
@@ -2711,7 +2711,7 @@ public class OrderBySortKeyMaterializationTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [(a + b) * (c + d) AS x]
                             """)

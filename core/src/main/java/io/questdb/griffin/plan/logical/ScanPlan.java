@@ -867,6 +867,7 @@ public final class ScanPlan extends LeafPlan {
         isRowIdRead = true;
         rowIdFrameReader = frameReader;
     }
+
     /**
      * Marks the scan as part of the client-side compilation of an UPDATE of a WAL table, see
      * {@link #isSequencedUpdate}; the binder marks every scan it binds for such a statement but the scans of a

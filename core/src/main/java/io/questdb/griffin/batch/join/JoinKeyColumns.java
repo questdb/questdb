@@ -55,7 +55,7 @@ public final class JoinKeyColumns {
      * needed. {@code isMasterBuilt} and {@code isSlaveBuilt}: whether an execution may keep the rows of the side.
      */
     public static JoinKeyColumns of(ObjList<JoinKey> keys, OutputSchema masterOutput, InputProjection master, OutputSchema slaveOutput, InputProjection slave,
-                             boolean isMasterBuilt, boolean isSlaveBuilt) {
+                                    boolean isMasterBuilt, boolean isSlaveBuilt) {
         final JoinKeyColumns result = new JoinKeyColumns();
         for (int i = 0, n = keys.size(); i < n; i++) {
             final JoinKey key = keys.getQuick(i);
@@ -85,7 +85,7 @@ public final class JoinKeyColumns {
      * null). Takes each key's type from the right side so a table right side stays untouched.
      */
     public static JoinKeyColumns ofTime(ObjList<JoinKey> keys, OutputSchema leftOutput, InputProjection left, OutputSchema rightOutput,
-                                 RecordMetadata right, @Nullable IntList places) {
+                                        RecordMetadata right, @Nullable IntList places) {
         final JoinKeyColumns result = new JoinKeyColumns();
         for (int i = 0, n = keys.size(); i < n; i++) {
             final JoinKey key = keys.getQuick(i);

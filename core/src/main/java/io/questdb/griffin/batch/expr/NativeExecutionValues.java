@@ -169,27 +169,37 @@ public final class NativeExecutionValues implements QuietCloseable {
         return serverColumns;
     }
 
-    /** The number of zero-copy chunks of {@code slot}, or 0 for an inline single-view slot. */
+    /**
+     * The number of zero-copy chunks of {@code slot}, or 0 for an inline single-view slot.
+     */
     int getChunkCount(int slot) {
         return slots.getChunkCount(slot);
     }
 
-    /** The number of values in chunk {@code chunkIndex} of multi-chunk {@code slot}. */
+    /**
+     * The number of values in chunk {@code chunkIndex} of multi-chunk {@code slot}.
+     */
     int getChunkRowCount(int slot, int chunkIndex) {
         return slots.getChunkRowCount(slot, chunkIndex);
     }
 
-    /** Has {@code values} read chunk {@code chunkIndex} of multi-chunk {@code slot}. */
+    /**
+     * Has {@code values} read chunk {@code chunkIndex} of multi-chunk {@code slot}.
+     */
     void getChunkValues(int slot, int chunkIndex, ColumnView values) {
         slots.getChunkValues(slot, chunkIndex, values);
     }
 
-    /** The number of values of {@code slot} in the open execution. */
+    /**
+     * The number of values of {@code slot} in the open execution.
+     */
     int getValueCount(int slot) {
         return slots.getValueCount(slot);
     }
 
-    /** Has {@code values} read the values of {@code slot}, one a row, until the execution ends. */
+    /**
+     * Has {@code values} read the values of {@code slot}, one a row, until the execution ends.
+     */
     void getValues(int slot, ColumnView values) {
         slots.getValues(slot, values);
     }
@@ -266,7 +276,9 @@ public final class NativeExecutionValues implements QuietCloseable {
         }
     }
 
-    /** Ends the execution, if one is open. */
+    /**
+     * Ends the execution, if one is open.
+     */
     public @Nullable Throwable release(@Nullable Throwable failure) {
         if (!isOpen) {
             return failure;
@@ -279,7 +291,9 @@ public final class NativeExecutionValues implements QuietCloseable {
         return failure;
     }
 
-    /** The bytes that the values between the columns and the outputs may take, or 0 without a memory limit. */
+    /**
+     * The bytes that the values between the columns and the outputs may take, or 0 without a memory limit.
+     */
     long scratchShare() {
         final MemoryTracker tracker = context != null ? context.getMemoryTracker() : null;
         return tracker != null && tracker.hasLimit() ? Math.max(tracker.getBudget().getBatchShare() / SCRATCH_PART, 1) : 0;

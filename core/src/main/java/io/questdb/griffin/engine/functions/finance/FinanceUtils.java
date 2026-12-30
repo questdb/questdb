@@ -42,6 +42,7 @@ public class FinanceUtils {
             return (ask - bid);
         }
     }
+
     public static double spreadBps(double bid, double ask) {
         return spread(bid, ask) / mid(bid, ask) * 10_000;
     }

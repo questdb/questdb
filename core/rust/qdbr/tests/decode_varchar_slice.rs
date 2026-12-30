@@ -81,7 +81,9 @@ const SLICE_NULL_HEADER: u32 = 4;
 /// - NULL rows: header == 4 (SLICE_NULL_HEADER), reserved == 0, pointer == 0
 /// - Non-NULL rows: header encodes correct length and ascii flag, pointer valid
 ///
-/// The `ascii` parameter is the column-level ASCII flag from metadata.
+/// The `ascii` parameter is the column-level ASCII flag from metadata. Full `VarcharSlice`
+/// decoders detect ASCII per value during decoding, so bit 1 is set whenever either the column
+/// metadata guarantees ASCII or the value's own UTF-8 bytes are pure ASCII.
 ///
 /// `valid_ranges` contains the memory ranges where pointers may legitimately point
 /// (file buffer, data_vec, page_buffers). Every non-null, non-empty pointer must fall
@@ -141,8 +143,9 @@ fn assert_varchar_slice_aux(
                 header & 4, 0,
                 "row {i}: non-null varchar_slice header bit 2 (null) must be clear, got header={header:#x}"
             );
-            // Check ASCII flag (bit 1)
-            let expected_ascii = ascii || str_len == 0;
+            // Check ASCII flag (bit 1): set when column metadata guarantees ASCII or the value
+            // itself is pure ASCII (which includes empty strings).
+            let expected_ascii = ascii || expected_bytes.is_ascii();
             let actual_ascii = (header & 2) != 0;
             assert_eq!(
                 actual_ascii, expected_ascii,

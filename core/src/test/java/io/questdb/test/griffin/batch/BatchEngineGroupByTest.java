@@ -532,7 +532,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
                             + " FROM votes SAMPLE BY 3U ALIGN TO FIRST OBSERVATION)", "vote\n" + row.repeat(3), 3, 9);
                     // the windows hold 1 + 2 + 7 * 3 pairs, for each of which the batch engine computes an argument that may change
                     assertAggregateArgumentDemand(engine, sqlExecutionContext, "SELECT vote FROM (SELECT a.ts, " + aggregate.replace("THEN x", "THEN b.x")
-                            + " FROM votes a WINDOW JOIN votes b RANGE BETWEEN 2 PRECEDING AND CURRENT ROW EXCLUDE PREVAILING)",
+                                    + " FROM votes a WINDOW JOIN votes b RANGE BETWEEN 2 PRECEDING AND CURRENT ROW EXCLUDE PREVAILING)",
                             "vote\n" + row.repeat(9), 9, 24);
                 }
             } finally {
@@ -1163,7 +1163,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
                 final String joined = "CASE WHEN test_latched_counter() THEN -b.x ELSE b.x END";
                 // legacy reads two rows of each window but the first, the batch engine each of the 1 + 2 + 7 * 3 pairs
                 assertAggregateArgumentDemand(db, ctx, "SELECT ok FROM (SELECT a.ts, registered_order(" + joined
-                        + ") ok FROM demand a WINDOW JOIN demand b RANGE BETWEEN 2 PRECEDING AND CURRENT ROW EXCLUDE PREVAILING)",
+                                + ") ok FROM demand a WINDOW JOIN demand b RANGE BETWEEN 2 PRECEDING AND CURRENT ROW EXCLUDE PREVAILING)",
                         "ok\ntrue\n" + "false\n".repeat(8), 17, 24);
             }
         });
@@ -2583,11 +2583,11 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
         setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
         runParallel(4, (engine, compiler, context) -> {
             engine.execute("CREATE TABLE counted_keys AS (SELECT "
-                            + "(CASE WHEN x <= 163840 THEN CASE WHEN x % 16 = 0 THEN NULL ELSE x % 16 END "
-                            + "WHEN x = 241111 THEN -7 ELSE x % 257 END)::INT k, "
-                            + "CASE x % 5 WHEN 0 THEN NULL WHEN 1 THEN 1.0E9 WHEN 2 THEN -1.0E9 ELSE x * 0.125 END d, "
-                            + "CASE WHEN x % 31 = 0 THEN NULL ELSE x END n, (x % 10)::DECIMAL(4, 0) w, timestamp_sequence(0, 25000) ts "
-                            + "FROM long_sequence(310000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
+                    + "(CASE WHEN x <= 163840 THEN CASE WHEN x % 16 = 0 THEN NULL ELSE x % 16 END "
+                    + "WHEN x = 241111 THEN -7 ELSE x % 257 END)::INT k, "
+                    + "CASE x % 5 WHEN 0 THEN NULL WHEN 1 THEN 1.0E9 WHEN 2 THEN -1.0E9 ELSE x * 0.125 END d, "
+                    + "CASE WHEN x % 31 = 0 THEN NULL ELSE x END n, (x % 10)::DECIMAL(4, 0) w, timestamp_sequence(0, 25000) ts "
+                    + "FROM long_sequence(310000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
             final String sql = "SELECT k, sum(d), count(), count(d), count(n), min(n), max(n), sum(w), max(test_timestamp_counter(ts)) FROM counted_keys";
             final String expected;
             try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
@@ -2786,29 +2786,29 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, a INT, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
             assertExplain("SELECT s, a % 2 k, count(), sum(a) FROM t", """
-                            ---------------------------------------
-                            | Id | Operation    | Table | Workers |
-                            ---------------------------------------
-                            |  0 | Group By     |       |       1 |
-                            |  1 | └─Table Scan | t     |       1 |
-                            ---------------------------------------
-
-                              0 - keys: [s, a % 2 AS k]
-                                  values: [count(), sum(a)]
-                            """);
+                    ---------------------------------------
+                    | Id | Operation    | Table | Workers |
+                    ---------------------------------------
+                    |  0 | Group By     |       |       1 |
+                    |  1 | └─Table Scan | t     |       1 |
+                    ---------------------------------------
+                    
+                      0 - keys: [s, a % 2 AS k]
+                          values: [count(), sum(a)]
+                    """);
             assertExplain("SELECT max(a) + 1 m FROM t WHERE a > 0", """
-                            -----------------------------------------
-                            | Id | Operation      | Table | Workers |
-                            -----------------------------------------
-                            |  0 | Projection     |       |       1 |
-                            |  1 | └─Group By     |       |       1 |
-                            |* 2 |   └─Table Scan | t     |       1 |
-                            -----------------------------------------
-
-                              0 - columns: [max + 1 AS m]
-                              1 - values: [max(a)]
-                              2 - filter: a > 0
-                            """);
+                    -----------------------------------------
+                    | Id | Operation      | Table | Workers |
+                    -----------------------------------------
+                    |  0 | Projection     |       |       1 |
+                    |  1 | └─Group By     |       |       1 |
+                    |* 2 |   └─Table Scan | t     |       1 |
+                    -----------------------------------------
+                    
+                      0 - columns: [max + 1 AS m]
+                      1 - values: [max(a)]
+                      2 - filter: a > 0
+                    """);
         });
     }
 
@@ -4953,7 +4953,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
                     |  0 | Update       | w     |       1 |
                     |  1 | └─Empty Scan |       |       1 |
                     ---------------------------------------
-
+                    
                       0 - set: [a + 1 AS a]
                     """);
             final StringSink authorized = new StringSink();
@@ -5042,7 +5042,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
                     -----------------------------
                     |  0 | Empty Scan |       1 |
                     -----------------------------
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -5053,7 +5053,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
                     |  0 | Projection   |       1 |
                     |  1 | └─Empty Scan |       1 |
                     -------------------------------
-
+                    
                       0 - columns: [k + 1 AS v]
                     """);
             assertExplain(queries[5][0], """
@@ -5063,7 +5063,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
                     |  0 | Projection   |       1 |
                     |  1 | └─Empty Scan |       1 |
                     -------------------------------
-
+                    
                       0 - columns: [r.k, q.k AS k1, f.k AS k2]
                     """);
             assertExplain(queries[7][0], """
@@ -5073,7 +5073,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
                     |  0 | Projection   |       1 |
                     |  1 | └─Empty Scan |       1 |
                     -------------------------------
-
+                    
                       0 - columns: [k, sum]
                     """);
             // the empty input still checks the reads of the tables of the input it replaces, at every opening
@@ -6425,7 +6425,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
                     |  0 | Group By     |       |       1 |
                     |  1 | └─Table Scan | t     |       1 |
                     ---------------------------------------
-
+                    
                       0 - keys: [a % 2 AS k, s]
                           grouping sets: [(k, s), (k)]
                           values: [count(), grouping_id(s) AS g]
@@ -6437,7 +6437,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
                     |  0 | Group By     |       |       1 |
                     |* 1 | └─Table Scan | t     |       1 |
                     ---------------------------------------
-
+                    
                       0 - keys: [a, s]
                           grouping sets: [(a, s), (a), (s), ()]
                           values: [count() AS c]
@@ -6451,7 +6451,7 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
                     |  0 | Group By     |       |       1 |
                     |  1 | └─Table Scan | t     |       1 |
                     ---------------------------------------
-
+                    
                       0 - grouping sets: [(), ()]
                           values: [count()]
                     """);
@@ -6464,14 +6464,14 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
                     |  2 |   └─Group By     |       |       1 |
                     |  3 |     └─Table Scan | t     |       1 |
                     -------------------------------------------
-
+                    
                       0 - columns: [ts, s, sa, g]
                       1 - stride: 1h
                           fill: [NULL]
                       2 - keys: [s, timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                           grouping sets: [(s, ts), (ts)]
                           values: [sum(a) AS sa, grouping(s) AS g, grouping_id(s) AS grouping_set_fill_key]
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -8438,7 +8438,8 @@ public class BatchEngineGroupByTest extends AbstractBatchEngineTest {
             registerSupportSourceFunctions(engine, hooks);
             final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            final TaskWait.Sink previous = TaskWait.enter(wait -> { });
+            final TaskWait.Sink previous = TaskWait.enter(wait -> {
+            });
             try (RecordCursorFactory factory = select("SELECT r FROM support_rows('SELECT n, s FROM nested_values')")) {
                 for (int execution = 0; execution < 2; execution++) {
                     pause.set(true);

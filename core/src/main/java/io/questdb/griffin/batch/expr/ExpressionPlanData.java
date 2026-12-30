@@ -76,12 +76,12 @@ public final class ExpressionPlanData implements QuietCloseable {
      * return the one the first of them kept.
      */
     public NativeExpression program(ObjList<BoundExpression> expressions, @Nullable IntList types, @Nullable BitSet compactRoots, OutputSchema input,
-                             FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
+                                    FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
         return program(expressions, types, compactRoots, input, instantiator, context, true);
     }
 
     public NativeExpression program(ObjList<BoundExpression> expressions, @Nullable IntList types, @Nullable BitSet compactRoots, OutputSchema input,
-                             FunctionInstantiator instantiator, SqlExecutionContext context, boolean isCustomClockPerRow) throws SqlException {
+                                    FunctionInstantiator instantiator, SqlExecutionContext context, boolean isCustomClockPerRow) throws SqlException {
         final boolean usesCustomClock = isCustomClockPerRow && NativeExpression.hasCustomClock(expressions, context);
         final NativeExpression known = findProgram(expressions, types, compactRoots, input, usesCustomClock);
         if (known != null) {
@@ -132,7 +132,9 @@ public final class ExpressionPlanData implements QuietCloseable {
         // by the sub-query, null before the first
         private @Nullable ObjObjHashMap<CursorExpression, ResumableSubquery.Rows> rows;
 
-        /** The rows of {@code subquery} for the functions of the drivers, null before the build of the first of them. */
+        /**
+         * The rows of {@code subquery} for the functions of the drivers, null before the build of the first of them.
+         */
         public @Nullable ResumableSubquery.Rows findRows(CursorExpression subquery) {
             return rows != null ? rows.get(subquery) : null;
         }
@@ -144,7 +146,9 @@ public final class ExpressionPlanData implements QuietCloseable {
             rows.put(subquery, read);
         }
 
-        /** The read of the sub-queries of {@code predicate}, the one the build of an earlier driver created, or a new one. */
+        /**
+         * The read of the sub-queries of {@code predicate}, the one the build of an earlier driver created, or a new one.
+         */
         DeferredScalarPredicate.SharedRead shareRead(BoundExpression predicate) {
             if (reads == null) {
                 reads = new ObjObjHashMap<>();

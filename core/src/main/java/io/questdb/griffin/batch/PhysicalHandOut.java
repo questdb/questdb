@@ -26,6 +26,7 @@ package io.questdb.griffin.batch;
 
 
 import io.questdb.griffin.batch.plan.PhysicalOperator;
+
 /**
  * The description of the {@link HandOut} of each driver that hands its rows to the readers of a shared result, which
  * share the {@link HandedOutRows} of their execution. EXPLAIN shows it as part of the shared result.

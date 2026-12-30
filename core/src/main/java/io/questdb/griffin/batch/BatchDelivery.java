@@ -44,7 +44,8 @@ import org.jetbrains.annotations.Nullable;
  * @param isLimited    whether any non-sorting LIMIT above the consumer may stop reading early (even when its row count
  *                     exceeds the brief-limit threshold)
  */
-public record BatchDelivery(Mode mode, String consumer, String reason, boolean isPositional, @Nullable LimitPlan limit, boolean isLimited) {
+public record BatchDelivery(Mode mode, String consumer, String reason, boolean isPositional, @Nullable LimitPlan limit,
+                            boolean isLimited) {
     /**
      * The incremental window stage of a live view, which reads its input in scan order.
      */

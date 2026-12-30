@@ -537,7 +537,7 @@ public class ParquetFileTest extends AbstractCairoTest {
                         localCols.add(1);
                         localCols.add(2);
                         try (SqlExecutionContextImpl localCtx = new SqlExecutionContextImpl(engine, 1)
-                                     .with(sqlExecutionContext.getSecurityContext());
+                                .with(sqlExecutionContext.getSecurityContext());
                              TableReader metaReader = getReader("pq_meta_unit");
                              FullPartitionFrameCursorFactory frames = new FullPartitionFrameCursorFactory(
                                      metaReader.getTableToken(),

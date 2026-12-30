@@ -381,7 +381,8 @@ final class BatchHorizonJoin implements BatchOperator {
                 }
                 case NativeRowBatch.PROGRESS_EVALUATE ->
                         NativeTimeJoins.resolveHorizon(driver, readers.getQuick(NativeTimeJoins.horizonSide(driver)).evaluate(rows));
-                case NativeRowBatch.PROGRESS_FAILED -> throw NativeExpressions.cellError(NativeRowBatch.failure(address));
+                case NativeRowBatch.PROGRESS_FAILED ->
+                        throw NativeExpressions.cellError(NativeRowBatch.failure(address));
                 default -> {
                     publish(batch, rows, output);
                     return Progress.HAVE_MORE_OUTPUT;

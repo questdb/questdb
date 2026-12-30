@@ -3549,10 +3549,10 @@ public class GroupingSetsTest extends AbstractCairoTest {
                         .withBatchPlanContaining("Filter", "2 - filter: a = 1")
                         .withBatchPlanNotContaining("filter: b = 1")
                         .returns("""
-                        a\tk\ts
-                        1\t1\t10.0
-                        1\t2\t20.0
-                        """);
+                                a\tk\ts
+                                1\t1\t10.0
+                                1\t2\t20.0
+                                """);
                 // A filter on the kept key still runs below the grouping sets.
                 final String keptKeyFilter = "SELECT * FROM (" + inner + ") WHERE k = 2 ORDER BY a";
                 assertQuery(keptKeyFilter).withContext(sqlExecutionContext)
@@ -3560,10 +3560,10 @@ public class GroupingSetsTest extends AbstractCairoTest {
                         .withBatchPlanContaining("3 - filter: a = 2")
                         .withBatchPlanNotContaining("Filter")
                         .expectSize().returns("""
-                        a\tk\ts
-                        null\t2\t20.0
-                        1\t2\t20.0
-                        """);
+                                a\tk\ts
+                                null\t2\t20.0
+                                1\t2\t20.0
+                                """);
             }
         });
     }
@@ -3719,40 +3719,40 @@ public class GroupingSetsTest extends AbstractCairoTest {
                                 |  1 | └─Group By        |       |       1 |
                                 |* 2 |   └─Interval Scan | t     |       1 |
                                 --------------------------------------------
-
+                                
                                   0 - keys: [ts, a]
                                   1 - keys: [ts, a]
                                       grouping sets: [(ts, a), (ts)]
                                       values: [sum(v) AS s]
                                   2 - intervals: ts in 2024-01-02T00:00:00Z
-
+                                
                                 Note
                                   - output ordered by ts
                                 """)
                         .assertsPlan(mode == 1 ? """
-                        Encode sort
-                          keys: [ts, a]
-                            Async Group By workers: 1
-                              keys: [ts,a]
-                              values: [sum(v)]
-                              vectorized: false
-                              groupingSets: true
-                                PageFrame
-                                    Row forward scan
-                                    Interval forward scan on: t
-                                      intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
-                        """ : """
-                        Encode sort
-                          keys: [ts, a]
-                            GroupBy vectorized: false
-                              groupingSets: true
-                              keys: [ts,a]
-                              values: [sum(v)]
-                                PageFrame
-                                    Row forward scan
-                                    Interval forward scan on: t
-                                      intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
-                        """);
+                                Encode sort
+                                  keys: [ts, a]
+                                    Async Group By workers: 1
+                                      keys: [ts,a]
+                                      values: [sum(v)]
+                                      vectorized: false
+                                      groupingSets: true
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: t
+                                              intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
+                                """ : """
+                                Encode sort
+                                  keys: [ts, a]
+                                    GroupBy vectorized: false
+                                      groupingSets: true
+                                      keys: [ts,a]
+                                      values: [sum(v)]
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: t
+                                              intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
+                                """);
                 assertQuery(query).withContext(sqlExecutionContext).expectSize().timestamp("ts").returns("""
                         ts\ta\ts
                         2024-01-02T00:00:00.000000Z\tnull\t9.0
@@ -3777,51 +3777,51 @@ public class GroupingSetsTest extends AbstractCairoTest {
                                 |* 3 |   │ └─Interval Scan | t     |       1 |
                                 |* 4 |   └─Interval Scan   | t     |       1 |
                                 ----------------------------------------------
-
+                                
                                   0 - keys: [ts, a, s]
                                   2 - keys: [ts, a]
                                       grouping sets: [(ts, a), (ts)]
                                       values: [sum(v) AS s]
                                   3 - intervals: ts in 2024-01-02T00:00:00Z
                                   4 - intervals: ts in 2024-01-02T00:00:00Z
-
+                                
                                 Note
                                   - output ordered by ts
                                 """)
                         .assertsPlan(mode == 1 ? """
-                        Encode sort
-                          keys: [ts, a, s]
-                            Union All
-                                Async Group By workers: 1
-                                  keys: [ts,a]
-                                  values: [sum(v)]
-                                  vectorized: false
-                                  groupingSets: true
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: t
-                                          intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
-                                PageFrame
-                                    Row forward scan
-                                    Interval forward scan on: t
-                                      intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
-                        """ : """
-                        Encode sort
-                          keys: [ts, a, s]
-                            Union All
-                                GroupBy vectorized: false
-                                  groupingSets: true
-                                  keys: [ts,a]
-                                  values: [sum(v)]
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: t
-                                          intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
-                                PageFrame
-                                    Row forward scan
-                                    Interval forward scan on: t
-                                      intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
-                        """);
+                                Encode sort
+                                  keys: [ts, a, s]
+                                    Union All
+                                        Async Group By workers: 1
+                                          keys: [ts,a]
+                                          values: [sum(v)]
+                                          vectorized: false
+                                          groupingSets: true
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: t
+                                                  intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: t
+                                              intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
+                                """ : """
+                                Encode sort
+                                  keys: [ts, a, s]
+                                    Union All
+                                        GroupBy vectorized: false
+                                          groupingSets: true
+                                          keys: [ts,a]
+                                          values: [sum(v)]
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: t
+                                                  intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: t
+                                              intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]
+                                """);
                 assertQuery(query).withContext(sqlExecutionContext).timestamp("ts").returns("""
                         ts\ta\ts
                         2024-01-02T00:00:00.000000Z\tnull\t9.0
@@ -3899,13 +3899,13 @@ public class GroupingSetsTest extends AbstractCairoTest {
                                 |  4 |     │ └─Table Scan | t     |       1 |
                                 |  5 |     └─Table Scan   | t     |       1 |
                                 ---------------------------------------------
-
+                                
                                   0 - columns: [ts, a, s]
                                   1 - filter: ts = '2024-01-02'::TIMESTAMP OR rnd_boolean()
                                   3 - keys: [ts, a]
                                       grouping sets: [(ts, a), (ts), ()]
                                       values: [sum(v) AS s]
-
+                                
                                 Note
                                   - operation 1 computes each value when an operation above it first reads it
                                 """)
@@ -3953,13 +3953,13 @@ public class GroupingSetsTest extends AbstractCairoTest {
                                 |  2 |   └─Group By     |       |       1 |
                                 |  3 |     └─Table Scan | t     |       1 |
                                 -------------------------------------------
-
+                                
                                   0 - columns: [ts, a, s]
                                   1 - filter: ts = '2024-01-02'::TIMESTAMP OR rnd_boolean()
                                   2 - keys: [ts, a]
                                       grouping sets: [(ts, a), (ts)]
                                       values: [sum(v) AS s]
-
+                                
                                 Note
                                   - operation 1 computes each value when an operation above it first reads it
                                 """)

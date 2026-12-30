@@ -107,3 +107,6 @@ jobs:
       ARCHIVED_CRASH_LOG: "$(Build.ArtifactStagingDirectory)/questdb-crash-$(Build.SourceBranchName)-$(Build.SourceVersion)-$(System.StageAttempt)-$(Agent.OS)-$(jdk).log"
     steps:
       - template: steps.yml
+        parameters:
+          # Match "Run tests with Coverage" (70m) so plain-fuzz* legs share the 80m job budget.
+          testTimeoutInMinutes: 70

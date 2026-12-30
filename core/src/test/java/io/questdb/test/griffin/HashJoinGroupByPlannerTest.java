@@ -226,7 +226,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                 |  3 |   └─Hash Build   |       |       1 |
                                 |  4 |     └─Table Scan | p     |       1 |
                                 -------------------------------------------
-
+                                
                                   0 - values: [count() AS pairs, sum(r.energy_kwh) AS energy, sum(p.installed_kwp) AS capacity]
                                   1 - condition: p.plant_id = r.plant_id
                                 """)
@@ -677,7 +677,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                 |  5 |       └─Projection   |       |       1 |
                                 |* 6 |         └─Table Scan | b     |       1 |
                                 -----------------------------------------------
-
+                                
                                   0 - keys: [k]
                                   1 - keys: [p.k]
                                       values: [count() AS c, count(b.id) AS m, sum(b.v) AS s]
@@ -699,7 +699,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         |  5 |     └─Hash Build    |       |       1 |
                         |  6 |       └─Table Scan  | p     |       1 |
                         ----------------------------------------------
-
+                        
                           0 - keys: [k]
                           1 - keys: [p.k]
                               values: [count() AS c, count(b.id) AS m, sum(b.v) AS s]
@@ -905,7 +905,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                 |  0 | Group By     |       1 |
                                 |  1 | └─Empty Scan |       1 |
                                 -------------------------------
-
+                                
                                   0 - values: [count() AS pairs, sum(r.energy_kwh) AS energy]
                                 """)
                         .returns("""
@@ -932,7 +932,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                 |  5 |       └─Hash Build      |       |       1 |
                                 |* 6 |         └─Interval Scan | r     |       1 |
                                 --------------------------------------------------
-
+                                
                                   0 - stride: 1d
                                       fill: [NULL, NULL]
                                   1 - keys: [reading_ts]
@@ -940,7 +940,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                       values: [count() AS pairs, sum(r.energy_kwh) AS energy]
                                   3 - condition: r.plant_id = p.plant_id
                                   6 - intervals: reading_ts in [-inf, 2020-01-04)
-
+                                
                                 Note
                                   - output ordered by reading_ts
                                 """)
@@ -970,7 +970,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                 |  5 |       └─Hash Build   |       |       1 |
                                 |  6 |         └─Table Scan | p     |       1 |
                                 -----------------------------------------------
-
+                                
                                   0 - values: [count() AS pairs, sum(energy) AS energy]
                                   1 - keys: [country]
                                       timestamp: ts
@@ -1033,10 +1033,10 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                 |  3 |   └─Hash Build   |       |       1 |
                                 |  4 |     └─Table Scan | cb    |       1 |
                                 -------------------------------------------
-
+                                
                                   0 - values: [count()]
                                   1 - condition: ca.k = cb.k
-
+                                
                                 Note
                                   - operation 3 counts matches per key
                                 """)
@@ -1083,12 +1083,12 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                 |  3 |   └─Hash Build   |       |       1 |
                                 |* 4 |     └─Table Scan | cb    |       1 |
                                 -------------------------------------------
-
+                                
                                   0 - values: [count()]
                                   1 - condition: ca.k = cb.k
                                   2 - filter: ca.v > 500
                                   4 - filter: cb.w > 100
-
+                                
                                 Note
                                   - operation 3 counts matches per key
                                 """)
@@ -1379,11 +1379,11 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                 |* 2 |   ├─Interval Scan | ca    |       1 |
                                 |  3 |   └─Table Scan    | cb    |       1 |
                                 --------------------------------------------
-
+                                
                                   0 - values: [count()]
                                   1 - condition: ca.s = cb.s
                                   2 - intervals: ts in [2021-01-01, 2022-01-01)
-
+                                
                                 Note
                                   - operation 1 builds the input that reports fewer rows when it executes and probes the other
                                 """)
@@ -1624,11 +1624,11 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                     |  3 |   └─Hash Build   |       |       1 |
                                     |* 4 |     └─Table Scan | cb    |       1 |
                                     -------------------------------------------
-
+                                    
                                       0 - values: [count()]
                                       1 - condition: ca.k = cb.k
                                       4 - filter: cb.w > 100
-
+                                    
                                     Note
                                       - operation 3 counts matches per key
                                     """)
@@ -1652,11 +1652,11 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                     |  4 |     └─Hash Build   |       |       1 |
                                     |  5 |       └─Table Scan | cb    |       1 |
                                     ---------------------------------------------
-
+                                    
                                       0 - columns: [n, n AS m, n + 1 AS o]
                                       1 - values: [count() AS n]
                                       2 - condition: ca.k = cb.k
-
+                                    
                                     Note
                                       - operation 4 counts matches per key
                                     """)
@@ -1763,7 +1763,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                     |  3 |   └─Hash Build   |       |       1 |
                                     |* 4 |     └─Table Scan | p     |       1 |
                                     -------------------------------------------
-
+                                    
                                       0 - values: [count() AS pairs, sum(r.energy_kwh) AS energy, sum(p.installed_kwp) AS capacity]
                                       1 - condition: r.plant_id = p.plant_id
                                       4 - filter: p.installed_kwp > 5
@@ -1810,7 +1810,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                     |  3 |   └─Hash Build   |       |       1 |
                                     |* 4 |     └─Table Scan | p     |       1 |
                                     -------------------------------------------
-
+                                    
                                       0 - values: [count() AS pairs, sum(r.energy_kwh) AS energy, sum(p.installed_kwp) AS capacity]
                                       1 - condition: r.plant_id = p.plant_id
                                       4 - filter: p.installed_kwp > 5
@@ -1860,7 +1860,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |* 5 |       └─Table Scan | hb    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [k]
                               1 - keys: [ha.k]
                                   values: [count() AS c, sum(hb.w) AS s]
@@ -1889,7 +1889,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |* 5 |       └─Table Scan | hb    |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [k]
                               1 - keys: [ha.k]
                                   values: [count() AS c, sum(hb.w) AS s]
@@ -2130,7 +2130,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                     |  4 |     └─Hash Build    |       |       1 |
                     |  5 |       └─Table Scan  | tiny  |       1 |
                     ----------------------------------------------
-
+                    
                       0 - keys: [cat]
                       1 - keys: [tiny.cat]
                           values: [count() AS c, sum(big.v) AS s]
@@ -2249,7 +2249,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                     |  5 |       └─Hash Build    |       |       1 |
                     |  6 |         └─Table Scan  | b     |       1 |
                     ------------------------------------------------
-
+                    
                       0 - keys: [bk]
                       1 - columns: [k AS bk, c, s, t]
                       2 - keys: [b.k]
@@ -2306,7 +2306,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                 |  5 |       └─Hash Build   |       |       1 |
                                 |  6 |         └─Table Scan | a     |       1 |
                                 -----------------------------------------------
-
+                                
                                   0 - keys: [bk]
                                   1 - columns: [k AS bk, c, s, t]
                                   2 - keys: [b.k]
@@ -2331,7 +2331,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                 |  5 |       └─Hash Build   |       |       1 |
                                 |  6 |         └─Table Scan | b     |       1 |
                                 -----------------------------------------------
-
+                                
                                   0 - keys: [bk]
                                   1 - columns: [k AS bk, c, s, t]
                                   2 - keys: [b.k]
@@ -2448,7 +2448,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                 |  5 |       └─Hash Build   |       |       1 |
                                 |* 6 |         └─Table Scan | a     |       1 |
                                 -----------------------------------------------
-
+                                
                                   0 - keys: [bk]
                                   1 - columns: [k AS bk, c, s]
                                   2 - keys: [b.k]
@@ -2481,7 +2481,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                 |  5 |       └─Hash Build      |       |       1 |
                                 |* 6 |         └─Interval Scan | b     |       1 |
                                 --------------------------------------------------
-
+                                
                                   0 - keys: [bk]
                                   1 - columns: [k AS bk, c, s]
                                   2 - keys: [b.k]
@@ -2535,7 +2535,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                 |  5 |       └─Hash Build    |       |       1 |
                                 |* 6 |         └─Table Scan  | b     |       1 |
                                 ------------------------------------------------
-
+                                
                                   0 - keys: [bk]
                                   1 - columns: [k AS bk, c, s]
                                   2 - keys: [b.k]
@@ -3612,7 +3612,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                     |  0 | Group By     |       1 |
                                     |  1 | └─Empty Scan |       1 |
                                     -------------------------------
-
+                                    
                                       0 - values: [count(), count(a.v) AS count1]
                                     """)
                             .assertsPlan("""
@@ -3637,7 +3637,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                 |  4 |     └─Hash Build   |       |       1 |
                                 |  5 |       └─Table Scan | a     |       1 |
                                 ---------------------------------------------
-
+                                
                                   0 - values: [count(), count(a.v) AS count1]
                                   1 - filter: $1 = 1
                                   2 - condition: b.k = a.k
@@ -4060,7 +4060,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                                 |  3 |   └─Hash Build    |       |       1 |
                                 |  4 |     └─Table Scan  | a     |       1 |
                                 --------------------------------------------
-
+                                
                                   0 - values: [count(), count(a.v) AS count1]
                                   1 - condition: b.k = a.k
                                   2 - intervals: ts in [2024-01-02, 2024-01-04)

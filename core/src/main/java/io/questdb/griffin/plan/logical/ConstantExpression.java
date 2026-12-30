@@ -87,6 +87,7 @@ public final class ConstantExpression extends BoundExpression {
             value = text.toString();
         }
     }
+
     @Override
     public void clear() {
         super.clear();
@@ -458,6 +459,7 @@ public final class ConstantExpression extends BoundExpression {
     public StringArrayConstant getStringArrayValue() {
         return (StringArrayConstant) value;
     }
+
     public String getStrValue() {
         return (String) value;
     }

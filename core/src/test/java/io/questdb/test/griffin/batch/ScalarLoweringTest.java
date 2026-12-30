@@ -918,7 +918,9 @@ public class ScalarLoweringTest extends AbstractCairoTest {
         };
     }
 
-    /** Whether {@code overload} declares its batch route: an extension, a random generator, a record-free call or an operation. */
+    /**
+     * Whether {@code overload} declares its batch route: an extension, a random generator, a record-free call or an operation.
+     */
     private static boolean hasRoute(FunctionFactoryDescriptor overload) {
         final FunctionFactory implementation = overload.getImplementation();
         return implementation instanceof HostFunctionFactory || implementation instanceof RndFunctionFactory
@@ -954,7 +956,9 @@ public class ScalarLoweringTest extends AbstractCairoTest {
         return overloads;
     }
 
-    /** A factory the registry does not ship, which supplies its batch kernel through the public extension interface. */
+    /**
+     * A factory the registry does not ship, which supplies its batch kernel through the public extension interface.
+     */
     private static final class OffsetLengthFactory extends LengthStrFunctionFactory implements HostFunctionFactory {
         @Override
         public boolean canReadAhead() {
@@ -1019,7 +1023,8 @@ public class ScalarLoweringTest extends AbstractCairoTest {
      * type has no such spelling. A column of an INTERVAL is a call over timestamp columns, and a sub-query reads a
      * column of the type the call compares it with.
      */
-    private record RouteType(int tag, String typeName, @Nullable String column, @Nullable String alternative, String[] constants,
+    private record RouteType(int tag, String typeName, @Nullable String column, @Nullable String alternative,
+                             String[] constants,
                              @Nullable RouteBind bind) {
         // the constants of text arguments: the operands of parsers, units, zones, patterns, addresses and paths
         private static final String[] TEXT_CONSTANTS = {"'abc'", "'d'", "'1h'", "'year'", "'Europe/London'", "'00:15'", "'yyyy-MM-dd'",
@@ -1031,41 +1036,66 @@ public class ScalarLoweringTest extends AbstractCairoTest {
                 return tag == ColumnType.DOUBLE ? new RouteType(ColumnType.ARRAY, "DOUBLE[]", "c_arr", null, new String[]{"ARRAY[1.0, 2.0]"}, null) : null;
             }
             return switch (tag) {
-                case ColumnType.BOOLEAN -> new RouteType(tag, "BOOLEAN", "c_bool", null, new String[]{"true"}, (s, i) -> s.setBoolean(i, true));
-                case ColumnType.BYTE -> new RouteType(tag, "BYTE", "c_byte", null, new String[]{"1::BYTE"}, (s, i) -> s.setByte(i, (byte) 1));
-                case ColumnType.SHORT -> new RouteType(tag, "SHORT", "c_short", null, new String[]{"2::SHORT"}, (s, i) -> s.setShort(i, (short) 2));
-                case ColumnType.CHAR -> new RouteType(tag, "CHAR", "c_char", null, new String[]{"'a'", "'d'", "'t'", "'1'"}, (s, i) -> s.setChar(i, 'a'));
-                case ColumnType.INT -> new RouteType(tag, "INT", "c_int", null, new String[]{"3", "30", "-1", "NULL"}, (s, i) -> s.setInt(i, 3));
-                case ColumnType.LONG -> new RouteType(tag, "LONG", "c_long", null, new String[]{"4::LONG", "NULL::LONG"}, (s, i) -> s.setLong(i, 4));
-                case ColumnType.DATE -> new RouteType(tag, "DATE", "c_date", null, new String[]{"'2024-01-02'::DATE"}, (s, i) -> s.setDate(i, 1_704_153_600_000L));
+                case ColumnType.BOOLEAN ->
+                        new RouteType(tag, "BOOLEAN", "c_bool", null, new String[]{"true"}, (s, i) -> s.setBoolean(i, true));
+                case ColumnType.BYTE ->
+                        new RouteType(tag, "BYTE", "c_byte", null, new String[]{"1::BYTE"}, (s, i) -> s.setByte(i, (byte) 1));
+                case ColumnType.SHORT ->
+                        new RouteType(tag, "SHORT", "c_short", null, new String[]{"2::SHORT"}, (s, i) -> s.setShort(i, (short) 2));
+                case ColumnType.CHAR ->
+                        new RouteType(tag, "CHAR", "c_char", null, new String[]{"'a'", "'d'", "'t'", "'1'"}, (s, i) -> s.setChar(i, 'a'));
+                case ColumnType.INT ->
+                        new RouteType(tag, "INT", "c_int", null, new String[]{"3", "30", "-1", "NULL"}, (s, i) -> s.setInt(i, 3));
+                case ColumnType.LONG ->
+                        new RouteType(tag, "LONG", "c_long", null, new String[]{"4::LONG", "NULL::LONG"}, (s, i) -> s.setLong(i, 4));
+                case ColumnType.DATE ->
+                        new RouteType(tag, "DATE", "c_date", null, new String[]{"'2024-01-02'::DATE"}, (s, i) -> s.setDate(i, 1_704_153_600_000L));
                 case ColumnType.TIMESTAMP -> new RouteType(tag, "TIMESTAMP", "c_ts", "c_tsn",
                         new String[]{"'2024-01-02T03:04:05.123456Z'::TIMESTAMP", "'2024-01-01'::TIMESTAMP"}, (s, i) -> s.setTimestamp(i, 1_704_164_645_123_456L));
-                case ColumnType.FLOAT -> new RouteType(tag, "FLOAT", "c_float", null, new String[]{"CAST(1.5 AS FLOAT)"}, (s, i) -> s.setFloat(i, 1.5f));
-                case ColumnType.DOUBLE -> new RouteType(tag, "DOUBLE", "c_double", null, new String[]{"2.5", "NULL::DOUBLE"}, (s, i) -> s.setDouble(i, 2.5));
-                case ColumnType.STRING -> new RouteType(tag, "STRING", "c_str", null, TEXT_CONSTANTS, (s, i) -> s.setStr(i, "abc"));
-                case ColumnType.VARCHAR -> new RouteType(tag, "VARCHAR", "c_varchar", null, varchar(TEXT_CONSTANTS), (s, i) -> s.setVarchar(i, new Utf8String("abc")));
-                case ColumnType.SYMBOL -> new RouteType(tag, "SYMBOL", "c_sym", "c_isym", new String[]{"'abc'::SYMBOL"}, null);
-                case ColumnType.LONG256 -> new RouteType(tag, "LONG256", "c_l256", null, new String[]{"'0x01'::LONG256"}, (s, i) -> s.setLong256(i, 1, 0, 0, 0));
-                case ColumnType.LONG128 -> new RouteType(tag, "LONG128", "c_l128", null, new String[]{"to_long128(1, 2)"}, null);
-                case ColumnType.GEOHASH -> new RouteType(tag, "GEOHASH(6c)", "c_geo", "c_sgeo", new String[]{"#u33d8b", "#u3"},
-                        (s, i) -> s.setGeoHash(i, ROUTE_GEOHASH, ColumnType.getGeoHashTypeWithBits(30)));
-                case ColumnType.BINARY -> new RouteType(tag, "BINARY", "c_bin", null, new String[]{"NULL::BINARY"}, null);
-                case ColumnType.UUID -> new RouteType(tag, "UUID", "c_uuid", null, new String[]{"'11111111-2222-3333-4444-555555555555'::UUID"},
-                        (s, i) -> s.setUuid(i, 0x4444_5555_5555_5555L, 0x1111_1111_2222_3333L));
-                case ColumnType.IPv4 -> new RouteType(tag, "IPV4", "c_ip", null, new String[]{"'1.2.3.4'::IPV4"}, (s, i) -> s.setIPv4(i, "1.2.3.4"));
-                case ColumnType.DECIMAL -> new RouteType(tag, "DECIMAL(18,4)", "c_dec", "c_wdec", new String[]{"'1.25'::DECIMAL(18,4)", "2"},
-                        (s, i) -> s.setDecimal(i, 0, 0, 0, 12_500, ColumnType.getDecimalType(18, 4)));
-                case ColumnType.INTERVAL -> new RouteType(tag, "INTERVAL", "interval(c_ts, c_ts)", "interval(c_tsn, c_tsn)",
-                        new String[]{"interval('2024-01-01', '2024-01-02')"}, null);
+                case ColumnType.FLOAT ->
+                        new RouteType(tag, "FLOAT", "c_float", null, new String[]{"CAST(1.5 AS FLOAT)"}, (s, i) -> s.setFloat(i, 1.5f));
+                case ColumnType.DOUBLE ->
+                        new RouteType(tag, "DOUBLE", "c_double", null, new String[]{"2.5", "NULL::DOUBLE"}, (s, i) -> s.setDouble(i, 2.5));
+                case ColumnType.STRING ->
+                        new RouteType(tag, "STRING", "c_str", null, TEXT_CONSTANTS, (s, i) -> s.setStr(i, "abc"));
+                case ColumnType.VARCHAR ->
+                        new RouteType(tag, "VARCHAR", "c_varchar", null, varchar(TEXT_CONSTANTS), (s, i) -> s.setVarchar(i, new Utf8String("abc")));
+                case ColumnType.SYMBOL ->
+                        new RouteType(tag, "SYMBOL", "c_sym", "c_isym", new String[]{"'abc'::SYMBOL"}, null);
+                case ColumnType.LONG256 ->
+                        new RouteType(tag, "LONG256", "c_l256", null, new String[]{"'0x01'::LONG256"}, (s, i) -> s.setLong256(i, 1, 0, 0, 0));
+                case ColumnType.LONG128 ->
+                        new RouteType(tag, "LONG128", "c_l128", null, new String[]{"to_long128(1, 2)"}, null);
+                case ColumnType.GEOHASH ->
+                        new RouteType(tag, "GEOHASH(6c)", "c_geo", "c_sgeo", new String[]{"#u33d8b", "#u3"},
+                                (s, i) -> s.setGeoHash(i, ROUTE_GEOHASH, ColumnType.getGeoHashTypeWithBits(30)));
+                case ColumnType.BINARY ->
+                        new RouteType(tag, "BINARY", "c_bin", null, new String[]{"NULL::BINARY"}, null);
+                case ColumnType.UUID ->
+                        new RouteType(tag, "UUID", "c_uuid", null, new String[]{"'11111111-2222-3333-4444-555555555555'::UUID"},
+                                (s, i) -> s.setUuid(i, 0x4444_5555_5555_5555L, 0x1111_1111_2222_3333L));
+                case ColumnType.IPv4 ->
+                        new RouteType(tag, "IPV4", "c_ip", null, new String[]{"'1.2.3.4'::IPV4"}, (s, i) -> s.setIPv4(i, "1.2.3.4"));
+                case ColumnType.DECIMAL ->
+                        new RouteType(tag, "DECIMAL(18,4)", "c_dec", "c_wdec", new String[]{"'1.25'::DECIMAL(18,4)", "2"},
+                                (s, i) -> s.setDecimal(i, 0, 0, 0, 12_500, ColumnType.getDecimalType(18, 4)));
+                case ColumnType.INTERVAL ->
+                        new RouteType(tag, "INTERVAL", "interval(c_ts, c_ts)", "interval(c_tsn, c_tsn)",
+                                new String[]{"interval('2024-01-01', '2024-01-02')"}, null);
                 case ColumnType.NULL -> new RouteType(tag, "NULL", null, null, new String[]{"NULL"}, null);
-                case ColumnType.ARRAY_STRING -> new RouteType(tag, "text[]", null, null, new String[]{"'{abc,d}'::text[]"}, null);
-                case ColumnType.REGCLASS -> new RouteType(tag, "regclass", null, null, new String[]{"'sweep'::regclass"}, null);
-                case ColumnType.REGPROCEDURE -> new RouteType(tag, "regprocedure", null, null, new String[]{"'abc'::regprocedure"}, null);
+                case ColumnType.ARRAY_STRING ->
+                        new RouteType(tag, "text[]", null, null, new String[]{"'{abc,d}'::text[]"}, null);
+                case ColumnType.REGCLASS ->
+                        new RouteType(tag, "regclass", null, null, new String[]{"'sweep'::regclass"}, null);
+                case ColumnType.REGPROCEDURE ->
+                        new RouteType(tag, "regprocedure", null, null, new String[]{"'abc'::regprocedure"}, null);
                 default -> null;
             };
         }
 
-        /** The sub-query that reads a column of {@code partner}, the type of the operand the call compares it with. */
+        /**
+         * The sub-query that reads a column of {@code partner}, the type of the operand the call compares it with.
+         */
         static RouteType subquery(@Nullable RouteType partner) {
             final String column = partner == null || partner.column == null ? "c_ts" : partner.column;
             return new RouteType(ColumnType.CURSOR, "CURSOR", null, null, new String[]{"(SELECT " + column + " FROM sweep LIMIT 4, 5)"}, null);
@@ -1080,7 +1110,9 @@ public class ScalarLoweringTest extends AbstractCairoTest {
         }
     }
 
-    /** A call of the sweep: its SQL and the bind variables it reads. */
+    /**
+     * A call of the sweep: its SQL and the bind variables it reads.
+     */
     private static final class RouteCall {
         // the element types of a variadic argument list
         private static final int[] ELEMENT_TYPES = {ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
@@ -1095,7 +1127,9 @@ public class ScalarLoweringTest extends AbstractCairoTest {
             this.binds.addAll(binds);
         }
 
-        /** The calls of {@code overload}, one per spelling of its arguments, each spelling once. */
+        /**
+         * The calls of {@code overload}, one per spelling of its arguments, each spelling once.
+         */
         static void of(FunctionFactoryDescriptor overload, ObjList<RouteCall> calls) {
             final int count = overload.getSigArgCount();
             final boolean isVariadic = count > 0 && overload.getArgType(count - 1) == ColumnType.VAR_ARG;
@@ -1245,7 +1279,9 @@ public class ScalarLoweringTest extends AbstractCairoTest {
             }
         }
 
-        /** The SQL of a call of {@code overload} over {@code args}, or null for a call the sweep does not spell. */
+        /**
+         * The SQL of a call of {@code overload} over {@code args}, or null for a call the sweep does not spell.
+         */
         private static @Nullable String format(FunctionFactoryDescriptor overload, ObjList<RouteType> types, ObjList<String> args) {
             final String name = overload.getName();
             final int n = args.size();

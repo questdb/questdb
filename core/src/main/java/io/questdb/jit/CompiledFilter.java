@@ -59,7 +59,9 @@ public class CompiledFilter implements Closeable {
     private long fnAddress;
     private boolean isPartial;
 
-    /** Each initialized binding occupies one 16-byte slot in the native filter ABI. */
+    /**
+     * Each initialized binding occupies one 16-byte slot in the native filter ABI.
+     */
     public static void appendBindVariable(MemoryCARW memory, Function function) throws SqlException {
         final int type = ColumnType.tagOf(function.getType());
         switch (type) {
@@ -85,7 +87,8 @@ public class CompiledFilter implements Closeable {
                 memory.putLong128(function.getLong128Lo(null), function.getLong128Hi(null));
                 return;
             }
-            default -> throw SqlException.position(0).put("unsupported bind variable type: ").put(ColumnType.nameOf(type));
+            default ->
+                    throw SqlException.position(0).put("unsupported bind variable type: ").put(ColumnType.nameOf(type));
         }
         memory.putLong(0);
     }

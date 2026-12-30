@@ -480,7 +480,8 @@ final class PartialAggregation implements OptimiserPass {
             }
             case FilterPlan filter -> filter.deriveOutput();
             case JoinPlan join -> join.deriveOutput();
-            default -> throw new IllegalStateException("a GROUP BY reads the rows of a join through projections, filters and joins");
+            default ->
+                    throw new IllegalStateException("a GROUP BY reads the rows of a join through projections, filters and joins");
         }
     }
 

@@ -160,7 +160,9 @@ public class FuzzQueryProbe {
     record Rewind(int count, CharSequence rows) {
     }
 
-    /** Appends one encoded row using caller-owned scratch for each column. */
+    /**
+     * Appends one encoded row using caller-owned scratch for each column.
+     */
     public static void appendRow(Record record, RecordMetadata metadata, int columns, StringSink rows, StringSink cell) {
         appendRow(record, metadata, columns, (Utf16Sink) rows, cell);
     }

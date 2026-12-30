@@ -1193,13 +1193,13 @@ public class WindowMapStateTest extends AbstractCairoTest {
                     |  1 | └─Window       |       |       1 |
                     |  2 |   └─Table Scan | t     |       1 |
                     -----------------------------------------
-
+                    
                       0 - columns: [ts, sum, count]
                       1 - functions: [sum(x), count(y)]
                           partition by: [k]
                           order by: [ts]
                           frame: rows between unbounded preceding and current row
-
+                    
                     Note
                       - output ordered by ts
                     """;

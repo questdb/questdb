@@ -32,7 +32,9 @@ import io.questdb.std.Unsafe;
 import static io.questdb.griffin.batch.window.WindowValueKernels.RunningValue.CAPTURED_VALUE;
 import static io.questdb.griffin.batch.window.WindowValueKernels.RunningValue.SEEN;
 
-/** Running NTH_VALUE persists a value of at least one signed word, then its row count capped at the requested ordinal. */
+/**
+ * Running NTH_VALUE persists a value of at least one signed word, then its row count capped at the requested ordinal.
+ */
 final class LiveViewKernelCheckpointNth implements LiveViewKernelCheckpoint {
     private final WindowValueKernels.RunningValue kernel;
 

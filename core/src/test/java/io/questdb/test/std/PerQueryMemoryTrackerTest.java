@@ -184,7 +184,10 @@ public class PerQueryMemoryTrackerTest {
                 final QueryBudget.Handle idle = new QueryBudget.Handle(QueryBudget.Kind.BATCH_WRITERS).withWriters(10);
                 final QueryBudget.Handle writing = new QueryBudget.Handle(QueryBudget.Kind.BATCH_WRITERS).withWriters(10);
                 final AtomicInteger wakes = new AtomicInteger();
-                final QueryBudget.CapacityWaiter waiter = () -> { wakes.incrementAndGet(); return false; };
+                final QueryBudget.CapacityWaiter waiter = () -> {
+                    wakes.incrementAndGet();
+                    return false;
+                };
                 // what the query holds, the batches and the bursts of the others, while allocated
                 long batches = 0;
                 long bursts = 0;
@@ -315,7 +318,10 @@ public class PerQueryMemoryTrackerTest {
                 try {
                     final QueryBudget b = t.getBudget();
                     final AtomicInteger wakes = new AtomicInteger();
-                    final QueryBudget.CapacityWaiter waiter = () -> { wakes.incrementAndGet(); return false; };
+                    final QueryBudget.CapacityWaiter waiter = () -> {
+                        wakes.incrementAndGet();
+                        return false;
+                    };
                     final QueryBudget.Handle head = decodeDriver(b);
                     final QueryBudget.Handle other = decodeDriver(b);
                     // pages may take half the limit, 500 bytes: the head may take more
@@ -954,7 +960,10 @@ public class PerQueryMemoryTrackerTest {
                 try {
                     final QueryBudget b = t.getBudget();
                     final AtomicInteger wakes = new AtomicInteger();
-                    final QueryBudget.CapacityWaiter waiter = () -> { wakes.incrementAndGet(); return false; };
+                    final QueryBudget.CapacityWaiter waiter = () -> {
+                        wakes.incrementAndGet();
+                        return false;
+                    };
                     final QueryBudget.Handle head = decodeDriver(b);
                     final QueryBudget.Handle ahead = decodeDriver(b);
                     final QueryBudget.Handle other = decodeDriver(b);

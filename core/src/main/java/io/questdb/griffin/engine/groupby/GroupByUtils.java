@@ -233,6 +233,7 @@ public class GroupByUtils {
         }
         return values;
     }
+
     public static Function createColumnFunction(
             @Nullable RecordMetadata metadata,
             int keyColumnIndex,
@@ -726,6 +727,7 @@ public class GroupByUtils {
     public static void toTop(ObjList<? extends Function> args) {
         PerWorkerFunctionList.toTop(args);
     }
+
     /**
      * Rewinds every function of a shared GROUP BY consumer, dispatching {@link GroupByFunction}
      * clones to {@link GroupByFunction#toTopShared()} without touching uninitialized input

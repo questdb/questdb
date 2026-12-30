@@ -157,13 +157,18 @@ public class BatchSampleByBenchmark {
 
     private String sql() {
         return switch (shape) {
-            case "SB_KEYLESS" -> "SELECT ts, count(), sum(v), avg(d), min(v), max(d) FROM t SAMPLE BY 1s ALIGN TO FIRST OBSERVATION";
-            case "SB_KEYLESS_SMALL" -> "SELECT ts, count(), sum(v), avg(d), min(v), max(d) FROM t SAMPLE BY 1T ALIGN TO FIRST OBSERVATION";
+            case "SB_KEYLESS" ->
+                    "SELECT ts, count(), sum(v), avg(d), min(v), max(d) FROM t SAMPLE BY 1s ALIGN TO FIRST OBSERVATION";
+            case "SB_KEYLESS_SMALL" ->
+                    "SELECT ts, count(), sum(v), avg(d), min(v), max(d) FROM t SAMPLE BY 1T ALIGN TO FIRST OBSERVATION";
             case "SB_KEYED" -> "SELECT ts, k16, count(), sum(v), avg(d) FROM t SAMPLE BY 1s ALIGN TO FIRST OBSERVATION";
-            case "SB_FILL_PREV" -> "SELECT ts, sum(v), avg(d) FROM t SAMPLE BY 10T FILL(PREV) ALIGN TO FIRST OBSERVATION";
+            case "SB_FILL_PREV" ->
+                    "SELECT ts, sum(v), avg(d) FROM t SAMPLE BY 10T FILL(PREV) ALIGN TO FIRST OBSERVATION";
             case "SB_FILL_LINEAR" -> "SELECT ts, sum(v), avg(d) FROM t SAMPLE BY 10T FILL(LINEAR)";
-            case "SB_KEYED_FILL_PREV" -> "SELECT ts, k16, sum(v) FROM t SAMPLE BY 100T FILL(PREV) ALIGN TO FIRST OBSERVATION";
-            case "WJ" -> "SELECT m.id, count(), sum(s.v), avg(s.d) FROM m WINDOW JOIN t s RANGE BETWEEN 10_000 PRECEDING AND CURRENT ROW EXCLUDE PREVAILING";
+            case "SB_KEYED_FILL_PREV" ->
+                    "SELECT ts, k16, sum(v) FROM t SAMPLE BY 100T FILL(PREV) ALIGN TO FIRST OBSERVATION";
+            case "WJ" ->
+                    "SELECT m.id, count(), sum(s.v), avg(s.d) FROM m WINDOW JOIN t s RANGE BETWEEN 10_000 PRECEDING AND CURRENT ROW EXCLUDE PREVAILING";
             case "WJ_FILTERED" -> "SELECT m.id, count(), sum(s.v), avg(s.d) FROM m WINDOW JOIN t s ON (s.v % 2 = 0) "
                     + "RANGE BETWEEN 10_000 PRECEDING AND CURRENT ROW EXCLUDE PREVAILING";
             case "WJ_KEYED" -> "SELECT m.id, count(), sum(s.v), avg(s.d) FROM m WINDOW JOIN t s ON (m.ks = s.ks) "

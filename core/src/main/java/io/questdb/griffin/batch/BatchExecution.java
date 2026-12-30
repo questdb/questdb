@@ -102,12 +102,12 @@ public final class BatchExecution implements QuietCloseable {
      * native objects which stay from one cursor to the next.
      */
     public BatchExecution(BatchPipeline pipeline, int driverCount, @Nullable TableScan frameScan, ResultBatch.Output output, @Nullable ExplainSampling explainSampling,
-                   @Nullable ExpressionShares shares, @Nullable PlanAnalysis analysis, ExecutionMemory memory) {
+                          @Nullable ExpressionShares shares, @Nullable PlanAnalysis analysis, ExecutionMemory memory) {
         this(pipeline, driverCount, frameScan, output, explainSampling, shares, analysis, memory, true);
     }
 
     public BatchExecution(BatchPipeline pipeline, int driverCount, @Nullable TableScan frameScan, ResultBatch.Output output, @Nullable ExplainSampling explainSampling,
-                   @Nullable ExpressionShares shares, @Nullable PlanAnalysis analysis, ExecutionMemory memory, boolean isSystemClock) {
+                          @Nullable ExpressionShares shares, @Nullable PlanAnalysis analysis, ExecutionMemory memory, boolean isSystemClock) {
         assert output.pipeline == pipeline;
         this.pipeline = pipeline;
         this.driverCount = driverCount;

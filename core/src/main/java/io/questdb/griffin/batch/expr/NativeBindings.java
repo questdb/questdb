@@ -47,7 +47,9 @@ import org.jetbrains.annotations.Nullable;
  * {@link NativeProgramWriter#let}, and reads it through a column expression that names the value.
  */
 public final class NativeBindings {
-    /** The column ids of the locals, from here down, where no plan numbers a column. */
+    /**
+     * The column ids of the locals, from here down, where no plan numbers a column.
+     */
     private static final int LOCAL_COLUMN_ID = Integer.MAX_VALUE;
     private final IntList fieldColumns = new IntList();
     private final IntList fieldIndexes = new IntList();
@@ -58,7 +60,9 @@ public final class NativeBindings {
     private final ObjList<NativeSlot> slots = new ObjList<>();
     private boolean isRandom;
 
-    /** The number of fields of RECORD columns the program reads. */
+    /**
+     * The number of fields of RECORD columns the program reads.
+     */
     public int getFieldCount() {
         return fieldColumns.size();
     }
@@ -108,18 +112,24 @@ public final class NativeBindings {
         return fieldIndexes.getQuick(number);
     }
 
-    /** The instruction whose value {@code column} names, or -1 for a column of the input. */
+    /**
+     * The instruction whose value {@code column} names, or -1 for a column of the input.
+     */
     int getLocal(ColumnExpression column) {
         final int number = LOCAL_COLUMN_ID - column.getColumnId();
         return number < locals.size() ? locals.getQuick(number) : -1;
     }
 
-    /** The comparisons of SYMBOL columns with values whose keys the dictionaries tell. */
+    /**
+     * The comparisons of SYMBOL columns with values whose keys the dictionaries tell.
+     */
     ObjList<SymbolLookup> getLookups() {
         return lookups;
     }
 
-    /** The expressions of the server columns, by their number. */
+    /**
+     * The expressions of the server columns, by their number.
+     */
     ObjList<BoundExpression> getServerExpressions() {
         return serverExpressions;
     }
@@ -128,18 +138,24 @@ public final class NativeBindings {
         return slots;
     }
 
-    /** An expression that names the value of {@code instruction}, of {@code type}, which a LET evaluates before. */
+    /**
+     * An expression that names the value of {@code instruction}, of {@code type}, which a LET evaluates before.
+     */
     ColumnExpression local(int instruction, int type, int position) {
         locals.add(instruction);
         return new ColumnExpression().of(LOCAL_COLUMN_ID - locals.size() + 1, type, position);
     }
 
-    /** Whether Java computes values for the program, which call functions of the server. */
+    /**
+     * Whether Java computes values for the program, which call functions of the server.
+     */
     public boolean hasServerColumns() {
         return serverExpressions.size() > 0;
     }
 
-    /** Adds {@code lookup} and returns the name by which the program reads its keys. */
+    /**
+     * Adds {@code lookup} and returns the name by which the program reads its keys.
+     */
     long lookUp(SymbolLookup lookup) {
         lookups.add(lookup);
         return lookup.id();
@@ -149,7 +165,9 @@ public final class NativeBindings {
         isRandom = true;
     }
 
-    /** The number of {@code slot}, one for all slots that are equal. */
+    /**
+     * The number of {@code slot}, one for all slots that are equal.
+     */
     int slot(NativeSlot slot) {
         final int index = slotNumbers.keyIndex(slot);
         if (index < 0) {

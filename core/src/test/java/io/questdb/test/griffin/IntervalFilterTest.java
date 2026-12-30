@@ -103,29 +103,29 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             """, timestampType.getTypeName()))
                     .withBatchPlan(timestampType == TestTimestampType.NANO
                             ? """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [1970-01-01T00:00:01Z, 1970-01-01T00:00:02.000000001Z)
-
-                                    Note
-                                      - output ordered by ts
-                                    """
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [1970-01-01T00:00:01Z, 1970-01-01T00:00:02.000000001Z)
+                            
+                            Note
+                              - output ordered by ts
+                            """
                             : """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [1970-01-01T00:00:01Z, 1970-01-01T00:00:02.000001Z)
-
-                                    Note
-                                      - output ordered by ts
-                                    """)
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [1970-01-01T00:00:01Z, 1970-01-01T00:00:02.000001Z)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(expected);
             assertQuery("select * from x where ts between '1970-01-01T00:00:01.000000000Z' and '1970-01-01T00:00:02.000000000Z'")
                     .noLeakCheck()
@@ -138,29 +138,29 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             """, timestampType.getTypeName()))
                     .withBatchPlan(timestampType == TestTimestampType.NANO
                             ? """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [1970-01-01T00:00:01Z, 1970-01-01T00:00:02.000000001Z)
-
-                                    Note
-                                      - output ordered by ts
-                                    """
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [1970-01-01T00:00:01Z, 1970-01-01T00:00:02.000000001Z)
+                            
+                            Note
+                              - output ordered by ts
+                            """
                             : """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [1970-01-01T00:00:01Z, 1970-01-01T00:00:02.000001Z)
-
-                                    Note
-                                      - output ordered by ts
-                                    """)
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [1970-01-01T00:00:01Z, 1970-01-01T00:00:02.000001Z)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(expected);
             bindVariableService.clear();
             bindVariableService.setStr("ts1", "1970-01-01T00:00:01.000000Z");
@@ -210,9 +210,9 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts in 1970-01-01T00:00:00.01Z
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -232,9 +232,9 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts in 1970-01-01T00:00:00.01Z
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -267,29 +267,29 @@ public class IntervalFilterTest extends AbstractCairoTest {
                                     "      intervals: [(\"MIN\",\"1970-01-01T00:00:00.009999999Z\"),(\"1970-01-01T00:00:00.010000001Z\",\"MAX\")]\n"))
                     .withBatchPlan(timestampType == TestTimestampType.NANO
                             ? """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [-inf, 1970-01-01T00:00:00.01Z), [1970-01-01T00:00:00.010000001Z, +inf)
-
-                                    Note
-                                      - output ordered by ts
-                                    """
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [-inf, 1970-01-01T00:00:00.01Z), [1970-01-01T00:00:00.010000001Z, +inf)
+                            
+                            Note
+                              - output ordered by ts
+                            """
                             : """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [-inf, 1970-01-01T00:00:00.01Z), [1970-01-01T00:00:00.010001Z, +inf)
-
-                                    Note
-                                      - output ordered by ts
-                                    """)
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [-inf, 1970-01-01T00:00:00.01Z), [1970-01-01T00:00:00.010001Z, +inf)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(expected);
             assertQuery("select * from x where ts != '1970-01-01T00:00:00.010000000Z'")
                     .noLeakCheck()
@@ -302,29 +302,29 @@ public class IntervalFilterTest extends AbstractCairoTest {
                                     "      intervals: [(\"MIN\",\"1970-01-01T00:00:00.009999999Z\"),(\"1970-01-01T00:00:00.010000001Z\",\"MAX\")]\n"))
                     .withBatchPlan(timestampType == TestTimestampType.NANO
                             ? """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [-inf, 1970-01-01T00:00:00.01Z), [1970-01-01T00:00:00.010000001Z, +inf)
-
-                                    Note
-                                      - output ordered by ts
-                                    """
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [-inf, 1970-01-01T00:00:00.01Z), [1970-01-01T00:00:00.010000001Z, +inf)
+                            
+                            Note
+                              - output ordered by ts
+                            """
                             : """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [-inf, 1970-01-01T00:00:00.01Z), [1970-01-01T00:00:00.010001Z, +inf)
-
-                                    Note
-                                      - output ordered by ts
-                                    """)
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [-inf, 1970-01-01T00:00:00.01Z), [1970-01-01T00:00:00.010001Z, +inf)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(expected);
             bindVariableService.clear();
             bindVariableService.setStr("ts", "1970-01-01T00:00:00.010000Z");
@@ -353,29 +353,29 @@ public class IntervalFilterTest extends AbstractCairoTest {
                                     "      intervals: [(\"1970-01-01T00:00:00.000000000Z\",\"1970-01-01T00:00:00.009999999Z\"),(\"1970-01-01T00:00:00.010000001Z\",\"1970-01-01T23:59:59.999999999Z\")]\n"))
                     .withBatchPlan(timestampType == TestTimestampType.NANO
                             ? """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [1970-01-01, 1970-01-01T00:00:00.01Z), [1970-01-01T00:00:00.010000001Z, 1970-01-02)
-
-                                    Note
-                                      - output ordered by ts
-                                    """
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [1970-01-01, 1970-01-01T00:00:00.01Z), [1970-01-01T00:00:00.010000001Z, 1970-01-02)
+                            
+                            Note
+                              - output ordered by ts
+                            """
                             : """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [1970-01-01, 1970-01-01T00:00:00.01Z), [1970-01-01T00:00:00.010001Z, 1970-01-02)
-
-                                    Note
-                                      - output ordered by ts
-                                    """)
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [1970-01-01, 1970-01-01T00:00:00.01Z), [1970-01-01T00:00:00.010001Z, 1970-01-02)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(expected);
             assertQuery("select * from x where ts in '1970-01-01' and ts != '1970-01-01T00:00:00.010000000Z'")
                     .noLeakCheck()
@@ -388,29 +388,29 @@ public class IntervalFilterTest extends AbstractCairoTest {
                                     "      intervals: [(\"1970-01-01T00:00:00.000000000Z\",\"1970-01-01T00:00:00.009999999Z\"),(\"1970-01-01T00:00:00.010000001Z\",\"1970-01-01T23:59:59.999999999Z\")]\n"))
                     .withBatchPlan(timestampType == TestTimestampType.NANO
                             ? """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [1970-01-01, 1970-01-01T00:00:00.01Z), [1970-01-01T00:00:00.010000001Z, 1970-01-02)
-
-                                    Note
-                                      - output ordered by ts
-                                    """
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [1970-01-01, 1970-01-01T00:00:00.01Z), [1970-01-01T00:00:00.010000001Z, 1970-01-02)
+                            
+                            Note
+                              - output ordered by ts
+                            """
                             : """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [1970-01-01, 1970-01-01T00:00:00.01Z), [1970-01-01T00:00:00.010001Z, 1970-01-02)
-
-                                    Note
-                                      - output ordered by ts
-                                    """)
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [1970-01-01, 1970-01-01T00:00:00.01Z), [1970-01-01T00:00:00.010001Z, 1970-01-02)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(expected);
             bindVariableService.clear();
             bindVariableService.setStr("date", "1970-01-01");
@@ -436,7 +436,7 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             -------------------------------------
                             |  0 | Empty Scan | x     |       1 |
                             -------------------------------------
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -451,7 +451,7 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             -------------------------------------
                             |  0 | Empty Scan | x     |       1 |
                             -------------------------------------
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -479,7 +479,7 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             -------------------------------------
                             |  0 | Empty Scan | x     |       1 |
                             -------------------------------------
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -494,7 +494,7 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             -------------------------------------
                             |  0 | Empty Scan | x     |       1 |
                             -------------------------------------
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -553,12 +553,12 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             |  3 |     └─Limit        |       |       1 |
                             |  4 |       └─Table Scan | x     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - intervals: ts = (subquery #1)
                               2 - values: [max(ts)]
                               3 - limit: 1
                               4 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -638,29 +638,29 @@ public class IntervalFilterTest extends AbstractCairoTest {
                                     "      intervals: [(\"1970-01-01T00:00:00.010000001Z\",\"MAX\")]\n"))
                     .withBatchPlan(timestampType == TestTimestampType.NANO
                             ? """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [1970-01-01T00:00:00.010000001Z, +inf)
-
-                                    Note
-                                      - output ordered by ts
-                                    """
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [1970-01-01T00:00:00.010000001Z, +inf)
+                            
+                            Note
+                              - output ordered by ts
+                            """
                             : """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [1970-01-01T00:00:00.010001Z, +inf)
-
-                                    Note
-                                      - output ordered by ts
-                                    """)
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [1970-01-01T00:00:00.010001Z, +inf)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(expected);
             assertQuery("select * from x where ts > '1970-01-01T00:00:00.010000000Z'")
                     .noLeakCheck()
@@ -673,29 +673,29 @@ public class IntervalFilterTest extends AbstractCairoTest {
                                     "      intervals: [(\"1970-01-01T00:00:00.010000001Z\",\"MAX\")]\n"))
                     .withBatchPlan(timestampType == TestTimestampType.NANO
                             ? """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [1970-01-01T00:00:00.010000001Z, +inf)
-
-                                    Note
-                                      - output ordered by ts
-                                    """
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [1970-01-01T00:00:00.010000001Z, +inf)
+                            
+                            Note
+                              - output ordered by ts
+                            """
                             : """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [1970-01-01T00:00:00.010001Z, +inf)
-
-                                    Note
-                                      - output ordered by ts
-                                    """)
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [1970-01-01T00:00:00.010001Z, +inf)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(expected);
             bindVariableService.clear();
             bindVariableService.setStr("ts", "1970-01-01T00:00:00.010000Z");
@@ -725,29 +725,29 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             """, timestampType.getTypeName()))
                     .withBatchPlan(timestampType == TestTimestampType.NANO
                             ? """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [-inf, 1970-01-01T00:00:00.010000001Z)
-
-                                    Note
-                                      - output ordered by ts
-                                    """
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [-inf, 1970-01-01T00:00:00.010000001Z)
+                            
+                            Note
+                              - output ordered by ts
+                            """
                             : """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [-inf, 1970-01-01T00:00:00.010001Z)
-
-                                    Note
-                                      - output ordered by ts
-                                    """)
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [-inf, 1970-01-01T00:00:00.010001Z)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(expected);
             assertQuery("select * from x where ts <= '1970-01-01T00:00:00.010000000Z'")
                     .noLeakCheck()
@@ -760,29 +760,29 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             """, timestampType.getTypeName()))
                     .withBatchPlan(timestampType == TestTimestampType.NANO
                             ? """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [-inf, 1970-01-01T00:00:00.010000001Z)
-
-                                    Note
-                                      - output ordered by ts
-                                    """
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [-inf, 1970-01-01T00:00:00.010000001Z)
+                            
+                            Note
+                              - output ordered by ts
+                            """
                             : """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [-inf, 1970-01-01T00:00:00.010001Z)
-
-                                    Note
-                                      - output ordered by ts
-                                    """)
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [-inf, 1970-01-01T00:00:00.010001Z)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(expected);
             bindVariableService.clear();
             bindVariableService.setStr("ts", "1970-01-01T00:00:00.010000Z");
@@ -812,29 +812,29 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             """, timestampType.getTypeName()))
                     .withBatchPlan(timestampType == TestTimestampType.NANO
                             ? """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [1970-01-01, 1970-01-01T00:00:00.010000001Z)
-
-                                    Note
-                                      - output ordered by ts
-                                    """
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [1970-01-01, 1970-01-01T00:00:00.010000001Z)
+                            
+                            Note
+                              - output ordered by ts
+                            """
                             : """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [1970-01-01, 1970-01-01T00:00:00.010001Z)
-
-                                    Note
-                                      - output ordered by ts
-                                    """)
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [1970-01-01, 1970-01-01T00:00:00.010001Z)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(expected);
             assertQuery("select * from x where ts in '1970-01-01' and ts <= '1970-01-01T00:00:00.010000000Z'")
                     .noLeakCheck()
@@ -847,29 +847,29 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             """, timestampType.getTypeName()))
                     .withBatchPlan(timestampType == TestTimestampType.NANO
                             ? """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [1970-01-01, 1970-01-01T00:00:00.010000001Z)
-
-                                    Note
-                                      - output ordered by ts
-                                    """
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [1970-01-01, 1970-01-01T00:00:00.010000001Z)
+                            
+                            Note
+                              - output ordered by ts
+                            """
                             : """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [1970-01-01, 1970-01-01T00:00:00.010001Z)
-
-                                    Note
-                                      - output ordered by ts
-                                    """)
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [1970-01-01, 1970-01-01T00:00:00.010001Z)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(expected);
             bindVariableService.clear();
             bindVariableService.setStr("date", "1970-01-01");
@@ -895,7 +895,7 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             -------------------------------------
                             |  0 | Empty Scan | x     |       1 |
                             -------------------------------------
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -910,7 +910,7 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             -------------------------------------
                             |  0 | Empty Scan | x     |       1 |
                             -------------------------------------
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -960,11 +960,11 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             |  3 |     └─Limit        |       |       1 |
                             |  4 |       └─Table Scan | x     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - intervals: ts > (subquery #1)
                               2 - values: [min(ts)]
                               3 - limit: 1
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -993,11 +993,11 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             |  3 |     └─Limit        |       |       1 |
                             |  4 |       └─Table Scan | x     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - intervals: ts >= (subquery #1)
                               2 - values: [min(ts)]
                               3 - limit: 1
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1032,29 +1032,29 @@ public class IntervalFilterTest extends AbstractCairoTest {
                                     "      intervals: [(\"1970-01-01T00:00:01.000000000Z\",\"1970-01-01T00:00:03.000000000Z\")]\n"))
                     .withBatchPlan(timestampType == TestTimestampType.NANO
                             ? """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [1970-01-01T00:00:01Z, 1970-01-01T00:00:03.000000001Z)
-
-                                    Note
-                                      - output ordered by ts
-                                    """
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [1970-01-01T00:00:01Z, 1970-01-01T00:00:03.000000001Z)
+                            
+                            Note
+                              - output ordered by ts
+                            """
                             : """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [1970-01-01T00:00:01Z, 1970-01-01T00:00:03.000001Z)
-
-                                    Note
-                                      - output ordered by ts
-                                    """)
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [1970-01-01T00:00:01Z, 1970-01-01T00:00:03.000001Z)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(replaceTimestampSuffix("""
                             a\tts
                             8.486964232560668\t1970-01-01T00:00:01.000000Z
@@ -1072,29 +1072,29 @@ public class IntervalFilterTest extends AbstractCairoTest {
                                     "      intervals: [(\"MIN\",\"1970-01-01T00:00:00.999999999Z\"),(\"1970-01-01T00:00:03.000000001Z\",\"MAX\")]\n"))
                     .withBatchPlan(timestampType == TestTimestampType.NANO
                             ? """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [-inf, 1970-01-01T00:00:01Z), [1970-01-01T00:00:03.000000001Z, +inf)
-
-                                    Note
-                                      - output ordered by ts
-                                    """
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [-inf, 1970-01-01T00:00:01Z), [1970-01-01T00:00:03.000000001Z, +inf)
+                            
+                            Note
+                              - output ordered by ts
+                            """
                             : """
-                                    ----------------------------------------
-                                    | Id | Operation     | Table | Workers |
-                                    ----------------------------------------
-                                    |* 0 | Interval Scan | x     |       1 |
-                                    ----------------------------------------
-
-                                      0 - intervals: ts in [-inf, 1970-01-01T00:00:01Z), [1970-01-01T00:00:03.000001Z, +inf)
-
-                                    Note
-                                      - output ordered by ts
-                                    """)
+                            ----------------------------------------
+                            | Id | Operation     | Table | Workers |
+                            ----------------------------------------
+                            |* 0 | Interval Scan | x     |       1 |
+                            ----------------------------------------
+                            
+                              0 - intervals: ts in [-inf, 1970-01-01T00:00:01Z), [1970-01-01T00:00:03.000001Z, +inf)
+                            
+                            Note
+                              - output ordered by ts
+                            """)
                     .returns(replaceTimestampSuffix("""
                             a\tts
                             80.43224099968394\t1970-01-01T00:00:00.000000Z
@@ -2047,9 +2047,9 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts in [1970-01-01T00:00:01Z, 1970-01-01T00:00:02Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2081,9 +2081,9 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts in [-inf, 1970-01-01T00:00:01Z), [1970-01-01T00:00:02Z, +inf)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2115,9 +2115,9 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts in [1970-01-01, 1970-01-01T00:00:01Z), [1970-01-01T00:00:02Z, 1970-01-02)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2141,7 +2141,7 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             -------------------------------------
                             |  0 | Empty Scan | x     |       1 |
                             -------------------------------------
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2164,7 +2164,7 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             -------------------------------------
                             |  0 | Empty Scan | x     |       1 |
                             -------------------------------------
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2195,9 +2195,9 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts in [1970-01-01T00:00:01Z, 1970-01-01T00:00:02Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2282,9 +2282,9 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts in [1970-01-01T00:00:00.1Z, 1970-01-01T00:00:00.2Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2316,9 +2316,9 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts in [-inf, 1970-01-01T00:00:00.1Z), [1970-01-01T00:00:00.2Z, +inf)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2350,9 +2350,9 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts in [1970-01-01, 1970-01-01T00:00:00.1Z), [1970-01-01T00:00:00.2Z, 1970-01-02)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2376,7 +2376,7 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             -------------------------------------
                             |  0 | Empty Scan | x     |       1 |
                             -------------------------------------
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2399,7 +2399,7 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             -------------------------------------
                             |  0 | Empty Scan | x     |       1 |
                             -------------------------------------
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2430,9 +2430,9 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts in [1970-01-01T00:00:00.1Z, 1970-01-01T00:00:00.2Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3146,9 +3146,9 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts in [-inf, 1970-01-01T00:00:00.01Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3168,9 +3168,9 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts in [-inf, 1970-01-01T00:00:00.01Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3207,9 +3207,9 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts in [1970-01-01T00:00:00.01Z, +inf)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3229,9 +3229,9 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts in [1970-01-01T00:00:00.01Z, +inf)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3268,9 +3268,9 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts in [1970-01-01T00:00:00.01Z, 1970-01-02)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3290,9 +3290,9 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts in [1970-01-01T00:00:00.01Z, 1970-01-02)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3320,7 +3320,7 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             -------------------------------------
                             |  0 | Empty Scan | x     |       1 |
                             -------------------------------------
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3335,7 +3335,7 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             -------------------------------------
                             |  0 | Empty Scan | x     |       1 |
                             -------------------------------------
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3385,12 +3385,12 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             |  3 |     └─Limit        |       |       1 |
                             |  4 |       └─Table Scan | x     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - intervals: ts < (subquery #1)
                               2 - values: [max(ts)]
                               3 - limit: 1
                               4 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3419,12 +3419,12 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             |  3 |     └─Limit        |       |       1 |
                             |  4 |       └─Table Scan | x     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - intervals: ts <= (subquery #1)
                               2 - values: [max(ts)]
                               3 - limit: 1
                               4 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3929,14 +3929,14 @@ public class IntervalFilterTest extends AbstractCairoTest {
                             |  7 |     └─Limit        |       |       1 |
                             |  8 |       └─Table Scan | x     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - intervals: ts > (subquery #1) AND ts < (subquery #2)
                               2 - values: [min(ts)]
                               3 - limit: 1
                               6 - values: [max(ts)]
                               7 - limit: 1
                               8 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)

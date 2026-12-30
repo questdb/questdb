@@ -372,7 +372,9 @@ public interface BatchOperator extends SymbolTableSource, QuietCloseable {
      */
     void beginOpen(SymbolTableSource input, long inputSize, BatchOpen open) throws SqlException;
 
-    /** Releases the execution, preserving the primary failure and adding any cleanup failures to it. */
+    /**
+     * Releases the execution, preserving the primary failure and adding any cleanup failures to it.
+     */
     public @Nullable Throwable release(@Nullable Throwable failure);
 
     /**

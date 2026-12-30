@@ -48,8 +48,14 @@ public class WindowStoredWholeReductionTest extends AbstractCairoTest {
                 execute("CREATE TABLE t AS (SELECT x,x::TIMESTAMP ts,(x%13)::DECIMAL(20,0) amount FROM long_sequence(" + rows + ")) TIMESTAMP(ts)");
                 final AtomicInteger bindings = new AtomicInteger();
                 engine.getBatchTestHooks().setCompileObserver(new BatchTestHooks.CompileObserver() {
-                    @Override public void onGenerate() { }
-                    @Override public void onLegacyWindow() { bindings.incrementAndGet(); }
+                    @Override
+                    public void onGenerate() {
+                    }
+
+                    @Override
+                    public void onLegacyWindow() {
+                        bindings.incrementAndGet();
+                    }
                 });
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 for (int buckets : new int[]{7, 256}) {

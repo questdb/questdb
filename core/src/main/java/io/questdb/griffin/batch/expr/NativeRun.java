@@ -287,7 +287,8 @@ public final class NativeRun implements ExecutionMemory.Kept, QuietCloseable {
             switch (NativePipelines.next(pipeline, address, stepCount, rows.allocation != null, enoughRows, rows.getAddress())) {
                 case NativeRowBatch.PROGRESS_NOT_DONE -> {
                 }
-                case NativeRowBatch.PROGRESS_FAILED -> throw NativeExpressions.cellError(NativeRowBatch.failure(rows.getAddress()));
+                case NativeRowBatch.PROGRESS_FAILED ->
+                        throw NativeExpressions.cellError(NativeRowBatch.failure(rows.getAddress()));
                 case NativeRowBatch.PROGRESS_NEEDS_INPUT -> {
                     isBegun = false;
                     if (groupTarget != null) {

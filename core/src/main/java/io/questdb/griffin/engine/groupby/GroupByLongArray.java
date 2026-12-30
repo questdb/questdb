@@ -29,7 +29,9 @@ import io.questdb.std.Vect;
 
 import java.util.Objects;
 
-/** Zero-initialized counts storage owned by the group-by arena, including across resizes. */
+/**
+ * Zero-initialized counts storage owned by the group-by arena, including across resizes.
+ */
 public final class GroupByLongArray {
     private final GroupByAllocator allocator;
     private long address;

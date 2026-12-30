@@ -3458,7 +3458,6 @@ mod tests {
             DeltaLAAuxOnlyDecoder::try_new(&huge_prefix, huge_logical_len, &mut oom_bufs, true)
                 .unwrap();
         assert!(oom_dec.reserve(160).is_err());
-        drop(oom_dec);
         drop(oom_bufs);
         drop(oom_alloc);
         assert_eq!(oom_tas.rss_mem_used(), 0);

@@ -83,7 +83,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  0 | Group By     |         |       1 |
                     |* 1 | └─Table Scan | cd_expr |       1 |
                     -----------------------------------------
-
+                    
                       0 - values: [count() AS c]
                           keys: [x + 1 AS column]
                       1 - filter: x > 0 AND null != x + 1
@@ -126,7 +126,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  1 | └─Group By     |         |       1 |
                     |* 2 |   └─Table Scan | cd_expr |       1 |
                     -------------------------------------------
-
+                    
                       0 - limit: 1
                       1 - values: [count() AS c]
                           keys: [x + 1 AS column]
@@ -148,7 +148,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  0 | Group By     |         |       1 |
                     |* 1 | └─Table Scan | cd_expr |       1 |
                     -----------------------------------------
-
+                    
                       0 - values: [count() AS c]
                           keys: [substring(s, 1, 1)]
                       1 - filter: null != substring(s, 1, 1)
@@ -168,7 +168,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  0 | Group By     |         |       1 |
                     |* 1 | └─Table Scan | cd_expr |       1 |
                     -----------------------------------------
-
+                    
                       0 - values: [count() AS c]
                           keys: [x]
                       1 - filter: null != x
@@ -191,7 +191,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  1 | └─Group By     |         |       1 |
                     |* 2 |   └─Table Scan | cd_expr |       1 |
                     -------------------------------------------
-
+                    
                       0 - columns: [count_distinct + 1 AS c]
                       1 - values: [count() AS count_distinct]
                           keys: [x]
@@ -215,7 +215,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  1 | └─Group By     |         |       1 |
                     |* 2 |   └─Table Scan | cd_expr |       1 |
                     -------------------------------------------
-
+                    
                       0 - columns: [c, 42 AS k]
                       1 - values: [count() AS c]
                           keys: [x]
@@ -238,7 +238,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  1 | └─Group By     |         |       1 |
                     |* 2 |   └─Table Scan | cd_expr |       1 |
                     -------------------------------------------
-
+                    
                       0 - columns: [a, a AS b]
                       1 - values: [count() AS a]
                           keys: [x]
@@ -260,7 +260,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  0 | Group By     |         |       1 |
                     |* 1 | └─Table Scan | cd_expr |       1 |
                     -----------------------------------------
-
+                    
                       0 - values: [count() AS c]
                           keys: [substring(s, 1, 1)]
                       1 - filter: substring IS NOT NULL AND null != substring(s, 1, 1)
@@ -282,7 +282,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |* 1 | └─Filter       |         |       1 |
                     |  2 |   └─Table Scan | cd_expr |       1 |
                     -------------------------------------------
-
+                    
                       0 - values: [count() AS a0]
                           keys: ['M' AS cast]
                       1 - filter: true
@@ -299,7 +299,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  0 | Group By     |         |       1 |
                     |  1 | └─Empty Scan | cd_expr |       1 |
                     -----------------------------------------
-
+                    
                       0 - values: [count() AS a0]
                           keys: [null AS cast]
                     """);
@@ -326,7 +326,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  0 | Group By     |       |       1 |
                     |  1 | └─Table Scan | cd_a  |       1 |
                     ---------------------------------------
-
+                    
                       0 - values: [count_distinct(s) AS c]
                     """);
             assertCountDistinct("SELECT count_distinct(10) c FROM cd_a", "c\n1\n", """
@@ -344,7 +344,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  0 | Group By     |       |       1 |
                     |  1 | └─Table Scan | cd_a  |       1 |
                     ---------------------------------------
-
+                    
                       0 - values: [count_distinct(10) AS c]
                     """);
             assertCountDistinct("SELECT count_distinct(x) a,count_distinct(s) b FROM cd_a", "a\tb\n2\t2\n", """
@@ -362,7 +362,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  0 | Group By     |       |       1 |
                     |  1 | └─Table Scan | cd_a  |       1 |
                     ---------------------------------------
-
+                    
                       0 - values: [count_distinct(x) AS a, count_distinct(s) AS b]
                     """);
             assertCountDistinct("SELECT s,count_distinct(x) c FROM cd_a GROUP BY s ORDER BY s", """
@@ -388,7 +388,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  1 | └─Group By     |       |       1 |
                     |  2 |   └─Table Scan | cd_a  |       1 |
                     -----------------------------------------
-
+                    
                       0 - keys: [s]
                       1 - keys: [s]
                           values: [count_distinct(x) AS c]
@@ -409,7 +409,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  2 |   └─Limit        |       |       1 |
                     |  3 |     └─Table Scan | cd_a  |       1 |
                     -------------------------------------------
-
+                    
                       0 - values: [count() AS c]
                           keys: [x]
                       1 - filter: null != x
@@ -430,7 +430,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  0 | Group By     |       |       1 |
                     |* 1 | └─Table Scan | cd_a  |       1 |
                     ---------------------------------------
-
+                    
                       0 - values: [count() AS c]
                           keys: [x]
                       1 - filter: null != x
@@ -454,11 +454,11 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |* 2 |   ├─Table Scan | cd_a  |       1 |
                     |  3 |   └─Table Scan | cd_b  |       1 |
                     -----------------------------------------
-
+                    
                       0 - values: [count() AS c]
                           keys: [a.x]
                       2 - filter: null != a.x
-
+                    
                     Note
                       - operation 1 builds the input that reports fewer rows when it executes and probes the other
                     """);
@@ -477,7 +477,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |* 2 |   └─Filter          |               |       1 |
                     |  3 |     └─Function Scan | long_sequence |       1 |
                     ------------------------------------------------------
-
+                    
                       0 - values: [count() AS c]
                       1 - keys: [x]
                           values: []
@@ -517,7 +517,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  0 | Group By     |          |       1 |
                     |* 1 | └─Table Scan | cd_array |       1 |
                     ------------------------------------------
-
+                    
                       0 - values: [count() AS c]
                           keys: [[](arr, 2)]
                       1 - filter: null != [](arr, 2)
@@ -581,7 +581,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |* 1 | └─Filter       |          |       1 |
                     |  2 |   └─Table Scan | cd_param |       1 |
                     --------------------------------------------
-
+                    
                       0 - values: [count() AS c]
                           keys: [$1 AS $1]
                       1 - filter: null != $1
@@ -611,7 +611,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  2 |   └─Latest By    |                |       1 |
                     |  3 |     └─Table Scan | cd_latest_null |       1 |
                     ----------------------------------------------------
-
+                    
                       0 - values: [count() AS c]
                           keys: [x]
                       1 - filter: null != x
@@ -637,7 +637,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  2 |   └─Latest By    |                |       1 |
                     |* 3 |     └─Table Scan | cd_latest_null |       1 |
                     ----------------------------------------------------
-
+                    
                       0 - values: [count() AS c]
                           keys: [x]
                       1 - filter: null != x
@@ -673,7 +673,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  2 |   └─Latest By    |           |       1 |
                     |  3 |     └─Table Scan | cd_latest |       1 |
                     -----------------------------------------------
-
+                    
                       0 - values: [count() AS c]
                           keys: [x]
                       1 - filter: null != x
@@ -701,7 +701,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |* 2 |   └─Latest By    |           |       1 |
                     |  3 |     └─Table Scan | cd_latest |       1 |
                     -----------------------------------------------
-
+                    
                       0 - values: [count() AS c]
                           keys: [x]
                       1 - filter: null != x
@@ -737,7 +737,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                             |  3 | └─Group By     |           |       1 |
                             |* 4 |   └─Table Scan | cd_latest |       1 |
                             ---------------------------------------------
-
+                            
                               1 - values: [count() AS c]
                                   keys: [x]
                               2 - filter: null != x
@@ -772,7 +772,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                             |  3 | └─Group By     |           |       1 |
                             |* 4 |   └─Table Scan | cd_latest |       1 |
                             ---------------------------------------------
-
+                            
                               1 - values: [count() AS c]
                                   keys: [x]
                               2 - filter: null != x
@@ -797,7 +797,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                             |  0 | Group By     |           |       1 |
                             |* 1 | └─Table Scan | cd_latest |       1 |
                             -------------------------------------------
-
+                            
                               0 - values: [count() AS c]
                                   keys: [x]
                               1 - filter: lower(case(x IN (1, 2), x::STRING, '')) = '1' AND null != x
@@ -827,7 +827,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  0 | Group By     |        |       1 |
                     |* 1 | └─Table Scan | cd_jit |       1 |
                     ----------------------------------------
-
+                    
                       0 - values: [count() AS c]
                           keys: [x]
                       1 - filter: null != x
@@ -839,7 +839,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  0 | Group By     |        |       1 |
                     |* 1 | └─Table Scan | cd_jit |       1 |
                     ----------------------------------------
-
+                    
                       0 - values: [count() AS c]
                           keys: [x]
                       1 - filter: x IS NOT NULL
@@ -860,7 +860,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |  2 |   └─Latest By    |        |       1 |
                     |  3 |     └─Table Scan | cd_jit |       1 |
                     --------------------------------------------
-
+                    
                       0 - values: [count() AS c]
                           keys: [x]
                       1 - filter: null != x
@@ -885,7 +885,7 @@ public class CountDistinctRewriteTest extends AbstractCairoTest {
                     |* 2 |   └─Latest By    |        |       1 |
                     |  3 |     └─Table Scan | cd_jit |       1 |
                     --------------------------------------------
-
+                    
                       0 - values: [count() AS c]
                           keys: [x]
                       1 - filter: null != x

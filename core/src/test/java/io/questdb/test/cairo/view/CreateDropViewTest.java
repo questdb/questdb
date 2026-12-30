@@ -254,7 +254,7 @@ public class CreateDropViewTest extends AbstractViewTest {
                             |  0 | Stream Group By |        |       1 |
                             |* 1 | └─Table Scan    | table1 |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [ts, k]
                                   values: [max(v) AS v_max]
                               1 - filter: v > 4
@@ -292,7 +292,7 @@ public class CreateDropViewTest extends AbstractViewTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |* 2 |   └─Table Scan    | table1 |       1 |
                             ---------------------------------------------
-
+                            
                               0 - filter: v_max > 6
                               1 - keys: [ts, k]
                                   values: [max(v) AS v_max]
@@ -330,7 +330,7 @@ public class CreateDropViewTest extends AbstractViewTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |* 2 |   └─Table Scan    | table1 |       1 |
                             ---------------------------------------------
-
+                            
                               0 - filter: v_max > 6 AND v_max > 7
                               1 - keys: [ts, k]
                                   values: [max(v) AS v_max]
@@ -371,7 +371,7 @@ public class CreateDropViewTest extends AbstractViewTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |* 2 |   └─Table Scan    | table1 |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [date_trunc('hour', ts)]
                                   values: [avg(v_max) AS v_avg]
                               1 - keys: [ts, k]

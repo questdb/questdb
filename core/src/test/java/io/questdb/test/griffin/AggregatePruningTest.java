@@ -179,7 +179,7 @@ public class AggregatePruningTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |              |       1 |
                             |  3 |     └─Table Scan    | lp_agg_prune |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - columns: [b]
                               1 - stride: 1h
                                   fill: [22]

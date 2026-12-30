@@ -258,9 +258,9 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
                     if (explicitHeader != CsvNativeDecoder.EXPLICIT_HEADER_FALSE
                             && isCandidateQuotes
                             && ((isFullFile
-                                    && CsvNativeDecoder.findFirstUnquotedNewline(bufAddr + bomLen, sampleLen - bomLen, false, true) < 0
-                                    && CsvNativeDecoder.scanQuoteParity(bufAddr + bomLen, sampleLen - bomLen) != 0)
-                                || (!isFullFile && hasMalformedHeaderQuote(bufAddr, bomLen, sampleLen, explicitDelim)))) {
+                            && CsvNativeDecoder.findFirstUnquotedNewline(bufAddr + bomLen, sampleLen - bomLen, false, true) < 0
+                            && CsvNativeDecoder.scanQuoteParity(bufAddr + bomLen, sampleLen - bomLen) != 0)
+                            || (!isFullFile && hasMalformedHeaderQuote(bufAddr, bomLen, sampleLen, explicitDelim)))) {
                         throw SqlException.$(
                                 argPos.getQuick(0),
                                 explicitHeader == CsvNativeDecoder.EXPLICIT_HEADER_TRUE

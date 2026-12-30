@@ -103,7 +103,7 @@ public class FunctionComplexityTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [a::DOUBLE AS x]
                             """)

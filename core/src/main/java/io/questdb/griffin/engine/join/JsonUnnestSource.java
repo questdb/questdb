@@ -697,7 +697,9 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
         }
     }
 
-    /** One exception serves the oversized values of an execution: a reader that goes on past one keeps its message. */
+    /**
+     * One exception serves the oversized values of an execution: a reader that goes on past one keeps its message.
+     */
     private CairoException overflowError(int sourceCol, int elementIndex) {
         if (overflowError == null) {
             overflowError = new ValueTooLargeException();

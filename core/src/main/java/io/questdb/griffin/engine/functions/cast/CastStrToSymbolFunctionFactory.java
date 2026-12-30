@@ -234,7 +234,9 @@ public class CastStrToSymbolFunctionFactory implements FunctionFactory {
             }
         }
 
-        /** Discards unpublished keys after a failed materialization, without allocating during rollback. */
+        /**
+         * Discards unpublished keys after a failed materialization, without allocating during rollback.
+         */
         public void truncateDictionary(int count) {
             assert count >= 0 && count <= dictionary.size();
             forgetTranslations();

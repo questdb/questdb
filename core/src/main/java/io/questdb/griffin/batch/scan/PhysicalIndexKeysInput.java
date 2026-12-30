@@ -58,7 +58,7 @@ public final class PhysicalIndexKeysInput extends PhysicalSegmentInput {
      * {@code intervals}: see {@link PhysicalScan#frames}.
      */
     public PhysicalIndexKeysInput(ScanPlan scan, TableDescriptor table, int partitionBy, @Nullable IntervalModelTemplate intervals, int keyColumnIndex,
-                             IntList columnIndexes) {
+                                  IntList columnIndexes) {
         this.scan = scan;
         this.table = table;
         this.partitionBy = partitionBy;

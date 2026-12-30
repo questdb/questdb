@@ -79,7 +79,7 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: name LIKE concat('%', :sym, '%')
                             """)
                     .assertsPlan("""
@@ -867,7 +867,7 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: s ILIKE 'v%'
                             """)
                     .assertsPlan("""
@@ -886,7 +886,7 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: s LIKE 'v%'
                             """)
                     .assertsPlan("""
@@ -907,7 +907,7 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: s LIKE '%v'
                             """)
                     .assertsPlan("""
@@ -926,7 +926,7 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: s ILIKE '%v'
                             """)
                     .assertsPlan("""
@@ -946,7 +946,7 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: s LIKE '%v%'
                             """)
                     .assertsPlan("""
@@ -965,7 +965,7 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: s ILIKE '%v%'
                             """)
                     .assertsPlan("""

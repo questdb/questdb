@@ -51,7 +51,7 @@ public class PgAttributeFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | y     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [a, b1 AS b]
                               1 - keys: [b]
                               2 - functions: [row_number() AS b1]

@@ -589,7 +589,8 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
      */
     public ConstantExpression constant(Function function, @Nullable Record record, int position) {
         return switch (ColumnType.tagOf(function.getType())) {
-            case ColumnType.ARRAY_STRING -> ctx.planNodes.constants.next().ofStringArray((StringArrayConstant) function, position);
+            case ColumnType.ARRAY_STRING ->
+                    ctx.planNodes.constants.next().ofStringArray((StringArrayConstant) function, position);
             case ColumnType.TIMESTAMP ->
                     ctx.planNodes.constants.next().ofTimestamp(function.getTimestamp(record), function.getType(), position);
             case ColumnType.STRING ->
@@ -750,6 +751,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         final ObjList<FunctionFactoryDescriptor> overloads = resolver.getFunctionFactoryCache().getOverloadList(node.token);
         return overloads != null && overloads.size() == 1 && overloads.getQuick(0).isAnd();
     }
+
     public boolean isGroupBy(CharSequence name) {
         return resolver.getFunctionFactoryCache().isGroupBy(name);
     }
@@ -1043,6 +1045,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             default -> true;
         };
     }
+
     private static boolean isLiteral(BoundExpression expression) {
         if (expression instanceof FunctionExpression call) {
             return isNegatedLiteral(call.getIntrinsicName(), call.getArguments());

@@ -867,7 +867,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                             |  14 |           └─Hash Build         |         |       1 |
                             |  15 |             └─Table Scan       | xs      |       1 |
                             ------------------------------------------------------------
-
+                            
                                0 - keys: [id, tid, rid]
                                1 - columns: [o.id, l.tid, l.rid, l.v]
                                2 - condition: o.k = l.__qdb_outer_ref__0_k
@@ -878,7 +878,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                               11 - filter: r.id > 0
                               12 - keys: [k AS __qdb_outer_ref__0_k]
                                    values: []
-
+                            
                             Note
                               - operation 10 builds the input that reports fewer rows when it executes and probes the other
                             """)

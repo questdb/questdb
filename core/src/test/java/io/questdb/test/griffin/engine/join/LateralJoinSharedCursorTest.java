@@ -273,7 +273,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             |  11 |             └─Group By         |        |       1 |
                             |  12 |               └─Shared Read #1 |        |       1 |
                             -----------------------------------------------------------
-
+                            
                                0 - keys: [category, region, rate]
                                1 - columns: [o.category, o.region, o.total, sub.rate]
                                2 - condition: o.total = sub.__qdb_outer_ref__0_total
@@ -284,7 +284,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                8 - filter: min_amount <= __qdb_outer_ref__0.__qdb_outer_ref__0_total
                               11 - keys: [total AS __qdb_outer_ref__0_total]
                                    values: []
-
+                            
                             Note
                               - operation 9 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -572,7 +572,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                     |  26 |                   └─Hash Build           |       |       1 |
                                     |  27 |                     └─Table Scan         | d     |       1 |
                                     --------------------------------------------------------------------
-
+                                    
                                        0 - keys: [did]
                                        1 - columns: [a.id, o.n, d.id AS did, l.mv]
                                        2 - condition: o.k = l.__qdb_outer_ref__0_k1
@@ -591,7 +591,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                       20 - condition: a.k = d.k
                                       21 - filter: $1
                                       22 - condition: a.k = o.k
-
+                                    
                                     Note
                                       - operation 17 builds the input that reports fewer rows when it executes and probes the other
                                     """)
@@ -706,7 +706,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build    |       |       1 |
                             |  5 |       └─Table Scan  | d     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [did]
                               1 - columns: [a.id, l.mv, d.id AS did]
                               2 - condition: a.k = d.k
@@ -760,7 +760,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                 |  4 |     └─Hash Build    |       |       1 |
                                 |  5 |       └─Table Scan  | d     |       1 |
                                 ----------------------------------------------
-
+                                
                                   0 - keys: [did, id]
                                   1 - columns: [a.id, o.n, l.mv, d.id AS did]
                                   2 - condition: a.k = d.k
@@ -847,7 +847,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             |  19 |   └─Hash Build                     |       |       1 |
                             |  20 |     └─Table Scan                   | d     |       1 |
                             --------------------------------------------------------------
-
+                            
                                0 - columns: [a.id, l.mv, d.id AS did]
                                1 - condition: a.k = d.k
                                2 - condition: o.k = l.__qdb_outer_ref__0_k1
@@ -863,7 +863,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                               14 - filter: k <= __qdb_outer_ref__0.__qdb_outer_ref__0_k1
                               17 - keys: [k AS __qdb_outer_ref__0_k1]
                                    values: []
-
+                            
                             Note
                               - operation 15 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -1099,7 +1099,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             |  20 |       └─Hash Build                   |       |       1 |
                             |  21 |         └─Table Scan                 | d     |       1 |
                             ----------------------------------------------------------------
-
+                            
                                0 - columns: [id, n, mv, did]
                                1 - keys: [did, id, k]
                                2 - columns: [a.id, o.n, l.mv, d.id AS did, o.k]
@@ -1116,7 +1116,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                               15 - filter: k <= __qdb_outer_ref__0.__qdb_outer_ref__0_k1
                               18 - keys: [k AS __qdb_outer_ref__0_k1]
                                    values: []
-
+                            
                             Note
                               - operation 16 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -1474,7 +1474,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             |  15 |               ├─Table Scan     | y     |       1 |
                             |  16 |               └─Shared Read #1 |       |       1 |
                             ----------------------------------------------------------
-
+                            
                                0 - keys: [id, v]
                                1 - columns: [a.id, l.v]
                                2 - condition: a.k = l.__qdb_outer_ref__0_k
@@ -1484,7 +1484,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                    values: []
                               12 - columns: [v, __qdb_outer_ref__0_1.__qdb_outer_ref__0_k]
                               13 - filter: k <= __qdb_outer_ref__0_1.__qdb_outer_ref__0_k
-
+                            
                             Note
                               - operation 7 builds the input that reports fewer rows when it executes and probes the other
                               - operation 14 builds the input that reports fewer rows when it executes and probes the other
@@ -1583,7 +1583,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             |  16 |                   └─Hash Build   |       |       1 |
                             |  17 |                     └─Empty Scan |       |       1 |
                             ------------------------------------------------------------
-
+                            
                                0 - keys: [id]
                                1 - columns: [a.id, o.n, l.mv]
                                2 - condition: o.k = l.__qdb_outer_ref__0_k1
@@ -1598,7 +1598,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                    groups: by build row where join keys are unique and far apart
                               14 - condition: a.k = o.k
                                    filter: false
-
+                            
                             Note
                               - operation 11 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -2148,7 +2148,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             |  16 |                   └─Hash Build    |       |       1 |
                             |  17 |                     └─Table Scan  | d     |       1 |
                             -------------------------------------------------------------
-
+                            
                                0 - keys: [did]
                                1 - columns: [a.id, d.id AS did, l.mv]
                                2 - condition: o.k = l.__qdb_outer_ref__0_k1
@@ -2162,7 +2162,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                    values: []
                               14 - condition: a.k = d.k
                                    filter: false
-
+                            
                             Note
                               - operation 11 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -5896,7 +5896,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             |  27 |                   └─Hash Build             |        |       1 |
                             |  28 |                     └─Shared Read #2       |        |       1 |
                             -----------------------------------------------------------------------
-
+                            
                                0 - keys: [s, id]
                                1 - columns: [g.s, l.id]
                                2 - condition: g.s = l.__qdb_outer_ref__0_s::SYMBOL AND g.c = l.__qdb_outer_ref__0_c
@@ -6112,7 +6112,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             |  29 |                   ├─Table Scan       | b     |       1 |
                             |  30 |                   └─Shared Read #1   |       |       1 |
                             ----------------------------------------------------------------
-
+                            
                                0 - keys: [id, v]
                                1 - columns: [o.id, l.v]
                                2 - condition: o.x = l.__qdb_outer_ref__0_x AND o.id = l.__qdb_outer_ref__0_id
@@ -6131,7 +6131,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                    values: []
                               26 - columns: [id AS w, __qdb_outer_ref__0_3.__qdb_outer_ref__0_x, __qdb_outer_ref__0_3.__qdb_outer_ref__0_id]
                               27 - filter: x <= __qdb_outer_ref__0_3.__qdb_outer_ref__0_x AND id > __qdb_outer_ref__0_3.__qdb_outer_ref__0_id
-
+                            
                             Note
                               - operation 19 builds the input that reports fewer rows when it executes and probes the other
                               - operation 28 builds the input that reports fewer rows when it executes and probes the other
@@ -6321,7 +6321,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             |  18 |                 └─Hash Build              |       |       1 |
                             |  19 |                   └─Shared Read #1        |       |       1 |
                             ---------------------------------------------------------------------
-
+                            
                                0 - keys: [id, v]
                                1 - columns: [o.id, l.v]
                                2 - condition: o.s = l.__qdb_outer_ref__0_s::SYMBOL
@@ -6832,7 +6832,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             |  16 |               └─Group By         |       |       1 |
                             |  17 |                 └─Shared Read #1 |       |       1 |
                             ------------------------------------------------------------
-
+                            
                                0 - keys: [k]
                                1 - columns: [m.k, coalesce(l.c, 0) AS c]
                                2 - condition: m.n = l.__qdb_outer_ref__1_n
@@ -6848,7 +6848,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                               13 - filter: y > __qdb_outer_ref__1.__qdb_outer_ref__1_n
                               16 - keys: [n AS __qdb_outer_ref__1_n]
                                    values: []
-
+                            
                             Note
                               - operation 14 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -6974,7 +6974,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                     |  4 |     └─Hash Build    |       |       1 |
                                     |  5 |       └─Table Scan  | d     |       1 |
                                     ----------------------------------------------
-
+                                    
                                       0 - keys: [did, id]
                                       1 - columns: [a.id, o.n, l.mv, d.id AS did]
                                       2 - condition: a.k = d.k
@@ -6990,7 +6990,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                     |  4 |     └─Hash Build   |       |       1 |
                                     |  5 |       └─Table Scan | d     |       1 |
                                     ---------------------------------------------
-
+                                    
                                       0 - keys: [did, id]
                                       1 - columns: [a.id, o.n, l.mv, d.id AS did]
                                       2 - condition: a.k = d.k
@@ -7030,7 +7030,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build    |       |       1 |
                             |  5 |       └─Table Scan  | d     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [did, id]
                               1 - columns: [a.id, o.n, u.v AS mv, d.id AS did]
                               2 - condition: a.k = d.k

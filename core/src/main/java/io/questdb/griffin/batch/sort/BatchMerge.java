@@ -381,7 +381,9 @@ public final class BatchMerge implements BatchSource {
         }
     }
 
-    /** Gives the merge the timestamps of the source's next batch. */
+    /**
+     * Gives the merge the timestamps of the source's next batch.
+     */
     private void feed(int source, BatchView batch) {
         if (streams == 0) {
             streams = NativeSort.createStreams(allocator, timestampType, sources.size(), !isAscending);

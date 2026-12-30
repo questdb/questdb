@@ -159,7 +159,7 @@ public class ShowCreateTableTest extends AbstractCairoTest {
                             ----------------------------------------------------
                             |  0 | Function Scan | show_create_table |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - of: foo
                             """)
                     .assertsPlan("show_create_table of: foo\n");

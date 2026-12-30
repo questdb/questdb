@@ -52,7 +52,7 @@ public class AlterViewTest extends AbstractViewTest {
             |  0 | Stream Group By |        |       1 |
             |* 1 | └─Table Scan    | table1 |       1 |
             -------------------------------------------
-
+            
               0 - keys: [ts, k]
                   values: [max(v) AS v_max]
               1 - filter: v > 5
@@ -65,7 +65,7 @@ public class AlterViewTest extends AbstractViewTest {
             |  0 | Stream Group By |        |       1 |
             |* 1 | └─Table Scan    | table1 |       1 |
             -------------------------------------------
-
+            
               0 - keys: [ts, k]
                   values: [min(v) AS v_min]
               1 - filter: v > 6
@@ -81,7 +81,7 @@ public class AlterViewTest extends AbstractViewTest {
             |  3 |   └─Hash Build      |        |       1 |
             |* 4 |     └─Interval Scan | table2 |       1 |
             -----------------------------------------------
-
+            
               0 - columns: [t1.ts, t2.v]
               1 - condition: t1.k = t2.k
               4 - intervals: ts in [1970-01-01T00:01:00.000001Z, +inf)

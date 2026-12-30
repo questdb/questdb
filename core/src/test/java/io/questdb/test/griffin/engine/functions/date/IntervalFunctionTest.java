@@ -420,9 +420,9 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts IN (yesterday())
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -445,9 +445,9 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts IN (today())
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -470,9 +470,9 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts IN (tomorrow())
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -516,9 +516,9 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts IN (yesterday())
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -541,9 +541,9 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts IN (today())
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -566,9 +566,9 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | x     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts IN (tomorrow())
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -602,7 +602,7 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                             |* 1 | └─Filter          |               |       1 |
                             |  2 |   └─Function Scan | long_sequence |       1 |
                             ----------------------------------------------------
-
+                            
                               0 - columns: [true AS bool]
                               1 - filter: now() IN (today())
                               2 - count: 1
@@ -628,7 +628,7 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: ts IN (today()) OR ts IN (tomorrow()) OR ts IN (yesterday())
                             """)
                     .assertsPlan("""
@@ -648,7 +648,7 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: ts IN (today()) OR ts IN (tomorrow()) OR ts IN (yesterday())
                             """)
                     .assertsPlan("""
@@ -742,7 +742,7 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                     .expectSize()
                     .returns("""
                             interval
-
+                            
                             ('1970-01-01T00:00:00.000Z', '1970-01-01T00:00:00.000Z')
                             """);
         });
@@ -1172,7 +1172,7 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                             |  0 | Projection      |       |       1 |
                             |* 1 | └─Interval Scan | x     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [true AS bool]
                               1 - intervals: ts IN (today())
                             """)
@@ -1189,7 +1189,7 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                             |  0 | Projection      |       |       1 |
                             |* 1 | └─Interval Scan | x     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [true AS bool]
                               1 - intervals: ts IN (tomorrow())
                             """)
@@ -1206,7 +1206,7 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                             |  0 | Projection      |       |       1 |
                             |* 1 | └─Interval Scan | x     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [true AS bool]
                               1 - intervals: ts IN (yesterday())
                             """)
@@ -1223,7 +1223,7 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                             |  0 | Projection      |       |       1 |
                             |* 1 | └─Interval Scan | x     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [true AS bool]
                               1 - intervals: ts NOT IN (today())
                             """)
@@ -1238,7 +1238,7 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                             |  0 | Projection      |       |       1 |
                             |* 1 | └─Interval Scan | x     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [true AS bool]
                               1 - intervals: ts IN (yesterday()) AND ts IN (today()) AND ts IN (tomorrow())
                             """)
@@ -1260,7 +1260,7 @@ public class IntervalFunctionTest extends AbstractCairoTest {
                             |  0 | Projection      |       |       1 |
                             |* 1 | └─Interval Scan | x     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [true AS bool]
                               1 - intervals: ts in null
                             """)

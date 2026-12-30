@@ -53,7 +53,9 @@ import java.util.Arrays;
  */
 public class NativeExecutionValueExpressionTest extends AbstractCairoTest {
     private static final String COLUMNS = "o, b, h, c, i, j, l, d, ts, tn, f, g, p, u, w, s, v, y, m";
-    /** The values of each column, which the rows take with a stride of their own. */
+    /**
+     * The values of each column, which the rows take with a stride of their own.
+     */
     private static final String[][] VALUES = {
             {"true", "false"},
             {"0", "1", "5", "-1", "127", "-128"},
@@ -145,7 +147,9 @@ public class NativeExecutionValueExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** The keys of a CASE of many words, among them pairs that differ in one word alone or have the same exclusive or. */
+    /**
+     * The keys of a CASE of many words, among them pairs that differ in one word alone or have the same exclusive or.
+     */
     @Test
     public void testChoicesOfWideKeys() throws Exception {
         assertMemoryLeak(() -> {
@@ -489,7 +493,9 @@ public class NativeExecutionValueExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** A key that a list reads beside values and columns is evaluated once per row, a random one too. */
+    /**
+     * A key that a list reads beside values and columns is evaluated once per row, a random one too.
+     */
     @Test
     public void testVolatileKeys() throws Exception {
         assertMemoryLeak(() -> {
@@ -510,7 +516,9 @@ public class NativeExecutionValueExpressionTest extends AbstractCairoTest {
     }
 
     /** As many rows as make the strides of the columns meet, of several batches. */
-    /** Compares the rows of {@code sql}, up to its error if it has one, with the same random sequence for each engine. */
+    /**
+     * Compares the rows of {@code sql}, up to its error if it has one, with the same random sequence for each engine.
+     */
     private static void assertSameInBothEngines(String sql) throws Exception {
         final StringSink expected = new StringSink();
         final StringSink actual = new StringSink();

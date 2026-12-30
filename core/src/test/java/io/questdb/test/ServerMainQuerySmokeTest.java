@@ -422,10 +422,10 @@ public class ServerMainQuerySmokeTest extends AbstractBootstrapTest {
                         -------------------------------------------------
                         |* 2 | S1  |   └─Table Scan   | tab   |       4 |
                         -------------------------------------------------
-
+                        
                           0 - limit: 10
                           2 - filter: key = 'k3'
-
+                        
                         Note
                           - operation 1 restores scan order for Limit
                           - output ordered by ts
@@ -554,11 +554,11 @@ public class ServerMainQuerySmokeTest extends AbstractBootstrapTest {
                         |  4 | S3  |       └─Partial Group By |       |       4 |
                         |  5 | S3  |         └─Table Scan     | tab   |       4 |
                         ---------------------------------------------------------
-
+                        
                           1 - keys: [key desc]
                           3 - keys: [key]
                               values: [min(quantity) AS min(quantity), max(quantity) AS max(quantity)]
-
+                        
                         Note
                           - operation 0 restores sort order for the result
                           - operation 3 merges partial groups
@@ -602,9 +602,9 @@ public class ServerMainQuerySmokeTest extends AbstractBootstrapTest {
                         |  1 | S1  | └─Partial Group By |       |       4 |
                         |  2 | S1  |   └─Table Scan     | tab   |       4 |
                         ---------------------------------------------------
-
+                        
                           0 - values: [min(quantity) AS min(quantity), max(quantity) AS max(quantity)]
-
+                        
                         Note
                           - operation 0 merges partial groups
                         """,
@@ -649,12 +649,12 @@ public class ServerMainQuerySmokeTest extends AbstractBootstrapTest {
                         |  3 | S2  |     └─Partial Group By |       |       4 |
                         |  4 | S2  |       └─Table Scan     | tab   |       4 |
                         -------------------------------------------------------
-
+                        
                           0 - keys: [day, key]
                               limit: 10
                           2 - keys: [day_of_week(ts) AS day, key]
                               values: [vwap(price, quantity) AS vwap(price, quantity)]
-
+                        
                         Note
                           - operation 2 merges partial groups
                         """,
@@ -707,12 +707,12 @@ public class ServerMainQuerySmokeTest extends AbstractBootstrapTest {
                         |  3 | S2  |     └─Partial Group By |       |       4 |
                         |  4 | S2  |       └─Table Scan     | tab   |       4 |
                         -------------------------------------------------------
-
+                        
                           0 - keys: [key]
                               limit: 10
                           2 - keys: [key]
                               values: [count_distinct(x) AS count_distinct(x)]
-
+                        
                         Note
                           - operation 2 merges partial groups
                         """,

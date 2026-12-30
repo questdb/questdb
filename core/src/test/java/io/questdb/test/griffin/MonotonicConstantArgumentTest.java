@@ -228,9 +228,9 @@ public class MonotonicConstantArgumentTest extends AbstractCairoTest {
                             ----------------------------------------
                             |* 0 | Interval Scan | t     |       1 |
                             ----------------------------------------
-
+                            
                               0 - intervals: ts in [2024-01-01, 2024-01-02)
-
+                            
                             Note
                               - output ordered by ts
                             """)

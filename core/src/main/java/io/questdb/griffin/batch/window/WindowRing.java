@@ -120,7 +120,9 @@ final class WindowRing {
         return Unsafe.getLong(ring + CAPACITY) != 0;
     }
 
-    /** Reuses this ring's buffer for a new sequence starting at {@code base}. */
+    /**
+     * Reuses this ring's buffer for a new sequence starting at {@code base}.
+     */
     static void rewind(long ring, long base) {
         Unsafe.putLong(ring + HEAD, 0);
         Unsafe.putLong(ring + BASE, base);

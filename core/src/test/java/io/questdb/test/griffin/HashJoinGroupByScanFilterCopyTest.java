@@ -148,11 +148,11 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 |  3 |   └─Hash Build   |       |       1 |
                                 |* 4 |     └─Table Scan | t0    |       1 |
                                 -------------------------------------------
-
+                                
                                   0 - values: [count()]
                                   1 - condition: t0.k = t2.k
                                   4 - filter: t0.sym = $1 AND t0.v > 15
-
+                                
                                 Note
                                   - operation 3 counts matches per key
                                 """)
@@ -191,7 +191,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 |  6 |     └─Hash Build         |       |       1 |
                                 |  7 |       └─Table Scan       | t2    |       1 |
                                 ---------------------------------------------------
-
+                                
                                   0 - values: [count()]
                                   1 - filter: t0.v = $1
                                   2 - condition: t0.k = t2.k
@@ -229,7 +229,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 |  6 |     └─Hash Build         |       |       1 |
                                 |  7 |       └─Table Scan       | t2    |       1 |
                                 ---------------------------------------------------
-
+                                
                                   0 - values: [count()]
                                   1 - filter: t0.sym = $1
                                   2 - condition: t0.k = t2.k
@@ -324,7 +324,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 |  6 |     └─Hash Build         |       |       1 |
                                 |  7 |       └─Table Scan       | t2    |       1 |
                                 ---------------------------------------------------
-
+                                
                                   0 - values: [count(), sum(t2.w), sum(t0.v) AS sum1]
                                   1 - filter: t0.ts >= timestamp_text_ceil($1, TIMESTAMP) AND t0.ts <= timestamp_text_floor($2, TIMESTAMP)
                                   2 - condition: t0.k = t2.k
@@ -367,7 +367,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 |  6 |     └─Hash Build         |       |       1 |
                                 |  7 |       └─Table Scan       | t2    |       1 |
                                 ---------------------------------------------------
-
+                                
                                   0 - values: [count()]
                                   1 - filter: t0.ts >= timestamp_text_ceil($1, TIMESTAMP) AND t0.ts <= timestamp_text_floor($2, TIMESTAMP)
                                   2 - condition: t0.k = t2.k
@@ -441,7 +441,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 |  6 |     └─Hash Build         |       |       1 |
                                 |  7 |       └─Table Scan       | t2    |       1 |
                                 ---------------------------------------------------
-
+                                
                                   0 - values: [count()]
                                   1 - filter: t0.ts >= timestamp_text_ceil($1, TIMESTAMP) AND t0.v <= $2
                                   2 - condition: t0.k = t2.k
@@ -548,7 +548,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 |  6 |     └─Hash Build         |       |       1 |
                                 |  7 |       └─Table Scan       | t2    |       1 |
                                 ---------------------------------------------------
-
+                                
                                   0 - values: [count()]
                                   1 - filter: t3.ts >= timestamp_text_ceil($1, TIMESTAMP) AND t3.ts <= timestamp_text_floor($2, TIMESTAMP)
                                   2 - condition: t3.k = t2.k
@@ -692,11 +692,11 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 |  3 |   └─Hash Build      |       |       1 |
                                 |* 4 |     └─Interval Scan | t0    |       1 |
                                 ----------------------------------------------
-
+                                
                                   0 - values: [count()]
                                   1 - condition: t0.k = t2.k
                                   4 - intervals: ts in [2024-01-02, +inf)
-
+                                
                                 Note
                                   - operation 3 counts matches per key
                                 """)
@@ -760,11 +760,11 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                     |  3 |   └─Hash Build   |       |       1 |
                                     |* 4 |     └─Table Scan | t1    |       1 |
                                     -------------------------------------------
-
+                                    
                                       0 - values: [count()]
                                       1 - condition: t1.k = t2.k
                                       4 - filter: t1.sym = 'a'
-
+                                    
                                     Note
                                       - operation 3 counts matches per key
                                     """)
@@ -826,11 +826,11 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 |  3 |   └─Hash Build   |       |       1 |
                                 |* 4 |     └─Table Scan | t1    |       1 |
                                 -------------------------------------------
-
+                                
                                   0 - values: [count()]
                                   1 - condition: t1.k = t2.k
                                   4 - filter: t1.v > 15 AND t1.lat * t1.lon < 1.0
-
+                                
                                 Note
                                   - operation 3 counts matches per key
                                 """)
@@ -871,7 +871,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 |  4 |     └─Hash Build   |       |       1 |
                                 |* 5 |       └─Table Scan | t1    |       1 |
                                 ---------------------------------------------
-
+                                
                                   0 - values: [count()]
                                   1 - filter: geo_distance_meters(t1.lat, t1.lon, 0.0, 0.0) < 500000
                                   2 - condition: t1.k = t2.k
@@ -944,7 +944,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 |  4 |     └─Hash Build   |       |       1 |
                                 |* 5 |       └─Table Scan | t0    |       1 |
                                 ---------------------------------------------
-
+                                
                                   0 - keys: [k]
                                   1 - keys: [t0.k]
                                       values: [count() AS c, sum(t2.w) AS w]
@@ -1003,7 +1003,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 |  4 |     └─Hash Build   |       |       1 |
                                 |* 5 |       └─Table Scan | t0    |       1 |
                                 ---------------------------------------------
-
+                                
                                   0 - keys: [sym]
                                   1 - keys: [t0.sym]
                                       values: [count() AS c, sum(t2.w) AS w]
@@ -1110,12 +1110,12 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 |  3 |   └─Hash Build   |       |       1 |
                                 |  4 |     └─Table Scan | t3    |       1 |
                                 -------------------------------------------
-
+                                
                                   0 - values: [count()]
                                   1 - condition: t0.k = t3.k
                                   2 - filter: sym = 'a'
                                       selectivity: at least 1 of 2 sampled rows, threshold 1/4
-
+                                
                                 Note
                                   - operation 3 counts matches per key
                                 """)
@@ -1148,12 +1148,12 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 |  3 |   └─Hash Build   |       |       1 |
                                 |* 4 |     └─Frame Scan | t0    |       1 |
                                 -------------------------------------------
-
+                                
                                   0 - values: [count()]
                                   1 - condition: t0.k = t2.k
                                   4 - filter: sym = 'a'
                                       selectivity: at least 1 of 2 sampled rows, threshold 1/4
-
+                                
                                 Note
                                   - operation 3 counts matches per key
                                 """)

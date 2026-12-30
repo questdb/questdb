@@ -37,7 +37,8 @@ import org.jetbrains.annotations.Nullable;
  * see {@link PhysicalPipeline#explain}, and the metadata of its output. {@code localBuild} is the driver segment of
  * the pipeline whose drivers feed the local sinks of the join build that reads the plan, see {@link #ofBuild}, or null.
  */
-public record Subplan(PhysicalPipeline pipeline, RecordMetadata metadata, @Nullable PhysicalSegment localBuild) implements PlanRows {
+public record Subplan(PhysicalPipeline pipeline, RecordMetadata metadata,
+                      @Nullable PhysicalSegment localBuild) implements PlanRows {
 
     Subplan(PhysicalPipeline pipeline, RecordMetadata metadata) {
         this(pipeline, metadata, null);

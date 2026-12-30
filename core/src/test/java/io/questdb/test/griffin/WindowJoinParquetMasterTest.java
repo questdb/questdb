@@ -237,13 +237,13 @@ public class WindowJoinParquetMasterTest extends AbstractCairoTest {
                             |* 1 | └─Window Join  |         |       1 |
                             |  2 |   └─Table Scan | table_x |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [v, ts, c, w]
                               1 - range: between 1m preceding and 1m following
                                   prevailing: include
                                   filter: false
                                   values: [count() AS c, sum(price) AS w]
-
+                            
                             Note
                               - output ordered by ts
                             """)

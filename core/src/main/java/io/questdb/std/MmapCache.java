@@ -137,8 +137,8 @@ public final class MmapCache {
      * {@code MADV_HUGEPAGE} hint if it has not been advised yet.
      *
      * @return the full cached mapping length ({@code > 0}) when the caller should issue the
-     *         hint, {@code 0} when the cached mapping was already advised, or {@code -1} when
-     *         {@code address} is not tracked in the cache
+     * hint, {@code 0} when the cached mapping was already advised, or {@code -1} when
+     * {@code address} is not tracked in the cache
      */
     public synchronized long tryAcquireHugePageHint(long address) {
         final MmapCacheRecord record = mmapAddrCache.get(address);

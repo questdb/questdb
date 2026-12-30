@@ -23,7 +23,6 @@
  ******************************************************************************/
 
 
-
 package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;

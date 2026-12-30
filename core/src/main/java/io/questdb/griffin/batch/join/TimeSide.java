@@ -137,7 +137,7 @@ public sealed interface TimeSide extends QuietCloseable {
          * of them when null. The planner lowers the filter in {@code scope}. Takes {@code scan}, unless it fails.
          */
         public static Table of(CairoConfiguration configuration, JoinScan scan, @Nullable BoundExpression filter, OutputSchema filterInput, TimeRight right,
-                        RecordMetadata metadata, @Nullable IntList columns, ExecutionScope scope) throws SqlException {
+                               RecordMetadata metadata, @Nullable IntList columns, ExecutionScope scope) throws SqlException {
             final ExpressionPlanData planData = new ExpressionPlanData();
             try {
                 final NativeExpression program = filter != null ? scope.planProgram(planData, NativePredicate.expressions(filter), null, filterInput) : null;
@@ -157,7 +157,7 @@ public sealed interface TimeSide extends QuietCloseable {
          * dictionary conjuncts.
          */
         public static Table ofDictionariesOnly(CairoConfiguration configuration, JoinScan scan, @Nullable BoundExpression filter, OutputSchema filterInput,
-                                        TimeRight right, RecordMetadata metadata, @Nullable IntList columns, ExecutionScope scope) throws SqlException {
+                                               TimeRight right, RecordMetadata metadata, @Nullable IntList columns, ExecutionScope scope) throws SqlException {
             final ExpressionPlanData planData = new ExpressionPlanData();
             try {
                 final NativeExpression program = filter != null && scan.isParquetRead()

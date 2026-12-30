@@ -27,7 +27,9 @@ package io.questdb.std.histogram.org.HdrHistogram.packedarray;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.griffin.engine.groupby.GroupByLongArray;
 
-/** Physical words of the packed HDR radix tree, kept in the query's group-by arena. */
+/**
+ * Physical words of the packed HDR radix tree, kept in the query's group-by arena.
+ */
 final class GroupByPackedArrayContext extends PackedArrayContext {
     private final GroupByLongArray words;
 

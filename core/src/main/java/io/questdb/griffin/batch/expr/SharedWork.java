@@ -44,7 +44,9 @@ final class SharedWork {
     // also while a wait suspends the work, as the pending wait belongs to its user
     private @Nullable User worker;
 
-    /** Work that signals its end through {@code progress}, which other work with the same users may signal too. */
+    /**
+     * Work that signals its end through {@code progress}, which other work with the same users may signal too.
+     */
     SharedWork(AsyncQueryProgressState progress) {
         this.progress = progress;
     }
@@ -91,7 +93,9 @@ final class SharedWork {
         progress.signalProgress();
     }
 
-    /** Leaves work that {@code user} began and will not complete, as a wait suspended it, to the other users. */
+    /**
+     * Leaves work that {@code user} began and will not complete, as a wait suspended it, to the other users.
+     */
     synchronized void leave(User user) {
         if (worker == user && !isDone) {
             worker = null;
@@ -99,20 +103,26 @@ final class SharedWork {
         }
     }
 
-    /** Makes the work undone, for the next execution. */
+    /**
+     * Makes the work undone, for the next execution.
+     */
     synchronized void reset() {
         failure.clear();
         isDone = false;
         worker = null;
     }
 
-    /** One of the users, which waits for one work at a time. */
+    /**
+     * One of the users, which waits for one work at a time.
+     */
     static final class User implements QuietCloseable {
         private SqlExecutionContext context;
         // null before the first wait
         private @Nullable ProgressWait wait;
 
-        /** Ends the wait that suspended the user, if any. */
+        /**
+         * Ends the wait that suspended the user, if any.
+         */
         @Override
         public void close() {
             Misc.free(wait);

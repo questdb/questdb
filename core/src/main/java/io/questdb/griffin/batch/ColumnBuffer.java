@@ -222,7 +222,8 @@ public final class ColumnBuffer implements QuietCloseable {
                 }
             }
             case ColumnType.STRING -> appendStr(function.getStrA(record));
-            case ColumnType.ARRAY_STRING -> appendStr(function instanceof StringArrayConstant array ? array.text() : function.getStrA(record));
+            case ColumnType.ARRAY_STRING ->
+                    appendStr(function instanceof StringArrayConstant array ? array.text() : function.getStrA(record));
             case ColumnType.VARCHAR -> appendVarchar(function.getVarcharA(record));
             case ColumnType.BINARY -> appendBinary(function.getBin(record));
             case ColumnType.ARRAY -> appendArray(function.getArray(record));

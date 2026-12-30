@@ -629,11 +629,11 @@ public class LagLeadSymbolTableTest extends AbstractCairoTest {
                         .withPlanContaining("Window Fast Join")
                         .withBatchPlanContaining("Window Join", "Merge Union All")
                         .returns("""
-                        id\ttotal
-                        1\t7
-                        2\t7
-                        3\t11
-                        """);
+                                id\ttotal
+                                1\t7
+                                2\t7
+                                3\t11
+                                """);
                 assertSqlCursors(winOracle, winSql);
 
                 // Downstream ASOF JOIN with wrapped join on slave side must match NULL to NULL.

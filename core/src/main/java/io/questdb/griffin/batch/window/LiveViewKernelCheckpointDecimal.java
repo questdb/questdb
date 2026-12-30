@@ -32,7 +32,9 @@ import io.questdb.std.Vect;
 
 import static io.questdb.griffin.batch.window.WindowDecimalKernels.Accumulate.COUNT;
 
-/** The signed accumulator limbs, followed by legacy's empty flag for SUM or its row count for AVG. */
+/**
+ * The signed accumulator limbs, followed by legacy's empty flag for SUM or its row count for AVG.
+ */
 final class LiveViewKernelCheckpointDecimal implements LiveViewKernelCheckpoint {
     private final int sumOffset;
     private final boolean sumOnly;

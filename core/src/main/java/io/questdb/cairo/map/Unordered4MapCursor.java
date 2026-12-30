@@ -62,7 +62,9 @@ public final class Unordered4MapCursor implements MapRecordCursor {
         // no-op
     }
 
-    /** Copies the next raw INT keys and their first LONG values into two fixed-width output columns. */
+    /**
+     * Copies the next raw INT keys and their first LONG values into two fixed-width output columns.
+     */
     public void copyIntLong(long keys, long values, int rows) {
         assert rows > 0 && rows <= remaining && entrySize >= Integer.BYTES + Long.BYTES;
         final boolean endWithZero = rows == remaining && zeroKeyAddress != 0;

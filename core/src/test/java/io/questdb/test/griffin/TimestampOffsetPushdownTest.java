@@ -874,7 +874,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |       |       1 |
                             |* 1 | └─Interval Scan | jan   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [i]
                               1 - intervals: ts in [2024-01-29T06:00:00Z, 2024-02-01T06:00:00.000001Z)
                                   filter: dateadd('M', 1, ts) = '2024-02-29T06:00:00'::TIMESTAMP
@@ -903,7 +903,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |       |       1 |
                             |* 1 | └─Interval Scan | feb   |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [i]
                               1 - intervals: ts in [2024-02-28T18:00:00Z, +inf)
                                   filter: dateadd('y', 1, ts) >= '2025-02-28T18:00:00'::TIMESTAMP
@@ -1138,10 +1138,10 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                 |  1 | └─Projection   |       |       1 |
                                 |  2 |   └─Table Scan | jan   |       1 |
                                 -----------------------------------------
-
+                                
                                   0 - limit: 2
                                   1 - columns: [dateadd('#UNIT', 0, ts) AS x]
-
+                                
                                 Note
                                   - output ordered by x
                                 """.replace("#UNIT", unit))
@@ -1321,9 +1321,9 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                                 |  0 | Projection   |       |       1 |
                                 |  1 | └─Table Scan | fx    |       1 |
                                 ---------------------------------------
-
+                                
                                   0 - columns: [dateadd('#UNIT', 1, ts) AS x]
-
+                                
                                 Note
                                   - output ordered by x
                                 """.replace("#UNIT", unit[0]))
@@ -1745,10 +1745,10 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('d', -1, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2022-01-02, 2023-01-02)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2187,10 +2187,10 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2400,10 +2400,10 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('m', -30, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2022-01-01T00:30:00Z, 2022-01-01T01:00:00Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2466,11 +2466,11 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
                                   filter: price > 120
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2529,7 +2529,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('M', -1, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2022-03-01, 2022-04-01)
                                   filter: dateadd('M', -1, timestamp) IN ('2022-02')
@@ -2581,7 +2581,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |       |       1 |
                             |* 1 | └─Interval Scan | m     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [dateadd('M', -1, ts) AS tt]
                               1 - intervals: ts in [2022-04-30, +inf)
                                   filter: dateadd('M', -1, ts) >= '2022-03-31T00:00:00.000000Z'::TIMESTAMP
@@ -2731,10 +2731,10 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, ts) AS tt, price]
                               1 - intervals: ts in [-inf, 2022-01-01T10:00:00Z), [2022-01-01T10:00:00.000001Z, +inf)
-
+                            
                             Note
                               - output ordered by tt
                             """)
@@ -2850,10 +2850,10 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2983,11 +2983,11 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  1 | └─Projection      |        |       1 |
                             |* 2 |   └─Interval Scan | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [dateadd('d', -1, ts1) AS ts2, price]
                               1 - columns: [dateadd('h', -1, timestamp) AS ts1, price]
                               2 - intervals: timestamp in [2022-01-02T01:00:00Z, 2022-01-02T03:00:00Z)
-
+                            
                             Note
                               - output ordered by ts2
                             """)
@@ -3025,11 +3025,11 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  1 | └─Projection      |        |       1 |
                             |* 2 |   └─Interval Scan | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [dateadd('d', -1, ts1) AS ts2, price]
                               1 - columns: [dateadd('h', -1, timestamp) AS ts1, price]
                               2 - intervals: timestamp in [2022-01-02T01:00:00Z, 2023-01-02T01:00:00Z)
-
+                            
                             Note
                               - output ordered by ts2
                             """)
@@ -3065,7 +3065,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             --------------------------------------
                             |  0 | Table Scan | trades |       1 |
                             --------------------------------------
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -3100,7 +3100,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection   |        |       1 |
                             |* 1 | └─Table Scan | trades |       1 |
                             ----------------------------------------
-
+                            
                               0 - columns: [dateadd('h', offset_val, timestamp) AS ts, price]
                               1 - filter: dateadd('h', offset_val, timestamp) IN ('2022')
                             """)
@@ -3157,11 +3157,11 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts, price * quantity AS total_value]
                               1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
                                   filter: price * quantity > 1500
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3218,10 +3218,10 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection   |        |       1 |
                             |* 1 | └─Table Scan | trades |       1 |
                             ----------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts, price * quantity AS total_value]
                               1 - filter: dateadd('h', -1, timestamp) < '2022-01-01T01:00:00'::TIMESTAMP OR price * quantity > 1500
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3775,10 +3775,10 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts, timestamp AS original_ts, price]
                               1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2022-01-01T02:00:00Z)
-
+                            
                             Note
                               - output ordered by original_ts
                             """)
@@ -3824,9 +3824,9 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection   |        |       1 |
                             |  1 | └─Table Scan | trades |       1 |
                             ----------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts, timestamp, price]
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -3879,7 +3879,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts, timestamp AS original_ts, price]
                               1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2022-01-01T02:00:00Z)
                             """)
@@ -3930,10 +3930,10 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', 2, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2021-12-31T22:00:00Z, 2022-12-31T22:00:00Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3980,10 +3980,10 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4030,10 +4030,10 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4083,10 +4083,10 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4132,10 +4132,10 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', -1, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2022-01-01T01:00:00Z, 2023-01-01T01:00:00Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4171,11 +4171,11 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('d', -1, timestamp) AS ts, price]
                               1 - intervals: dateadd('d', -1, timestamp) > '2022-01-01'::TIMESTAMP AND dateadd('d', -1, timestamp) < now()
                                   filter: dateadd('d', -1, timestamp) < now()
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4214,11 +4214,11 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('d', -1, timestamp) AS ts, price]
                               1 - intervals: dateadd('d', -1, timestamp) BETWEEN dateadd('d', -7, now()) AND now()
                                   filter: dateadd('d', -1, timestamp) BETWEEN dateadd('d', -7, now()) AND now()
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4256,10 +4256,10 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection   |        |       1 |
                             |* 1 | └─Table Scan | trades |       1 |
                             ----------------------------------------
-
+                            
                               0 - columns: [dateadd('d', -1, timestamp) AS ts, price]
                               1 - filter: dateadd('d', -1, timestamp) > '2025-01-01'::TIMESTAMP OR dateadd('d', -1, timestamp) < now()
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4298,11 +4298,11 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('d', -1, timestamp) AS ts, price]
                               1 - intervals: dateadd('d', -1, timestamp) > dateadd('d', -7, now())
                                   filter: dateadd('d', -1, timestamp) > dateadd('d', -7, now())
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4342,11 +4342,11 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  2 |   └─Projection   |        |       1 |
                             |  3 |     └─Table Scan | trades |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts, price]
                               1 - filter: ts > dateadd('h', -1, sysdate())
                               2 - columns: [dateadd('d', -1, timestamp) AS ts, price]
-
+                            
                             Note
                               - operation 1 computes each value when an operation above it first reads it
                               - output ordered by ts
@@ -4385,11 +4385,11 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('d', -1, timestamp) AS ts, price]
                               1 - intervals: dateadd('d', -1, timestamp) > now()
                                   filter: dateadd('d', -1, timestamp) > now()
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4429,11 +4429,11 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  2 |   └─Projection   |        |       1 |
                             |  3 |     └─Table Scan | trades |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts, price]
                               1 - filter: ts > sysdate()
                               2 - columns: [dateadd('d', -1, timestamp) AS ts, price]
-
+                            
                             Note
                               - operation 1 computes each value when an operation above it first reads it
                               - output ordered by ts
@@ -4474,11 +4474,11 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  2 |   └─Projection   |        |       1 |
                             |  3 |     └─Table Scan | trades |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts, price]
                               1 - filter: ts > systimestamp()
                               2 - columns: [dateadd('d', -1, timestamp) AS ts, price]
-
+                            
                             Note
                               - operation 1 computes each value when an operation above it first reads it
                               - output ordered by ts
@@ -4619,10 +4619,10 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('s', -30, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2022-01-01T00:00:30Z, 2022-01-01T00:01:00Z)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4802,13 +4802,13 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  3 |     └─Stream Group By |        |       1 |
                             |  4 |       └─Table Scan    | trades |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [dateadd('s', 1, ts) AS x, sym]
                               1 - filter: dateadd('s', 1, ts) < '2024-01-01T00:00:25'::TIMESTAMP
                               2 - limit: 100
                               3 - keys: [ts, sym]
                                   values: []
-
+                            
                             Note
                               - output ordered by x
                             """)
@@ -4898,7 +4898,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build      |        |       1 |
                             |* 4 |     └─Interval Scan | marks  |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [dateadd('s', 1, m.ts) AS x, t.sym]
                               1 - condition: t.sym = m.sym
                               4 - intervals: ts in [-inf, 2024-01-01T00:01:29Z)
@@ -5005,7 +5005,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  6 |         ├─Table Scan           | t1    |       1 |
                             |  7 |         └─Table Scan           | t2    |       1 |
                             ---------------------------------------------------------
-
+                            
                               0 - columns: [dateadd('h', 1, ts) AS x, id]
                               2 - intervals: ts in [2024-01-01T00:00:00.000001Z, +inf)
                               3 - columns: [t1.id, t2.ts2 AS ts]
@@ -5086,7 +5086,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  3 |     └─Group By     |        |       1 |
                             |  4 |       └─Table Scan | trades |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [sym]
                               1 - columns: [dateadd('s', 1, ts) AS x, sym]
                               2 - filter: dateadd('s', 1, ts) < '2024-01-01T00:03:05'::TIMESTAMP
@@ -5160,7 +5160,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  3 |     └─Group By     |        |       1 |
                             |  4 |       └─Table Scan | trades |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [sym]
                               1 - columns: [dateadd('s', 1, ts) AS x, sym]
                               2 - filter: dateadd('s', 1, ts) BETWEEN '2024-01-01T00:02:55'::TIMESTAMP AND '2024-01-01T00:03:15'::TIMESTAMP
@@ -5208,7 +5208,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  4 |       └─Group By     |        |       1 |
                             |  5 |         └─Table Scan | trades |       1 |
                             ------------------------------------------------
-
+                            
                               0 - keys: [sym]
                               1 - columns: [dateadd('s', 1, ts) AS x, sym]
                               2 - columns: [dateadd('m', 1, ts) AS ts, sym]
@@ -5249,12 +5249,12 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |* 2 |   └─Table Scan    | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [dateadd('s', 1, ts) AS x, c]
                               1 - keys: [timestamp_floor_utc('1m', ts, null, '00:00', null) AS ts]
                                   values: [count() AS c]
                               2 - filter: dateadd('s', 1, timestamp_floor_utc('1m', ts, null, '00:00', null)) < '2024-01-01T00:01:30'::TIMESTAMP
-
+                            
                             Note
                               - output ordered by x
                             """)
@@ -5299,12 +5299,12 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |        |       1 |
                             |* 2 |   └─Interval Scan | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [dateadd('s', 1, ts) AS x, sym]
                               1 - keys: [ts, sym]
                                   values: []
                               2 - intervals: ts in [-inf, 2024-01-01T00:00:24Z)
-
+                            
                             Note
                               - output ordered by x
                             """)
@@ -5354,7 +5354,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection   |        |       1 |
                             |* 1 | └─Table Scan | trades |       1 |
                             ----------------------------------------
-
+                            
                               0 - columns: [dateadd('s', 1, ts2) AS x, sym]
                               1 - filter: dateadd('s', 1, ts2) < '2024-01-01T00:00:25'::TIMESTAMP
                             """)
@@ -5395,10 +5395,10 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Table Scan | ticks |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [dateadd('s', 1, ts_recv) AS x]
                               1 - filter: dateadd('s', 1, ts_recv) < '2024-01-01T00:00:25'::TIMESTAMP
-
+                            
                             Note
                               - output ordered by x
                             """)
@@ -5430,7 +5430,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  1 | └─Projection   |        |       1 |
                             |* 2 |   └─Table Scan | trades |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [dateadd('s', 1, ts) AS x, sym]
                               1 - columns: [timestamp_floor('m', ts) AS ts, sym]
                               2 - filter: dateadd('s', 1, timestamp_floor('m', ts)) < '2024-01-01T00:01:00'::TIMESTAMP
@@ -5483,7 +5483,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  5 |     └─Projection    |        |       1 |
                             |* 6 |       └─Table Scan  | trades |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [dateadd('s', 1, ts) AS x, sym]
                               2 - columns: [ts, sym::SYMBOL]
                               3 - intervals: ts in [-inf, 2024-01-01T00:00:24Z)
@@ -5536,7 +5536,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Frame Scan | tr    |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [dateadd('s', 1, ts2) AS x, sym, v]
                               1 - key filter: sym = 'S1'
                                   filter: dateadd('s', 1, ts2) < '2024-01-01T00:01:30'::TIMESTAMP
@@ -5572,7 +5572,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Frame Scan | tr    |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [dateadd('s', 1, ts2) AS x, sym, v]
                               1 - key filter: sym IN ('S1', 'S2')
                                   filter: dateadd('s', 1, ts2) < '2024-01-01T00:01:30'::TIMESTAMP
@@ -5609,7 +5609,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Frame Scan | tr    |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [dateadd('s', 1, ts2) AS x, sym, v]
                               1 - key filter: sym != 'S1'
                                   filter: dateadd('s', 1, ts2) < '2024-01-01T00:01:30'::TIMESTAMP
@@ -5642,12 +5642,12 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |* 1 | └─Frame Scan | tr    |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [dateadd('s', 1, ts2) AS x, sym, v]
                               1 - key filter: sym = 'S1'
                                   filter: dateadd('s', 1, ts2) < '2024-01-01T00:01:30'::TIMESTAMP
                                   selectivity: at least 2 of 6 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by x
                             """)
@@ -5791,10 +5791,10 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('d', -1, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2022-01-02, 2022-01-03)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -5867,10 +5867,10 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('w', -1, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2022-01-08, 2022-01-15)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -6078,7 +6078,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |        |       1 |
                             |* 1 | └─Interval Scan | trades |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [dateadd('y', -1, timestamp) AS ts, price]
                               1 - intervals: timestamp in [2023-01-01, 2024-01-04)
                                   filter: dateadd('y', -1, timestamp) IN ('2022')
@@ -6128,7 +6128,7 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  0 | Projection      |       |       1 |
                             |* 1 | └─Interval Scan | y     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [dateadd('y', -1, ts) AS tt]
                               1 - intervals: ts in [2025-02-28, +inf)
                                   filter: dateadd('y', -1, ts) >= '2024-02-29T00:00:00.000000Z'::TIMESTAMP
@@ -6185,13 +6185,13 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             |  4 |       └─Limit        |        |       1 |
                             |  5 |         └─Table Scan | bounds |       1 |
                             ------------------------------------------------
-
+                            
                               0 - columns: [ts, price * 2 AS doubled]
                               1 - intervals: ts >= (subquery #1)
                               3 - values: [max(ts)]
                               4 - limit: 1
                               5 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts
                             """)

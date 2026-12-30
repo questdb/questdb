@@ -36,7 +36,9 @@ import io.questdb.std.Unsafe;
 import static io.questdb.griffin.batch.window.WindowValueKernels.COUNT;
 import static io.questdb.griffin.batch.window.WindowValueKernels.RING;
 
-/** Physical ROWS ring for FIRST, LAST and NTH. IGNORE NULLS stores a cached slot for FIRST and a cached value for LAST. */
+/**
+ * Physical ROWS ring for FIRST, LAST and NTH. IGNORE NULLS stores a cached slot for FIRST and a cached value for LAST.
+ */
 final class LiveViewKernelCheckpointValueRows implements LiveViewKernelCheckpoint {
     private final long capacity;
     private final WindowKernel kernel;

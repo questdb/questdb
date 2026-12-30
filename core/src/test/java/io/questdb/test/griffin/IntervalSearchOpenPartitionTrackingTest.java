@@ -79,10 +79,10 @@ public class IntervalSearchOpenPartitionTrackingTest extends AbstractCairoTest {
                         ----------------------------------------
                         |* 0 | Interval Scan | tmp   |       1 |
                         ----------------------------------------
-
+                        
                           0 - intervals: ts in [2025-07-11T03:00:00Z, 2025-07-11T04:00:00Z)
                               order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -124,10 +124,10 @@ public class IntervalSearchOpenPartitionTrackingTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |  1 | └─Table Scan | tmp   |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: 20, 30
                           1 - order: ts desc
-
+                        
                         Note
                           - output ordered by ts desc
                         """)
@@ -167,9 +167,9 @@ public class IntervalSearchOpenPartitionTrackingTest extends AbstractCairoTest {
                         ----------------------------------------
                         |* 0 | Interval Scan | tmp   |       1 |
                         ----------------------------------------
-
+                        
                           0 - intervals: ts in [2025-07-11T05:00:00Z, 2025-07-11T06:00:00Z)
-
+                        
                         Note
                           - output ordered by ts
                         """)
@@ -221,9 +221,9 @@ public class IntervalSearchOpenPartitionTrackingTest extends AbstractCairoTest {
                         |  0 | Limit        |       |       1 |
                         |  1 | └─Table Scan | tmp   |       1 |
                         ---------------------------------------
-
+                        
                           0 - limit: -20
-
+                        
                         Note
                           - output ordered by ts
                         """)

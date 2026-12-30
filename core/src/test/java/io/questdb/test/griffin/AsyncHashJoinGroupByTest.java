@@ -322,7 +322,7 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build      |       |       1 |
                             |* 4 |     └─Interval Scan | r     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [p.country, year(r.reading_ts) AS yr, month(r.reading_ts) AS mo]
                                   values: [sum(r.energy_kwh) AS energy, avg(r.irradiance_wm2) AS irradiance, sum(p.installed_kwp) AS capacity]
                               1 - condition: r.plant_id = p.plant_id

@@ -202,6 +202,7 @@ public abstract class MemoryTracker implements Closeable {
                 Unsafe.getLongVolatile(base + RESOURCE_MEMORY_PROCESS_OFFSET)
         );
     }
+
     public final long getLimit() {
         final long base = nativeAddress;
         return base == 0 ? 0 : Unsafe.getLongVolatile(base + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET);

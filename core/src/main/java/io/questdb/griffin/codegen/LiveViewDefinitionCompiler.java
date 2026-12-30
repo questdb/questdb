@@ -66,7 +66,7 @@ public final class LiveViewDefinitionCompiler {
     }
 
     private RecordCursorFactory bindLiveViewDefinition(GenerationFrame frame, LogicalPlan root, SqlExecutionContext context,
-                                                      BatchPlanGenerator generator) throws SqlException {
+                                                       BatchPlanGenerator generator) throws SqlException {
         final int position = context.getLiveViewCompilePosition();
         LogicalPlan plan = PlanToFactoryRules.generatedPlan(root);
         while (plan instanceof SortPlan sort && sort.getAlgorithm() == SortPlan.Algorithm.INPUT_ORDER) {

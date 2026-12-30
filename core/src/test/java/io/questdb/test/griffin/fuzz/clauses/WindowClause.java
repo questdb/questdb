@@ -197,15 +197,19 @@ public final class WindowClause {
                 int hi = 1 + rnd.nextInt(4);
                 sink.put(" ROWS BETWEEN ").put(hi + rnd.nextInt(6)).put(" PRECEDING AND ").put(hi).put(" PRECEDING");
             }
-            case 5 -> sink.put(" ROWS BETWEEN ").put(rnd.nextInt(5)).put(" PRECEDING AND ").put(1 + rnd.nextInt(5)).put(" FOLLOWING");
+            case 5 ->
+                    sink.put(" ROWS BETWEEN ").put(rnd.nextInt(5)).put(" PRECEDING AND ").put(1 + rnd.nextInt(5)).put(" FOLLOWING");
             // an unpartitioned frame that ends two rows or more back is one where the existing engine returns wrong rows
-            case 6 -> sink.put(" ROWS BETWEEN UNBOUNDED PRECEDING AND ").put(isPartitioned ? 1 + rnd.nextInt(4) : 1).put(" PRECEDING");
-            case 7 -> sink.put(" ROWS BETWEEN ").put(1 + rnd.nextInt(10)).put(" PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW");
+            case 6 ->
+                    sink.put(" ROWS BETWEEN UNBOUNDED PRECEDING AND ").put(isPartitioned ? 1 + rnd.nextInt(4) : 1).put(" PRECEDING");
+            case 7 ->
+                    sink.put(" ROWS BETWEEN ").put(1 + rnd.nextInt(10)).put(" PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW");
             case 8 -> sink.put(" ROWS BETWEEN CURRENT ROW AND CURRENT ROW");
             case 9 -> sink.put(" ROWS BETWEEN 1 PRECEDING AND 3 PRECEDING");
             case 10 -> sink.put(" RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW");
             // a frame UNBOUNDED on both sides is one where the existing engine returns wrong rows unpartitioned
-            case 11 -> sink.put(isPartitioned ? " RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING" : " RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW");
+            case 11 ->
+                    sink.put(isPartitioned ? " RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING" : " RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW");
             default -> {
                 int hi = rnd.nextInt(3);
                 String unit = RANGE_UNITS[rnd.nextInt(RANGE_UNITS.length)];

@@ -96,6 +96,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             throw new ExceptionInInitializerError(e);
         }
     }
+
     // about what it takes to open, wake and release a driver
     private static final long DRIVER_NANOS = 12_500L;
     // how long the first driver runs alone for a consumer that reads few rows, about what a few others take to start, and the
@@ -1867,7 +1868,9 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
      * Whether the rows of the segment carry their frame row ids, see {@link TableScan.RowIds#FRAME}, while its scan is
      * open.
      */
-    /** Whether a driver met a {@link #isDefect defect} in the last execution. */
+    /**
+     * Whether a driver met a {@link #isDefect defect} in the last execution.
+     */
     boolean hasDefect() {
         return defect.hasError();
     }
@@ -2211,7 +2214,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     }
 
     private @Nullable RetainedRows retainRows(@Nullable IntList columns, @Nullable IntHashSet earlyColumns, RowRetention.Publishing publishing,
-                                            @Nullable IntHashSet toldColumns, boolean allowsComputed) {
+                                              @Nullable IntHashSet toldColumns, boolean allowsComputed) {
         final RowRetention retention = rows.getInput().rowRetention();
         if (retention == null) {
             return null;

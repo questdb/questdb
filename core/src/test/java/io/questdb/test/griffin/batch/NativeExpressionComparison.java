@@ -118,14 +118,18 @@ final class NativeExpressionComparison {
         this.source = source;
     }
 
-    /** Checks that the comparisons saw each of the errors {@code expected}, texts whose numbers read N. */
+    /**
+     * Checks that the comparisons saw each of the errors {@code expected}, texts whose numbers read N.
+     */
     void assertMessages(String... expected) {
         for (String message : expected) {
             Assert.assertTrue(message + " in " + messages, messages.contains(message));
         }
     }
 
-    /** Checks that the expressions compared hold each of the operations {@code names}. */
+    /**
+     * Checks that the expressions compared hold each of the operations {@code names}.
+     */
     void assertOperations(String... names) {
         for (String name : names) {
             Assert.assertTrue(name + " in " + operations, operations.contains(name));
@@ -216,7 +220,9 @@ final class NativeExpressionComparison {
         return expressionCount;
     }
 
-    /** The cells, and the statements, that failed in both engines. */
+    /**
+     * The cells, and the statements, that failed in both engines.
+     */
     long failureCount() {
         return failureCount;
     }
@@ -230,7 +236,9 @@ final class NativeExpressionComparison {
         return this;
     }
 
-    /** See {@link NativeExpressions#isByRow}, of the last batch. */
+    /**
+     * See {@link NativeExpressions#isByRow}, of the last batch.
+     */
     boolean isByRow() {
         return isByRow;
     }
@@ -240,7 +248,9 @@ final class NativeExpressionComparison {
         return this;
     }
 
-    /** The expressions that failed to compile before the engine saw them. */
+    /**
+     * The expressions that failed to compile before the engine saw them.
+     */
     Set<String> uncompiled() {
         return uncompiled;
     }
@@ -269,13 +279,17 @@ final class NativeExpressionComparison {
         return this;
     }
 
-    /** Values of type DOUBLE may differ by {@code ulps} units in the last place. */
+    /**
+     * Values of type DOUBLE may differ by {@code ulps} units in the last place.
+     */
     NativeExpressionComparison withUlps(int ulps) {
         this.ulps = ulps;
         return this;
     }
 
-    /** Writes the descriptor of {@code view}, a column of {@code type}, with the mapping of the view. */
+    /**
+     * Writes the descriptor of {@code view}, a column of {@code type}, with the mapping of the view.
+     */
     static void describe(long desc, ColumnView view, int type) {
         Unsafe.setMemory(desc, NativeExpressions.COLUMN_DESC_SIZE, (byte) 0);
         Unsafe.putInt(desc + NativeExpressions.COLUMN_DESC_LAYOUT_OFFSET, view.getLayout());
@@ -322,7 +336,9 @@ final class NativeExpressionComparison {
         return sink.toString();
     }
 
-    /** Whether {@code e} is an error of a statement or a cell, and not one of the test. */
+    /**
+     * Whether {@code e} is an error of a statement or a cell, and not one of the test.
+     */
     private static boolean isFailure(Exception e) {
         return e instanceof FlyweightMessageContainer || e instanceof ArithmeticException;
     }
@@ -336,7 +352,9 @@ final class NativeExpressionComparison {
         return true;
     }
 
-    /** The text of a cell that fails with {@code e}. */
+    /**
+     * The text of a cell that fails with {@code e}.
+     */
     static String message(Throwable e) {
         final StringSink sink = new StringSink();
         sink.put("error: ").put(e.getClass().getSimpleName()).put(' ');
@@ -348,7 +366,9 @@ final class NativeExpressionComparison {
         return sink.toString();
     }
 
-    /** The value of column {@code column} of {@code record}, or the error that reading it raises. */
+    /**
+     * The value of column {@code column} of {@code record}, or the error that reading it raises.
+     */
     static String read(Record record, int column, int type) {
         try {
             return switch (ColumnType.tagOf(type)) {
@@ -382,7 +402,8 @@ final class NativeExpressionComparison {
                     record.getDecimal256(column, value);
                     yield hex(value.getHh(), value.getHl(), value.getLh(), value.getLl());
                 }
-                case ColumnType.UUID, ColumnType.LONG128 -> hex(record.getLong128Lo(column), record.getLong128Hi(column));
+                case ColumnType.UUID, ColumnType.LONG128 ->
+                        hex(record.getLong128Lo(column), record.getLong128Hi(column));
                 case ColumnType.INTERVAL -> {
                     final Interval value = record.getInterval(column);
                     yield hex(value.getLo(), value.getHi());
@@ -406,7 +427,9 @@ final class NativeExpressionComparison {
         }
     }
 
-    /** Row {@code row} of the output at {@code output}, read as {@link ColumnView} reads its layout. */
+    /**
+     * Row {@code row} of the output at {@code output}, read as {@link ColumnView} reads its layout.
+     */
     static String readOutput(long output, int row, int type) {
         final int layout = Unsafe.getInt(output + NativeExpressions.OUTPUT_DESC_LAYOUT_OFFSET);
         final long data = Unsafe.getLong(output + NativeExpressions.OUTPUT_DESC_DATA_OFFSET);
@@ -420,7 +443,8 @@ final class NativeExpressionComparison {
             case ColumnType.BYTE, ColumnType.GEOBYTE, ColumnType.DECIMAL8 -> Long.toString(Unsafe.getByte(value));
             case ColumnType.SHORT, ColumnType.GEOSHORT, ColumnType.DECIMAL16 -> Long.toString(Unsafe.getShort(value));
             case ColumnType.CHAR -> Long.toString(Unsafe.getChar(value));
-            case ColumnType.INT, ColumnType.IPv4, ColumnType.GEOINT, ColumnType.DECIMAL32 -> Long.toString(Unsafe.getInt(value));
+            case ColumnType.INT, ColumnType.IPv4, ColumnType.GEOINT, ColumnType.DECIMAL32 ->
+                    Long.toString(Unsafe.getInt(value));
             case ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.GEOLONG, ColumnType.DECIMAL64 ->
                     Long.toString(Unsafe.getLong(value));
             case ColumnType.FLOAT -> Float.toString(Unsafe.getFloat(value));
@@ -429,8 +453,9 @@ final class NativeExpressionComparison {
                     hex(Unsafe.getLong(value), Unsafe.getLong(value + 8));
             case ColumnType.DECIMAL256, ColumnType.LONG256 ->
                     hex(Unsafe.getLong(value), Unsafe.getLong(value + 8), Unsafe.getLong(value + 16), Unsafe.getLong(value + 24));
-            case ColumnType.SYMBOL -> show(new NativeSymbolTable().of(Unsafe.getLong(output + NativeExpressions.OUTPUT_DESC_SYMBOLS_OFFSET))
-                    .valueOf(Unsafe.getInt(value)));
+            case ColumnType.SYMBOL ->
+                    show(new NativeSymbolTable().of(Unsafe.getLong(output + NativeExpressions.OUTPUT_DESC_SYMBOLS_OFFSET))
+                            .valueOf(Unsafe.getInt(value)));
             case ColumnType.VARCHAR -> {
                 Assert.assertEquals(NativeExpressions.LAYOUT_VARCHAR_SLICE, layout);
                 yield show(VarcharTypeDriver.getSliceValue(aux, row, new Utf8SplitString()));
@@ -542,7 +567,9 @@ final class NativeExpressionComparison {
         return sink.toString();
     }
 
-    /** The text of a cell, without the position when it is an error. */
+    /**
+     * The text of a cell, without the position when it is an error.
+     */
     private static String withoutClass(String text) {
         return text.replaceFirst("^error: \\w+ ", "error: ");
     }
@@ -602,7 +629,9 @@ final class NativeExpressionComparison {
         }
     }
 
-    /** Compares the projection; false when its statement fails as a whole and {@code isSplittable}. */
+    /**
+     * Compares the projection; false when its statement fails as a whole and {@code isSplittable}.
+     */
     private boolean compare(String projection, boolean isSplittable) throws Exception {
         try (NativeProjection projected = new NativeProjection()) {
             Exception actual = null;
@@ -669,7 +698,9 @@ final class NativeExpressionComparison {
         }
     }
 
-    /** Evaluates the projection, and compares each row with that of {@code expected}, one list per expression. */
+    /**
+     * Evaluates the projection, and compares each row with that of {@code expected}, one list per expression.
+     */
     private void evaluate(NativeProjection projected, String projection, ObjList<ObjList<String>> expected, String rowFailure) throws Exception {
         Assert.assertNotNull(projection, projected.values);
         expressionCount += projected.types.size();
@@ -706,7 +737,9 @@ final class NativeExpressionComparison {
         }
     }
 
-    /** Evaluates the batch in the mappings of a consumer, and compares each row with that of {@code expected}. */
+    /**
+     * Evaluates the batch in the mappings of a consumer, and compares each row with that of {@code expected}.
+     */
     private void evaluate(NativeProjection projected, ResultBatch batch, ResultBatch.StagedRows staged, int rows, String projection, int firstRow,
                           ObjList<ObjList<String>> expected, String rowFailure) {
         final NativeBindings bindings = projected.bindings;
@@ -780,12 +813,16 @@ final class NativeExpressionComparison {
         return Math.abs(value - Double.parseDouble(actual)) <= ulps * Math.ulp(value);
     }
 
-    /** Whether LEGACY failed for a bound that a BETWEEN with the result {@code unread}, or null, did not read. */
+    /**
+     * Whether LEGACY failed for a bound that a BETWEEN with the result {@code unread}, or null, did not read.
+     */
     private boolean isUnreadBound(String expected, String actual, String unread) {
         return hasLazyBounds && expected.startsWith("error: ") && actual.equals(unread);
     }
 
-    /** Lowers the projection of {@code projection} as a statement compiles. */
+    /**
+     * Lowers the projection of {@code projection} as a statement compiles.
+     */
     private void plan(String projection, NativeProjection projected) throws Exception {
         final String sql = "SELECT " + projection + " FROM " + source;
         prepareCompile();
@@ -848,7 +885,9 @@ final class NativeExpressionComparison {
         return null;
     }
 
-    /** As above, for the statement {@code sql}, without its last column if it {@code hasKey}: an open one has columns. */
+    /**
+     * As above, for the statement {@code sql}, without its last column if it {@code hasKey}: an open one has columns.
+     */
     private String readRows(String sql, boolean hasKey, ObjList<ObjList<String>> result) throws Exception {
         prepareCompile();
         try (RecordCursorFactory factory = context.getCairoEngine().select(sql, context)) {
@@ -880,7 +919,9 @@ final class NativeExpressionComparison {
         failureCount++;
     }
 
-    /** Hands the projection of a statement to the engine while the plan of the statement is at hand. */
+    /**
+     * Hands the projection of a statement to the engine while the plan of the statement is at hand.
+     */
     private class Compiler extends SqlCompilerImpl {
         private final NativeProjection target;
 
@@ -900,7 +941,9 @@ final class NativeExpressionComparison {
         }
     }
 
-    /** The program of a projection, one state of it, and what an execution gives the state. */
+    /**
+     * The program of a projection, one state of it, and what an execution gives the state.
+     */
     private class NativeProjection implements QuietCloseable {
         private final NativeBindings bindings = new NativeBindings();
         private final ObjList<NativeDictionary> dictionaries = new ObjList<>();

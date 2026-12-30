@@ -87,7 +87,7 @@ public final class PhysicalPlan implements QuietCloseable {
      * execution, see {@link BatchRuntime#executionDriverCount(SqlExecutionContext, int)}.
      */
     PhysicalPlan(PhysicalPipeline pipeline, boolean isFrameCapable, @Nullable UpdateAssignments assignments,
-              ObjList<Handle<TableScan>> adaptiveIndexes, ObjList<SubqueryPlan> subqueryPlans, int workerLimit) {
+                 ObjList<Handle<TableScan>> adaptiveIndexes, ObjList<SubqueryPlan> subqueryPlans, int workerLimit) {
         this.adaptiveIndexes = adaptiveIndexes;
         this.pipeline = pipeline;
         this.isFrameCapable = isFrameCapable;

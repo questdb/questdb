@@ -45,7 +45,9 @@ public final class PerQueryMemoryTracker extends MemoryTracker {
         this.provider = provider;
     }
 
-    /** Releases the owner's reference. A second close is a no-op, as it has always been. */
+    /**
+     * Releases the owner's reference. A second close is a no-op, as it has always been.
+     */
     @Override
     public synchronized void close() {
         if (!isOwnerReleased) {

@@ -96,7 +96,9 @@ public interface BatchPredicate extends QuietCloseable, LiveViewWalInput.Scratch
         return 0;
     }
 
-    /** See {@link BatchOperator#hasCostlyRows}. */
+    /**
+     * See {@link BatchOperator#hasCostlyRows}.
+     */
     boolean hasCostlyRows();
 
     /**
@@ -105,10 +107,14 @@ public interface BatchPredicate extends QuietCloseable, LiveViewWalInput.Scratch
      */
     boolean holds(int row);
 
-    /** Whether the predicate evaluates each row in {@link #holds}, or all of them in {@link #prepare}. */
+    /**
+     * Whether the predicate evaluates each row in {@link #holds}, or all of them in {@link #prepare}.
+     */
     boolean isByRow();
 
-    /** Whether the predicate can wait for WAL progress, as it opens and at each row it evaluates. */
+    /**
+     * Whether the predicate can wait for WAL progress, as it opens and at each row it evaluates.
+     */
     boolean isWaiting();
 
     /**
@@ -131,10 +137,14 @@ public interface BatchPredicate extends QuietCloseable, LiveViewWalInput.Scratch
         return false;
     }
 
-    /** Takes the rows of {@code input} for {@link #holds}. */
+    /**
+     * Takes the rows of {@code input} for {@link #holds}.
+     */
     void prepare(BatchView input);
 
-    /** Ends the execution, and folds a failure to do so into {@code failure}. */
+    /**
+     * Ends the execution, and folds a failure to do so into {@code failure}.
+     */
     default @Nullable Throwable release(@Nullable Throwable failure) {
         return releaseScratch(failure, false);
     }

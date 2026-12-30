@@ -99,7 +99,9 @@ public final class NativeExpressionLowering {
         }
     }
 
-    /** Writes {@code expression}, one of the program of {@code scope}, and returns its instruction. */
+    /**
+     * Writes {@code expression}, one of the program of {@code scope}, and returns its instruction.
+     */
     public static int lower(BoundExpression expression, NativeLoweringScope scope) throws SqlException {
         final NativeProgramWriter writer = scope.writer();
         final int previous = writer.at(expression.getPosition());
@@ -191,7 +193,8 @@ public final class NativeExpressionLowering {
             if (operation != null) {
                 writeImmediates(call, operation, isSwapped, scope);
                 lookup = switch (operation) {
-                    case EQ_SYMBOL, EQ_SYMBOL_CHAR, EQ_SYMBOL_STR, EQ_VARCHAR_STR -> lookUpEqual(call, operation, scope);
+                    case EQ_SYMBOL, EQ_SYMBOL_CHAR, EQ_SYMBOL_STR, EQ_VARCHAR_STR ->
+                            lookUpEqual(call, operation, scope);
                     default -> 0;
                 };
             }
@@ -200,7 +203,9 @@ public final class NativeExpressionLowering {
         throw unsupported(expression);
     }
 
-    /** The flags of the instruction of {@code expression}. */
+    /**
+     * The flags of the instruction of {@code expression}.
+     */
     static int flags(BoundExpression expression) {
         final int flags = expression.getFunctionFlags() & NativeExpressions.FLAG_MASK;
         return expression instanceof FunctionExpression call && call.getOverload().isNegated() ? flags | NativeExpressions.FLAG_NEGATED : flags;
@@ -229,7 +234,9 @@ public final class NativeExpressionLowering {
         }
     }
 
-    /** The type the overload declares for argument {@code index}; the last declared type repeats for a variadic tail. */
+    /**
+     * The type the overload declares for argument {@code index}; the last declared type repeats for a variadic tail.
+     */
     static int declaredType(FunctionFactoryDescriptor overload, int index) {
         final int count = overload.getSigArgCount();
         return count == 0 ? ColumnType.UNDEFINED : overload.getArgType(Math.min(index, count - 1));
@@ -243,7 +250,9 @@ public final class NativeExpressionLowering {
         return NativeColumns.valueType(type);
     }
 
-    /** The year a pattern of {@code type} adds to one of two digits, which each precision takes from the clock when it loads. */
+    /**
+     * The year a pattern of {@code type} adds to one of two digits, which each precision takes from the clock when it loads.
+     */
     private static int firstYearOfCentury(int type) {
         return type == ColumnType.DATE ? DateFormatUtils.adjustYear(0)
                 : ColumnType.isTimestampNano(type) ? NanosFormatUtils.adjustYear(0) : MicrosFormatUtils.adjustYear(0);
@@ -348,7 +357,9 @@ public final class NativeExpressionLowering {
         }
     }
 
-    /** The name of the operation {@code call} lowers to: that of {@code operation}, but for the calls Rust tells apart. */
+    /**
+     * The name of the operation {@code call} lowers to: that of {@code operation}, but for the calls Rust tells apart.
+     */
     private static String operationName(FunctionExpression call, FunctionFactoryDescriptor overload, ScalarLowering.@Nullable Operation operation)
             throws SqlException {
         final FunctionFactory implementation = overload.getImplementation();
@@ -413,7 +424,9 @@ public final class NativeExpressionLowering {
         return ((long) combinedFlags << 32) | (instr & 0xFFFF_FFFFL);
     }
 
-    /** The number of the locale the names of the dates of {@code call} have, the default one of the server. */
+    /**
+     * The number of the locale the names of the dates of {@code call} have, the default one of the server.
+     */
     private static int localeOf(FunctionExpression call, NativeLoweringScope scope) throws SqlException {
         return NativeDateLocales.idOf(scope.requireConfiguration(call).getDefaultDateLocale());
     }
@@ -460,7 +473,9 @@ public final class NativeExpressionLowering {
         return writer.call(ScalarLowering.Operation.LENGTH_STR.name(), flags, ColumnType.INT, 1);
     }
 
-    /** Adds the length of the computed {@code text} as an argument. */
+    /**
+     * Adds the length of the computed {@code text} as an argument.
+     */
     private static void lengthOf(BoundExpression text, NativeLoweringScope scope) throws SqlException {
         scope.argument(text, ColumnType.STRING);
         scope.argument(scope.writer().call(ScalarLowering.Operation.LENGTH_STR.name(), flags(text), ColumnType.INT, 1));
@@ -484,7 +499,9 @@ public final class NativeExpressionLowering {
         return special >= 0 ? special : NativeArrayLowering.lower(call, scope);
     }
 
-    /** The symbol whose text is {@code text}. */
+    /**
+     * The symbol whose text is {@code text}.
+     */
     static int toSymbol(int text, int flags, NativeProgramWriter writer) {
         writer.argument(text, writer.typeOf(text));
         return writer.call(ScalarLowering.Operation.CAST.name(), flags, ColumnType.SYMBOL, 1);
@@ -540,7 +557,8 @@ public final class NativeExpressionLowering {
             }
             // their errors name an argument by its position: a coordinate out of range, a text that is no network, a
             // geohash that is no prefix
-            case GEO_DISTANCE_METERS, GEO_WITHIN_RADIUS_LATLON, IPV4_CONTAINED_BY, IPV4_CONTAINED_BY_OR_EQUAL, IPV4_CONTAINS,
+            case GEO_DISTANCE_METERS, GEO_WITHIN_RADIUS_LATLON, IPV4_CONTAINED_BY, IPV4_CONTAINED_BY_OR_EQUAL,
+                 IPV4_CONTAINS,
                  IPV4_CONTAINS_OR_EQUAL, WITHIN_GEOHASH -> {
                 for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
                     writer.immediate(call.getArgumentPosition(isSwapped ? 1 - i : i));
@@ -589,7 +607,8 @@ public final class NativeExpressionLowering {
                 writer.immediate(call.getArgumentPosition(1));
                 writer.immediate(call.getArgumentPosition(2));
             }
-            case LPAD, REPLACE, RPAD -> writer.immediate(scope.requireConfiguration(call).getStrFunctionMaxBufferLength());
+            case LPAD, REPLACE, RPAD ->
+                    writer.immediate(scope.requireConfiguration(call).getStrFunctionMaxBufferLength());
             case SPLIT_PART -> writer.immediate(call.argumentAt(2).getPosition());
             default -> {
             }

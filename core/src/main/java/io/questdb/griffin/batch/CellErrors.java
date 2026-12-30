@@ -57,28 +57,36 @@ public final class CellErrors implements QuietCloseable {
         }
     }
 
-    /** Adds {@code failure}, an error of the value of {@code row}, see {@link ColumnBuffer#isValueError}. */
+    /**
+     * Adds {@code failure}, an error of the value of {@code row}, see {@link ColumnBuffer#isValueError}.
+     */
     void add(int row, RuntimeException failure) {
         final FlyweightMessageContainer container = (FlyweightMessageContainer) failure;
         final int type = failure instanceof NumericException ? NativeExpressions.MESSAGE_NUMERIC
                 : failure instanceof ImplicitCastException ? NativeExpressions.MESSAGE_IMPLICIT_CAST
-                : NativeExpressions.MESSAGE_CAIRO;
+                  : NativeExpressions.MESSAGE_CAIRO;
         add(row, type, container.getPosition(), container.getFlyweightMessage());
     }
 
-    /** Adds the error of a cell that the server failed to compute, and whose exception the caller holds. */
+    /**
+     * Adds the error of a cell that the server failed to compute, and whose exception the caller holds.
+     */
     public void addServerFailure(int row) {
         NativeExpressions.addError(getErrors(), row, NativeExpressions.ERROR_SERVER, 0, 0, 0);
     }
 
-    /** Forgets the errors of the rows from {@code row} on, and keeps the memory. */
+    /**
+     * Forgets the errors of the rows from {@code row} on, and keeps the memory.
+     */
     public void clear(int row) {
         if (getCount() > 0) {
             NativeExpressions.truncateErrors(address, row);
         }
     }
 
-    /** Adds a copy of the record at {@code error} as the error of {@code row}. */
+    /**
+     * Adds a copy of the record at {@code error} as the error of {@code row}.
+     */
     void copy(int row, long error) {
         NativeExpressions.copyError(getErrors(), row, error);
     }
@@ -87,12 +95,16 @@ public final class CellErrors implements QuietCloseable {
         return address != 0 ? (int) Unsafe.getLong(address + NativeExpressions.CELL_ERRORS_DESC_COUNT_OFFSET) : 0;
     }
 
-    /** The address of the records, which another error may move. */
+    /**
+     * The address of the records, which another error may move.
+     */
     public long getRecords() {
         return address != 0 ? Unsafe.getLong(address + NativeExpressions.CELL_ERRORS_DESC_RECORDS_OFFSET) : 0;
     }
 
-    /** Charges the memory to {@code tracker}: only errors without memory change theirs. */
+    /**
+     * Charges the memory to {@code tracker}: only errors without memory change theirs.
+     */
     public void setMemoryTracker(@Nullable MemoryTracker tracker) {
         assert address == 0 || this.tracker == tracker;
         this.tracker = tracker;

@@ -295,7 +295,7 @@ final class LatestOn implements ExecutionMemory.Kept, RoundsKernel {
         final long fallingBits = rows != null ? rows.fallingRowIdBits() : 0L;
         flippedIdBits = rows == null ? 0L
                 : hasTableIds ? (tableKeys != null ? 0L : fallingBits)
-                : (tableKeys != null ? ~fallingBits : fallingBits);
+                  : (tableKeys != null ? ~fallingBits : fallingBits);
         isIdOrder = isLocating || rows != null && rows.isUsingIndex() && hasFrameIds;
         readColumns.clear();
         readColumns.addAll(copiedColumns);

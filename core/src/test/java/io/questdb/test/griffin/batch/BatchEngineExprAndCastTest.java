@@ -238,7 +238,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     |* 1 | └─Filter          |            |       1 |
                     |  2 |   └─Function Scan | wal_tables |       1 |
                     -------------------------------------------------
-
+                    
                       0 - columns: [name]
                       1 - filter: suspended
                     """);
@@ -256,7 +256,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     |  0 | Group By        |            |       1 |
                     |  1 | └─Function Scan | live_views |       1 |
                     -----------------------------------------------
-
+                    
                       0 - values: [count()]
                     """);
             assertExplain("SELECT * FROM views()", """
@@ -272,7 +272,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     ---------------------------------------------------
                     |  0 | Function Scan | wal_transactions |       1 |
                     ---------------------------------------------------
-
+                    
                       0 - of: base
                     """);
             assertExplain("SELECT * FROM glob('data/*.parquet')", """
@@ -281,7 +281,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     ----------------------------------------
                     |  0 | Function Scan | glob  |       1 |
                     ----------------------------------------
-
+                    
                       0 - pattern: 'data/*.parquet'
                     """);
             assertExplain("SELECT * FROM pg_catalog.pg_class()", """
@@ -297,7 +297,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     ----------------------------------------------------
                     |  0 | Function Scan | show_create_table |       1 |
                     ----------------------------------------------------
-
+                    
                       0 - of: base
                     """);
             assertExplain("SHOW CREATE VIEW v", """
@@ -306,7 +306,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     ---------------------------------------------------
                     |  0 | Function Scan | show_create_view |       1 |
                     ---------------------------------------------------
-
+                    
                       0 - of: v
                     """);
             assertExplain("SHOW CREATE MATERIALIZED VIEW mv", """
@@ -315,7 +315,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     ----------------------------------------------------------------
                     |  0 | Function Scan | show_create_materialized_view |       1 |
                     ----------------------------------------------------------------
-
+                    
                       0 - of: mv
                     """);
             assertExplain("SHOW CREATE LIVE VIEW lv", """
@@ -324,7 +324,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     --------------------------------------------------------
                     |  0 | Function Scan | show_create_live_view |       1 |
                     --------------------------------------------------------
-
+                    
                       0 - of: lv
                     """);
             assertExplain("SHOW CREATE DATABASE", """
@@ -340,7 +340,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     ----------------------------------------
                     |  0 | Function Scan | files |       1 |
                     ----------------------------------------
-
+                    
                     """ + "  0 - path: '" + inputRoot + "'\n");
         });
     }
@@ -539,7 +539,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     |* 1 | └─Filter          |                  |       1 |
                     |  2 |   └─Function Scan | table_partitions |       1 |
                     -------------------------------------------------------
-
+                    
                       0 - columns: [name]
                       1 - filter: numRows > 0
                       2 - of: t
@@ -550,7 +550,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     ------------------------------------------------
                     |  0 | Function Scan | table_columns |       1 |
                     ------------------------------------------------
-
+                    
                       0 - of: t
                     """);
             assertExplain("SELECT count() FROM tables()", """
@@ -560,7 +560,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     |  0 | Group By        |        |       1 |
                     |  1 | └─Function Scan | tables |       1 |
                     -------------------------------------------
-
+                    
                       0 - values: [count()]
                     """);
             assertExplain("SHOW TABLES", """
@@ -779,7 +779,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     |  0 | Group By        |                |       1 |
                     |  1 | └─Function Scan | query_activity |       1 |
                     ---------------------------------------------------
-
+                    
                       0 - values: [count()]
                     """);
             assertExplain("SELECT * FROM reader_pool()", """
@@ -802,7 +802,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     ----------------------------------------
                     |  0 | Function Scan | show  |       1 |
                     ----------------------------------------
-
+                    
                       0 - parameter: TimeZone
                     """);
             assertExplain("SHOW TRANSACTION ISOLATION LEVEL", """
@@ -811,7 +811,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     ----------------------------------------
                     |  0 | Function Scan | show  |       1 |
                     ----------------------------------------
-
+                    
                       0 - parameter: transaction_isolation
                     """);
         });
@@ -1230,7 +1230,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     |* 0 | Filter       |       |       1 |
                     |  1 | └─Table Scan | gated |       1 |
                     ---------------------------------------
-
+                    
                       0 - filter: :flag
                     """);
             assertExplain("(FORMAT ALL) SELECT * FROM (SELECT k, k * 2 m FROM lp) WHERE :flag", """
@@ -1241,7 +1241,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     |* 1 | └─Filter       |       |       1 |
                     |  2 |   └─Table Scan | lp    |       1 |
                     -----------------------------------------
-
+                    
                       0 - columns: [k, k * 2 AS m]
                           output: [k INT, m INT]
                       1 - filter: :flag
@@ -1357,7 +1357,9 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
         });
     }
 
-    /** The days of today() and its like are those of the statement, so any driver may compare with them. */
+    /**
+     * The days of today() and its like are those of the statement, so any driver may compare with them.
+     */
     @Test
     public void testDaysOfTheStatementFilterInDrivers() throws Exception {
         setCurrentMicros(MicrosTimestampDriver.floor("2024-01-03T10:00:00.000000Z"));
@@ -2284,7 +2286,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     |* 0 | Filter          |                 |       1 |
                     |  1 | └─Function Scan | generate_series |       1 |
                     ----------------------------------------------------
-
+                    
                       0 - filter: generate_series > 5
                       1 - start: 1
                           end: 10
@@ -2295,7 +2297,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     --------------------------------------------------
                     |  0 | Function Scan | generate_series |       1 |
                     --------------------------------------------------
-
+                    
                       0 - start: -1.5
                           end: 2.5
                           step: 0.5
@@ -2306,11 +2308,11 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     --------------------------------------------------
                     |  0 | Function Scan | generate_series |       1 |
                     --------------------------------------------------
-
+                    
                       0 - start: '2024-01-01'::timestamp
                           end: '2024-01-02'::timestamp
                           step: 3_600_000_000
-
+                    
                     Note
                       - output ordered by generate_series
                     """);
@@ -2321,7 +2323,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     |  0 | Group By        |                 |       1 |
                     |  1 | └─Function Scan | generate_series |       1 |
                     ----------------------------------------------------
-
+                    
                       0 - values: [count()]
                       1 - start: '2024-01-01'
                           end: '2024-02-01'
@@ -2336,7 +2338,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     --------------------------------------------------
                     |  0 | Function Scan | generate_series |       1 |
                     --------------------------------------------------
-
+                    
                       0 - start: $1
                           end: $2
                     """);
@@ -2655,47 +2657,47 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
             assertBatch("SELECT 7 k FROM long_sequence(3)", "k\n7\n7\n7\n", null);
             assertBatch("SELECT count() FROM long_sequence(0)", "count\n0\n", null);
             assertExplain("SELECT x FROM long_sequence(10) WHERE x > 5", """
-                            --------------------------------------------------
-                            | Id | Operation       | Table         | Workers |
-                            --------------------------------------------------
-                            |* 0 | Filter          |               |       1 |
-                            |  1 | └─Function Scan | long_sequence |       1 |
-                            --------------------------------------------------
-
-                              0 - filter: x > 5
-                              1 - count: 10
-                            """);
+                    --------------------------------------------------
+                    | Id | Operation       | Table         | Workers |
+                    --------------------------------------------------
+                    |* 0 | Filter          |               |       1 |
+                    |  1 | └─Function Scan | long_sequence |       1 |
+                    --------------------------------------------------
+                    
+                      0 - filter: x > 5
+                      1 - count: 10
+                    """);
             bindVariableService.clear();
             bindVariableService.setLong(0, 3);
             assertExplain("SELECT x FROM long_sequence($1)", """
-                            ------------------------------------------------
-                            | Id | Operation     | Table         | Workers |
-                            ------------------------------------------------
-                            |  0 | Function Scan | long_sequence |       1 |
-                            ------------------------------------------------
-
-                              0 - count: $1
-                            """);
+                    ------------------------------------------------
+                    | Id | Operation     | Table         | Workers |
+                    ------------------------------------------------
+                    |  0 | Function Scan | long_sequence |       1 |
+                    ------------------------------------------------
+                    
+                      0 - count: $1
+                    """);
             assertExplain("SELECT x FROM long_sequence(2 * 3, -1, $1)", """
-                            ------------------------------------------------
-                            | Id | Operation     | Table         | Workers |
-                            ------------------------------------------------
-                            |  0 | Function Scan | long_sequence |       1 |
-                            ------------------------------------------------
-
-                              0 - count: 2 * 3
-                                  seed: -1, $1
-                            """);
+                    ------------------------------------------------
+                    | Id | Operation     | Table         | Workers |
+                    ------------------------------------------------
+                    |  0 | Function Scan | long_sequence |       1 |
+                    ------------------------------------------------
+                    
+                      0 - count: 2 * 3
+                          seed: -1, $1
+                    """);
             assertExplain("SELECT x FROM long_sequence(10, 42, 7)", """
-                            ------------------------------------------------
-                            | Id | Operation     | Table         | Workers |
-                            ------------------------------------------------
-                            |  0 | Function Scan | long_sequence |       1 |
-                            ------------------------------------------------
-
-                              0 - count: 10
-                                  seed: 42, 7
-                            """);
+                    ------------------------------------------------
+                    | Id | Operation     | Table         | Workers |
+                    ------------------------------------------------
+                    |  0 | Function Scan | long_sequence |       1 |
+                    ------------------------------------------------
+                    
+                      0 - count: 10
+                          seed: 42, 7
+                    """);
 
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             bindVariableService.clear();
@@ -2878,17 +2880,17 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                         """, plan);
                 TestUtils.printSql(engine, refreshContext, "EXPLAIN SELECT price, ts FROM base", plan);
                 TestUtils.assertEquals(explicitReads("QUERY PLAN\n" + """
-                    ----------------------------------------
-                    | Id | Operation     | Table | Workers |
-                    ----------------------------------------
-                    |* 0 | Interval Scan | base  |       1 |
-                    ----------------------------------------
-
-                      0 - intervals: ts in refresh range
-
-                    Note
-                      - output ordered by ts
-                    """), plan);
+                        ----------------------------------------
+                        | Id | Operation     | Table | Workers |
+                        ----------------------------------------
+                        |* 0 | Interval Scan | base  |       1 |
+                        ----------------------------------------
+                        
+                          0 - intervals: ts in refresh range
+                        
+                        Note
+                          - output ordered by ts
+                        """), plan);
                 TestUtils.printSql(engine, refreshContext, "SELECT sym, price, ts FROM base WHERE ts > '2024-01-02T05:10'", plan);
                 TestUtils.assertEquals("""
                         sym\tprice\tts
@@ -2896,32 +2898,32 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                         """, plan);
                 TestUtils.printSql(engine, refreshContext, "EXPLAIN SELECT price, ts FROM base WHERE ts > '2024-01-02T05:10'", plan);
                 TestUtils.assertEquals(explicitReads("QUERY PLAN\n" + """
-                    ----------------------------------------
-                    | Id | Operation     | Table | Workers |
-                    ----------------------------------------
-                    |* 0 | Interval Scan | base  |       1 |
-                    ----------------------------------------
-
-                      0 - intervals: ts > '2024-01-02T05:10'::TIMESTAMP AND ts in refresh range
-
-                    Note
-                      - output ordered by ts
-                    """), plan);
+                        ----------------------------------------
+                        | Id | Operation     | Table | Workers |
+                        ----------------------------------------
+                        |* 0 | Interval Scan | base  |       1 |
+                        ----------------------------------------
+                        
+                          0 - intervals: ts > '2024-01-02T05:10'::TIMESTAMP AND ts in refresh range
+                        
+                        Note
+                          - output ordered by ts
+                        """), plan);
                 TestUtils.printSql(engine, refreshContext, "EXPLAIN SELECT price, ts FROM base WHERE price > 1", plan);
                 TestUtils.assertEquals(explicitReads("QUERY PLAN\n" + """
-                    ----------------------------------------
-                    | Id | Operation     | Table | Workers |
-                    ----------------------------------------
-                    |* 0 | Interval Scan | base  |       1 |
-                    ----------------------------------------
-
-                      0 - intervals: ts in refresh range
-                          filter: price > 1
-                          read after filter: ts
-
-                    Note
-                      - output ordered by ts
-                    """), plan);
+                        ----------------------------------------
+                        | Id | Operation     | Table | Workers |
+                        ----------------------------------------
+                        |* 0 | Interval Scan | base  |       1 |
+                        ----------------------------------------
+                        
+                          0 - intervals: ts in refresh range
+                              filter: price > 1
+                              read after filter: ts
+                        
+                        Note
+                          - output ordered by ts
+                        """), plan);
             }
         });
     }
@@ -3653,9 +3655,9 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     |  0 | Projection   |       |       1 |
                     |  1 | └─Table Scan | t     |       1 |
                     ---------------------------------------
-
+                    
                       0 - columns: [a + 1 AS b, b * 2 AS c, ts]
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -3924,44 +3926,44 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
             }
             bindVariableService.setTimestamp(0, MicrosTimestampDriver.floor("2024-01-03"));
             assertExplain("SELECT a, ts FROM t WHERE ts > $1", """
-                            ----------------------------------------
-                            | Id | Operation     | Table | Workers |
-                            ----------------------------------------
-                            |* 0 | Interval Scan | t     |       1 |
-                            ----------------------------------------
-
-                              0 - intervals: ts > $1
-
-                            Note
-                              - output ordered by ts
-                            """);
+                    ----------------------------------------
+                    | Id | Operation     | Table | Workers |
+                    ----------------------------------------
+                    |* 0 | Interval Scan | t     |       1 |
+                    ----------------------------------------
+                    
+                      0 - intervals: ts > $1
+                    
+                    Note
+                      - output ordered by ts
+                    """);
             assertExplain("SELECT a, ts FROM t WHERE ts > $1 AND ts < dateadd('d', 1, $1)", """
-                            ----------------------------------------
-                            | Id | Operation     | Table | Workers |
-                            ----------------------------------------
-                            |* 0 | Interval Scan | t     |       1 |
-                            ----------------------------------------
-
-                              0 - intervals: ts > $1 AND ts < dateadd('d', 1, $1)
-
-                            Note
-                              - output ordered by ts
-                            """);
+                    ----------------------------------------
+                    | Id | Operation     | Table | Workers |
+                    ----------------------------------------
+                    |* 0 | Interval Scan | t     |       1 |
+                    ----------------------------------------
+                    
+                      0 - intervals: ts > $1 AND ts < dateadd('d', 1, $1)
+                    
+                    Note
+                      - output ordered by ts
+                    """);
             assertExplain("SELECT a, ts FROM t WHERE ts > $1 AND a > 0", """
-                            ----------------------------------------
-                            | Id | Operation     | Table | Workers |
-                            ----------------------------------------
-                            |* 0 | Interval Scan | t     |       1 |
-                            ----------------------------------------
-
-                              0 - intervals: ts > $1
-                                  filter: a > 0
-                                  dictionary filter: a > 0
-                                  read after filter: ts
-
-                            Note
-                              - output ordered by ts
-                            """);
+                    ----------------------------------------
+                    | Id | Operation     | Table | Workers |
+                    ----------------------------------------
+                    |* 0 | Interval Scan | t     |       1 |
+                    ----------------------------------------
+                    
+                      0 - intervals: ts > $1
+                          filter: a > 0
+                          dictionary filter: a > 0
+                          read after filter: ts
+                    
+                    Note
+                      - output ordered by ts
+                    """);
         });
     }
 
@@ -4222,7 +4224,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     |  5 |   └─Group By     |       |       1 |
                     |  6 |     └─Table Scan | u     |       1 |
                     -------------------------------------------
-
+                    
                       0 - filter: a > (subquery #1) AND a < (subquery #2)
                       2 - values: [min(a)]
                       5 - values: [max(a)]
@@ -4288,10 +4290,10 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     |  0 | Insert       | tgt   |       1 |
                     |* 1 | └─Table Scan | src   |       1 |
                     ---------------------------------------
-
+                    
                       1 - filter: id > 1
                           read after filter: ts
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -4341,7 +4343,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     |  0 | Insert       | tgtw  |       1 |
                     |  1 | └─Table Scan | src   |       1 |
                     ---------------------------------------
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -4352,10 +4354,10 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     |  0 | Create Table | c1    |       1 |
                     |* 1 | └─Table Scan | src   |       1 |
                     ---------------------------------------
-
+                    
                       1 - filter: id > 1
                           read after filter: ts
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -4366,10 +4368,10 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     |  0 | Create View  | v1    |       1 |
                     |* 1 | └─Table Scan | src   |       1 |
                     ---------------------------------------
-
+                    
                       1 - filter: id > 1
                           read after filter: ts
-
+                    
                     Note
                       - output ordered by ts
                     """);
@@ -4713,7 +4715,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                         |* 0 | Filter          |              |       1 |
                         |  1 | └─Function Scan | support_rows |       1 |
                         -------------------------------------------------
-
+                        
                           0 - filter: x > 1
                         """);
             } finally {
@@ -5186,7 +5188,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                 |  1 | └─Unnest          |               |       1 |
                 |  2 |   └─Function Scan | long_sequence |       1 |
                 ----------------------------------------------------
-
+                
                   0 - columns: [u.value, u.n]
                   1 - expressions: ['[7, 9]']
                       columns: [value, n]
@@ -5324,7 +5326,7 @@ public class BatchEngineExprAndCastTest extends AbstractBatchEngineTest {
                     |  0 | Update       | t     |       1 |
                     |  1 | └─Table Scan | t     |       1 |
                     ---------------------------------------
-
+                    
                       0 - set: [a + 1 AS a]
                     """, 1);
         });

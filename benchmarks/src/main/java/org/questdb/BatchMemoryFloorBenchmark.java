@@ -184,7 +184,8 @@ public class BatchMemoryFloorBenchmark {
             case "TOP_K" -> "SELECT id, r FROM t ORDER BY r LIMIT 100";
             case "WIDE_TOP_K" -> "SELECT id, rpad(id::VARCHAR, 1024, 'p')::VARCHAR p FROM t ORDER BY r LIMIT 100";
             // a block join over a copy of 300_000 computed LONGs, which a limit of a few MiB replays
-            case "BLOCK_COPY" -> "SELECT t.id, c.y FROM (SELECT * FROM t WHERE id <= 400) t JOIN (SELECT y + 0 y FROM b) c ON c.y > 300_000 - t.id % 50";
+            case "BLOCK_COPY" ->
+                    "SELECT t.id, c.y FROM (SELECT * FROM t WHERE id <= 400) t JOIN (SELECT y + 0 y FROM b) c ON c.y > 300_000 - t.id % 50";
             default -> throw new IllegalArgumentException(shape);
         };
     }

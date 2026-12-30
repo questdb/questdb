@@ -90,7 +90,7 @@ public class Long128Tests extends AbstractCairoTest {
                                     |  0 | Projection      |               |       1 |
                                     |  1 | └─Function Scan | long_sequence |       1 |
                                     --------------------------------------------------
-
+                                    
                                       0 - columns: [LONG128 constant AS v]
                                       1 - count: 1
                                     """)

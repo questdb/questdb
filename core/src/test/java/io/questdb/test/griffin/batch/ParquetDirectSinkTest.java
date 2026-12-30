@@ -2667,9 +2667,9 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
      * (b) ordered single-day multi-row-group INSERT (~22 MiB raw -> direct Parquet, seqTxn == 0),
      * (c) out-of-order load exceeding the memory cap -> clean WAL drain fallback with zero OOM,
      * (d) ordered-then-OOO mid-stream fallback ({@code APPEND_STREAM_OOO}) across rich column types
-     *     (SYMBOL, VARCHAR, STRING, BINARY, DECIMAL, NULLs) -> drains streamed Parquet + RAM buffers,
+     * (SYMBOL, VARCHAR, STRING, BINARY, DECIMAL, NULLs) -> drains streamed Parquet + RAM buffers,
      * (e) late publish decline after streaming (concurrent WAL commit) -> drains streamed Parquet +
-     *     buffers cleanly into WAL without losing any row.
+     * buffers cleanly into WAL without losing any row.
      */
     @Test
     public void testStreamingDirectSinkUnder8MbMemoryLimitP141() throws Exception {
@@ -2971,7 +2971,7 @@ public class ParquetDirectSinkTest extends AbstractCairoTest {
      * (1) M3: Direct Parquet encoding across 400 partitions opens zero upfront {@code _pm} FDs in Java.
      * (2) M4: All 4 direct Parquet lock reasons are whitelisted in {@link TableUtils#isUnsolicitedTableLock}.
      * (3) M5: {@code cairo.sql.direct.parquet.sink.enabled} and {@code cairo.sql.direct.parquet.sink.min.insert.rows}
-     *     are honored by {@link PropServerConfiguration} (and invalid values rejected).
+     * are honored by {@link PropServerConfiguration} (and invalid values rejected).
      * (4) Low: {@link O3PartitionPurgeJob} ignores active {@code .pq_direct_*} staging directories cleanly.
      */
     @Test

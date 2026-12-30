@@ -299,7 +299,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                             |  7 |       └─Group By     |       |       1 |
                             |  8 |         └─Table Scan | g2    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [a.k, b.mv]
                               1 - condition: a.mv = b.mv
                               2 - filter: mv = 42
@@ -356,7 +356,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                             |  7 |       └─Group By     |       |       1 |
                             |  8 |         └─Table Scan | g2    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [a.k, b.c]
                               1 - condition: a.c = b.c
                               2 - filter: c = 2
@@ -413,7 +413,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                             |  7 |       └─Group By     |       |       1 |
                             |  8 |         └─Table Scan | g2    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [a.k, b.s]
                               1 - condition: a.s = b.s
                               2 - filter: s ~ '^S2$'
@@ -472,7 +472,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                             |  8 |         └─Cached Window |       |       1 |
                             |  9 |           └─Table Scan  | g2    |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [a.k, b.rn]
                               1 - condition: a.rn = b.rn
                               2 - filter: rn = 2
@@ -534,7 +534,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                             |  5 |   └─Hash Build      |        |       1 |
                             |* 6 |     └─Interval Scan | quotes |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [a.sym, b.px]
                               1 - condition: a.ts = b.ts
                               2 - filter: ts = '2024-02-20T00:00:00.000000Z'::TIMESTAMP
@@ -582,7 +582,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                             |  5 |   └─Hash Build      |        |       1 |
                             |* 6 |     └─Interval Scan | quotes |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [a.sym, b.px]
                               1 - condition: a.ts = b.ts
                               2 - filter: ts = '2024-02-20T00:00:00.000000Z'::TIMESTAMP
@@ -710,14 +710,14 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                             |* 4 |   │   └─Interval Scan | events |       1 |
                             |* 5 |   └─Interval Scan     | quotes |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [a.sym, b.px]
                               1 - condition: a.ts = b.ts
                               2 - columns: [sym, dateadd('h', 1, ts2) AS ts]
                               3 - columns: [sym, dateadd('h', -1, ts) AS ts2]
                               4 - intervals: ts in 2024-02-20T00:00:00Z
                               5 - intervals: ts in 2024-02-20T00:00:00Z
-
+                            
                             Note
                               - operation 1 builds the input that reports fewer rows when it executes and probes the other
                             """)
@@ -821,14 +821,14 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                             |  4 |   └─Hash Build      |        |       1 |
                             |* 5 |     └─Interval Scan | quotes |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [a.ts, a.c, b.px]
                               1 - condition: a.ts = b.ts
                               2 - keys: [timestamp_floor_utc('1d', ts, null, '00:00', null) AS ts]
                                   values: [count() AS c]
                               3 - intervals: ts in [2024-02-20, 2024-02-21)
                               5 - intervals: ts in 2024-02-20T00:00:00Z
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -931,7 +931,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                             |  5 |   └─Hash Build      |           |       1 |
                             |* 6 |     └─Interval Scan | quotes_ns |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [a.sym, b.px]
                               1 - condition: a.ts = b.ts
                               2 - filter: ts = '2024-02-20T00:00:00.000000000Z'::TIMESTAMP_NS
@@ -1028,7 +1028,7 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                             |  6 |   └─Hash Build        |        |       1 |
                             |* 7 |     └─Interval Scan   | quotes |       1 |
                             -------------------------------------------------
-
+                            
                               0 - columns: [a.sym, b.px]
                               1 - condition: a.ts = b.ts
                               2 - columns: [sym, ts1 AS ts]

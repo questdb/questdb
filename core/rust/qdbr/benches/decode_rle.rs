@@ -323,6 +323,7 @@ fn decode_page_ref(
         buffer: &page.buffer,
         descriptor: &page.descriptor,
         position: None,
+        delta_resume: None,
     };
     let dp = dict.map(|d| page::DictPage {
         buffer: &d.buffer,

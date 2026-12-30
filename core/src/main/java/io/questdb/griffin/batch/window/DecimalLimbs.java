@@ -100,9 +100,11 @@ final class DecimalLimbs {
      */
     static int compare(long a, long b, int shift) {
         return switch (shift) {
-            case 4 -> Decimal128.compare(Unsafe.getLong(a), Unsafe.getLong(a + 8), Unsafe.getLong(b), Unsafe.getLong(b + 8));
-            case 5 -> Decimal256.compare(Unsafe.getLong(a), Unsafe.getLong(a + 8), Unsafe.getLong(a + 16), Unsafe.getLong(a + 24),
-                    Unsafe.getLong(b), Unsafe.getLong(b + 8), Unsafe.getLong(b + 16), Unsafe.getLong(b + 24));
+            case 4 ->
+                    Decimal128.compare(Unsafe.getLong(a), Unsafe.getLong(a + 8), Unsafe.getLong(b), Unsafe.getLong(b + 8));
+            case 5 ->
+                    Decimal256.compare(Unsafe.getLong(a), Unsafe.getLong(a + 8), Unsafe.getLong(a + 16), Unsafe.getLong(a + 24),
+                            Unsafe.getLong(b), Unsafe.getLong(b + 8), Unsafe.getLong(b + 16), Unsafe.getLong(b + 24));
             default -> Long.compare(read(a, shift), read(b, shift));
         };
     }

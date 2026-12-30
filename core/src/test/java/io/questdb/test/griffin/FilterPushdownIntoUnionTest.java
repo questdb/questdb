@@ -183,7 +183,7 @@ public class FilterPushdownIntoUnionTest extends AbstractCairoTest {
                         |  5 |   └─Projection      |               |       1 |
                         |  6 |     └─Function Scan | long_sequence |       1 |
                         ------------------------------------------------------
-
+                        
                           0 - filter: ts > (subquery #1)
                           5 - columns: [rnd_timestamp(1704067200000000::TIMESTAMP, 1735603200000000::TIMESTAMP, 0)]
                           6 - count: 1

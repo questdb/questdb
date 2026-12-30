@@ -304,9 +304,9 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | t     |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: now() > '2000-01-01T00:00:00.000000Z'::TIMESTAMP AND v = 1
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -331,10 +331,10 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
                             |  2 |   └─Limit        |         |       1 |
                             |  3 |     └─Table Scan | x_false |       1 |
                             ---------------------------------------------
-
+                            
                               0 - filter: v = 1 AND (subquery #1)
                               2 - limit: 1
-
+                            
                             Note
                               - output ordered by ts
                             """)

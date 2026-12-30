@@ -1048,7 +1048,8 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             } else {
                 // Batch executes Hash Join + Group By as separate vectorized operators.
                 final String batchExpected = switch (expected) {
-                    case "physicalJoinType: inner", "Hash Join Light", "symbolKeyJoin: true", "Async Hash Join Group By" -> "Hash Join";
+                    case "physicalJoinType: inner", "Hash Join Light", "symbolKeyJoin: true",
+                         "Async Hash Join Group By" -> "Hash Join";
                     case "physicalJoinType: left outer" -> "Hash Left Join";
                     default -> expected;
                 };

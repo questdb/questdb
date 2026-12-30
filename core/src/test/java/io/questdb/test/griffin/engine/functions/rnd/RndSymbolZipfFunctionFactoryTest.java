@@ -89,7 +89,7 @@ public class RndSymbolZipfFunctionFactoryTest extends AbstractFunctionFactoryTes
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [rnd_symbol_zipf('AAPL', 'MSFT', 'GOOGL', 1.5)]
                           1 - count: 10
                         """)
@@ -110,7 +110,7 @@ public class RndSymbolZipfFunctionFactoryTest extends AbstractFunctionFactoryTes
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [rnd_symbol_zipf('X', 'Y', 'Z', 0.5)]
                           1 - count: 3
                         """)
@@ -131,7 +131,7 @@ public class RndSymbolZipfFunctionFactoryTest extends AbstractFunctionFactoryTes
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [rnd_symbol_zipf('A', 'B', 2.0)]
                           1 - count: 5
                         """)

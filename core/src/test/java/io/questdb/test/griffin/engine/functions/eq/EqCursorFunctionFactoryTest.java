@@ -468,7 +468,7 @@ public class EqCursorFunctionFactoryTest extends AbstractCairoTest {
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - filter: i = (subquery #1)
                               2 - values: [max(i)]
                             """)

@@ -51,7 +51,9 @@ public final class NativeDateLocales {
     private NativeDateLocales() {
     }
 
-    /** The number the programs of the Rust engine name {@code locale} by. */
+    /**
+     * The number the programs of the Rust engine name {@code locale} by.
+     */
     public static int idOf(DateLocale locale) {
         register();
         synchronized (LOCALES) {
@@ -81,7 +83,9 @@ public final class NativeDateLocales {
         }
     }
 
-    /** Writes the length of {@code text} and its characters. */
+    /**
+     * Writes the length of {@code text} and its characters.
+     */
     static void putText(DirectByteSink sink, CharSequence text) {
         putText(sink, text, 0);
     }
@@ -115,7 +119,9 @@ public final class NativeDateLocales {
         }
     }
 
-    /** Writes the names {@link DateLocale} searches: the letter that selects them, and in order the index and the text of each. */
+    /**
+     * Writes the names {@link DateLocale} searches: the letter that selects them, and in order the index and the text of each.
+     */
     private static void putTokens(DirectByteSink sink, IntObjHashMap<ObjList<CharSequence>> tokens) {
         final int[] letters = tokens.getKeys();
         int count = 0;
@@ -137,7 +143,9 @@ public final class NativeDateLocales {
         }
     }
 
-    /** Writes the characters beyond ASCII whose upper case differs, as DateLocale maps the characters of a text. */
+    /**
+     * Writes the characters beyond ASCII whose upper case differs, as DateLocale maps the characters of a text.
+     */
     private static void putUpperCase(DirectByteSink sink) {
         int count = 0;
         for (int c = 0x80; c <= Character.MAX_VALUE; c++) {

@@ -67,7 +67,9 @@ public class BatchCursorFailureTest extends AbstractCairoTest {
                  SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 0) {
                      @Override
                      public ExecutionState getExecutionState() {
-                         return ignored -> { throw failure; };
+                         return ignored -> {
+                             throw failure;
+                         };
                      }
                  }) {
                 context.with(sqlExecutionContext.getSecurityContext(), null);

@@ -49,7 +49,9 @@ public final class AggregateLowering {
         ARRAY_ELEM_MIN,
         ARRAY_ELEM_SUM,
         AVG,
-        /** avg(value, scale) over a DECIMAL, which divides at the constant scale. */
+        /**
+         * avg(value, scale) over a DECIMAL, which divides at the constant scale.
+         */
         AVG_RESCALE,
         BIT_AND,
         BIT_OR,

@@ -1273,7 +1273,7 @@ public class SparklineGroupByFunctionFactoryTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [sparkline(val)]
                             """)
                     .assertsPlan("""
@@ -1308,41 +1308,41 @@ public class SparklineGroupByFunctionFactoryTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .withBatchPlan(workerPoolMode == WorkerPoolMode.FIBER_HOST
                                 ? """
-                                        ---------------------------------------------------------
-                                        | Id | Seg | Operation                | Table | Workers |
-                                        ---------------------------------------------------------
-                                        |  0 | S0  | Ordered Gather           |       |       1 |
-                                        ---------------------------------------------------------
-                                        |  1 | S1  | └─Sort                   |       |       4 |
-                                        ---------------------------------------------------------
-                                        |  2 | S2  |   └─Partial Sort         |       |       4 |
-                                        |  3 | S2  |     └─Group By           |       |       4 |
-                                        ---------------------------------------------------------
-                                        |  4 | S3  |       └─Partial Group By |       |       4 |
-                                        |  5 | S3  |         └─Table Scan     | tab   |       4 |
-                                        ---------------------------------------------------------
-
-                                          1 - keys: [sym]
-                                          3 - keys: [sym]
-                                              values: [sparkline(val, 0.0, 1.0, 8)]
-
-                                        Note
-                                          - operation 0 restores sort order for the result
-                                          - operation 3 merges partial groups
-                                        """
+                                ---------------------------------------------------------
+                                | Id | Seg | Operation                | Table | Workers |
+                                ---------------------------------------------------------
+                                |  0 | S0  | Ordered Gather           |       |       1 |
+                                ---------------------------------------------------------
+                                |  1 | S1  | └─Sort                   |       |       4 |
+                                ---------------------------------------------------------
+                                |  2 | S2  |   └─Partial Sort         |       |       4 |
+                                |  3 | S2  |     └─Group By           |       |       4 |
+                                ---------------------------------------------------------
+                                |  4 | S3  |       └─Partial Group By |       |       4 |
+                                |  5 | S3  |         └─Table Scan     | tab   |       4 |
+                                ---------------------------------------------------------
+                                
+                                  1 - keys: [sym]
+                                  3 - keys: [sym]
+                                      values: [sparkline(val, 0.0, 1.0, 8)]
+                                
+                                Note
+                                  - operation 0 restores sort order for the result
+                                  - operation 3 merges partial groups
+                                """
                                 : """
-                                        -----------------------------------------
-                                        | Id | Operation      | Table | Workers |
-                                        -----------------------------------------
-                                        |  0 | Sort           |       |       1 |
-                                        |  1 | └─Group By     |       |       1 |
-                                        |  2 |   └─Table Scan | tab   |       1 |
-                                        -----------------------------------------
-
-                                          0 - keys: [sym]
-                                          1 - keys: [sym]
-                                              values: [sparkline(val, 0.0, 1.0, 8)]
-                                        """)
+                                -----------------------------------------
+                                | Id | Operation      | Table | Workers |
+                                -----------------------------------------
+                                |  0 | Sort           |       |       1 |
+                                |  1 | └─Group By     |       |       1 |
+                                |  2 |   └─Table Scan | tab   |       1 |
+                                -----------------------------------------
+                                
+                                  0 - keys: [sym]
+                                  1 - keys: [sym]
+                                      values: [sparkline(val, 0.0, 1.0, 8)]
+                                """)
                         .assertsPlan("""
                                 Encode sort light
                                   keys: [sym]

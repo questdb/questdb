@@ -1967,12 +1967,12 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - stride: 1h
                                   fill: [PREV, NULL]
                               1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [sum(val), first(sym)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2254,13 +2254,13 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [sum, ts]
                               1 - stride: 1h
                                   fill: [PREV]
                               2 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', 'Europe/Berlin') AS ts]
                                   values: [sum(val)]
-
+                            
                             Note
                               - output ordered by ts
                             """)

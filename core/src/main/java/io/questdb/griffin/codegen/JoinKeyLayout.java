@@ -142,6 +142,7 @@ public final class JoinKeyLayout implements Mutable {
                     throw new IllegalStateException("join key pairs a SYMBOL with a " + ColumnType.nameOf(masterType));
         };
     }
+
     private void alignSharedKeyTypes(RecordMetadata masterMetadata, RecordMetadata slaveMetadata) {
         boolean isChanged = true;
         while (isChanged) {
@@ -363,6 +364,7 @@ public final class JoinKeyLayout implements Mutable {
     boolean isSingleSymbolKey() {
         return mappings.size() == 1 && mappings.getQuick(0).isSlaveSymbolKey();
     }
+
     /**
      * The template of master key sinks, which keeps this layout's filter and bit sets, so the layout must not be
      * reused while the template is live.

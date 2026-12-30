@@ -76,7 +76,7 @@ public final class PhysicalLazyProjection extends PhysicalOperator<BatchOperator
      * the projection evaluates, as the planner lays the steps out, or null.
      */
     public PhysicalLazyProjection(ObjList<LogicalPlan> steps, RecordMetadata input, boolean isMemoized, boolean emitOneRow, boolean isOpenWaiting,
-                             boolean isDeferringOutput, @Nullable StepObserver observer) throws SqlException {
+                                  boolean isDeferringOutput, @Nullable StepObserver observer) throws SqlException {
         super(BatchLazyProjection.traits(hasFilter(steps)));
         checkRoutes(steps);
         this.steps = new ObjList<>(steps.size());
@@ -281,6 +281,7 @@ public final class PhysicalLazyProjection extends PhysicalOperator<BatchOperator
      * The columns of a level: their metadata, the column of the level below and of the projection's input that each
      * passes on, or -1 for a computed column. {@code isReferencing}: a column of the level reads another one.
      */
-    private record LevelLayout(RecordMetadata metadata, IntList belowIndexes, IntList inputIndexes, boolean isReferencing) {
+    private record LevelLayout(RecordMetadata metadata, IntList belowIndexes, IntList inputIndexes,
+                               boolean isReferencing) {
     }
 }

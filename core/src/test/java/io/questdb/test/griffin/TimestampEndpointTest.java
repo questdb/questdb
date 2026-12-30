@@ -178,7 +178,7 @@ public class TimestampEndpointTest extends AbstractCairoTest {
                             |  1 | └─Limit        |       |       1 |
                             |* 2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [max(ts) AS r]
                               1 - limit: 1
                               2 - filter: l < 3
@@ -225,7 +225,7 @@ public class TimestampEndpointTest extends AbstractCairoTest {
                             |  5 |       └─Top K        |       |       1 |
                             |  6 |         └─Table Scan | t     |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [t.l, x.r]
                               1 - condition: t.ts = x.r
                               4 - values: [max(ts) AS r]

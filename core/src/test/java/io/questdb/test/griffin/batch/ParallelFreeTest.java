@@ -60,14 +60,14 @@ public class ParallelFreeTest extends AbstractCairoTest {
                 // 200K distinct VARCHAR + LONG keys exceed 1 MiB so HashGroups.release() frees in parallel.
                 engine.execute(
                         """
-                        CREATE TABLE t_gb AS (
-                            SELECT
-                                x % 200_000 AS k,
-                                ('key_' || (x % 200_000))::VARCHAR AS s,
-                                x AS v
-                            FROM long_sequence(250_000)
-                        )
-                        """,
+                                CREATE TABLE t_gb AS (
+                                    SELECT
+                                        x % 200_000 AS k,
+                                        ('key_' || (x % 200_000))::VARCHAR AS s,
+                                        x AS v
+                                    FROM long_sequence(250_000)
+                                )
+                                """,
                         context
                 );
                 final String sql = "SELECT k, s, sum(v) AS sv, count() AS cnt FROM t_gb GROUP BY k, s";
@@ -119,25 +119,25 @@ public class ParallelFreeTest extends AbstractCairoTest {
                 // 120K build rows with VARCHAR payload exceed 1 MiB so JoinBuild.releaseRows() frees in parallel.
                 engine.execute(
                         """
-                        CREATE TABLE t_build AS (
-                            SELECT
-                                (x * 1_000_003L) AS k,
-                                ('payload_' || x)::VARCHAR AS p,
-                                x AS v
-                            FROM long_sequence(120_000)
-                        )
-                        """,
+                                CREATE TABLE t_build AS (
+                                    SELECT
+                                        (x * 1_000_003L) AS k,
+                                        ('payload_' || x)::VARCHAR AS p,
+                                        x AS v
+                                    FROM long_sequence(120_000)
+                                )
+                                """,
                         context
                 );
                 engine.execute(
                         """
-                        CREATE TABLE t_probe AS (
-                            SELECT
-                                (x * 1_000_003L) AS k,
-                                x AS q
-                            FROM long_sequence(150_000)
-                        )
-                        """,
+                                CREATE TABLE t_probe AS (
+                                    SELECT
+                                        (x * 1_000_003L) AS k,
+                                        x AS q
+                                    FROM long_sequence(150_000)
+                                )
+                                """,
                         context
                 );
                 final String sql = "SELECT count() AS cnt, sum(b.v) AS sv FROM t_probe p JOIN t_build b ON p.k = b.k";
@@ -177,14 +177,14 @@ public class ParallelFreeTest extends AbstractCairoTest {
                 // 150K rows exceed 1 MiB for both partitioned groups and unpartitioned column buffers.
                 engine.execute(
                         """
-                        CREATE TABLE t_win AS (
-                            SELECT
-                                x % 4096 AS k,
-                                x AS v,
-                                ('txt_' || x)::VARCHAR AS s
-                            FROM long_sequence(150_000)
-                        )
-                        """,
+                                CREATE TABLE t_win AS (
+                                    SELECT
+                                        x % 4096 AS k,
+                                        x AS v,
+                                        ('txt_' || x)::VARCHAR AS s
+                                    FROM long_sequence(150_000)
+                                )
+                                """,
                         context
                 );
 

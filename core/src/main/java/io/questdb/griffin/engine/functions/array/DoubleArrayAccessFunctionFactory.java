@@ -263,7 +263,9 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
 
     public interface Indexes {
         boolean isRange(int index);
+
         Interval range(int index, Record record);
+
         long value(int index, Record record);
     }
 
@@ -403,6 +405,7 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
         }
         return index;
     }
+
     @Override
     public int resolveResultType(
             int position,

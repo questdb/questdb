@@ -227,12 +227,12 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
             |  6 | S3  |     └─Hash Build         |       |       4 |
             |  7 | S3  |       └─Table Scan       | u     |       4 |
             ---------------------------------------------------------
-
+            
               1 - columns: [x.k, u.v]
               2 - condition: x.k = u.k
               3 - keys: [k]
                   values: []
-
+            
             Note
               - operation 0 delivers ready batches to the result, as its input has no order
               - operation 3 merges partial groups
@@ -253,11 +253,11 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
             |  4 | S2  |     └─Hash Build    |       |       4 |
             |  5 | S2  |       └─Table Scan  | u     |       4 |
             ----------------------------------------------------
-
+            
               1 - columns: [t.id, u.v]
               2 - condition: t.k = u.k
                   filter: t.id < u.v
-
+            
             Note
               - operation 0 restores scan order for the result
             """;
@@ -945,7 +945,7 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * legacy's rows.
      */
     protected static void assertPlanningFailuresFreeWhatTheyBuilt(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context,
-                                                                String... queries) throws Exception {
+                                                                  String... queries) throws Exception {
         try (PlanningFailure failure = new PlanningFailure(engine)) {
             for (String sql : queries) {
                 final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
@@ -986,7 +986,7 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * object, and the next execution opens it again.
      */
     protected static void hashSplitAssertOpenFailuresReleaseSharedObjects(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context,
-                                                                       String... queries) throws Exception {
+                                                                          String... queries) throws Exception {
         final AtomicInteger steps = new AtomicInteger();
         final AtomicInteger failedStep = new AtomicInteger();
         engine.getBatchTestHooks().setPendingInjection((pipeline, sink, stage) -> {
@@ -1151,7 +1151,7 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * waits become ready when a poll returns pending.
      */
     protected static void assertWaitPredicatePausedPairs(SqlCompiler compiler, SqlExecutionContext context, String sql, LongPredicate isPaused,
-                                                       String expected) throws Exception {
+                                                         String expected) throws Exception {
         TestLatchedCounterFunctionFactory.reset(null);
         final StringSink legacy = new StringSink();
         TestUtils.printSql(compiler, context, sql, legacy);
@@ -1600,7 +1600,7 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * execution runs.
      */
     protected static void assertSegmentFailedMorselReleasesItsPages(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context, String sql,
-                                                                  int drivers) throws Exception {
+                                                                    int drivers) throws Exception {
         final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
         final QueryEngine previousEngine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
@@ -2050,7 +2050,9 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
         return Math.abs(e - a) <= Math.max(rule * Math.max(Math.abs(e), Math.abs(a)), 1e-14);
     }
 
-    /** The DOUBLE or FLOAT of a printed cell, with or without its type, or NaN for a cell of another type or NULL. */
+    /**
+     * The DOUBLE or FLOAT of a printed cell, with or without its type, or NaN for a cell of another type or NULL.
+     */
     protected static double parseDoubleCell(String cell) {
         final String text = cell.endsWith(DOUBLE_CELL) ? cell.substring(0, cell.length() - DOUBLE_CELL.length())
                 : cell.endsWith(FLOAT_CELL) ? cell.substring(0, cell.length() - FLOAT_CELL.length()) : cell;
@@ -2975,7 +2977,7 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * when {@code isOrdered}: each reads the rows, reads them again after toTop() and counts them with calculateSize().
      */
     protected static void assertExecutionsMatchLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql, boolean isOrdered,
-                                                    int executions) throws Exception {
+                                                      int executions) throws Exception {
         final StringSink legacy = new StringSink();
         final StringSink actual = new StringSink();
         final QueryEngine previousEngine = context.getQueryEngine();
@@ -3786,7 +3788,7 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * which counts down {@code armEntered} as it begins, then closes the cursor.
      */
     protected static void taskWaitArmingQuery(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context, TaskWait wait,
-                                            CountDownLatch armEntered, TaskWaitArmingConsumer consumer) throws Exception {
+                                              CountDownLatch armEntered, TaskWaitArmingConsumer consumer) throws Exception {
         engine.execute("CREATE TABLE t AS (SELECT x FROM long_sequence(" + TASK_WAIT_ARMING_ROWS + "))", context);
         context.changePageFrameSizes(2_000, 2_000);
         final Thread consumerThread = Thread.currentThread();
@@ -4064,7 +4066,7 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * located column of variable size included, {@code copies} times where a LIMIT compacts its candidates into a second.
      */
     protected static long locatorWindowLimit(CairoEngine engine, String table, long limit, long rows, boolean isSized, int copies,
-                                           String[] locatedColumns, long... copiedWidths) {
+                                             String[] locatedColumns, long... copiedWidths) {
         return locatorWindowLimit(engine, limit, new LocatedRows(table).skipping(locatedColumns).emitting(1, locatedColumns)
                 .keeping(rows, 16, isSized).copying(copies, copiedWidths));
     }
@@ -4263,7 +4265,7 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * {@code onRead} once they are read, before the cursor closes and the evidence of the execution is read.
      */
     protected static PlanAnalysis memoryFloorRowsAround(RecordCursorFactory factory, SqlExecutionContext context, long limit, StringSink sink,
-                                                      TrackerHook onOpen, TrackerHook onRead) throws Exception {
+                                                        TrackerHook onOpen, TrackerHook onRead) throws Exception {
         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
         sink.clear();
         try (BatchMetrics metrics = BatchMetrics.open(); RecordCursor cursor = factory.getCursor(context)) {
@@ -4393,7 +4395,9 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
         return printRows(compiler, context, sql, queryEngine, false);
     }
 
-    /** As {@link #printRows}, each value followed by its type. */
+    /**
+     * As {@link #printRows}, each value followed by its type.
+     */
     protected static String printTypedRows(SqlCompiler compiler, SqlExecutionContext context, String sql, QueryEngine queryEngine) throws SqlException {
         return printRows(compiler, context, sql, queryEngine, true);
     }
@@ -4762,8 +4766,8 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
 
     protected static void createLiveViewWithLead(int leadRows) throws Exception {
         createLiveViewWithLead(leadRows == 2
-                    ? "INSERT INTO base (ts, x, g) VALUES ('2026-05-12T00:00:04.000000Z', 4, 'cc'), ('2026-05-12T00:00:05.000000Z', 5, 'bb')"
-                    : "INSERT INTO base (ts, x, g) SELECT '2026-05-12T00:00:03'::TIMESTAMP + x * 100_000, (x + 3)::INT, 'k' || (x % 7) FROM long_sequence(" + leadRows + ")");
+                ? "INSERT INTO base (ts, x, g) VALUES ('2026-05-12T00:00:04.000000Z', 4, 'cc'), ('2026-05-12T00:00:05.000000Z', 5, 'bb')"
+                : "INSERT INTO base (ts, x, g) SELECT '2026-05-12T00:00:03'::TIMESTAMP + x * 100_000, (x + 3)::INT, 'k' || (x % 7) FROM long_sequence(" + leadRows + ")");
     }
 
     protected static void createLiveViewWithLead(String insertLead) throws Exception {
@@ -5303,7 +5307,7 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * {@code minRows} to {@code maxRows} of them.
      */
     protected static void assertRetainedCopy(SqlCompiler compiler, SqlExecutionContext context, String sql, long rowBytes, long minRows,
-                                           long maxRows) throws Exception {
+                                             long maxRows) throws Exception {
         final long copied = retainedCopyBytes(compiler, context, sql);
         if (isExplicitRead()) {
             Assert.assertEquals(sql + ", copied " + copied, 0, copied % rowBytes);
@@ -5589,7 +5593,7 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
         int slave = 0;
         while (master < masterTimestamps.length || slave < slaveTimestamps.length) {
             final int order = slave == slaveTimestamps.length ? -1 : master == masterTimestamps.length ? 1
-                    : Long.compare(masterTimestamps[master], slaveTimestamps[slave]);
+                                                                     : Long.compare(masterTimestamps[master], slaveTimestamps[slave]);
             if (order < 0) {
                 final Integer partner = slaveLatest.get(masterKeys[master]);
                 masterLatest.put(masterKeys[master], ++master);
@@ -7069,7 +7073,7 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * bind as legacy prints it.
      */
     protected void assertSupportArrayBindReturnsValue(String sql, String expected, TestUtils.LeakProneCode beforeCompile,
-                                                    TestUtils.LeakProneCode afterCompile) throws Exception {
+                                                      TestUtils.LeakProneCode afterCompile) throws Exception {
         final String[] value = new String[1];
         bindVariableService.clear();
         beforeCompile.run();
@@ -7865,7 +7869,7 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
     }
 
     protected void assertSpliceJoin(long[] masterTimestamps, String[] masterKeys, long[] slaveTimestamps, String[] slaveKeys,
-                                  @Nullable String expected) throws Exception {
+                                    @Nullable String expected) throws Exception {
         execute("DROP TABLE IF EXISTS m");
         execute("DROP TABLE IF EXISTS s");
         execute("CREATE TABLE m (v INT, k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -7891,7 +7895,7 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * a plain join of the model's pairs with the tables reads back.
      */
     protected void assertSplicePayloads(long[] masterTimestamps, String[] masterKeys, long[] slaveTimestamps, String[] slaveKeys,
-                                      boolean isParquet) throws Exception {
+                                        boolean isParquet) throws Exception {
         for (String table : new String[]{"m0", "s0", "m", "s", "pairs"}) {
             execute("DROP TABLE IF EXISTS " + table);
         }
@@ -8431,7 +8435,7 @@ public abstract class AbstractBatchEngineTest extends AbstractCairoTest {
      * {@code test_latched_counter()} calls.
      */
     protected int pollPendingRows(String sql, @Nullable BatchTestHooks.PendingInjection injection, StringSink rows,
-                                ConcurrentLinkedQueue<Runnable> wakes) throws Exception {
+                                  ConcurrentLinkedQueue<Runnable> wakes) throws Exception {
         TestLatchedCounterFunctionFactory.reset(null);
         final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);

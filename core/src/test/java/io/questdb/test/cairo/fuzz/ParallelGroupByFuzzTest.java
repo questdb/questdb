@@ -6069,10 +6069,12 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                     .sizeMayVary()
                     .inferRandomAccess()
                     .inferTimestamp();
-            if (legacyPlan.startsWith("Long Top K lo: ")) {
-                qa.withBatchPlanContaining("Top K", "limit: " + legacyPlan.substring("Long Top K lo: ".length()));
-            } else {
-                qa.withBatchPlanContaining("Group By");
+            if (legacyPlan != null) {
+                if (legacyPlan.startsWith("Long Top K lo: ")) {
+                    qa.withBatchPlanContaining("Top K", "limit: " + legacyPlan.substring("Long Top K lo: ".length()));
+                } else {
+                    qa.withBatchPlanContaining("Group By");
+                }
             }
             qa.returns(expected);
         }

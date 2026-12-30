@@ -48,7 +48,9 @@ import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
-/** Physical plans and sampling handles for the bound sub-queries of one query level, a single plan for each of them. */
+/**
+ * Physical plans and sampling handles for the bound sub-queries of one query level, a single plan for each of them.
+ */
 final class SubqueryCatalog implements PlanExpressionVisitor, ExpressionVisitor {
     private final ObjList<Read> reads = new ObjList<>();
     private final LongList displayOrder = new LongList();

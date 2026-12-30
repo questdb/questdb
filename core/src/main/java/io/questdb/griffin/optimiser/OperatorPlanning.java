@@ -206,7 +206,8 @@ final class OperatorPlanning implements Mutable {
                 }
                 case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _,
                      GuardedReadPlan _, HorizonJoinPlan _, JoinPlan _, LatestByPlan _, LimitPlan _, ProjectPlan _,
-                     SampleByPlan _, SetOperationPlan _, SharedReadPlan _, SortPlan _, SourceReadPlan _, WindowPlan _ -> {
+                     SampleByPlan _, SetOperationPlan _, SharedReadPlan _, SortPlan _, SourceReadPlan _,
+                     WindowPlan _ -> {
                     return false;
                 }
             }

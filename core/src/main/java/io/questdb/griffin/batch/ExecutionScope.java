@@ -100,9 +100,9 @@ public final class ExecutionScope {
      * of the execution share, which ends with it. {@code memory}: what the execution leaves to the next one, or null.
      */
     public ExecutionScope(int driverCount, @Nullable BytecodeAssembler assembler, FunctionInstantiator functionInstantiator,
-                   IntervalSource intervalSource, SqlExecutionContext executionContext,
-                   ObjList<AbstractPartitionFrameCursorFactory> tableScans, ObjList<PartitionFrameCursorFactory> emptyReads,
-                   @Nullable PlanAnalysis analysis, ExpressionShares shares, @Nullable ExecutionMemory memory) {
+                          IntervalSource intervalSource, SqlExecutionContext executionContext,
+                          ObjList<AbstractPartitionFrameCursorFactory> tableScans, ObjList<PartitionFrameCursorFactory> emptyReads,
+                          @Nullable PlanAnalysis analysis, ExpressionShares shares, @Nullable ExecutionMemory memory) {
         this.analysis = analysis;
         this.shares = shares;
         this.driverCount = driverCount;
@@ -275,7 +275,9 @@ public final class ExecutionScope {
         return emptyReads;
     }
 
-    /** What the programs of the execution share, see {@link #enter}. */
+    /**
+     * What the programs of the execution share, see {@link #enter}.
+     */
     public ExpressionShares getShares() {
         return shares;
     }
@@ -319,7 +321,7 @@ public final class ExecutionScope {
     }
 
     public NativeExpression planProgram(ExpressionPlanData planData, ObjList<BoundExpression> expressions, @Nullable IntList types, @Nullable BitSet compactRoots,
-                                 OutputSchema input) throws SqlException {
+                                        OutputSchema input) throws SqlException {
         try (QuietCloseable ignored = functionInstantiator.enterBatchPlanData(planData, null, shares)) {
             return planData.program(expressions, types, compactRoots, input, functionInstantiator, executionContext);
         }

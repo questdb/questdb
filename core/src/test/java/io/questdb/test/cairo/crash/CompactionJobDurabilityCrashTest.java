@@ -347,8 +347,8 @@ public class CompactionJobDurabilityCrashTest extends AbstractAdaptiveCrashTest 
                         .withBatchPlanContaining(isCovering
                                 ? new String[]{"Index Scan", "covering index: s"}
                                 : ("a".equals(key)
-                                ? new String[]{"Frame Scan", "filter: s = 'a'"}
-                                : new String[]{"Index Scan", "keys: s = 'b'"}))
+                                   ? new String[]{"Frame Scan", "filter: s = 'a'"}
+                                   : new String[]{"Index Scan", "keys: s = 'b'"}))
                         .returns(sink.toString());
             }
             execute("DROP TABLE y");

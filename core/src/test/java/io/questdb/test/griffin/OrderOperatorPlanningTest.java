@@ -452,14 +452,14 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  1 | └─Sample By    |       |       1 |
                             |  2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - stride: 1h
                                   fill: [PREV]
                               1 - stride: 1h
                                   keys: [ts, sym]
                                   values: [first(i) AS f]
                                   align: first observation
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -473,29 +473,29 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | a     |       1 |
                             --------------------------------------------
-
+                            
                               0 - stride: 1h
                                   fill: [PREV]
                               1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts, sym]
                                   values: [first(i) AS f]
-
+                            
                             Note
                               - output ordered by ts
                             """)
                     .assertsPlan("""
-                    Sample By Fill
-                      stride: '1h'
-                      fill: prev
-                      cached: true
-                        Async Stream Group By workers: 1
-                          segmentKey: timestamp_floor_utc('1h',ts)
-                          keys: [ts,sym]
-                          keyFunctions: [timestamp_floor_utc('1h',ts)]
-                          values: [first(i)]
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: a
-                    """);
+                            Sample By Fill
+                              stride: '1h'
+                              fill: prev
+                              cached: true
+                                Async Stream Group By workers: 1
+                                  segmentKey: timestamp_floor_utc('1h',ts)
+                                  keys: [ts,sym]
+                                  keyFunctions: [timestamp_floor_utc('1h',ts)]
+                                  values: [first(i)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: a
+                            """);
             assertQuery("SELECT * FROM (" + streamed + ") ORDER BY ts, sym")
                     .timestamp("ts")
                     .returns(prevRows);
@@ -527,7 +527,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  1 | └─Sample By    |       |       1 |
                             |* 2 |   └─Frame Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - stride: 1h
                                   fill: [NULL]
                               1 - stride: 1h
@@ -536,7 +536,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                   align: first observation
                               2 - filter: sym = 'S'
                                   selectivity: at least 2 of 3 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -988,7 +988,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  0 | Latest By    |       |       1 |
                             |* 1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [x]
                                   timestamp: ts
                               1 - filter: x > 0
@@ -1095,7 +1095,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  5 |       └─Stream Group By |       |       1 |
                             |  6 |         └─Table Scan    | t     |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [a.x, s.s, s.c]
                               1 - condition: a.ts = s.ts
                               4 - columns: [ts, s, current_schemas(true) AS c]
@@ -1147,7 +1147,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.x, b.y]
                               1 - condition: a.x = b.x
                             """)
@@ -1192,7 +1192,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | u     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [x, y]
                               1 - columns: [a.x, b.y, a.ts]
                               2 - condition: a.x = b.x
@@ -1254,10 +1254,10 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  0 | Limit        |       |       1 |
                             |* 1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - limit: 2
                               1 - filter: x > 1
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1329,7 +1329,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  3 |   └─Projection         |               |       1 |
                             |  4 |     └─Function Scan    | long_sequence |       1 |
                             ---------------------------------------------------------
-
+                            
                               0 - columns: [orders.id, orders.order_ts + offsets.usec_offs AS ts]
                               3 - columns: [1000000 * (x - 1) AS usec_offs]
                               4 - count: 2
@@ -1385,14 +1385,14 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  6 |       └─Projection      |               |       1 |
                             |  7 |         └─Function Scan | long_sequence |       1 |
                             ----------------------------------------------------------
-
+                            
                               0 - keys: [ts]
                               1 - columns: [o.id, o.order_ts + offsets.usec_offs AS ts]
                               3 - limit: 2
                               4 - order: order_ts desc
                               6 - columns: [1000000 * (x - 1) AS usec_offs]
                               7 - count: 2
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1442,7 +1442,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  4 |   └─Projection         |               |       1 |
                             |  5 |     └─Function Scan    | long_sequence |       1 |
                             ---------------------------------------------------------
-
+                            
                               0 - columns: [o.id, o.ts2 + offsets.usec_offs AS ts]
                               2 - keys: [ts2]
                               4 - columns: [1000000 * (x - 1) AS usec_offs]
@@ -1570,12 +1570,12 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  4 |     └─Projection         |               |       1 |
                             |  5 |       └─Function Scan    | long_sequence |       1 |
                             -----------------------------------------------------------
-
+                            
                               0 - limit: 3
                               1 - columns: [orders.id, orders.order_ts, orders.order_ts + offsets.usec_offs AS ts]
                               4 - columns: [1000000 * (x - 1) AS usec_offs]
                               5 - count: 2
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1610,9 +1610,9 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [dateadd('d', 1, ts) AS d, x]
-
+                            
                             Note
                               - output ordered by d
                             """)
@@ -1641,10 +1641,10 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  0 | Projection   |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - columns: [dateadd('d', 1, ts) AS d, x]
                               1 - order: ts desc
-
+                            
                             Note
                               - output ordered by d desc
                             """)
@@ -1768,10 +1768,10 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | b     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.ts, a.k, b.v]
                               1 - condition: a.k = b.k
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -1812,7 +1812,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  3 |     └─Stream Group By |       |       1 |
                             |  4 |       └─Table Scan    | t     |       1 |
                             ------------------------------------------------
-
+                            
                               0 - keys: [sx desc]
                               1 - columns: [ts, sx, s]
                               2 - functions: [sum(sx) AS s]
@@ -1945,13 +1945,13 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build   |       |       1 |
                             |  5 |       └─Table Scan | u     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [ts desc, y]
                                   limit: 3
                               1 - columns: [a.ts, a.x, u.x AS x1, u.y]
                               2 - condition: a.x = u.x
                               3 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -2072,12 +2072,12 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     |  1 | └─Stream Group By |       |       1 |
                     |  2 |   └─Table Scan    | t     |       1 |
                     --------------------------------------------
-
+                    
                       0 - limit: 3
                       1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                           values: [count() AS c, sum(x) AS sx]
                       2 - order: ts desc
-
+                    
                     Note
                       - output ordered by ts desc
                     """;
@@ -2130,11 +2130,11 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | t     |       1 |
                             --------------------------------------------
-
+                            
                               0 - limit: 3
                               1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [count() AS c, sum(x) AS sx]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2165,7 +2165,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | t     |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [sx desc]
                               1 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [count() AS c, sum(x) AS sx]
@@ -2198,12 +2198,12 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | t     |       1 |
                             --------------------------------------------
-
+                            
                               0 - limit: 3
                               1 - keys: [ts]
                                   values: [count() AS c]
                               2 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -2247,7 +2247,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  5 |     └─Hash Build      |       |       1 |
                             |  6 |       └─Table Scan    | u     |       1 |
                             ------------------------------------------------
-
+                            
                               0 - keys: [ts desc, y]
                                   limit: 3
                               1 - columns: [v.ts, v.sx, u.y]
@@ -2255,7 +2255,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                               3 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [sum(x) AS sx]
                               4 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -2319,7 +2319,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  4 |     │ └─Table Scan         | t     |       1 |
                             |  5 |     └─Table Scan           | u     |       1 |
                             -----------------------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [a.x, u.y]
                               3 - keys: [ts2]
@@ -2390,14 +2390,14 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  0 | Sample By    |       |       1 |
                             |* 1 | └─Frame Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - stride: 1h
                                   keys: [ts, sym]
                                   values: [first(i) AS f, last(i) AS l]
                                   align: first observation
                               1 - filter: sym = 'S'
                                   selectivity: at least 2 of 3 sampled rows, threshold 1/4
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2424,12 +2424,12 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  0 | Sample By    |       |       1 |
                             |  1 | └─Table Scan | a     |       1 |
                             ---------------------------------------
-
+                            
                               0 - stride: 1h
                                   keys: [ts, sym]
                                   values: [first(i) AS f]
                                   align: first observation
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2459,13 +2459,13 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  1 | └─Sample By    |       |       1 |
                             |  2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - fill: [LINEAR]
                               1 - stride: 1h
                                   keys: [ts]
                                   values: [first(i) AS f]
                                   align: first observation
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2494,13 +2494,13 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  1 | └─Sample By    |       |       1 |
                             |  2 |   └─Table Scan | a     |       1 |
                             -----------------------------------------
-
+                            
                               0 - fill: [LINEAR, 42]
                               1 - stride: 1h
                                   keys: [ts]
                                   values: [first(i) AS f, last(i) AS l]
                                   align: first observation
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2558,9 +2558,9 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             -------------------------------------
                             |  0 | Table Scan | t     |       1 |
                             -------------------------------------
-
+                            
                               0 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -2590,7 +2590,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [x]
                               1 - columns: [x, timestamp_sequence(0, 1) AS v]
                             """)
@@ -2618,10 +2618,10 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  0 | Top K        |       |       1 |
                             |  1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [ts, x]
                                   limit: 1, 3
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2651,7 +2651,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | u     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [s desc]
                                   limit: 2
                               1 - keys: [x]
@@ -2679,7 +2679,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  0 | Top K        |       |       1 |
                             |* 1 | └─Table Scan | t     |       1 |
                             ---------------------------------------
-
+                            
                               0 - keys: [x desc]
                                   limit: 2
                               1 - filter: x > 1
@@ -2917,13 +2917,13 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  7 |     └─Hash Build     |       |       1 |
                             |  8 |       └─Table Scan   | d     |       1 |
                             -----------------------------------------------
-
+                            
                               0 - keys: [t]
                               1 - keys: [timestamp_floor('1d', s.ts) AS t]
                                   values: [count() AS n, sum(f.v) AS v, sum(d.w) AS w]
                               2 - condition: s.k = d.k
                               3 - condition: s.k = f.k
-
+                            
                             Note
                               - output ordered by t
                             """)
@@ -2989,12 +2989,12 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  6 |   └─Hash Build     |       |       1 |
                             |  7 |     └─Table Scan   | d     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor('1d', f.ts) AS t]
                                   values: [count() AS n, sum(f.v) AS v, sum(d.w) AS w]
                               1 - condition: f.k = e.k
                               2 - condition: f.k = d.k
-
+                            
                             Note
                               - output ordered by t
                             """)
@@ -3017,7 +3017,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .timestamp("t")
                         .withPlanContaining("Stream Group By", "Hash Left Outer Join Light")
-                    .withBatchPlanContaining("Stream Group By", "Hash Left Join")
+                        .withBatchPlanContaining("Stream Group By", "Hash Left Join")
                         .returns("""
                                 t\tn\tv
                                 1970-01-01T00:00:00.000000Z\t32\t768
@@ -3103,7 +3103,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | x     |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [k]
                               1 - keys: [k]
                                   values: [sum(a) AS s]
@@ -3131,7 +3131,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | x     |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [count() AS c]
                             """,
                     """
@@ -3159,7 +3159,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  1 | └─Sort         |       |       1 |
                             |  2 |   └─Table Scan | x     |       1 |
                             -----------------------------------------
-
+                            
                               0 - values: [string_agg(k::STRING, ',') AS s, array_agg(a::DOUBLE) AS arr]
                               1 - keys: [b]
                             """,
@@ -3191,7 +3191,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  3 |     └─Sort         |       |       1 |
                             |  4 |       └─Table Scan | x     |       1 |
                             ---------------------------------------------
-
+                            
                               0 - columns: [ts, a, s]
                               1 - functions: [sum(a) AS s]
                                   frame: rows between 1 preceding and current row
@@ -3244,7 +3244,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | a     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [a.ts, a.k, b.v]
                               1 - condition: a.k = b.k
                             """)
@@ -3470,12 +3470,12 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  1 | ├─Table Scan    | t     |       1 |
                             |* 2 | └─Table Scan    | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - order: ts desc
                               1 - order: ts desc
                               2 - filter: x > 2
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -3521,7 +3521,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  4 |   └─Projection   |       |       1 |
                             |  5 |     └─Table Scan | s     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [sym]
                                   values: []
                               2 - columns: [sym::SYMBOL]
@@ -3554,11 +3554,11 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  3 |   └─Hash Build   |       |       1 |
                             |  4 |     └─Table Scan | s     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [sym]
                                   values: []
                               1 - condition: sym = right.sym
-
+                            
                             Note
                               - operation 3 keeps the keys of its rows
                             """)
@@ -3625,7 +3625,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     |  2 |   ├─Table Scan           | a     |       1 |
                     |  3 |   └─Table Scan           | b     |       1 |
                     ---------------------------------------------------
-
+                    
                       0 - values: [sum(b.v)]
                     """;
             final String sum = """
@@ -3828,7 +3828,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  2 |   └─Sample By    |       |       1 |
                             |  3 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - columns: [ts, c, s]
                               1 - functions: [sum(c) AS s]
                                   order by: [c]
@@ -3837,7 +3837,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                   keys: [ts]
                                   values: [count() AS c]
                                   align: first observation
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -3884,7 +3884,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | ties  |       1 |
                             --------------------------------------------
-
+                            
                               0 - keys: [ts desc, v]
                                   limit: 5
                               1 - columns: [ts, v, rn]
@@ -3892,7 +3892,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                   order by: [ts desc, v]
                                   frame: range between unbounded preceding and current row
                               3 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -3919,7 +3919,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window   |       |       1 |
                             |* 3 |     └─Interval Scan | ties  |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [ts desc, v]
                                   limit: 5
                               1 - columns: [ts, v, rn]
@@ -3928,7 +3928,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                                   frame: range between unbounded preceding and current row
                               3 - intervals: ts in [1970-01-01, 1970-01-02)
                                   order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -3967,7 +3967,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  5 |       └─Projection    |       |       1 |
                             |  6 |         └─Table Scan  | ties  |       1 |
                             ------------------------------------------------
-
+                            
                               0 - keys: [ts desc, v]
                                   limit: 5
                               1 - columns: [ts, v, rn]
@@ -3978,7 +3978,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                               4 - order: ts desc
                               5 - columns: [v + 100 AS column, ts]
                               6 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -4091,13 +4091,13 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  2 |   └─Window       |       |       1 |
                             |* 3 |     └─Table Scan | d     |       1 |
                             -------------------------------------------
-
+                            
                               0 - keys: [f]
                               1 - columns: [v, f]
                               2 - functions: [last_value(k) AS f]
                                   frame: rows between current row and current row
                               3 - filter: v < 5
-
+                            
                             Note
                               - output ordered by f
                             """)
@@ -4218,12 +4218,12 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  1 | └─Window       |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ts, x, s]
                               1 - functions: [sum(x) AS s]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4252,12 +4252,12 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                             |  1 | └─Cached Window |       |       1 |
                             |  2 |   └─Table Scan  | t     |       1 |
                             ------------------------------------------
-
+                            
                               0 - columns: [ts, x, s]
                               1 - functions: [sum(x) AS s]
                                   order by: [x]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)

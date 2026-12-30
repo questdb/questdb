@@ -126,26 +126,26 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                             |  4 |   └─Build        |       |       1 |
                             |  5 |     └─Table Scan | t1    |       1 |
                             -------------------------------------------
-
+                            
                               0 - values: [count()]
                               2 - columns: []
                               3 - filter: counted(c) = 1
                             """)
                     .assertsPlan(
-                    """
-                            Count
-                                Cross Join
-                                    SelectedRecord
-                                        Async Filter workers: 1
-                                          filter: counted(c)=1
+                            """
+                                    Count
+                                        Cross Join
+                                            SelectedRecord
+                                                Async Filter workers: 1
+                                                  filter: counted(c)=1
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t0
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: t0
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: t1
-                            """
-            );
+                                                Frame forward scan on: t1
+                                    """
+                    );
             assertCount(query, 100 * 10, T0_ROWS);
             assertOracle(query, "SELECT count(*) FROM t0 WHERE c = 1", "SELECT count(*) FROM t1");
         });
@@ -169,7 +169,7 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                             |* 6 |       └─Filter       |       |       1 |
                             |  7 |         └─Table Scan | t0    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - values: [count()]
                               2 - columns: []
                               3 - filter: counted(c) = 1
@@ -177,24 +177,24 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                               6 - filter: counted(c) = 2
                             """)
                     .assertsPlan(
-                    """
-                            Count
-                                Cross Join
-                                    SelectedRecord
-                                        Async Filter workers: 1
-                                          filter: counted(c)=1
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t0
-                                    Materialize
-                                        SelectedRecord
-                                            Async Filter workers: 1
-                                              filter: counted(c)=2
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t0
                             """
-            );
+                                    Count
+                                        Cross Join
+                                            SelectedRecord
+                                                Async Filter workers: 1
+                                                  filter: counted(c)=1
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t0
+                                            Materialize
+                                                SelectedRecord
+                                                    Async Filter workers: 1
+                                                      filter: counted(c)=2
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: t0
+                                    """
+                    );
             assertCount(query, 100 * 100, 2 * T0_ROWS);
             assertOracle(query, "SELECT count(*) FROM t0 WHERE c = 1", "SELECT count(*) FROM t0 WHERE c = 2");
         });
@@ -217,27 +217,27 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                             |* 5 |       └─Filter       |       |       1 |
                             |  6 |         └─Table Scan | t0    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - values: [count()]
                               4 - columns: []
                               5 - filter: counted(c) = 1
                             """)
                     .assertsPlan(
-                    """
-                            Count
-                                Cross Join
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: t1
-                                    Materialize
-                                        SelectedRecord
-                                            Async Filter workers: 1
-                                              filter: counted(c)=1
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t0
                             """
-            );
+                                    Count
+                                        Cross Join
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t1
+                                            Materialize
+                                                SelectedRecord
+                                                    Async Filter workers: 1
+                                                      filter: counted(c)=1
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: t0
+                                    """
+                    );
             assertCount(query, 10 * 100, T0_ROWS);
             assertOracle(query, "SELECT count(*) FROM t1", "SELECT count(*) FROM t0 WHERE c = 1");
         });
@@ -271,7 +271,7 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                             |* 6 |       └─Filter       |       |       1 |
                             |  7 |         └─Table Scan | t0    |       1 |
                             -----------------------------------------------
-
+                            
                               0 - values: [count()]
                               2 - columns: []
                               3 - filter: counted(c) = 1
@@ -279,24 +279,24 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                               6 - filter: counted(c) = -1
                             """)
                     .assertsPlan(
-                    """
-                            Count
-                                Cross Join
-                                    SelectedRecord
-                                        Async Filter workers: 1
-                                          filter: counted(c)=1
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t0
-                                    Materialize
-                                        SelectedRecord
-                                            Async Filter workers: 1
-                                              filter: counted(c)=-1
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t0
                             """
-            );
+                                    Count
+                                        Cross Join
+                                            SelectedRecord
+                                                Async Filter workers: 1
+                                                  filter: counted(c)=1
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t0
+                                            Materialize
+                                                SelectedRecord
+                                                    Async Filter workers: 1
+                                                      filter: counted(c)=-1
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: t0
+                                    """
+                    );
             assertCount(query, 0, T0_ROWS);
             assertOracle(query, "SELECT count(*) FROM t0 WHERE c = 1", "SELECT count(*) FROM t0 WHERE c = -1");
         });
@@ -324,35 +324,35 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                             |  6 |     └─Hash Build    |       |       1 |
                             |  7 |       └─Table Scan  | t2    |       1 |
                             ----------------------------------------------
-
+                            
                               0 - values: [count()]
                               1 - filter: counted(t0.c) = 1
                               2 - condition: t1.k = t2.k
-
+                            
                             Note
                               - operation 3 builds the input that reports fewer rows when it executes and probes the other
                             """)
                     .assertsPlan(
-                    """
-                            Count
-                                Cross Join
-                                    Hash Join Light
-                                      condition: t2.k=t1.k
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: t2
-                                        Hash
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t1
-                                    Materialize
-                                        Async Filter workers: 1
-                                          filter: counted(c)=1
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t0
                             """
-            );
+                                    Count
+                                        Cross Join
+                                            Hash Join Light
+                                              condition: t2.k=t1.k
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t2
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t1
+                                            Materialize
+                                                Async Filter workers: 1
+                                                  filter: counted(c)=1
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t0
+                                    """
+                    );
             // t1 and t2 share the keys 0..9; batch keeps Hash Right Join (10_000 * 10 + 10 unmatched t2 rows)
             assertCount(query, 100 * 10, isBatchEngine() ? 10 * T0_ROWS + 10 : T0_ROWS);
             assertOracle(query, "SELECT count(*) FROM t0 WHERE c = 1", "SELECT count(*) FROM t1 JOIN t2 ON t2.k = t1.k");
@@ -428,7 +428,7 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                                 |  7 |     └─Hash Build     |       |       1 |
                                 |  8 |       └─Table Scan   | t2    |       1 |
                                 -----------------------------------------------
-
+                                
                                   0 - columns: [t1.k, t0.ts]
                                   1 - filter: counted(t0.c) = 1
                                   2 - condition: t1.k = t2.k
@@ -447,32 +447,32 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                                 |  7 |     └─Build          |       |       1 |
                                 |  8 |       └─Table Scan   | t0    |       1 |
                                 -----------------------------------------------
-
+                                
                                   0 - columns: [t1.k, t0.ts]
                                   1 - filter: counted(t0.c) = 1
                                   3 - condition: t1.k = t2.k
                                 """)
                         .assertsPlan(
-                        """
-                                SelectedRecord
-                                    Cross Join
-                                        Hash Join Light
-                                          condition: t2.k=t1.k
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t2
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t1
-                                        Materialize
-                                            Async Filter workers: 1
-                                              filter: counted(c)=1
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t0
                                 """
-                );
+                                        SelectedRecord
+                                            Cross Join
+                                                Hash Join Light
+                                                  condition: t2.k=t1.k
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t2
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: t1
+                                                Materialize
+                                                    Async Filter workers: 1
+                                                      filter: counted(c)=1
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: t0
+                                        """
+                        );
                 // the 10 pairs of t1 and t2 join the 100 rows of t0 with c = 1
                 assertEvaluations(query, 10 * 100, isBatchEngine() ? (join.equals("RIGHT JOIN") ? 10 * T0_ROWS + 10 : 10 * T0_ROWS) : 2 * T0_ROWS);
                 assertSqlCursors(
@@ -519,32 +519,32 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                                     |  6 |   └─Build          |       |       1 |
                                     |* 7 |     └─Table Scan   | t0    |       1 |
                                     ---------------------------------------------
-
+                                    
                                       0 - columns: [t1.k, t0.ts]
                                       2 - condition: t1.k = t2.k
                                       7 - filter: t0.c = 1
                                     """)
                             .assertsPlan(
-                            """
-                                    SelectedRecord
-                                        Cross Join
-                                            Hash Join Light
-                                              condition: t2.k=t1.k
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t2
-                                                Hash
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: t1
-                                            Materialize
-                                                Async %sFilter workers: 1
-                                                  filter: c=1
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: t0
-                                    """.formatted(jitMode == SqlJitMode.JIT_MODE_ENABLED ? "JIT " : "")
-                    );
+                                    """
+                                            SelectedRecord
+                                                Cross Join
+                                                    Hash Join Light
+                                                      condition: t2.k=t1.k
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: t2
+                                                        Hash
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: t1
+                                                    Materialize
+                                                        Async %sFilter workers: 1
+                                                          filter: c=1
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: t0
+                                            """.formatted(jitMode == SqlJitMode.JIT_MODE_ENABLED ? "JIT " : "")
+                            );
                     assertSqlCursors(
                             "SELECT t1.k, t0.ts FROM t1 CROSS JOIN (SELECT ts FROM t0 WHERE c = 1) t0 ORDER BY t1.k, t0.ts",
                             "SELECT * FROM (" + query + ") ORDER BY k, ts"
@@ -568,13 +568,13 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                         .withPlanContaining("Materialize")
                         .withBatchPlanContaining("Limit", "Cross Join", "Build", "filter: counted(c) = 1")
                         .noRandomAccess().returns(
-                        """
-                                k\tc\tts
-                                0\t1\t2024-01-01T00:00:00.000000Z
-                                0\t1\t2024-01-01T01:40:00.000000Z
-                                0\t1\t2024-01-01T03:20:00.000000Z
                                 """
-                );
+                                        k\tc\tts
+                                        0\t1\t2024-01-01T00:00:00.000000Z
+                                        0\t1\t2024-01-01T01:40:00.000000Z
+                                        0\t1\t2024-01-01T03:20:00.000000Z
+                                        """
+                        );
                 // Batch Build materializes the filtered right input once up front (T0_ROWS) instead of streaming 201 rows.
                 assertEvaluations(query + " LIMIT 3", 3, isBatchEngine() ? T0_ROWS : 201);
                 // the first master row filters the whole of t0, and the second reads 5 rows of the copy

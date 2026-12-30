@@ -152,7 +152,8 @@ public final class FillSpec implements RoundsSpec {
      */
     public static boolean isKeyed(LogicalPlan stage, RecordMetadata input) {
         return switch (stage) {
-            case FillPlan fill -> grouping(fill).getGroupingExpressions().size() > 1 || fill.getModes().contains(FillMode.KEY);
+            case FillPlan fill ->
+                    grouping(fill).getGroupingExpressions().size() > 1 || fill.getModes().contains(FillMode.KEY);
             case SampleByPlan sample -> !sample.isFillNone() && isKeyed(sample, input);
             default -> false;
         };
@@ -165,7 +166,8 @@ public final class FillSpec implements RoundsSpec {
      */
     public static boolean isParallelizable(LogicalPlan stage, RecordMetadata input, BatchDelivery delivery, Parallelism parallelism, boolean hasObservedInput) {
         return switch (stage) {
-            case FillPlan fill -> isKeyed(fill, input) || parallelism.isParallel() && !delivery.isBrief() && !hasObservedInput;
+            case FillPlan fill ->
+                    isKeyed(fill, input) || parallelism.isParallel() && !delivery.isBrief() && !hasObservedInput;
             case SampleByPlan sample -> !sample.isFillNone()
                     && (isKeyed(sample, input) || parallelism.isParallel() && !delivery.isBrief() && !hasObservedInput);
             default -> false;
@@ -225,7 +227,8 @@ public final class FillSpec implements RoundsSpec {
                 final FunctionExpression call = plan.getAggregates().getQuick(i - keyCount);
                 final int type = base.getColumnType(i);
                 switch (BatchAggregateCompiler.interpolation(call)) {
-                    case NONE -> unsupportedFunction = unsupportedFunction != null ? unsupportedFunction : call.getUnsupportedInterpolationFunction();
+                    case NONE ->
+                            unsupportedFunction = unsupportedFunction != null ? unsupportedFunction : call.getUnsupportedInterpolationFunction();
                     case RESULT -> {
                         if (!isInterpolatedNumber(type)) {
                             throw SqlException.$(call.getPosition(), "Unsupported interpolation type: ").put(ColumnType.nameOf(type));
@@ -295,7 +298,8 @@ public final class FillSpec implements RoundsSpec {
 
     private static boolean isInterpolatedNumber(int type) {
         return switch (ColumnType.tagOf(type)) {
-            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE -> true;
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT,
+                 ColumnType.DOUBLE -> true;
             default -> false;
         };
     }

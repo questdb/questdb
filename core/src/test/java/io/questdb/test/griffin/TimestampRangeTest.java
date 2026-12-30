@@ -2154,9 +2154,9 @@ public class TimestampRangeTest extends AbstractCairoTest {
                             -------------------------------------------
                             |* 0 | Interval Scan | lp_range |       1 |
                             -------------------------------------------
-
+                            
                               0 - intervals: ts in [2020-01-01, 2020-02-01)
-
+                            
                             Note
                               - output ordered by ts
                             """)

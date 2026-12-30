@@ -432,7 +432,8 @@ fn g1_inplace_arg_and_state_exact_parity_to_top_fetch_and_free() {
     let mut v0 = Vec::with_capacity(total_rows);
     let mut v1 = Vec::with_capacity(total_rows);
     let mut cond = Vec::with_capacity(total_rows);
-    let mut oracle: HashMap<(i64, i32), (i64, i64, i64, i64, Option<i64>)> = HashMap::new();
+    type OracleVal = (i64, i64, i64, i64, Option<i64>);
+    let mut oracle: HashMap<(i64, i32), OracleVal> = HashMap::new();
 
     for i in 0..total_rows {
         let (a, b) = if i % 50 == 0 {
@@ -965,7 +966,8 @@ fn g2_evicting_activates_on_skewed_varchar_and_fixed_streams_with_exact_parity()
     // Build 30,000 rows: 60% hit 100 hot keys, 40% are distinct cold keys (> cap so G-2 activates!).
     let n = 30_000usize;
     let mut all_rows: Vec<Row> = Vec::with_capacity(n);
-    let mut oracle: HashMap<(i64, Option<Vec<u8>>), (i64, i64, Option<i64>)> = HashMap::new();
+    type OracleKey = (i64, Option<Vec<u8>>);
+    let mut oracle: HashMap<OracleKey, (i64, i64, Option<i64>)> = HashMap::new();
     for i in 0..n {
         let (uid, phrase) = if i % 5 < 3 {
             let h = (i % 100) as i64;
@@ -1162,8 +1164,8 @@ fn g2_evicting_adaptive_exit_to_skip_and_bypass_on_unique_stream() {
     // Phase 2: 24,000 purely unique rows (> EVAL_WINDOW_ROWS = 16,384) -> < 25% hit rate -> exits to Pass::Skip!
     let p2_k: Vec<i64> = (1_000_000..1_024_000i64).collect();
     let p2_v: Vec<i64> = vec![3i64; 24_000];
-    for i in 0..24_000 {
-        oracle.insert(p2_k[i], (1, 3));
+    for &k in &p2_k {
+        oracle.insert(k, (1, 3));
     }
     for off in (0..24_000).step_by(1_024) {
         let end = (off + 1_024).min(24_000);
@@ -1908,7 +1910,8 @@ fn m6_2_evict_with_unequal_timestamp_nano_keys_compact_and_finish() {
 
     // Phase 1: Push skewed microsecond batches to enter `Pass::Evict`.
     let mut p1_rows: Vec<Row> = Vec::with_capacity(6_000);
-    let mut oracle: HashMap<(i64, Option<Vec<u8>>), (i64, i64)> = HashMap::new();
+    type OracleKey = (i64, Option<Vec<u8>>);
+    let mut oracle: HashMap<OracleKey, (i64, i64)> = HashMap::new();
     for i in 0..6_000usize {
         let (ts, text) = if i % 5 < 3 {
             let h = (i % 50) as i64;
@@ -2704,7 +2707,8 @@ fn m6_5_fused_topn_inplace_arg_secondary_sort_skip_first_nullable_count_and_two_
     let mut v_f64 = Vec::with_capacity(24_000);
     let mut v_i16 = Vec::with_capacity(24_000);
     // oracle: (count_star, count_i32, count_f64, sum_i16, min_f64)
-    let mut oracle: HashMap<(i64, i32), (i64, i64, i64, i64, Option<f64>)> = HashMap::new();
+    type OracleVal = (i64, i64, i64, i64, Option<f64>);
+    let mut oracle: HashMap<(i64, i32), OracleVal> = HashMap::new();
     for g_id in 0..20i64 {
         // Groups 0..10 have count 6, groups 10..20 have count 6 (ties broken by k0 ASC!).
         for r in 0..6usize {
@@ -3088,15 +3092,15 @@ fn m6_6_compact_pair_hash_all_fixed_types_and_simd_8_lane() {
             let pairs = reader.pairs();
             for chunk_start in (0..n).step_by(8) {
                 let mut batch = [[0u64; 2]; 8];
-                for k in 0..8 {
+                for (k, slot) in batch.iter_mut().enumerate() {
                     let i = chunk_start + k;
                     let dirty = [
                         pairs[i][0] | !desc.pair_mask[0],
                         pairs[i][1] | !desc.pair_mask[1],
                     ];
-                    batch[k] = desc.mask_pair(dirty);
-                    assert_eq!(batch[k], pairs[i]);
-                    assert_eq!(desc.hash_pair(batch[k]), expected[i]);
+                    *slot = desc.mask_pair(dirty);
+                    assert_eq!(*slot, pairs[i]);
+                    assert_eq!(desc.hash_pair(*slot), expected[i]);
                 }
                 let hashed8 = desc.hash_pairs_8(&batch);
                 for k in 0..8 {

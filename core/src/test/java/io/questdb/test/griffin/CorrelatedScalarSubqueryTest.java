@@ -257,7 +257,7 @@ public class CorrelatedScalarSubqueryTest extends AbstractCairoTest {
                     |  6 |         └─Group By     |       |       1 |
                     |  7 |           └─Table Scan | u     |       1 |
                     -------------------------------------------------
-
+                    
                       0 - columns: [t.id]
                       1 - filter: t.id * 5 < _xQdbA1.max
                       2 - condition: t.a = _xQdbA1.__qdb_outer_ref__0_a
@@ -541,7 +541,7 @@ public class CorrelatedScalarSubqueryTest extends AbstractCairoTest {
                         |  2 |   └─Group By     |       |       1 |
                         |  3 |     └─Table Scan | u     |       1 |
                         -------------------------------------------
-
+                        
                           0 - filter: id < (subquery #1)
                           2 - values: [max(b)]
                         """);

@@ -132,7 +132,9 @@ public final class ExplainNode implements Plannable {
         return this;
     }
 
-    /** Whether rendering the visible tree requires an execution to sample an index. */
+    /**
+     * Whether rendering the visible tree requires an execution to sample an index.
+     */
     public boolean hasAdaptiveIndex() {
         if (adaptiveIndex != null) {
             return true;

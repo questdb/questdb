@@ -55,7 +55,7 @@ public class SortedSymbolIndexOrderingTest extends AbstractCairoTest {
             -------------------------------------
             |* 0 | Index Scan | x     |       1 |
             -------------------------------------
-
+            
               0 - intervals: ts in [2024-01-01, 2024-01-02)
                   order: s, ts
             """;
@@ -105,17 +105,17 @@ public class SortedSymbolIndexOrderingTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - intervals: ts in [2024-01-01, 2024-01-02)
                                   order: s, ts desc
                             """)
                     .assertsPlan("""
-                    SortedSymbolIndex
-                        Index backward scan on: s
-                          symbolOrder: asc
-                        Interval backward scan on: x
-                          intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
-                    """);
+                            SortedSymbolIndex
+                                Index backward scan on: s
+                                  symbolOrder: asc
+                                Interval backward scan on: x
+                                  intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
+                            """);
             assertQuery(query).returns("""
                     s\tts\tv
                     k1\t2024-01-01T00:07:00.000000Z\t4
@@ -650,18 +650,18 @@ public class SortedSymbolIndexOrderingTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - keys: s = 'k1'
                                   intervals: ts in [2024-01-01, 2024-01-02)
                                   order: s, ts
                             """)
                     .assertsPlan("""
-                    DeferredSingleSymbolFilterPageFrame
-                        Index forward scan on: s deferred: true
-                          filter: s='k1'
-                        Interval forward scan on: x
-                          intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
-                    """);
+                            DeferredSingleSymbolFilterPageFrame
+                                Index forward scan on: s deferred: true
+                                  filter: s='k1'
+                                Interval forward scan on: x
+                                  intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
+                            """);
             assertQuery(query).returns("""
                     s\tts\tv
                     k1\t2024-01-01T00:01:00.000000Z\tnull
@@ -687,18 +687,18 @@ public class SortedSymbolIndexOrderingTest extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Index Scan | x     |       1 |
                             -------------------------------------
-
+                            
                               0 - keys: s = 'k1'
                                   intervals: ts in [2024-01-01, 2024-01-02)
                                   order: s, ts desc
                             """)
                     .assertsPlan("""
-                    DeferredSingleSymbolFilterPageFrame
-                        Index backward scan on: s deferred: true
-                          filter: s='k1'
-                        Interval backward scan on: x
-                          intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
-                    """);
+                            DeferredSingleSymbolFilterPageFrame
+                                Index backward scan on: s deferred: true
+                                  filter: s='k1'
+                                Interval backward scan on: x
+                                  intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
+                            """);
             assertQuery(query).returns("""
                     s\tts\tv
                     k1\t2024-01-01T00:07:00.000000Z\t4

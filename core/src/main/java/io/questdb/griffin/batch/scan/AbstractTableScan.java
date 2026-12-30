@@ -81,25 +81,39 @@ public abstract class AbstractTableScan implements MorselScan, MorselFrames, Row
     }
 
     @Override
-    public final @Nullable IntHashSet auxOnlyColumns() { return auxOnlyColumns; }
+    public final @Nullable IntHashSet auxOnlyColumns() {
+        return auxOnlyColumns;
+    }
 
     @Override
-    public final @Nullable IntHashSet dictColumns() { return dictColumns; }
+    public final @Nullable IntHashSet dictColumns() {
+        return dictColumns;
+    }
 
     @Override
-    public final RecordMetadata getMetadata() { return metadata; }
+    public final RecordMetadata getMetadata() {
+        return metadata;
+    }
 
     @Override
-    public final @Nullable ScanPrefilter getScanPrefilter() { return scanPrefilter; }
+    public final @Nullable ScanPrefilter getScanPrefilter() {
+        return scanPrefilter;
+    }
 
     @Override
-    public final long getTopKOrderBy() { return topKOrderBy; }
+    public final long getTopKOrderBy() {
+        return topKOrderBy;
+    }
 
     @Override
-    public final int getTopKScanColumn() { return topKScanColumn; }
+    public final int getTopKScanColumn() {
+        return topKScanColumn;
+    }
 
     @Override
-    public final int getTopKScanColumnType() { return topKScanColumnType; }
+    public final int getTopKScanColumnType() {
+        return topKScanColumnType;
+    }
 
     public int getColumnType(int columnIndex) {
         return metadata.getColumnType(columnIndex);
@@ -172,29 +186,47 @@ public abstract class AbstractTableScan implements MorselScan, MorselFrames, Row
     }
 
     @Override
-    public final boolean hasRuntimeFilters() { return runtimeFilters.hasFilters(); }
+    public final boolean hasRuntimeFilters() {
+        return runtimeFilters.hasFilters();
+    }
 
     @Override
-    public final boolean hasUnreadyRuntimeFilter(ObjList<RuntimeFilter> candidates) { return runtimeFilters.hasUnready(candidates); }
+    public final boolean hasUnreadyRuntimeFilter(ObjList<RuntimeFilter> candidates) {
+        return runtimeFilters.hasUnready(candidates);
+    }
 
     @Override
-    public final boolean isBackward() { return isBackward; }
+    public final boolean isBackward() {
+        return isBackward;
+    }
 
     @Override
-    public final boolean isSinkAdmitting() { return isSinkAdmitting; }
+    public final boolean isSinkAdmitting() {
+        return isSinkAdmitting;
+    }
 
     @Override
-    public final void setRuntimeFilters(ObjList<ScanRuntimeFilter.Binding> bindings) { runtimeFilters.setBindings(bindings); }
+    public final void setRuntimeFilters(ObjList<ScanRuntimeFilter.Binding> bindings) {
+        runtimeFilters.setBindings(bindings);
+    }
 
     @Override
-    public void setScanPrefilter(@Nullable ScanPrefilter prefilter) { this.scanPrefilter = prefilter; }
+    public void setScanPrefilter(@Nullable ScanPrefilter prefilter) {
+        this.scanPrefilter = prefilter;
+    }
 
     @Override
-    public final void setSinkAdmitting(boolean admitting) { this.isSinkAdmitting = admitting; }
+    public final void setSinkAdmitting(boolean admitting) {
+        this.isSinkAdmitting = admitting;
+    }
 
-    final void setAuxOnlyColumns(@Nullable IntHashSet auxOnlyColumns) { this.auxOnlyColumns = auxOnlyColumns; }
+    final void setAuxOnlyColumns(@Nullable IntHashSet auxOnlyColumns) {
+        this.auxOnlyColumns = auxOnlyColumns;
+    }
 
-    final void setDictColumns(@Nullable IntHashSet dictColumns) { this.dictColumns = dictColumns; }
+    final void setDictColumns(@Nullable IntHashSet dictColumns) {
+        this.dictColumns = dictColumns;
+    }
 
     protected final void beginAnalysis(@Nullable PlanAnalysis activeAnalysis, long skippedPartitions) {
         if (activeAnalysis != null) {

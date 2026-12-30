@@ -48,7 +48,9 @@ import java.util.Set;
  * with the same message and position, see {@link NativeExpressionComparison}.
  */
 public class NativeWideExpressionTest extends AbstractCairoTest {
-    /** Precisions at both ends of each storage of a GEOHASH, and some in its middle. */
+    /**
+     * Precisions at both ends of each storage of a GEOHASH, and some in its middle.
+     */
     private static final int[] BITS = {1, 5, 7, 8, 10, 15, 16, 20, 31, 32, 45, 60};
     private static final String[] ODD_ADDRESSES = {"", "null", "1.2.3", "1.2.3.256", "x", "1.2.3.4.5", "1..2.3", "1.2.3.4\u00e9", "\u20ac"};
     private static final double[] ODD_DOUBLES = {
@@ -181,7 +183,9 @@ public class NativeWideExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** An operand of a LONG256 that another type converts to. */
+    /**
+     * An operand of a LONG256 that another type converts to.
+     */
     @Test
     public void testLong256Operands() throws Exception {
         assertWide((rnd, t) -> compare(t, "l256 + l", "l256 = i", "l256 < sh", "bt + l256", "l256 = l", "nullif(l256, l)", "l256 = 5", "l256 < 7",
@@ -297,7 +301,9 @@ public class NativeWideExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** Constant and chosen intervals, which the engine carries though P2 owns what computes them. */
+    /**
+     * Constant and chosen intervals, which the engine carries though P2 owns what computes them.
+     */
     @Test
     public void testIntervals() throws Exception {
         assertWide((rnd, t) -> compare(t,
@@ -328,7 +334,9 @@ public class NativeWideExpressionTest extends AbstractCairoTest {
         };
     }
 
-    /** A place, on the globe with few exceptions: a coordinate of at most {@code max} degrees. */
+    /**
+     * A place, on the globe with few exceptions: a coordinate of at most {@code max} degrees.
+     */
     private static double degrees(Rnd rnd, double max) {
         return switch (rnd.nextInt(24)) {
             case 0 -> ODD_DOUBLES[rnd.nextInt(ODD_DOUBLES.length)];
@@ -379,9 +387,11 @@ public class NativeWideExpressionTest extends AbstractCairoTest {
         return switch (rnd.nextInt(10)) {
             case 0 -> null;
             case 1 -> ODD_NETWORKS[rnd.nextInt(ODD_NETWORKS.length)];
-            case 2 -> (address >>> 24) + "." + (address >>> 16 & 0xFF) + '.' + (address >>> 8 & 0xFF) + '.' + (address & 0xFF);
-            default -> (address >>> 24) + "." + (address >>> 16 & 0xFF) + '.' + (address >>> 8 & 0xFF) + '.' + (address & 0xFF) + '/'
-                    + rnd.nextInt(33);
+            case 2 ->
+                    (address >>> 24) + "." + (address >>> 16 & 0xFF) + '.' + (address >>> 8 & 0xFF) + '.' + (address & 0xFF);
+            default ->
+                    (address >>> 24) + "." + (address >>> 16 & 0xFF) + '.' + (address >>> 8 & 0xFF) + '.' + (address & 0xFF) + '/'
+                            + rnd.nextInt(33);
         };
     }
 
@@ -409,7 +419,9 @@ public class NativeWideExpressionTest extends AbstractCairoTest {
         };
     }
 
-    /** Words of a wide value, or of NULL. */
+    /**
+     * Words of a wide value, or of NULL.
+     */
     private static long[] words(Rnd rnd, int count) {
         final long[] words = new long[count];
         final int shape = rnd.nextInt(5);
@@ -423,7 +435,9 @@ public class NativeWideExpressionTest extends AbstractCairoTest {
         return words;
     }
 
-    /** {@code text}, or one near it that is no UTF-8. */
+    /**
+     * {@code text}, or one near it that is no UTF-8.
+     */
     private static Utf8String varchar(Rnd rnd, String text) {
         if (text == null) {
             return null;
@@ -530,7 +544,9 @@ public class NativeWideExpressionTest extends AbstractCairoTest {
         });
     }
 
-    /** Compares the expressions, over all rows and over the rows that {@code flag} selects. */
+    /**
+     * Compares the expressions, over all rows and over the rows that {@code flag} selects.
+     */
     private static void compare(NativeExpressionComparison t, String... expressions) throws Exception {
         t.compare(expressions);
         final String[] selected = new String[expressions.length];

@@ -35,7 +35,9 @@ import org.junit.Test;
  */
 public class NativeSymbolExpressionTest extends AbstractCairoTest {
     private static final String COLUMNS = "sy, sz, late, s, v, c, i, l, ts";
-    /** Every pair of the texts, as a symbol and another one, a STRING, a VARCHAR and a CHAR. */
+    /**
+     * Every pair of the texts, as a symbol and another one, a STRING, a VARCHAR and a CHAR.
+     */
     private static final String FILL = """
             INSERT INTO t SELECT a.x, b.x, b.x, a.x::VARCHAR, left(b.x, 1)::CHAR, a.i - 3, b.i - 4, (a.i * 100 + b.i)::TIMESTAMP
             FROM (SELECT x, row_number() OVER () i FROM texts) a CROSS JOIN (SELECT x, row_number() OVER () i FROM texts) b

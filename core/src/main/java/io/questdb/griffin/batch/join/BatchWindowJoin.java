@@ -144,10 +144,12 @@ final class BatchWindowJoin implements BatchOperator {
             circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
             switch (NativeWindowJoins.next(driver, side, address)) {
                 // after a wait for the values, the kernel lists the same pairs again
-                case NativeRowBatch.PROGRESS_EVALUATE -> NativeWindowJoins.resolve(driver, side, values.evaluate(rows, batch), values.getCount());
+                case NativeRowBatch.PROGRESS_EVALUATE ->
+                        NativeWindowJoins.resolve(driver, side, values.evaluate(rows, batch), values.getCount());
                 case NativeRowBatch.PROGRESS_NOT_DONE -> {
                 }
-                case NativeRowBatch.PROGRESS_FAILED -> throw NativeExpressions.cellError(NativeRowBatch.failure(address));
+                case NativeRowBatch.PROGRESS_FAILED ->
+                        throw NativeExpressions.cellError(NativeRowBatch.failure(address));
                 default -> {
                     return put(batch, rows, output);
                 }

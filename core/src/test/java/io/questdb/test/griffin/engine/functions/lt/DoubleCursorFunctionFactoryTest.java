@@ -2197,13 +2197,13 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                             |  8 | S5  |               └─Partial Group By |        |       4 |
                             |  9 | S5  |                 └─Table Scan     | trades |       4 |
                             ------------------------------------------------------------------
-
+                            
                               1 - keys: [grp]
                               3 - keys: [grp]
                                   values: [count() AS c]
                               5 - filter: price > (subquery #1)
                               7 - values: [avg(price)]
-
+                            
                             Note
                               - operation 0 restores sort order for the result
                               - operation 3 merges partial groups
@@ -2219,7 +2219,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                             |  4 |       └─Group By     |        |       1 |
                             |  5 |         └─Table Scan | trades |       1 |
                             ------------------------------------------------
-
+                            
                               0 - keys: [grp]
                               1 - keys: [grp]
                                   values: [count() AS c]
@@ -2282,7 +2282,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - filter: price::STRING::DOUBLE > (subquery #1)
                               2 - values: [avg(price)]
                             """)
@@ -2321,7 +2321,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                             |  3 |   └─Group By     |       |       1 |
                             |  4 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - values: [avg((qty > (subquery #1))::INT) AS a, vwap(price, qty) AS v]
                               3 - values: [avg(price)]
                             """)
@@ -2367,7 +2367,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                             |  3 |   └─Group By     |       |       1 |
                             |* 4 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - values: [avg((qty > (subquery #1))::INT) AS a, vwap(price, qty) AS v]
                               3 - values: [avg(price)]
                               4 - filter: price::STRING::DOUBLE > 0
@@ -2441,7 +2441,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                             |  2 |   └─Group By     |       |       1 |
                             |  3 |     └─Table Scan | t     |       1 |
                             -------------------------------------------
-
+                            
                               0 - filter: price > (subquery #1)
                               2 - values: [avg(price)]
                             """)
@@ -2492,10 +2492,10 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                             |  4 | S3  |       └─Partial Group By |        |       4 |
                             |  5 | S3  |         └─Table Scan     | trades |       4 |
                             ----------------------------------------------------------
-
+                            
                               1 - filter: price < (subquery #1)
                               3 - values: [avg(price)]
-
+                            
                             Note
                               - operation 0 restores scan order for the result
                               - operation 3 merges the partial states of the morsels in scan order
@@ -2509,10 +2509,10 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                             |  2 |   └─Group By     |        |       1 |
                             |  3 |     └─Table Scan | trades |       1 |
                             --------------------------------------------
-
+                            
                               0 - filter: price < (subquery #1)
                               2 - values: [avg(price)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -2563,13 +2563,13 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                             |  8 | S5  |               └─Partial Group By |        |       4 |
                             |  9 | S5  |                 └─Table Scan     | trades |       4 |
                             ------------------------------------------------------------------
-
+                            
                               1 - keys: [grp]
                               3 - keys: [grp]
                                   values: [sum(price) AS s]
                               5 - filter: price < (subquery #1)
                               7 - values: [avg(price)]
-
+                            
                             Note
                               - operation 0 restores sort order for the result
                               - operation 3 merges partial groups
@@ -2585,7 +2585,7 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                             |  4 |       └─Group By     |        |       1 |
                             |  5 |         └─Table Scan | trades |       1 |
                             ------------------------------------------------
-
+                            
                               0 - keys: [grp]
                               1 - keys: [grp]
                                   values: [sum(price) AS s]

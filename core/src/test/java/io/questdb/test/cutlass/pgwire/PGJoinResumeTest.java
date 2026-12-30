@@ -160,7 +160,9 @@ public class PGJoinResumeTest extends AbstractBootstrapTest {
         });
     }
 
-    /** The rows of a key come in the order of the build, or from the last one on where LEGACY chains them. */
+    /**
+     * The rows of a key come in the order of the build, or from the last one on where LEGACY chains them.
+     */
     private static void assertChain(RawPGClient client, RawPGClient other, boolean isLegacy, int count) throws Exception {
         final String sql = "select b.payload from probe p left join build" + count + " b on p.k=b.k";
         final String plan = client.query("explain " + sql, new short[0]).toString();

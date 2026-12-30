@@ -43,7 +43,9 @@ public interface ScalarCursorPredicate extends Function {
         return 1;
     }
 
-    /** The position of sub-query {@code index}, which errors about its rows name. */
+    /**
+     * The position of sub-query {@code index}, which errors about its rows name.
+     */
     int getScalarPosition(int index);
 
     @Override
@@ -67,6 +69,8 @@ public interface ScalarCursorPredicate extends Function {
      */
     @Nullable RecordCursor openScalar(int index, SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException;
 
-    /** Reads the value of sub-query {@code index} from {@code record}, its row, or null for a sub-query without rows. */
+    /**
+     * Reads the value of sub-query {@code index} from {@code record}, its row, or null for a sub-query without rows.
+     */
     void readScalarValue(int index, @Nullable Record record) throws SqlException;
 }

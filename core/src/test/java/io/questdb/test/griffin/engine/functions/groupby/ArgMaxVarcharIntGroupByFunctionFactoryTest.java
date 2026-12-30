@@ -84,41 +84,41 @@ public class ArgMaxVarcharIntGroupByFunctionFactoryTest extends AbstractCairoTes
                         .noLeakCheck()
                         .withBatchPlan(workerPoolMode == WorkerPoolMode.FIBER_HOST
                                 ? """
-                                        ---------------------------------------------------------
-                                        | Id | Seg | Operation                | Table | Workers |
-                                        ---------------------------------------------------------
-                                        |  0 | S0  | Ordered Gather           |       |       1 |
-                                        ---------------------------------------------------------
-                                        |  1 | S1  | └─Sort                   |       |       4 |
-                                        ---------------------------------------------------------
-                                        |  2 | S2  |   └─Partial Sort         |       |       4 |
-                                        |  3 | S2  |     └─Group By           |       |       4 |
-                                        ---------------------------------------------------------
-                                        |  4 | S3  |       └─Partial Group By |       |       4 |
-                                        |  5 | S3  |         └─Table Scan     | tab   |       4 |
-                                        ---------------------------------------------------------
-
-                                          1 - keys: [sym]
-                                          3 - keys: [sym]
-                                              values: [arg_max(value, key)]
-
-                                        Note
-                                          - operation 0 restores sort order for the result
-                                          - operation 3 merges partial groups
-                                        """
+                                ---------------------------------------------------------
+                                | Id | Seg | Operation                | Table | Workers |
+                                ---------------------------------------------------------
+                                |  0 | S0  | Ordered Gather           |       |       1 |
+                                ---------------------------------------------------------
+                                |  1 | S1  | └─Sort                   |       |       4 |
+                                ---------------------------------------------------------
+                                |  2 | S2  |   └─Partial Sort         |       |       4 |
+                                |  3 | S2  |     └─Group By           |       |       4 |
+                                ---------------------------------------------------------
+                                |  4 | S3  |       └─Partial Group By |       |       4 |
+                                |  5 | S3  |         └─Table Scan     | tab   |       4 |
+                                ---------------------------------------------------------
+                                
+                                  1 - keys: [sym]
+                                  3 - keys: [sym]
+                                      values: [arg_max(value, key)]
+                                
+                                Note
+                                  - operation 0 restores sort order for the result
+                                  - operation 3 merges partial groups
+                                """
                                 : """
-                                        -----------------------------------------
-                                        | Id | Operation      | Table | Workers |
-                                        -----------------------------------------
-                                        |  0 | Sort           |       |       1 |
-                                        |  1 | └─Group By     |       |       1 |
-                                        |  2 |   └─Table Scan | tab   |       1 |
-                                        -----------------------------------------
-
-                                          0 - keys: [sym]
-                                          1 - keys: [sym]
-                                              values: [arg_max(value, key)]
-                                        """)
+                                -----------------------------------------
+                                | Id | Operation      | Table | Workers |
+                                -----------------------------------------
+                                |  0 | Sort           |       |       1 |
+                                |  1 | └─Group By     |       |       1 |
+                                |  2 |   └─Table Scan | tab   |       1 |
+                                -----------------------------------------
+                                
+                                  0 - keys: [sym]
+                                  1 - keys: [sym]
+                                      values: [arg_max(value, key)]
+                                """)
                         .assertsPlan(
                                 """
                                         Encode sort light

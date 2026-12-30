@@ -3220,13 +3220,13 @@ public class SubsampleTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | t     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [price, ts]
                               1 - filter: __keep_subsample
                               2 - functions: [lttb(ts, price, 500) AS __keep_subsample]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4762,13 +4762,13 @@ public class SubsampleTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | t     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts, v]
                               1 - filter: __keep_subsample
                               2 - functions: [cadence(3) AS __keep_subsample]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4797,13 +4797,13 @@ public class SubsampleTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | t     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts, v]
                               1 - filter: __keep_subsample
                               2 - functions: [uniform(3) AS __keep_subsample]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4851,14 +4851,14 @@ public class SubsampleTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | t     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts, v]
                               1 - filter: __keep_subsample
                               2 - functions: [uniform(3) AS __keep_subsample]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
                               3 - order: ts desc
-
+                            
                             Note
                               - output ordered by ts desc
                             """)
@@ -4885,13 +4885,13 @@ public class SubsampleTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | t     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts, v]
                               1 - filter: __keep_subsample
                               2 - functions: [m4(ts, v, 3) AS __keep_subsample]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4943,7 +4943,7 @@ public class SubsampleTest extends AbstractCairoTest {
                             |  5 |         ├─Table Scan           | prices  |       1 |
                             |  6 |         └─Table Scan           | volumes |       1 |
                             -----------------------------------------------------------
-
+                            
                               0 - columns: [price, ts, volume]
                               1 - filter: __keep_subsample
                               2 - functions: [m4(ts, price, 4) AS __keep_subsample]
@@ -4951,7 +4951,7 @@ public class SubsampleTest extends AbstractCairoTest {
                                   frame: range between unbounded preceding and current row
                               3 - columns: [p.price, p.ts, v.volume]
                               4 - condition: p.symbol = v.symbol
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4992,13 +4992,13 @@ public class SubsampleTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | t     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts, v]
                               1 - filter: __keep_subsample
                               2 - functions: [minmax(ts, v, 3) AS __keep_subsample]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -5028,13 +5028,13 @@ public class SubsampleTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | t     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts, v]
                               1 - filter: __keep_subsample
                               2 - functions: [lttb(ts, v, 3) AS __keep_subsample]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -5056,13 +5056,13 @@ public class SubsampleTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | t     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts, v]
                               1 - filter: __keep_subsample
                               2 - functions: [lttb(ts, v, 3, '1h') AS __keep_subsample]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -5383,13 +5383,13 @@ public class SubsampleTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |          |       1 |
                             |  3 |     └─Table Scan  | keep_tbl |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [__keep_subsample, x, ts]
                               1 - filter: __keep_subsample1
                               2 - functions: [uniform(2) AS __keep_subsample1]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -5532,13 +5532,13 @@ public class SubsampleTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |          |       1 |
                             |  3 |     └─Table Scan  | keep_tbl |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [__keep_subsample, x, ts]
                               1 - filter: __keep_subsample1
                               2 - functions: [uniform(2) AS __keep_subsample1]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -5561,13 +5561,13 @@ public class SubsampleTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |          |       1 |
                             |  3 |     └─Table Scan  | keep_tbl |       1 |
                             -----------------------------------------------
-
+                            
                               0 - columns: [__keep_subsample, x, ts]
                               1 - filter: __keep_subsample1
                               2 - functions: [m4(ts, x, 2) AS __keep_subsample1]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -5713,7 +5713,7 @@ public class SubsampleTest extends AbstractCairoTest {
                             |  3 |     └─Stream Group By |       |       1 |
                             |  4 |       └─Table Scan    | t     |       1 |
                             ------------------------------------------------
-
+                            
                               0 - columns: [ts, avg]
                               1 - filter: __keep_subsample
                               2 - functions: [uniform(2) AS __keep_subsample]
@@ -5721,7 +5721,7 @@ public class SubsampleTest extends AbstractCairoTest {
                                   frame: range between unbounded preceding and current row
                               3 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [avg(price)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -5756,7 +5756,7 @@ public class SubsampleTest extends AbstractCairoTest {
                             |  3 |     └─Stream Group By |       |       1 |
                             |  4 |       └─Table Scan    | t     |       1 |
                             ------------------------------------------------
-
+                            
                               0 - columns: [ts, avg]
                               1 - filter: __keep_subsample
                               2 - functions: [cadence(2) AS __keep_subsample]
@@ -5764,7 +5764,7 @@ public class SubsampleTest extends AbstractCairoTest {
                                   frame: range between unbounded preceding and current row
                               3 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [avg(price)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -5799,7 +5799,7 @@ public class SubsampleTest extends AbstractCairoTest {
                             |  3 |     └─Stream Group By |       |       1 |
                             |  4 |       └─Table Scan    | t     |       1 |
                             ------------------------------------------------
-
+                            
                               0 - columns: [ts, avg]
                               1 - filter: __keep_subsample
                               2 - functions: [lttb(ts, avg, 2) AS __keep_subsample]
@@ -5807,7 +5807,7 @@ public class SubsampleTest extends AbstractCairoTest {
                                   frame: range between unbounded preceding and current row
                               3 - keys: [timestamp_floor_utc('1h', ts, null, '00:00', null) AS ts]
                                   values: [avg(price)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -6017,13 +6017,13 @@ public class SubsampleTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts, price]
                               1 - filter: __keep_subsample
                               2 - functions: [sdt(ts, price, 0.5) AS __keep_subsample]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -6066,13 +6066,13 @@ public class SubsampleTest extends AbstractCairoTest {
                             |  2 |   └─Cached Window |       |       1 |
                             |  3 |     └─Table Scan  | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [ts, price]
                               1 - filter: __keep_subsample
                               2 - functions: [sdt(ts, price, 0.0) AS __keep_subsample]
                                   order by: [ts]
                                   frame: range between unbounded preceding and current row
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -7358,9 +7358,9 @@ public class SubsampleTest extends AbstractCairoTest {
                     |  2 |   ├─Table Scan           | t     |       1 |
                     |  3 |   └─Table Scan           | tsr   |       1 |
                     ---------------------------------------------------
-
+                    
                       0 - columns: [s.x, s.ts, r.label]
-
+                    
                     Note
                       - output ordered by ts
                     """;
@@ -7382,11 +7382,11 @@ public class SubsampleTest extends AbstractCairoTest {
                             |  4 |   │   └─Table Scan       | t2    |       1 |
                             |  5 |   └─Table Scan           | tsm   |       1 |
                             ---------------------------------------------------
-
+                            
                               0 - columns: [s.ts, s.ts2, s.x, m.label, m.rts]
                               2 - keys: [s.ts2]
                               3 - columns: [ts, ts2, x]
-
+                            
                             Note
                               - output ordered by ts2
                             """)

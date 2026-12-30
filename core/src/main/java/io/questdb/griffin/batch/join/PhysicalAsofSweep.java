@@ -52,7 +52,7 @@ public final class PhysicalAsofSweep extends PhysicalSource<BatchSource> {
      * of {@code slave}, those of {@code right}. Takes the inputs.
      */
     public PhysicalAsofSweep(PhysicalPipeline master, PhysicalPipeline slave, SweepSide left, SweepSide right, JoinKeyColumns keys, AsofSide asof,
-                        boolean isSlaveObserved) {
+                             boolean isSlaveObserved) {
         this.master = master;
         this.slave = slave;
         this.left = left;

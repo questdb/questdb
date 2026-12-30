@@ -129,6 +129,7 @@ fn bench(c: &mut Criterion) {
                 header: &header,
                 descriptor: &descriptor,
                 position: None,
+                delta_resume: None,
             };
             let mut scratch = Scratch::new(&allocator);
             let mut words = vec![0; ROWS / 64];

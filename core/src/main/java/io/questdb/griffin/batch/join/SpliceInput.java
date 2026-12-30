@@ -751,9 +751,9 @@ final class SpliceInput implements ExecutionMemory.Kept, SegmentInput {
         final boolean hasLimit = tracker != null && tracker.hasLimit();
         final long maxParquetRows = hasLimit
                 ? Math.max(
-                        leftTable != null ? leftTable.parquetRowGroupRows(Long.MAX_VALUE) : 0,
-                        rightTable != null ? rightTable.parquetRowGroupRows(Long.MAX_VALUE) : 0
-                )
+                leftTable != null ? leftTable.parquetRowGroupRows(Long.MAX_VALUE) : 0,
+                rightTable != null ? rightTable.parquetRowGroupRows(Long.MAX_VALUE) : 0
+        )
                 : 0;
         final boolean copies = hasLimit && (
                 copiesTexts(leftSide, leftTable)

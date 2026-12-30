@@ -320,9 +320,9 @@ public class InIPv4Test extends AbstractCairoTest {
                             -------------------------------------
                             |* 0 | Table Scan | test  |       1 |
                             -------------------------------------
-
+                            
                               0 - filter: ip IN ('127.0.0.1', '192.168.0.1')
-
+                            
                             Note
                               - output ordered by ts
                             """)

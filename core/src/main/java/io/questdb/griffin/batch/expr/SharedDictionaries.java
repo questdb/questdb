@@ -45,7 +45,9 @@ public final class SharedDictionaries {
     private int openCount;
     private int users;
 
-    /** Ends the use of the dictionaries by a state that called {@link #open}. */
+    /**
+     * Ends the use of the dictionaries by a state that called {@link #open}.
+     */
     void close() {
         assert users > 0;
         if (--users == 0) {
@@ -60,7 +62,9 @@ public final class SharedDictionaries {
         }
     }
 
-    /** The description of the dictionary of expression {@code index}, or 0 when the expression computes no SYMBOL. */
+    /**
+     * The description of the dictionary of expression {@code index}, or 0 when the expression computes no SYMBOL.
+     */
     long describe(int index) {
         return NativeExpressions.dictionary(address, index);
     }
@@ -91,7 +95,9 @@ public final class SharedDictionaries {
         }
     }
 
-    /** Has the SYMBOL expression {@code index} take its keys from {@code common}, from the next execution on. */
+    /**
+     * Has the SYMBOL expression {@code index} take its keys from {@code common}, from the next execution on.
+     */
     void share(int index, Common common) {
         assert users == 0;
         commons.extendAndSet(index, common);

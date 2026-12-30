@@ -477,7 +477,7 @@ public class OrderByRewriteProjectionTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ch, ts]
                               1 - columns: [k::CHAR AS ch, 'foo' AS ts, ts AS ts1]
                             """)
@@ -507,7 +507,7 @@ public class OrderByRewriteProjectionTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ch, ts]
                               1 - columns: [k::CHAR AS ch, 'foo' AS ts, ts AS ts1]
                               2 - order: ts desc
@@ -539,7 +539,7 @@ public class OrderByRewriteProjectionTest extends AbstractCairoTest {
                             |  1 | └─Projection   |       |       1 |
                             |  2 |   └─Table Scan | t     |       1 |
                             -----------------------------------------
-
+                            
                               0 - columns: [ch, ts]
                               1 - columns: [k::CHAR AS ch, c1 + 1 AS ts, ts AS ts1]
                               2 - order: ts desc

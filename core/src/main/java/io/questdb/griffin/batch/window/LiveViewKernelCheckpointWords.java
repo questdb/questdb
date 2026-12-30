@@ -84,7 +84,9 @@ final class LiveViewKernelCheckpointWords implements LiveViewKernelCheckpoint {
         return offset;
     }
 
-    /** Shared RANGE chunks store narrow signed values in a word and wide decimals in high-to-low limb order. */
+    /**
+     * Shared RANGE chunks store narrow signed values in a word and wide decimals in high-to-low limb order.
+     */
     static void freezeRangeRow(LiveViewCheckpointRingStateSink sink, long ts, long value, int width) {
         switch (width) {
             case 0 -> sink.putRow(ts);
@@ -93,11 +95,14 @@ final class LiveViewKernelCheckpointWords implements LiveViewKernelCheckpoint {
             case 4 -> sink.putRow(ts, Unsafe.getInt(value));
             case 8 -> sink.putRow(ts, Unsafe.getLong(value));
             case 16 -> sink.putRow(ts, Unsafe.getLong(value), Unsafe.getLong(value + 8));
-            default -> sink.putRow(ts, Unsafe.getLong(value), Unsafe.getLong(value + 8), Unsafe.getLong(value + 16), Unsafe.getLong(value + 24));
+            default ->
+                    sink.putRow(ts, Unsafe.getLong(value), Unsafe.getLong(value + 8), Unsafe.getLong(value + 16), Unsafe.getLong(value + 24));
         }
     }
 
-    /** Writes the physical bytes of a fixed-width window value in its original type. */
+    /**
+     * Writes the physical bytes of a fixed-width window value in its original type.
+     */
     static void freezeValue(LiveViewStatePageWriter sink, long value, int width) {
         switch (width) {
             case Byte.BYTES -> sink.putByte(Unsafe.getByte(value));
@@ -124,7 +129,9 @@ final class LiveViewKernelCheckpointWords implements LiveViewKernelCheckpoint {
         }
     }
 
-    /** Legacy stores small signed decimal values in a long slot and wide ones in high-to-low limb order. */
+    /**
+     * Legacy stores small signed decimal values in a long slot and wide ones in high-to-low limb order.
+     */
     static void freezeSignedValue(LiveViewStatePageWriter sink, long value, int width) {
         switch (width) {
             case Byte.BYTES -> sink.putLong(Unsafe.getByte(value));

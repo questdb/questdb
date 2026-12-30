@@ -205,12 +205,15 @@ final class PhysicalChoiceVerifier {
         final boolean isBounded = position == 1 && hasRowBound(master) && hasRowBound(slave);
         return switch (side) {
             case FIXED_MASTER -> true;
-            case SMALLER -> hinted == null && isMasterRandomAccess && (!isBounded || PhysicalProperties.rowCountScan(master) == null
-                    || PhysicalProperties.rowCountScan(slave) == null
-                    || !PhysicalProperties.hasRuntimeLimitsOf(slave, master) || !PhysicalProperties.hasRuntimeLimitsOf(master, slave));
-            case SLAVE -> hinted != null || !isMasterRandomAccess || isBounded && PhysicalProperties.hasRuntimeLimitsOf(slave, master);
-            case MASTER -> hinted == null && isMasterRandomAccess && isBounded && PhysicalProperties.hasRuntimeLimitsOf(master, slave)
-                    || position > 0 && JoinOperatorPlanning.isMasterBuildForced(join, position, step);
+            case SMALLER ->
+                    hinted == null && isMasterRandomAccess && (!isBounded || PhysicalProperties.rowCountScan(master) == null
+                            || PhysicalProperties.rowCountScan(slave) == null
+                            || !PhysicalProperties.hasRuntimeLimitsOf(slave, master) || !PhysicalProperties.hasRuntimeLimitsOf(master, slave));
+            case SLAVE ->
+                    hinted != null || !isMasterRandomAccess || isBounded && PhysicalProperties.hasRuntimeLimitsOf(slave, master);
+            case MASTER ->
+                    hinted == null && isMasterRandomAccess && isBounded && PhysicalProperties.hasRuntimeLimitsOf(master, slave)
+                            || position > 0 && JoinOperatorPlanning.isMasterBuildForced(join, position, step);
         };
     }
 
@@ -1266,7 +1269,8 @@ final class PhysicalChoiceVerifier {
                     index == 0 && PlanToFactoryRules.stolenFilter(windowJoin.getMaster()) != null && JoinOperatorPlanning.isParallelWindowJoinStep(step);
             case PARALLEL ->
                     isMasterPageFrameRead(windowJoin, index, isPlanned) && JoinOperatorPlanning.isParallelWindowJoinStep(step);
-            case SERIAL -> isBatchEngine || !isUnsatisfied(PhysicalProperties.supportsTimeFrameCursor(step.getSlave()), isPlanned);
+            case SERIAL ->
+                    isBatchEngine || !isUnsatisfied(PhysicalProperties.supportsTimeFrameCursor(step.getSlave()), isPlanned);
         };
         return isValid ? null : PlanVerifier.WINDOW_JOIN_ALGORITHM;
     }

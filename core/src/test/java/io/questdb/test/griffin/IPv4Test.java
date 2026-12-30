@@ -2691,7 +2691,7 @@ public class IPv4Test extends AbstractCairoTest {
                 |  0 | Sort         |       |       1 |
                 |  1 | └─Table Scan | test  |       1 |
                 ---------------------------------------
-
+                
                   0 - keys: [ip desc]
                 """;
         final String legacyPlan = """

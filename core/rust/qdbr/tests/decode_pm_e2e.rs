@@ -168,6 +168,43 @@ fn read_parquet2_metadata(parquet_bytes: &[u8]) -> (parquet2::metadata::FileMeta
     (metadata, parquet_footer_offset, parquet_footer_length)
 }
 
+type VarcharSliceEntry = (u32, u32, Option<Vec<u8>>);
+
+/// Extract `(header, reserved, payload_bytes)` for every row of a `VarcharSlice` aux vector
+/// while the owning `ColumnChunkBuffers` (and file slice) are still alive.
+fn extract_varchar_slices(aux: &[u8]) -> Vec<VarcharSliceEntry> {
+    assert_eq!(
+        aux.len() % 16,
+        0,
+        "varchar_slice aux length not a multiple of 16"
+    );
+    aux.as_chunks::<16>()
+        .0
+        .iter()
+        .map(|entry| {
+            let header = u32::from_le_bytes(entry[0..4].try_into().unwrap());
+            let reserved = u32::from_le_bytes(entry[4..8].try_into().unwrap());
+            let ptr = u64::from_le_bytes(entry[8..16].try_into().unwrap());
+            if (header & 4) != 0 {
+                assert_eq!(header, 4, "null varchar_slice header must be 4");
+                assert_eq!(reserved, 0, "null varchar_slice reserved must be 0");
+                assert_eq!(ptr, 0, "null varchar_slice ptr must be 0");
+                (header, reserved, None)
+            } else {
+                let len = (header >> 4) as usize;
+                let bytes = if len == 0 {
+                    Vec::new()
+                } else {
+                    assert_ne!(ptr, 0, "non-empty varchar_slice ptr must be non-zero");
+                    // SAFETY: caller invokes this while the owning buffers/file slice are live.
+                    unsafe { std::slice::from_raw_parts(ptr as *const u8, len) }.to_vec()
+                };
+                (header, reserved, Some(bytes))
+            }
+        })
+        .collect()
+}
+
 /// Run the full _pm e2e pipeline for a single-column parquet file and compare
 /// the decoded output with the footer-based decode.
 fn run_e2e_pipeline(parquet_bytes: &[u8]) {
@@ -226,6 +263,9 @@ fn run_e2e_pipeline(parquet_bytes: &[u8]) {
 
     let mut pm_all_data: Vec<Vec<u8>> = vec![Vec::new(); col_count];
     let mut pm_all_aux: Vec<Vec<u8>> = vec![Vec::new(); col_count];
+    let is_single_varchar_slice =
+        col_count == 1 && col_types[0].tag() == qdb_core::col_type::ColumnTypeTag::VarcharSlice;
+    let mut pm_varchar_slices: Vec<VarcharSliceEntry> = Vec::new();
 
     for rg_idx in 0..rg_count {
         let rg = pm_reader.row_group(rg_idx).expect("row_group");
@@ -292,10 +332,39 @@ fn run_e2e_pipeline(parquet_bytes: &[u8]) {
 
             pm_all_data[col_idx].extend_from_slice(&bufs.data_vec);
             pm_all_aux[col_idx].extend_from_slice(&bufs.aux_vec);
+            if is_single_varchar_slice {
+                pm_varchar_slices.extend(extract_varchar_slices(&bufs.aux_vec));
+            }
         }
     }
 
-    if col_count == 1 {
+    if is_single_varchar_slice {
+        // VarcharSlice aux entries store absolute pointers into either the file slice or
+        // retained heap page buffers, so compare headers + dereferenced UTF-8 payloads while
+        // the footer decoder's buffers are still alive.
+        let mut reader = Cursor::new(parquet_bytes);
+        let decoder = ParquetDecoder::read(allocator.clone(), &mut reader, buf_len)
+            .expect("ParquetDecoder::read");
+        let mut rgb = questdbr::parquet_read::RowGroupBuffers::new(allocator.clone());
+        let mut ctx = DecodeContext::new(parquet_bytes.as_ptr(), buf_len);
+        let columns = vec![(0i32, col_types[0])];
+        let mut footer_data = Vec::new();
+        let mut footer_slices: Vec<VarcharSliceEntry> = Vec::new();
+        for rg_idx in 0..decoder.row_group_count {
+            let rg_size = decoder.row_group_sizes[rg_idx as usize];
+            decoder
+                .decode_row_group(&mut ctx, &mut rgb, &columns, rg_idx, 0, rg_size)
+                .unwrap_or_else(|e| panic!("decode row group {rg_idx}: {e}"));
+            let bufs = &rgb.column_buffers()[0];
+            footer_data.extend_from_slice(&bufs.data_vec);
+            footer_slices.extend(extract_varchar_slices(&bufs.aux_vec));
+        }
+        assert_eq!(footer_data, pm_all_data[0], "data_vec content mismatch");
+        assert_eq!(
+            footer_slices, pm_varchar_slices,
+            "varchar_slice content mismatch"
+        );
+    } else if col_count == 1 {
         let (footer_data, footer_aux) = decode_file(parquet_bytes);
         assert_eq!(
             footer_data.len(),

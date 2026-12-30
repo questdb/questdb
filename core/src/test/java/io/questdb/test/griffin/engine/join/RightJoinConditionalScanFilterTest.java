@@ -248,7 +248,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                             |  7 |     └─Build             |       |       1 |
                             |  8 |       └─Table Scan      | t1    |       1 |
                             --------------------------------------------------
-
+                            
                               0 - keys: [k, k1]
                               1 - columns: [t0.c, t0.k, t2.k AS k1]
                               3 - condition: t0.k = t2.k
@@ -683,7 +683,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                             |  4 |     └─Hash Build    |       |       1 |
                             |  5 |       └─Table Scan  | b     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - keys: [id, k]
                               1 - columns: [a.id, b.k]
                               2 - condition: a.id = b.k

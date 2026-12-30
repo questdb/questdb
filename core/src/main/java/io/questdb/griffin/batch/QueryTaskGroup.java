@@ -115,7 +115,8 @@ abstract class QueryTaskGroup {
         return switch (result) {
             case LAUNCHED -> null;
             case QUIESCING, TERMINAL -> isOwnerOnRuntime ? null : CairoException.queryCancelled();
-            default -> CairoException.critical(0).put("cannot launch query task [result=").put(result.getMetricLabel()).put(']');
+            default ->
+                    CairoException.critical(0).put("cannot launch query task [result=").put(result.getMetricLabel()).put(']');
         };
     }
 

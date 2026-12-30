@@ -196,7 +196,9 @@ public final class DeferredScalarPredicate extends BooleanFunction implements Un
             caller.user.close();
         }
 
-        /** Reads the sub-queries for {@code caller} unless they are read, or waits for the driver that reads them. */
+        /**
+         * Reads the sub-queries for {@code caller} unless they are read, or waits for the driver that reads them.
+         */
         private void load(DeferredScalarPredicate caller) {
             if (!work.claim(caller.user)) {
                 return;

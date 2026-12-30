@@ -337,6 +337,7 @@ public class HttpQueryTestBuilder {
         this.circuitBreakerClock = circuitBreakerClock;
         return this;
     }
+
     public HttpQueryTestBuilder withCopyExportRoot(String copyExportRoot) {
         this.copyExportRoot = copyExportRoot;
         return this;

@@ -147,11 +147,11 @@ public class TableFunctionSourceTest extends AbstractCairoTest {
                     .withBatchPlanContaining("Shared Result #1", "Shared Read #1", "rows: stored for 2 readers")
                     .withPlanContaining("(Shared)")
                     .returns("""
-                    table_name\tc
-                    lp_a\t3
-                    lp_bb\t4
-                    z\t0
-                    """);
+                            table_name\tc
+                            lp_a\t3
+                            lp_bb\t4
+                            z\t0
+                            """);
         });
     }
 
@@ -665,7 +665,7 @@ public class TableFunctionSourceTest extends AbstractCairoTest {
                                     ------------------------------------------------
                                     |  0 | Function Scan | long_sequence |       1 |
                                     ------------------------------------------------
-
+                                    
                                       0 - count: 2
                                           seed: %s, %s
                                     """.formatted(constants[i][0], constants[i][1]))
@@ -680,7 +680,7 @@ public class TableFunctionSourceTest extends AbstractCairoTest {
                             ------------------------------------------------
                             |  0 | Function Scan | long_sequence |       1 |
                             ------------------------------------------------
-
+                            
                               0 - count: 2
                                   seed: $1, $2
                             """)

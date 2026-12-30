@@ -52,7 +52,9 @@ import java.util.function.IntConsumer;
  * fiber.
  */
 public final class ParallelFree {
-    /** Minimum native bytes before launching parallel free tasks; smaller states free faster serially. */
+    /**
+     * Minimum native bytes before launching parallel free tasks; smaller states free faster serially.
+     */
     public static final long MIN_BYTES = 1L << 20;
     private static final long PARK_NANOS = 10_000L;
     private static final int SPIN_TURNS = 64;

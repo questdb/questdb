@@ -67,13 +67,13 @@ public class SubsampleParenShorthandTest extends AbstractCairoTest {
             |  2 |   └─Cached Window |       |       1 |
             |  3 |     └─Table Scan  | t     |       1 |
             --------------------------------------------
-
+            
               0 - columns: [v, ts]
               1 - filter: __keep_subsample
               2 - functions: [uniform(4) AS __keep_subsample]
                   order by: [ts]
                   frame: range between unbounded preceding and current row
-
+            
             Note
               - output ordered by ts
             """;
@@ -645,7 +645,7 @@ public class SubsampleParenShorthandTest extends AbstractCairoTest {
                             -------------------------------------
                             |  0 | Table Scan | t     |       1 |
                             -------------------------------------
-
+                            
                             Note
                               - output ordered by ts
                             """)

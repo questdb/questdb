@@ -560,7 +560,7 @@ public class BatchEngineTimeJoinTest extends AbstractBatchEngineTest {
                     |  2 |   ├─Table Scan           | t     |       1 |
                     |  3 |   └─Table Scan           | u     |       1 |
                     ---------------------------------------------------
-
+                    
                       0 - columns: [t.id, u.v]
                       1 - condition: t.k = u.k
                           tolerance: 10s
@@ -579,7 +579,7 @@ public class BatchEngineTimeJoinTest extends AbstractBatchEngineTest {
                     |  2 |   ├─Table Scan         | t     |       1 |
                     |  3 |   └─Table Scan         | u     |       1 |
                     -------------------------------------------------
-
+                    
                       0 - columns: [t.id, u.v]
                     """, 3);
             // the TOLERANCE is in the units of the more precise timestamp
@@ -592,7 +592,7 @@ public class BatchEngineTimeJoinTest extends AbstractBatchEngineTest {
                     |  2 |   ├─Table Scan           | t     |       1 |
                     |  3 |   └─Table Scan           | n     |       1 |
                     ---------------------------------------------------
-
+                    
                       0 - columns: [t.id, n.w]
                       1 - tolerance: 1500n
                     """, 3);
@@ -605,7 +605,7 @@ public class BatchEngineTimeJoinTest extends AbstractBatchEngineTest {
                     |  2 |   ├─Table Scan         | t     |       1 |
                     |  3 |   └─Table Scan         | u     |       1 |
                     -------------------------------------------------
-
+                    
                       0 - columns: [t.id, u.v]
                       1 - condition: t.k = u.k AND t.k2 = u.k
                           tolerance: 90m
@@ -623,7 +623,7 @@ public class BatchEngineTimeJoinTest extends AbstractBatchEngineTest {
                     |  6 |     │   └─Table Scan       | w     |       1 |
                     |  7 |     └─Table Scan           | u     |       1 |
                     -----------------------------------------------------
-
+                    
                       0 - columns: [t.id, u.v, w.c]
                       1 - filter: u.v > t.id
                       2 - condition: t.k = u.k
@@ -1625,7 +1625,7 @@ public class BatchEngineTimeJoinTest extends AbstractBatchEngineTest {
                     |  2 |   ├─Table Scan | m     |       1 |
                     |  3 |   └─Table Scan | s     |       1 |
                     -----------------------------------------
-
+                    
                       0 - columns: [m.id, h.offset, s.v]
                       1 - offsets: [-1s, 0s, 1s]
                           condition: m.k = s.k
@@ -1643,7 +1643,7 @@ public class BatchEngineTimeJoinTest extends AbstractBatchEngineTest {
                     |  5 |       └─Group By     |       |       1 |
                     |  6 |         └─Table Scan | m     |       1 |
                     -----------------------------------------------
-
+                    
                       0 - columns: [m.id, s.v]
                       1 - offsets: [0s]
                           condition: m.k = s.k
@@ -2832,7 +2832,7 @@ public class BatchEngineTimeJoinTest extends AbstractBatchEngineTest {
                     |  3 |     ├─Table Scan | t     |       1 |
                     |  4 |     └─Table Scan | u     |       1 |
                     -------------------------------------------
-
+                    
                       0 - columns: [t.id, u.v]
                       1 - filter: u.v > 1
                       2 - condition: t.k = u.k
@@ -3455,7 +3455,7 @@ public class BatchEngineTimeJoinTest extends AbstractBatchEngineTest {
                 final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory batch = select(pairSql)) {
-                    for (long[] pair : new long[][]{{17,31},{31,17},{Numbers.LONG_NULL,31},{17,Numbers.LONG_NULL},{18,19}}) {
+                    for (long[] pair : new long[][]{{17, 31}, {31, 17}, {Numbers.LONG_NULL, 31}, {17, Numbers.LONG_NULL}, {18, 19}}) {
                         bindVariableService.setTimestamp(0, pair[0]);
                         bindVariableService.setTimestamp(1, pair[1]);
                         final String actual = outcome(batch);
@@ -3476,7 +3476,7 @@ public class BatchEngineTimeJoinTest extends AbstractBatchEngineTest {
                 final QueryEngine previousEngine2 = sqlExecutionContext.getQueryEngine();
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory batch = select(sql)) {
-                    for (String[] pair : new String[][]{{"Europe/London","+00:10"},{"bad","+01:00"},{"UTC","bad"},{null,null},{"+02:00","-03:00"}}) {
+                    for (String[] pair : new String[][]{{"Europe/London", "+00:10"}, {"bad", "+01:00"}, {"UTC", "bad"}, {null, null}, {"+02:00", "-03:00"}}) {
                         bindVariableService.setStr(0, pair[0]);
                         bindVariableService.setStr(1, pair[1]);
                         Assert.assertEquals(outcome(legacy), outcome(batch));
@@ -3853,7 +3853,7 @@ public class BatchEngineTimeJoinTest extends AbstractBatchEngineTest {
                     |  2 |   ├─Table Scan | m     |       1 |
                     |  3 |   └─Table Scan | s     |       1 |
                     -----------------------------------------
-
+                    
                       0 - columns: [id, c, v]
                       1 - range: between 2s preceding and current row
                           prevailing: include
@@ -3870,7 +3870,7 @@ public class BatchEngineTimeJoinTest extends AbstractBatchEngineTest {
                     |  2 |   ├─Table Scan | m     |       1 |
                     |  3 |   └─Table Scan | s     |       1 |
                     -----------------------------------------
-
+                    
                       0 - columns: [id, c]
                       1 - range: between 2s preceding and current row
                           prevailing: include
@@ -3889,7 +3889,7 @@ public class BatchEngineTimeJoinTest extends AbstractBatchEngineTest {
                     |  3 |   └─Ordered Build |       |       1 |
                     |  4 |     └─Table Scan  | s     |       1 |
                     --------------------------------------------
-
+                    
                       0 - columns: [id, c]
                       1 - range: between 2s preceding and current row
                           prevailing: include

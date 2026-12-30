@@ -71,7 +71,7 @@ public final class PairLayout {
      * {@code filter}: that of the step, or null.
      */
     public PairLayout(OutputSchema scope, int masterColumnCount, @Nullable BoundExpression filter, ObjList<FunctionExpression> calls, RecordMetadata master,
-               RecordMetadata slave, @Nullable IntList places) throws SqlException {
+                      RecordMetadata slave, @Nullable IntList places) throws SqlException {
         this.columns = new PairColumns(filter, calls, scope, masterColumnCount, master, slave, places);
         this.guards = new InputProjection(columns.getSchema(), columns.getMetadata());
         final int callCount = calls.size();

@@ -290,7 +290,9 @@ public class NativeCallMemoryTest extends AbstractCairoTest {
             close();
         }
 
-        /** The result of {@code call}, which fails without memory and may run again with it. */
+        /**
+         * The result of {@code call}, which fails without memory and may run again with it.
+         */
         private long call(LongSupplier call) {
             assertFails(call::getAsLong);
             return call.getAsLong();

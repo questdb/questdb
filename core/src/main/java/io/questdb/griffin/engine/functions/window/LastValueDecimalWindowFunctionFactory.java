@@ -2759,7 +2759,6 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         }
 
 
-
         @Override
         public void toTop() {
             super.toTop();
@@ -4880,7 +4879,6 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             super.reset();
             value = Decimals.DECIMAL16_NULL;
         }
-
 
 
         @Override
@@ -7047,7 +7045,6 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         }
 
 
-
         @Override
         public void toTop() {
             super.toTop();
@@ -9186,7 +9183,6 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         }
 
 
-
         @Override
         public void toTop() {
             super.toTop();
@@ -11264,7 +11260,6 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         }
 
 
-
         @Override
         public void toTop() {
             super.toTop();
@@ -13340,7 +13335,6 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             super.reset();
             value = Decimals.DECIMAL8_NULL;
         }
-
 
 
         @Override

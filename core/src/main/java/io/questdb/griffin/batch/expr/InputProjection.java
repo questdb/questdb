@@ -194,7 +194,9 @@ public final class InputProjection {
         return stage;
     }
 
-    /** See {@link SqlExecutionRequirements#isObserved}. */
+    /**
+     * See {@link SqlExecutionRequirements#isObserved}.
+     */
     private boolean isByRow() {
         for (int i = inputColumnCount, n = expressions.size(); i < n; i++) {
             if (SqlExecutionRequirements.isObserved(expressions.getQuick(i))) {

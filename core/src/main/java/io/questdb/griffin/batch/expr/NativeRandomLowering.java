@@ -122,7 +122,8 @@ final class NativeRandomLowering {
             case RndBinCCCFunctionFactory _ -> args.longs(0, 1).ints(2).as("RND_BINARY");
             case RndBinFunctionFactory _ -> "RND_BINARY";
             case RndBooleanFunctionFactory _ -> "RND_BOOLEAN";
-            case RndByteCCFunctionFactory _ -> args.value((byte) args.intAt(0)).value((byte) args.intAt(1)).as("RND_SMALL");
+            case RndByteCCFunctionFactory _ ->
+                    args.value((byte) args.intAt(0)).value((byte) args.intAt(1)).as("RND_SMALL");
             // a byte from 20 to 127
             case RndByteFunctionFactory _ -> args.value(20).value(127).as("RND_SMALL");
             case RndCharFunctionFactory _ -> "RND_CHAR";
@@ -138,23 +139,29 @@ final class NativeRandomLowering {
             case RndGeoHashFunctionFactory _ -> "RND_GEOHASH";
             case RndIPv4CCFunctionFactory _ -> args.subnet().ints(1).as("RND_RANGE");
             case RndIntCCFunctionFactory _ -> args.range(args.intAt(0), args.intAt(1)).ints(2).as("RND_RANGE");
-            case RndIPv4FunctionFactory _, RndIntFunctionFactory _, RndLongFunctionFactory _, RndShortFunctionFactory _ -> "RND_NUMBER";
+            case RndIPv4FunctionFactory _, RndIntFunctionFactory _, RndLongFunctionFactory _,
+                 RndShortFunctionFactory _ -> "RND_NUMBER";
             case RndIntervalFunctionFactory _ -> "RND_INTERVAL";
             case RndLong256FunctionFactory _ -> "RND_LONG256";
             case RndLong256NFunctionFactory _ -> args.ints(0).as("RND_LONG256");
             case RndLongCCFunctionFactory _ -> args.longs(0, 1).ints(2).as("RND_RANGE");
-            case RndShortCCFunctionFactory _ -> args.value((short) args.intAt(0)).value((short) args.intAt(1)).as("RND_SMALL");
+            case RndShortCCFunctionFactory _ ->
+                    args.value((short) args.intAt(0)).value((short) args.intAt(1)).as("RND_SMALL");
             case RndStrFunctionFactory _, RndVarcharFunctionFactory _ -> args.ints(0, 1, 2).as("RND_TEXT");
             case RndStrRndListFunctionFactory _, RndSymbolFunctionFactory _ -> args.ints(0, 1, 2, 3).as("RND_POOL");
             // a call without texts draws them, of 3 to 10 characters
-            case RndStringListFunctionFactory _ when args.size() == 0 -> args.value(3).value(10).value(0).as("RND_TEXT");
-            case RndVarcharListFunctionFactory _ when args.size() == 0 -> args.value(3).value(10).value(0).as("RND_TEXT");
+            case RndStringListFunctionFactory _ when args.size() == 0 ->
+                    args.value(3).value(10).value(0).as("RND_TEXT");
+            case RndVarcharListFunctionFactory _ when args.size() == 0 ->
+                    args.value(3).value(10).value(0).as("RND_TEXT");
             case RndStringListFunctionFactory _, RndSymbolListFunctionFactory _ -> args.texts("RND_LIST");
             case RndVarcharListFunctionFactory _ -> args.varchars("RND_LIST");
             case RndSymbolWeightedFunctionFactory _ -> args.weighted();
             case RndSymbolZipfFunctionFactory _ -> args.zipf();
-            case RndSymbolZipfNFunctionFactory _ -> args.value(args.functionAt(1).getDouble(null)).ints(0).as("RND_ZIPF_COUNT");
-            case RndTimestampFunctionFactory _, RndTimestampNanoFunctionFactory _ -> args.timestamps(type).ints(2).as("RND_RANGE");
+            case RndSymbolZipfNFunctionFactory _ ->
+                    args.value(args.functionAt(1).getDouble(null)).ints(0).as("RND_ZIPF_COUNT");
+            case RndTimestampFunctionFactory _, RndTimestampNanoFunctionFactory _ ->
+                    args.timestamps(type).ints(2).as("RND_RANGE");
             case RndUuidCCFunctionFactory _ -> args.ints(0).as("RND_UUID");
             case RndUuidFunctionFactory _ -> "RND_UUID";
             default -> throw NativeExpressionLowering.unsupported(call);
@@ -165,7 +172,9 @@ final class NativeRandomLowering {
         return scope.writer().call(operation, flags, type, args.count);
     }
 
-    /** The rate, the longest length and the lengths of the dimensions, of which all but the last may be bind variables. */
+    /**
+     * The rate, the longest length and the lengths of the dimensions, of which all but the last may be bind variables.
+     */
     private static int array(FunctionExpression call, int flags, IntList positions, NativeLoweringScope scope) throws SqlException {
         final SqlExecutionContext context = scope.requireContext(call);
         final int n = call.getArgumentCount();
@@ -200,7 +209,9 @@ final class NativeRandomLowering {
         return scope.writer().call("RND_ARRAY", flags, call.getDataType(), 4 + Math.max(0, n - 3));
     }
 
-    /** An INT argument from {@code min} on, which each execution reads and checks unless it is a constant. */
+    /**
+     * An INT argument from {@code min} on, which each execution reads and checks unless it is a constant.
+     */
     private static void arrayArgument(FunctionExpression call, int index, String name, int min, NativeLoweringScope scope) throws SqlException {
         final BoundExpression argument = call.argumentAt(index);
         final int position = call.getArgumentPosition(index);
@@ -241,7 +252,9 @@ final class NativeRandomLowering {
         return args;
     }
 
-    /** Writes the arguments of an operation as constants of the types it takes. */
+    /**
+     * Writes the arguments of an operation as constants of the types it takes.
+     */
     private static final class Arguments {
         private final @Nullable ObjList<Function> functions;
         private final NativeLoweringScope scope;
@@ -287,7 +300,9 @@ final class NativeRandomLowering {
             return functions == null ? 0 : functions.size();
         }
 
-        /** The addresses of a subnet, from the first to the last. */
+        /**
+         * The addresses of a subnet, from the first to the last.
+         */
         private Arguments subnet() {
             try {
                 final long bounds = Numbers.getBroadcastAddress(functionAt(0).getStrA(null));
@@ -327,7 +342,9 @@ final class NativeRandomLowering {
             return this;
         }
 
-        /** The texts as VARCHAR constants, among which the character 0 is NULL. */
+        /**
+         * The texts as VARCHAR constants, among which the character 0 is NULL.
+         */
         private String varchars(String operation) {
             for (int i = 0, n = size(); i < n; i++) {
                 final Function text = functionAt(i);

@@ -3788,23 +3788,23 @@ public class ParquetColumnTypeConversionTest extends AbstractCairoTest {
                                 |  1 | └─Group By     |       |       1 |
                                 |  2 |   └─Table Scan | pt    |       1 |
                                 -----------------------------------------
-
+                                
                                   0 - keys: [sym]
                                   1 - keys: [sym]
                                       values: [sum(val) AS s]
                                 """)
                         .assertsPlan(
-                        """
-                                Encode sort light
-                                  keys: [sym]
-                                    Async Group By workers: 1
-                                      keys: [sym]
-                                      values: [sum(val)]
-                                      filter: null
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: pt
-                                """);
+                                """
+                                        Encode sort light
+                                          keys: [sym]
+                                            Async Group By workers: 1
+                                              keys: [sym]
+                                              values: [sum(val)]
+                                              filter: null
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: pt
+                                        """);
 
                 assertSqlCursors(
                         "SELECT sym, sum(val) s FROM nt GROUP BY sym ORDER BY sym",

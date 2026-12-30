@@ -900,18 +900,116 @@ pub(crate) struct ActiveBlockSlice {
     pub col_dir: Vec<ColDirEntry>,
 }
 
-/// Reusable `O(1)`-block scratch buffers for column-at-a-time decompression during Phase 2 merge.
-/// Holds strictly ONE decompressed block (`one_data`/`one_aux`/`io_scratch`) tracked by `QdbAllocator`,
-/// independent of how many runs or active slices participate in the merge.
+/// Reusable slice-grouped row picks computed ONCE per K-way merge chunk and shared read-only
+/// across all columns (including concurrently across Rayon worker threads).
+///
+/// Packs `(out_row, row_in_block)` contiguously by `slice_idx` via a 2-pass linear counting sort
+/// so every column decompresses each active spill block strictly once (`O(1)` block RAM) without
+/// repeating the counting sort per column.
+#[derive(Default)]
+pub(crate) struct GroupedPicks {
+    slice_counts: Vec<u32>,
+    slice_offsets: Vec<u32>,
+    slice_cursors: Vec<u32>,
+    /// Minimum required `ActiveBlockSlice::row_count` per slice (`max(row_in_block) + 1`, or `0`
+    /// when a slice has no picks), verified in `materialize_column` so unsafe scatter remains
+    /// bounds-checked even if a caller passes a mismatched `active_slices` slice.
+    slice_min_rows: Vec<usize>,
+    /// Packed `(out_row, row_in_block)` grouped contiguously by `slice_idx`.
+    grouped_picks: Vec<(u32, u32)>,
+    row_count: usize,
+}
+
+impl GroupedPicks {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn row_count(&self) -> usize {
+        self.row_count
+    }
+
+    /// Validates `picks` against `active_slices` and groups `(out_row, row_in_block)` pairs
+    /// contiguously by `slice_idx`. Reuses internal allocations across chunks.
+    pub(crate) fn build(
+        &mut self,
+        picks: &[RowPick],
+        active_slices: &[ActiveBlockSlice],
+    ) -> ParquetResult<()> {
+        self.row_count = 0;
+        self.slice_counts.clear();
+        self.slice_offsets.clear();
+        self.slice_min_rows.clear();
+        self.grouped_picks.clear();
+
+        let row_count = picks.len();
+        if row_count == 0 {
+            return Ok(());
+        }
+        if row_count > u32::MAX as usize {
+            return Err(fmt_err!(
+                Unsupported,
+                "spill merge chunk row_count {} exceeds u32::MAX",
+                row_count
+            ));
+        }
+
+        let slice_count = active_slices.len();
+        self.slice_counts.resize(slice_count, 0);
+        self.slice_min_rows.resize(slice_count, 0);
+        for pick in picks {
+            let s = pick.slice_idx as usize;
+            let r = pick.row_in_block as usize;
+            if s >= slice_count || r >= active_slices[s].row_count {
+                self.slice_counts.clear();
+                self.slice_min_rows.clear();
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "spill merge pick ({}, {}) out of bounds",
+                    pick.slice_idx,
+                    pick.row_in_block
+                ));
+            }
+            self.slice_counts[s] += 1;
+            let min_rows = r + 1;
+            if min_rows > self.slice_min_rows[s] {
+                self.slice_min_rows[s] = min_rows;
+            }
+        }
+
+        self.slice_offsets.resize(slice_count, 0);
+        self.slice_cursors.clear();
+        self.slice_cursors.resize(slice_count, 0);
+        let mut running = 0u32;
+        for s in 0..slice_count {
+            self.slice_offsets[s] = running;
+            self.slice_cursors[s] = running;
+            running += self.slice_counts[s];
+        }
+
+        self.grouped_picks.resize(row_count, (0, 0));
+        for (out_row, pick) in picks.iter().enumerate() {
+            let s = pick.slice_idx as usize;
+            let pos = self.slice_cursors[s] as usize;
+            self.slice_cursors[s] = (pos + 1) as u32;
+            self.grouped_picks[pos] = (out_row as u32, pick.row_in_block);
+        }
+        self.row_count = row_count;
+        Ok(())
+    }
+}
+
+/// Reusable per-worker `O(1)`-block scratch buffers for column-at-a-time decompression during
+/// Phase 2 merge. Holds strictly ONE decompressed block (`one_data`/`one_aux`/`io_scratch`)
+/// tracked by `QdbAllocator`, plus small varlen-only scratch, independent of how many runs or
+/// active slices participate in the merge. Multiple worker threads can hold independent
+/// [`MergeColScratch`] instances and call [`SpillMergeCursor::materialize_column`] concurrently
+/// on a shared `&SpillMergeCursor` + `&GroupedPicks` with zero lock contention.
 pub(crate) struct MergeColScratch {
     io_scratch: AcVec<u8>,
     one_data: AcVec<u8>,
     one_aux: AcVec<u8>,
-    slice_counts: Vec<u32>,
-    slice_offsets: Vec<u32>,
-    slice_cursors: Vec<u32>,
-    /// Packed `(out_row, row_in_block)` grouped contiguously by `slice_idx`.
-    grouped_picks: Vec<(u32, u32)>,
     row_lens: Vec<u32>,
     row_dst_offs: Vec<u64>,
     grouped_src_offs: Vec<u32>,
@@ -924,10 +1022,6 @@ impl MergeColScratch {
             io_scratch: AcVec::new_in(allocator.clone()),
             one_data: AcVec::new_in(allocator.clone()),
             one_aux: AcVec::new_in(allocator),
-            slice_counts: Vec::new(),
-            slice_offsets: Vec::new(),
-            slice_cursors: Vec::new(),
-            grouped_picks: Vec::new(),
             row_lens: Vec::new(),
             row_dst_offs: Vec::new(),
             grouped_src_offs: Vec::new(),
@@ -1117,22 +1211,27 @@ impl<'a> SpillMergeCursor<'a> {
     }
 
     /// Decompresses ONLY `col_idx` ONE block at a time (`O(1)` block RAM regardless of
-    /// `active_slices.len()`) and gathers `picks.len()` rows into the caller's output column
-    /// buffers, optionally applying per-worker symbol remapping (`worker_sym_remaps[worker_id]`).
+    /// `active_slices.len()`) and gathers `grouped_picks.row_count` rows into the caller's output
+    /// column buffers, optionally applying per-worker symbol remapping
+    /// (`worker_sym_remaps[worker_id]`).
+    ///
+    /// Thread-safe on `&self`: multiple Rayon workers may invoke this concurrently for distinct
+    /// columns sharing the same `&GroupedPicks` and `&[ActiveBlockSlice]`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn materialize_column(
         &self,
         col_idx: usize,
         kind: SpillColKind,
-        picks: &[RowPick],
+        grouped_picks: &GroupedPicks,
         active_slices: &[ActiveBlockSlice],
         worker_sym_remaps: Option<&[Option<AcVec<i32>>]>,
         out_data: &mut AcVec<u8>,
         out_aux: &mut AcVec<u8>,
         out_aux_i64: &mut AcVec<i64>,
         scratch: &mut MergeColScratch,
+        cancel_flag: Option<&AtomicBool>,
     ) -> ParquetResult<()> {
-        let row_count = picks.len();
+        let row_count = grouped_picks.row_count;
         if matches!(kind, SpillColKind::Timestamps) {
             return Ok(());
         }
@@ -1145,48 +1244,15 @@ impl<'a> SpillMergeCursor<'a> {
             }
             return Ok(());
         }
-        if row_count > u32::MAX as usize {
-            return Err(fmt_err!(
-                Unsupported,
-                "spill merge chunk row_count {} exceeds u32::MAX",
-                row_count
-            ));
-        }
 
-        // Group picks contiguously by `slice_idx` via 2-pass linear counting sort so each
-        // active block is decompressed strictly one at a time.
         let slice_count = active_slices.len();
-        scratch.slice_counts.clear();
-        scratch.slice_counts.resize(slice_count, 0);
-        for pick in picks {
-            let s = pick.slice_idx as usize;
-            if s >= slice_count || (pick.row_in_block as usize) >= active_slices[s].row_count {
-                return Err(fmt_err!(
-                    InvalidLayout,
-                    "spill merge pick ({}, {}) out of bounds",
-                    pick.slice_idx,
-                    pick.row_in_block
-                ));
-            }
-            scratch.slice_counts[s] += 1;
-        }
-        scratch.slice_offsets.clear();
-        scratch.slice_offsets.resize(slice_count, 0);
-        scratch.slice_cursors.clear();
-        scratch.slice_cursors.resize(slice_count, 0);
-        let mut running = 0u32;
-        for s in 0..slice_count {
-            scratch.slice_offsets[s] = running;
-            scratch.slice_cursors[s] = running;
-            running += scratch.slice_counts[s];
-        }
-        scratch.grouped_picks.clear();
-        scratch.grouped_picks.resize(row_count, (0, 0));
-        for (out_row, pick) in picks.iter().enumerate() {
-            let s = pick.slice_idx as usize;
-            let pos = scratch.slice_cursors[s] as usize;
-            scratch.slice_cursors[s] = (pos + 1) as u32;
-            scratch.grouped_picks[pos] = (out_row as u32, pick.row_in_block);
+        if grouped_picks.slice_counts.len() != slice_count {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "spill grouped picks slice count {} != active slices {}",
+                grouped_picks.slice_counts.len(),
+                slice_count
+            ));
         }
 
         match kind {
@@ -1197,9 +1263,23 @@ impl<'a> SpillMergeCursor<'a> {
                 out_data.resize(total_bytes, 0).map_err(|_| oom_err())?;
 
                 for (s, slice) in active_slices.iter().enumerate() {
-                    let cnt = scratch.slice_counts[s] as usize;
+                    let cnt = grouped_picks.slice_counts[s] as usize;
                     if cnt == 0 {
                         continue;
+                    }
+                    if let Some(flag) = cancel_flag {
+                        if flag.load(Ordering::Relaxed) {
+                            return Err(fmt_err!(Unsupported, "direct sink K-way merge cancelled"));
+                        }
+                    }
+                    if slice.row_count < grouped_picks.slice_min_rows[s] {
+                        return Err(fmt_err!(
+                            InvalidLayout,
+                            "spill merge slice {} row_count {} < required {}",
+                            s,
+                            slice.row_count,
+                            grouped_picks.slice_min_rows[s]
+                        ));
                     }
                     let entry = slice.col_dir[col_idx];
                     read_and_decompress(
@@ -1223,12 +1303,14 @@ impl<'a> SpillMergeCursor<'a> {
                         ));
                     }
 
-                    let off = scratch.slice_offsets[s] as usize;
-                    let slice_picks = &scratch.grouped_picks[off..off + cnt];
+                    let off = grouped_picks.slice_offsets[s] as usize;
+                    let slice_picks = &grouped_picks.grouped_picks[off..off + cnt];
                     if let (4, Some(remaps)) = (elem_size, worker_sym_remaps) {
                         let remap_opt = remaps.get(slice.worker_id).and_then(|o| o.as_deref());
                         // SAFETY: `out_data.len() == row_count * 4`, `one_data.len() >= slice.row_count * 4`,
-                        // and every `(out_row, row_in_block)` was bounds-checked above.
+                        // `GroupedPicks::build` guarantees `out_row < row_count`, and
+                        // `slice.row_count >= grouped_picks.slice_min_rows[s]` guarantees
+                        // `row_in_block < slice.row_count`.
                         unsafe {
                             let src_base = scratch.one_data.as_ptr();
                             let dst_base = out_data.as_mut_ptr();
@@ -1270,7 +1352,10 @@ impl<'a> SpillMergeCursor<'a> {
                         }
                     } else {
                         // SAFETY: `out_data.len() == row_count * elem_size`,
-                        // `one_data.len() >= slice.row_count * elem_size`, and every pick was bounds-checked.
+                        // `one_data.len() >= slice.row_count * elem_size`,
+                        // `GroupedPicks::build` guarantees `out_row < row_count`, and
+                        // `slice.row_count >= grouped_picks.slice_min_rows[s]` guarantees
+                        // `row_in_block < slice.row_count`.
                         unsafe {
                             let src_base = scratch.one_data.as_ptr();
                             let dst_base = out_data.as_mut_ptr();
@@ -1302,9 +1387,23 @@ impl<'a> SpillMergeCursor<'a> {
                 // Pass 1: Decompress ONLY tiny aux buffers (one block at a time), copy
                 // header/prefix/inlined bytes into `out_aux`, and record exact out-of-line lengths.
                 for (s, slice) in active_slices.iter().enumerate() {
-                    let cnt = scratch.slice_counts[s] as usize;
+                    let cnt = grouped_picks.slice_counts[s] as usize;
                     if cnt == 0 {
                         continue;
+                    }
+                    if let Some(flag) = cancel_flag {
+                        if flag.load(Ordering::Relaxed) {
+                            return Err(fmt_err!(Unsupported, "direct sink K-way merge cancelled"));
+                        }
+                    }
+                    if slice.row_count < grouped_picks.slice_min_rows[s] {
+                        return Err(fmt_err!(
+                            InvalidLayout,
+                            "spill merge slice {} row_count {} < required {}",
+                            s,
+                            slice.row_count,
+                            grouped_picks.slice_min_rows[s]
+                        ));
                     }
                     let entry = slice.col_dir[col_idx];
                     read_and_decompress(
@@ -1329,10 +1428,10 @@ impl<'a> SpillMergeCursor<'a> {
                         ));
                     }
 
-                    let off = scratch.slice_offsets[s] as usize;
+                    let off = grouped_picks.slice_offsets[s] as usize;
                     let mut slice_needs_data = false;
                     for gi in off..off + cnt {
-                        let (out_row_u32, r_u32) = scratch.grouped_picks[gi];
+                        let (out_row_u32, r_u32) = grouped_picks.grouped_picks[gi];
                         let out_row = out_row_u32 as usize;
                         let r = r_u32 as usize;
                         let src_entry = &scratch.one_aux
@@ -1394,6 +1493,11 @@ impl<'a> SpillMergeCursor<'a> {
                     if !scratch.slice_has_data[s] {
                         continue;
                     }
+                    if let Some(flag) = cancel_flag {
+                        if flag.load(Ordering::Relaxed) {
+                            return Err(fmt_err!(Unsupported, "direct sink K-way merge cancelled"));
+                        }
+                    }
                     let entry = slice.col_dir[col_idx];
                     read_and_decompress(
                         &self.files[slice.file_idx],
@@ -1412,10 +1516,10 @@ impl<'a> SpillMergeCursor<'a> {
                             entry.data_raw_len
                         ));
                     }
-                    let off = scratch.slice_offsets[s] as usize;
-                    let cnt = scratch.slice_counts[s] as usize;
+                    let off = grouped_picks.slice_offsets[s] as usize;
+                    let cnt = grouped_picks.slice_counts[s] as usize;
                     for gi in off..off + cnt {
-                        let out_row = scratch.grouped_picks[gi].0 as usize;
+                        let out_row = grouped_picks.grouped_picks[gi].0 as usize;
                         let len = scratch.row_lens[out_row] as usize;
                         if len == 0 {
                             continue;
@@ -1439,9 +1543,23 @@ impl<'a> SpillMergeCursor<'a> {
 
                 // Pass 1: Decompress ONLY aux offsets one block at a time.
                 for (s, slice) in active_slices.iter().enumerate() {
-                    let cnt = scratch.slice_counts[s] as usize;
+                    let cnt = grouped_picks.slice_counts[s] as usize;
                     if cnt == 0 {
                         continue;
+                    }
+                    if let Some(flag) = cancel_flag {
+                        if flag.load(Ordering::Relaxed) {
+                            return Err(fmt_err!(Unsupported, "direct sink K-way merge cancelled"));
+                        }
+                    }
+                    if slice.row_count < grouped_picks.slice_min_rows[s] {
+                        return Err(fmt_err!(
+                            InvalidLayout,
+                            "spill merge slice {} row_count {} < required {}",
+                            s,
+                            slice.row_count,
+                            grouped_picks.slice_min_rows[s]
+                        ));
                     }
                     let entry = slice.col_dir[col_idx];
                     read_and_decompress(
@@ -1465,10 +1583,10 @@ impl<'a> SpillMergeCursor<'a> {
                         ));
                     }
 
-                    let off = scratch.slice_offsets[s] as usize;
+                    let off = grouped_picks.slice_offsets[s] as usize;
                     let mut slice_needs_data = false;
                     for gi in off..off + cnt {
-                        let (out_row_u32, r_u32) = scratch.grouped_picks[gi];
+                        let (out_row_u32, r_u32) = grouped_picks.grouped_picks[gi];
                         let out_row = out_row_u32 as usize;
                         let r = r_u32 as usize;
                         let start = i64::from_le_bytes(
@@ -1521,6 +1639,11 @@ impl<'a> SpillMergeCursor<'a> {
                     if !scratch.slice_has_data[s] {
                         continue;
                     }
+                    if let Some(flag) = cancel_flag {
+                        if flag.load(Ordering::Relaxed) {
+                            return Err(fmt_err!(Unsupported, "direct sink K-way merge cancelled"));
+                        }
+                    }
                     let entry = slice.col_dir[col_idx];
                     read_and_decompress(
                         &self.files[slice.file_idx],
@@ -1539,10 +1662,10 @@ impl<'a> SpillMergeCursor<'a> {
                             entry.data_raw_len
                         ));
                     }
-                    let off = scratch.slice_offsets[s] as usize;
-                    let cnt = scratch.slice_counts[s] as usize;
+                    let off = grouped_picks.slice_offsets[s] as usize;
+                    let cnt = grouped_picks.slice_counts[s] as usize;
                     for gi in off..off + cnt {
-                        let out_row = scratch.grouped_picks[gi].0 as usize;
+                        let out_row = grouped_picks.grouped_picks[gi].0 as usize;
                         let len = scratch.row_lens[out_row] as usize;
                         if len == 0 {
                             continue;
@@ -1638,7 +1761,8 @@ mod tests {
         // Build 3 worker files, each with 2 interleaved sorted runs containing ties on timestamps.
         let mut handles = Vec::new();
         let mut all_runs = Vec::new();
-        let mut expected: Vec<(i64, u32, u32, i32, Option<Vec<u8>>, Option<String>)> = Vec::new();
+        type ExpectedRow = (i64, u32, u32, i32, Option<Vec<u8>>, Option<String>);
+        let mut expected: Vec<ExpectedRow> = Vec::new();
 
         for w in 0u32..3 {
             let mut writer =
@@ -1707,7 +1831,7 @@ mod tests {
         for w in 0..3 {
             let mut m = AcVec::new_in(alloc.clone());
             for k in 0..5 {
-                m.push((w as i32) * 10 + k).unwrap();
+                m.push(w * 10 + k).unwrap();
             }
             sym_remaps.push(Some(m));
         }
@@ -1723,6 +1847,7 @@ mod tests {
             let mut out_ts = AcVec::new_in(alloc.clone());
             let mut picks = Vec::new();
             let mut active = Vec::new();
+            let mut grouped = GroupedPicks::new();
             let mut out_data = AcVec::new_in(alloc.clone());
             let mut out_aux = AcVec::new_in(alloc.clone());
             let mut out_aux_i64 = AcVec::new_in(alloc.clone());
@@ -1739,19 +1864,21 @@ mod tests {
                 for i in 0..got {
                     assert_eq!(out_ts[i], expected[checked + i].0);
                 }
+                grouped.build(&picks, &active).unwrap();
 
                 // Column 1: SYMBOL with per-worker remap
                 cursor
                     .materialize_column(
                         1,
                         SpillColKind::Fixed { elem_size: 4 },
-                        &picks,
+                        &grouped,
                         &active,
                         Some(&sym_remaps),
                         &mut out_data,
                         &mut out_aux,
                         &mut out_aux_i64,
                         &mut scratch,
+                        None,
                     )
                     .unwrap();
                 for i in 0..got {
@@ -1764,13 +1891,14 @@ mod tests {
                     .materialize_column(
                         2,
                         SpillColKind::Varchar,
-                        &picks,
+                        &grouped,
                         &active,
                         None,
                         &mut out_data,
                         &mut out_aux,
                         &mut out_aux_i64,
                         &mut scratch,
+                        None,
                     )
                     .unwrap();
                 for i in 0..got {
@@ -1785,13 +1913,14 @@ mod tests {
                     .materialize_column(
                         3,
                         SpillColKind::String,
-                        &picks,
+                        &grouped,
                         &active,
                         None,
                         &mut out_data,
                         &mut out_aux,
                         &mut out_aux_i64,
                         &mut scratch,
+                        None,
                     )
                     .unwrap();
                 assert_eq!(out_aux_i64.len(), got + 1);
@@ -1804,8 +1933,10 @@ mod tests {
                         assert_eq!(expected[checked + i].5, None);
                     } else {
                         let u16s: Vec<u16> = cell[4..]
-                            .chunks_exact(2)
-                            .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|b| u16::from_le_bytes(*b))
                             .collect();
                         let decoded = String::from_utf16(&u16s).unwrap();
                         assert_eq!(Some(decoded), expected[checked + i].5);
@@ -1835,7 +1966,8 @@ mod tests {
         // splitting AND O(1)-block-RAM K-way merge over many runs!
         let mut writer =
             SpillWriter::create(tmp.path(), 0, SPILL_MIN_BLOCK_RAW_BYTES, alloc.clone()).unwrap();
-        let mut expected: Vec<(i64, u32, i32, Option<Vec<u8>>, Option<String>)> = Vec::new();
+        type ExpectedRow = (i64, u32, i32, Option<Vec<u8>>, Option<String>);
+        let mut expected: Vec<ExpectedRow> = Vec::new();
         let mut multi_block_seen = false;
 
         for run_id in 0u32..64 {
@@ -1899,6 +2031,7 @@ mod tests {
         let mut out_ts = AcVec::new_in(alloc.clone());
         let mut picks = Vec::new();
         let mut active = Vec::new();
+        let mut grouped = GroupedPicks::new();
         let mut out_data = AcVec::new_in(alloc.clone());
         let mut out_aux = AcVec::new_in(alloc.clone());
         let mut out_aux_i64 = AcVec::new_in(alloc.clone());
@@ -1915,17 +2048,19 @@ mod tests {
             for i in 0..got {
                 assert_eq!(out_ts[i], expected[checked + i].0);
             }
+            grouped.build(&picks, &active).unwrap();
             cursor
                 .materialize_column(
                     1,
                     SpillColKind::Fixed { elem_size: 4 },
-                    &picks,
+                    &grouped,
                     &active,
                     None,
                     &mut out_data,
                     &mut out_aux,
                     &mut out_aux_i64,
                     &mut scratch,
+                    None,
                 )
                 .unwrap();
             for i in 0..got {
@@ -1936,13 +2071,14 @@ mod tests {
                 .materialize_column(
                     2,
                     SpillColKind::Varchar,
-                    &picks,
+                    &grouped,
                     &active,
                     None,
                     &mut out_data,
                     &mut out_aux,
                     &mut out_aux_i64,
                     &mut scratch,
+                    None,
                 )
                 .unwrap();
             for i in 0..got {
@@ -1955,13 +2091,14 @@ mod tests {
                 .materialize_column(
                     3,
                     SpillColKind::String,
-                    &picks,
+                    &grouped,
                     &active,
                     None,
                     &mut out_data,
                     &mut out_aux,
                     &mut out_aux_i64,
                     &mut scratch,
+                    None,
                 )
                 .unwrap();
             for i in 0..got {
@@ -1973,8 +2110,10 @@ mod tests {
                     assert_eq!(expected[checked + i].4, None);
                 } else {
                     let u16s: Vec<u16> = cell[4..]
-                        .chunks_exact(2)
-                        .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|b| u16::from_le_bytes(*b))
                         .collect();
                     let decoded = String::from_utf16(&u16s).unwrap();
                     assert_eq!(Some(decoded), expected[checked + i].4);
@@ -2003,5 +2142,422 @@ mod tests {
         assert!(err.to_string().contains("cancelled"));
         drop(writer);
         assert!(!spill_path.exists());
+    }
+
+    fn push_binary(aux: &mut Vec<i64>, data: &mut Vec<u8>, val: Option<&[u8]>) {
+        match val {
+            None => data.extend_from_slice(&(-1i64).to_le_bytes()),
+            Some(bytes) => {
+                data.extend_from_slice(&(bytes.len() as i64).to_le_bytes());
+                data.extend_from_slice(bytes);
+            }
+        }
+        aux.push(data.len() as i64);
+    }
+
+    #[test]
+    fn test_grouped_picks_validation_reuse_and_parallel_materialize_all_kinds() {
+        use rayon::prelude::*;
+
+        // Compile-time guarantee that `SpillMergeCursor` and `GroupedPicks` can be shared
+        // read-only across Rayon threads without locks.
+        fn assert_sync<T: Sync>() {}
+        assert_sync::<SpillMergeCursor<'_>>();
+        assert_sync::<GroupedPicks>();
+
+        let alloc_state = TestAllocatorState::new();
+        let alloc = alloc_state.allocator();
+        let tmp = tempfile::tempdir().unwrap();
+
+        type ExpectedRow = (
+            i64,
+            u32,
+            i32,
+            i64,
+            Option<Vec<u8>>,
+            Option<String>,
+            Option<Vec<u8>>,
+        );
+        let mut handles = Vec::new();
+        let mut all_runs = Vec::new();
+        let mut expected: Vec<ExpectedRow> = Vec::new();
+
+        for w in 0u32..2 {
+            let mut writer =
+                SpillWriter::create(tmp.path(), w, SPILL_MIN_BLOCK_RAW_BYTES, alloc.clone())
+                    .unwrap();
+            let n = 1_000usize;
+            let mut ts = Vec::with_capacity(n);
+            let mut syms = Vec::with_capacity(n * 4);
+            let mut longs = Vec::with_capacity(n * 8);
+            let mut vc_aux = Vec::new();
+            let mut vc_data = Vec::new();
+            let mut str_aux = vec![0i64];
+            let mut str_data = Vec::new();
+            let mut bin_aux = vec![0i64];
+            let mut bin_data = Vec::new();
+
+            for i in 0..n {
+                let t = (i as i64) * 5 + (w as i64) * 2;
+                let local_sym = if i % 6 == 0 { -1i32 } else { (i % 4) as i32 };
+                let global_sym = if local_sym < 0 {
+                    -1
+                } else {
+                    (w as i32) * 100 + local_sym
+                };
+                let lv = if i % 11 == 0 {
+                    i64::MIN
+                } else {
+                    (w as i64) * 100_000 + (i as i64)
+                };
+                let vc = match i % 4 {
+                    0 => None,
+                    1 => Some(Vec::new()),
+                    2 => Some(format!("in_{w}_{i}").into_bytes()),
+                    _ => Some(format!("out_of_line_vc_w{w}_row{i}_🦀").into_bytes()),
+                };
+                let st = match i % 3 {
+                    0 => None,
+                    1 => Some(String::new()),
+                    _ => Some(format!("str_w{w}_row{i}_€")),
+                };
+                let bin = match i % 4 {
+                    0 => None,
+                    1 => Some(Vec::new()),
+                    2 => Some(vec![w as u8, (i & 0xFF) as u8, 0xAB]),
+                    _ => Some(vec![(i % 251) as u8; 40]),
+                };
+                ts.push(t);
+                syms.extend_from_slice(&local_sym.to_le_bytes());
+                longs.extend_from_slice(&lv.to_le_bytes());
+                push_varchar(&mut vc_aux, &mut vc_data, vc.as_deref());
+                push_string(&mut str_aux, &mut str_data, st.as_deref());
+                push_binary(&mut bin_aux, &mut bin_data, bin.as_deref());
+                expected.push((t, w, global_sym, lv, vc, st, bin));
+            }
+
+            let cols = [
+                SpillColSlice::Timestamps(&ts),
+                SpillColSlice::Fixed { data: &syms, elem_size: 4 },
+                SpillColSlice::Fixed { data: &longs, elem_size: 8 },
+                SpillColSlice::Varchar { aux: &vc_aux, data: &vc_data },
+                SpillColSlice::String { aux: &str_aux, data: &str_data },
+                SpillColSlice::Binary { aux: &bin_aux, data: &bin_data },
+            ];
+            writer
+                .spill_sorted_partition(0, n, 0, &cols, None, None)
+                .unwrap();
+            let (handle, runs) = writer.finish().unwrap();
+            let f_idx = handles.len();
+            handles.push(handle);
+            for run in runs {
+                all_runs.push((f_idx, run));
+            }
+        }
+        expected.sort_by_key(|r| (r.0, r.1));
+
+        let mut sym_remaps: Vec<Option<AcVec<i32>>> = Vec::new();
+        for w in 0..2 {
+            let mut m = AcVec::new_in(alloc.clone());
+            for k in 0..4 {
+                m.push(w * 100 + k).unwrap();
+            }
+            sym_remaps.push(Some(m));
+        }
+
+        let mut cursor = SpillMergeCursor::new(&handles, 6, 0, all_runs, alloc.clone()).unwrap();
+        let mut out_ts = AcVec::new_in(alloc.clone());
+        let mut picks = Vec::new();
+        let mut active = Vec::new();
+        let mut grouped = GroupedPicks::new();
+
+        // 1. Validation: empty picks, out-of-bounds slice_idx, out-of-bounds row_in_block.
+        grouped.build(&[], &active).unwrap();
+        assert_eq!(grouped.row_count(), 0);
+        {
+            let mut d = AcVec::new_in(alloc.clone());
+            let mut a = AcVec::new_in(alloc.clone());
+            let mut ai = AcVec::new_in(alloc.clone());
+            let mut sc = MergeColScratch::new(alloc.clone());
+            cursor
+                .materialize_column(
+                    5,
+                    SpillColKind::Binary,
+                    &grouped,
+                    &active,
+                    None,
+                    &mut d,
+                    &mut a,
+                    &mut ai,
+                    &mut sc,
+                    None,
+                )
+                .unwrap();
+            assert!(d.is_empty());
+            assert_eq!(ai.as_slice(), &[0i64]);
+        }
+
+        let chunk_sizes = [137usize, 419, 1_000, 1_000];
+        let mut chunk_idx = 0usize;
+        let mut checked = 0usize;
+        loop {
+            let req = chunk_sizes[chunk_idx.min(chunk_sizes.len() - 1)];
+            chunk_idx += 1;
+            let got = cursor
+                .next_chunk(req, &mut out_ts, &mut picks, &mut active, None)
+                .unwrap();
+            if got == 0 {
+                break;
+            }
+            grouped.build(&picks, &active).unwrap();
+            assert_eq!(grouped.row_count(), got);
+
+            // On first chunk, verify bounds validation and mismatched active_slices checks.
+            if checked == 0 {
+                let mut bad_grouped = GroupedPicks::new();
+                bad_grouped.build(&picks, &active).unwrap();
+                assert_eq!(bad_grouped.row_count(), got);
+
+                let oob_slice = [RowPick { slice_idx: active.len() as u32, row_in_block: 0 }];
+                assert!(bad_grouped.build(&oob_slice, &active).is_err());
+                assert_eq!(
+                    bad_grouped.row_count(),
+                    0,
+                    "failed build must reset stale row_count"
+                );
+
+                let oob_row = [RowPick {
+                    slice_idx: 0,
+                    row_in_block: active[0].row_count as u32,
+                }];
+                assert!(bad_grouped.build(&oob_row, &active).is_err());
+                assert_eq!(bad_grouped.row_count(), 0);
+
+                // Mismatched active_slices length must fail cleanly.
+                let mut d = AcVec::new_in(alloc.clone());
+                let mut a = AcVec::new_in(alloc.clone());
+                let mut ai = AcVec::new_in(alloc.clone());
+                let mut sc = MergeColScratch::new(alloc.clone());
+                assert!(cursor
+                    .materialize_column(
+                        2,
+                        SpillColKind::Fixed { elem_size: 8 },
+                        &grouped,
+                        &[],
+                        None,
+                        &mut d,
+                        &mut a,
+                        &mut ai,
+                        &mut sc,
+                        None,
+                    )
+                    .is_err());
+
+                // Shrunk active_slices[0].row_count must fail cleanly before unsafe scatter.
+                let mut shrunk = active.clone();
+                shrunk[0].row_count = 0;
+                assert!(cursor
+                    .materialize_column(
+                        2,
+                        SpillColKind::Fixed { elem_size: 8 },
+                        &grouped,
+                        &shrunk,
+                        None,
+                        &mut d,
+                        &mut a,
+                        &mut ai,
+                        &mut sc,
+                        None,
+                    )
+                    .is_err());
+            }
+
+            // Materialize all 5 non-timestamp columns CONCURRENTLY on shared `&cursor` + `&grouped`.
+            let col_specs = [
+                (1usize, SpillColKind::Fixed { elem_size: 4 }, true),
+                (2, SpillColKind::Fixed { elem_size: 8 }, false),
+                (3, SpillColKind::Varchar, false),
+                (4, SpillColKind::String, false),
+                (5, SpillColKind::Binary, false),
+            ];
+            let mut outputs: Vec<(AcVec<u8>, AcVec<u8>, AcVec<i64>)> = (0..col_specs.len())
+                .map(|_| {
+                    (
+                        AcVec::new_in(alloc.clone()),
+                        AcVec::new_in(alloc.clone()),
+                        AcVec::new_in(alloc.clone()),
+                    )
+                })
+                .collect();
+
+            crate::POOL
+                .install(|| {
+                    outputs
+                        .par_iter_mut()
+                        .zip(col_specs.par_iter())
+                        .try_for_each_init(
+                            || MergeColScratch::new(alloc.clone()),
+                            |sc, ((d, a, ai), &(col_idx, kind, use_remap))| {
+                                cursor.materialize_column(
+                                    col_idx,
+                                    kind,
+                                    &grouped,
+                                    &active,
+                                    use_remap.then_some(sym_remaps.as_slice()),
+                                    d,
+                                    a,
+                                    ai,
+                                    sc,
+                                    None,
+                                )
+                            },
+                        )
+                })
+                .unwrap();
+
+            for i in 0..got {
+                assert_eq!(out_ts[i], expected[checked + i].0);
+                let sym = i32::from_le_bytes(outputs[0].0[i * 4..(i + 1) * 4].try_into().unwrap());
+                assert_eq!(sym, expected[checked + i].2);
+                let lv = i64::from_le_bytes(outputs[1].0[i * 8..(i + 1) * 8].try_into().unwrap());
+                assert_eq!(lv, expected[checked + i].3);
+                assert_eq!(
+                    read_varchar(&outputs[2].1, &outputs[2].0, i),
+                    expected[checked + i].4.as_deref()
+                );
+                let ss = outputs[3].2[i] as usize;
+                let se = outputs[3].2[i + 1] as usize;
+                let scell = &outputs[3].0[ss..se];
+                let clen = i32::from_le_bytes(scell[0..4].try_into().unwrap());
+                if clen < 0 {
+                    assert_eq!(expected[checked + i].5, None);
+                } else {
+                    let u16s: Vec<u16> = scell[4..]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|b| u16::from_le_bytes(*b))
+                        .collect();
+                    assert_eq!(
+                        Some(String::from_utf16(&u16s).unwrap()),
+                        expected[checked + i].5
+                    );
+                }
+                let bs = outputs[4].2[i] as usize;
+                let be = outputs[4].2[i + 1] as usize;
+                let bcell = &outputs[4].0[bs..be];
+                let blen = i64::from_le_bytes(bcell[0..8].try_into().unwrap());
+                if blen < 0 {
+                    assert_eq!(expected[checked + i].6, None);
+                } else {
+                    assert_eq!(
+                        Some(&bcell[8..8 + blen as usize]),
+                        expected[checked + i].6.as_deref()
+                    );
+                }
+            }
+            checked += got;
+        }
+        assert_eq!(checked, expected.len());
+        drop(out_ts);
+        drop(cursor);
+        drop(sym_remaps);
+        drop(handles);
+        assert_eq!(alloc_state.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn test_materialize_column_cancellation_parallel() {
+        use rayon::prelude::*;
+
+        let alloc_state = TestAllocatorState::new();
+        let alloc = alloc_state.allocator();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let mut writer =
+            SpillWriter::create(tmp.path(), 0, SPILL_MAX_BLOCK_RAW_BYTES, alloc.clone()).unwrap();
+        let n = 64usize;
+        let ts: Vec<i64> = (0..n as i64).collect();
+        let vals: Vec<u8> = (0..n as i32).flat_map(i32::to_le_bytes).collect();
+        let mut vc_aux = Vec::new();
+        let mut vc_data = Vec::new();
+        let mut str_aux = vec![0i64];
+        let mut str_data = Vec::new();
+        let mut bin_aux = vec![0i64];
+        let mut bin_data = Vec::new();
+        for i in 0..n {
+            push_varchar(
+                &mut vc_aux,
+                &mut vc_data,
+                Some(format!("long_vc_{i}_0123456789").as_bytes()),
+            );
+            push_string(&mut str_aux, &mut str_data, Some(&format!("s_{i}")));
+            push_binary(&mut bin_aux, &mut bin_data, Some(&[i as u8; 12]));
+        }
+        let cols = [
+            SpillColSlice::Timestamps(&ts),
+            SpillColSlice::Fixed { data: &vals, elem_size: 4 },
+            SpillColSlice::Varchar { aux: &vc_aux, data: &vc_data },
+            SpillColSlice::String { aux: &str_aux, data: &str_data },
+            SpillColSlice::Binary { aux: &bin_aux, data: &bin_data },
+        ];
+        writer
+            .spill_sorted_partition(0, n, 0, &cols, None, None)
+            .unwrap();
+        let (handle, runs) = writer.finish().unwrap();
+        let handles = [handle];
+        let run_inputs: Vec<(usize, SpillRunMeta)> = runs.into_iter().map(|r| (0, r)).collect();
+
+        let mut cursor = SpillMergeCursor::new(&handles, 5, 0, run_inputs, alloc.clone()).unwrap();
+        let mut out_ts = AcVec::new_in(alloc.clone());
+        let mut picks = Vec::new();
+        let mut active = Vec::new();
+        let mut grouped = GroupedPicks::new();
+        assert_eq!(
+            cursor
+                .next_chunk(n, &mut out_ts, &mut picks, &mut active, None)
+                .unwrap(),
+            n
+        );
+        grouped.build(&picks, &active).unwrap();
+
+        let cancel = AtomicBool::new(true);
+        let kinds = [
+            (1usize, SpillColKind::Fixed { elem_size: 4 }),
+            (2, SpillColKind::Varchar),
+            (3, SpillColKind::String),
+            (4, SpillColKind::Binary),
+        ];
+        crate::POOL.install(|| {
+            kinds.par_iter().for_each(|&(col_idx, kind)| {
+                let mut d = AcVec::new_in(alloc.clone());
+                let mut a = AcVec::new_in(alloc.clone());
+                let mut ai = AcVec::new_in(alloc.clone());
+                let mut sc = MergeColScratch::new(alloc.clone());
+                let err = cursor
+                    .materialize_column(
+                        col_idx,
+                        kind,
+                        &grouped,
+                        &active,
+                        None,
+                        &mut d,
+                        &mut a,
+                        &mut ai,
+                        &mut sc,
+                        Some(&cancel),
+                    )
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("cancelled"),
+                    "col {col_idx} ({kind:?}) expected cancellation error, got: {err}"
+                );
+            });
+        });
+
+        drop(out_ts);
+        drop(cursor);
+        drop(handles);
+        assert_eq!(alloc_state.rss_mem_used(), 0);
     }
 }

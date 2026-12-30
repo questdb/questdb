@@ -4281,7 +4281,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |* 2 |   └─Table Scan    | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [tstmp, sym, first, avg, last, max]
                               1 - keys: [ts2 AS tstmp, sym, timestamp_floor_utc('1m', ts1, null, '00:00', null) AS ts1]
                                   values: [first(val), avg(val), last(val), max(val)]
@@ -4549,7 +4549,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  2 |   └─Sample By    |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - filter: s = 'B'
                               1 - stride: 30m
                                   fill: [PREV]
@@ -4557,7 +4557,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                                   keys: [ts, s]
                                   values: [first(v)]
                                   align: first observation
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4605,7 +4605,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  2 |   └─Sample By    |       |       1 |
                             |  3 |     └─Table Scan | tab   |       1 |
                             -------------------------------------------
-
+                            
                               0 - filter: ts > '2022-12-01T01:10:00.000000000Z'::TIMESTAMP_NS
                               1 - stride: 30m
                                   fill: [PREV]
@@ -4613,7 +4613,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                                   keys: [ts]
                                   values: [first(v)]
                                   align: first observation
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -4937,11 +4937,11 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Index Scan    | pos   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('15m', time, null, '00:00', null) AS time]
                                   values: [last(lat) AS lat, last(lon) AS lon]
                               1 - keys: id = 'A'
-
+                            
                             Note
                               - output ordered by time
                             """)
@@ -4981,11 +4981,11 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Index Scan    | pos   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [id, timestamp_floor_utc('15m', time, null, '00:00', null) AS time, ts]
                                   values: [last(lat) AS lat, last(lon) AS lon]
                               1 - keys: id = 'A'
-
+                            
                             Note
                               - output ordered by time
                             """)
@@ -5026,11 +5026,11 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Index Scan    | pos   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('15m', time, null, '00:00', null) AS time, type]
                                   values: [last(lat) AS lat, last(lon) AS lon]
                               1 - keys: id = 'A'
-
+                            
                             Note
                               - output ordered by time
                             """)
@@ -5057,11 +5057,11 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Index Scan    | pos   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [id, timestamp_floor_utc('15m', time, null, '00:00', null) AS time, type]
                                   values: [last(lat) AS lat, last(lon) AS lon]
                               1 - keys: id = 'A'
-
+                            
                             Note
                               - output ordered by time
                             """)
@@ -5101,11 +5101,11 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Index Scan    | pos   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [id, timestamp_floor_utc('15m', time, null, '00:00', null) AS time, geo6]
                                   values: [last(lat) AS lat, last(lon) AS lon]
                               1 - keys: id = 'A'
-
+                            
                             Note
                               - output ordered by time
                             """)
@@ -5132,11 +5132,11 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Index Scan    | pos   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [id, timestamp_floor_utc('15m', time, null, '00:00', null) AS time, lat]
                                   values: [last(lat) AS lastlat, last(lon) AS lon]
                               1 - keys: id = 'A'
-
+                            
                             Note
                               - output ordered by time
                             """)
@@ -5395,11 +5395,11 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Interval Scan | tbl   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('5m', ts, '2018-01-01'::TIMESTAMP, '10:00', null) AS ts]
                                   values: [avg(price)]
                               1 - intervals: ts in [2018-01-01, 2019-01-01)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -5423,11 +5423,11 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Interval Scan | tbl   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('5m', ts, '2018-01-01'::TIMESTAMP, '10:00', null) AS ts]
                                   values: [avg(price)]
                               1 - intervals: ts in [2018-01-01, +inf)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -5451,11 +5451,11 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |* 1 | └─Interval Scan | tbl   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('5m', ts, null, '10:00', null) AS ts]
                                   values: [avg(price)]
                               1 - intervals: ts in [-inf, 2019-01-01)
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -5479,10 +5479,10 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |  1 | └─Table Scan    | tbl   |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('5m', ts, null, '10:00', null) AS ts]
                                   values: [avg(price)]
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -6875,7 +6875,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  7 |       └─Stream Group By |       |       1 |
                             |  8 |         └─Table Scan    | x     |       1 |
                             --------------------------------------------------
-
+                            
                               0 - columns: [a.sym, a.first, a.avg, a.last, a.max, b.sym AS sym1, b.first AS first1, b.avg AS avg1, b.last AS last1, b.max AS max1]
                               1 - condition: a.sym = b.sym
                               2 - columns: [sym, first, avg, last, max]
@@ -6938,13 +6938,13 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  4 |   └─Stream Group By |       |       1 |
                             |  5 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [a.ts1, a.sym, a.first, a.avg, a.last, a.max, b.ts1 AS ts11, b.sym AS sym1, b.first AS first1, b.avg AS avg1, b.last AS last1, b.max AS max1]
                               2 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS ts1, sym]
                                   values: [first(val), avg(val), last(val), max(val)]
                               4 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS ts1, sym]
                                   values: [first(val), avg(val), last(val), max(val)]
-
+                            
                             Note
                               - output ordered by ts1
                             """)
@@ -7026,11 +7026,11 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [b AS a, b, sym, first, avg, last, max]
                               1 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS b, sym]
                                   values: [first(val), avg(val), last(val), max(val)]
-
+                            
                             Note
                               - output ordered by b
                             """)
@@ -7064,11 +7064,11 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [b AS a, b, first, avg, last, max]
                               1 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS b]
                                   values: [first(val), avg(val), last(val), max(val)]
-
+                            
                             Note
                               - output ordered by b
                             """)
@@ -7101,11 +7101,11 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [d AS a, d AS b, sym, first, avg, d AS e, last, max, d AS c, d]
                               1 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS d, sym]
                                   values: [first(val), avg(val), last(val), max(val)]
-
+                            
                             Note
                               - output ordered by d
                             """)
@@ -7138,10 +7138,10 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  0 | Stream Group By |       |       1 |
                             |  1 | └─Table Scan    | x     |       1 |
                             ------------------------------------------
-
+                            
                               0 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS ts1, sym]
                                   values: [min(val), avg(val), max(val)]
-
+                            
                             Note
                               - output ordered by ts1
                             """)
@@ -7184,7 +7184,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  7 |     └─Stream Group By |       |       1 |
                             |  8 |       └─Table Scan    | x     |       1 |
                             ------------------------------------------------
-
+                            
                               1 - columns: [sym::SYMBOL, first, avg, last, max]
                               2 - columns: [sym, first, avg, last, max]
                               3 - keys: [sym, timestamp_floor_utc('1m', ts1, null, '00:00', null) AS ts1]
@@ -7244,7 +7244,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  5 |   └─Stream Group By |       |       1 |
                             |  6 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               1 - columns: [tstmp, sym::SYMBOL, first, avg, last, max]
                               2 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS tstmp, sym]
                                   values: [first(val), avg(val), last(val), max(val)]
@@ -7292,11 +7292,11 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  1 | └─Stream Group By |       |       1 |
                             |  2 |   └─Table Scan    | x     |       1 |
                             --------------------------------------------
-
+                            
                               0 - columns: [d AS a, d AS b, sym, first, avg, d AS e, last, max, d AS c, d]
                               1 - keys: [timestamp_floor_utc('1m', ts1, null, '00:00', null) AS d, sym]
                                   values: [first(val), avg(val), last(val), max(val)]
-
+                            
                             Note
                               - output ordered by d
                             """)
@@ -7344,7 +7344,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  1 | └─Sample By       |        |       1 |
                             |* 2 |   └─Interval Scan | trades |       1 |
                             ---------------------------------------------
-
+                            
                               0 - stride: 1m
                                   fill: [NULL]
                                   range: [date_trunc('day', now()), +inf)
@@ -7355,7 +7355,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                                   offset: '00:00'
                                   range: [date_trunc('day', now()), +inf)
                               2 - intervals: timestamp >= date_trunc('day', now())
-
+                            
                             Note
                               - output ordered by timestamp
                             """)
@@ -9315,7 +9315,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  1 | └─Sample By       |       |       1 |
                             |* 2 |   └─Interval Scan | tab   |       1 |
                             --------------------------------------------
-
+                            
                               0 - stride: 30m
                                   fill: [PREV]
                               1 - stride: 30m
@@ -9324,7 +9324,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                                   align: first observation
                               2 - intervals: ts in [2022-12-01T00:00:00.000000001Z, +inf)
                                   filter: s = 'B'
-
+                            
                             Note
                               - output ordered by ts
                             """)
@@ -12716,7 +12716,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                             |  2 |   └─Stream Group By |       |       1 |
                             |  3 |     └─Table Scan    | x     |       1 |
                             ----------------------------------------------
-
+                            
                               0 - columns: [s]
                               1 - stride: 30m
                                   fill: [NULL]
@@ -19073,8 +19073,8 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
         final String[] batchFragments = sql.contains("UNION ALL") && !sql.contains("LINEAR")
                 ? new String[]{"Fill", "Group By"}
                 : "fill: linear\n".equals(planFill)
-                ? new String[]{"Sample By", "fill: [LINEAR]"}
-                : new String[]{"Sample By"};
+                  ? new String[]{"Sample By", "fill: [LINEAR]"}
+                  : new String[]{"Sample By"};
         assertQuery(sql)
                 .noLeakCheck()
                 .timestamp("ts")
@@ -19565,12 +19565,12 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         |  0 | Stream Group By |       |       1 |
                         |* 1 | └─Interval Scan | #TABLE#     |       1 |
                         ------------------------------------------
-
+                        
                           0 - keys: [timestamp_floor_utc('1m', ts, null, '00:00', null) AS tstmp, sym]
                               values: [first(val), avg(val), last(val), max(val)]
                           1 - intervals: ts in [2022-12-01, +inf)
                               filter: sym = 'B' AND length(sym) * timestamp_floor_utc('1m', ts, null, '00:00', null)::LONG > 0
-
+                        
                         Note
                           - output ordered by tstmp
                         """;
@@ -19583,12 +19583,12 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     |  1 | └─Sort          |       |       1 |
                     |* 2 |   └─Table Scan  | #TABLE#     |       1 |
                     ------------------------------------------
-
+                    
                       0 - keys: [timestamp_floor_utc('1m', ts, null, '00:00', null) AS tstmp, sym]
                           values: [first(val), avg(val), last(val), max(val)]
                       1 - keys: [ts]
                       2 - filter: timestamp_floor_utc('1m', ts, null, '00:00', null) >= '2022-12-01T00:00:00.000000000Z'::TIMESTAMP_NS AND sym = 'B' AND length(sym) * timestamp_floor_utc('1m', ts, null, '00:00', null)::LONG > 0
-
+                    
                     Note
                       - output ordered by tstmp
                     """;
@@ -19606,14 +19606,14 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         |  2 |   └─Stream Group By |       |       1 |
                         |* 3 |     └─Table Scan    | #TABLE#     |       1 |
                         ----------------------------------------------
-
+                        
                           0 - filter: tstmp >= '2022-12-01T00:00:00.000000000Z'::TIMESTAMP_NS AND length(sym) * tstmp::LONG > 0
                           1 - stride: 1m
                               fill: [%s]
                           2 - keys: [timestamp_floor_utc('1m', ts, null, '00:00', null) AS tstmp, sym]
                               values: [first(val), avg(val), last(val), max(val)]
                           3 - filter: sym = 'B'
-
+                        
                         Note
                           - output ordered by tstmp
                         """.formatted(fillList);
@@ -19628,7 +19628,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     |  3 |     └─Sort          |       |       1 |
                     |* 4 |       └─Table Scan  | #TABLE#     |       1 |
                     ----------------------------------------------
-
+                    
                       0 - filter: tstmp >= '2022-12-01T00:00:00.000000000Z'::TIMESTAMP_NS AND length(sym) * tstmp::LONG > 0
                       1 - stride: 1m
                           fill: [%s]
@@ -19636,7 +19636,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                           values: [first(val), avg(val), last(val), max(val)]
                       3 - keys: [ts]
                       4 - filter: sym = 'B'
-
+                    
                     Note
                       - output ordered by tstmp
                     """.formatted(fillList);
@@ -19654,7 +19654,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                         |  1 | └─Sample By    |       |       1 |
                         |  2 |   └─Table Scan | #TABLE#     |       1 |
                         -----------------------------------------
-
+                        
                           0 - filter: tstmp >= '2022-12-01T00:00:00.000000000Z'::TIMESTAMP_NS AND sym = 'B' AND length(sym) * tstmp::LONG > 0
                           1 - stride: 1m
                               keys: [ts AS tstmp, sym]
@@ -19673,13 +19673,13 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     |  2 |   └─Sort         |       |       1 |
                     |  3 |     └─Table Scan | #TABLE#     |       1 |
                     -------------------------------------------
-
+                    
                       0 - filter: tstmp >= '2022-12-01T00:00:00.000000000Z'::TIMESTAMP_NS AND sym = 'B' AND length(sym) * tstmp::LONG > 0
                       1 - stride: 1m
                           keys: [ts AS tstmp, sym]
                           values: [first(val), avg(val), last(val), max(val)]
                     %s  2 - keys: [ts]
-
+                    
                     Note
                       - output ordered by tstmp
                     """.formatted(alignLines);
@@ -19701,7 +19701,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     |  2 |   └─Sample By    |       |       1 |
                     |  3 |     └─Table Scan | #TABLE#     |       1 |
                     -------------------------------------------
-
+                    
                       0 - filter: tstmp >= '2022-12-01T00:00:00.000000000Z'::TIMESTAMP_NS AND sym = 'B' AND length(sym) * tstmp::LONG > 0
                     %s  2 - stride: 1m
                           keys: [ts AS tstmp, sym]
@@ -19721,13 +19721,13 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                 |  3 |     └─Sort         |       |       1 |
                 |  4 |       └─Table Scan | #TABLE#     |       1 |
                 ---------------------------------------------
-
+                
                   0 - filter: tstmp >= '2022-12-01T00:00:00.000000000Z'::TIMESTAMP_NS AND sym = 'B' AND length(sym) * tstmp::LONG > 0
                 %s  2 - stride: 1m
                       keys: [ts AS tstmp, sym]
                       values: [first(val), avg(val), last(val), max(val)]
                 %s  3 - keys: [ts]
-
+                
                 Note
                   - output ordered by tstmp
                 """.formatted(fillSpec, alignLines);

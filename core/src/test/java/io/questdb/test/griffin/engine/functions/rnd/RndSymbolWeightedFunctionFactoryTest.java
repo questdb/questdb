@@ -244,7 +244,7 @@ public class RndSymbolWeightedFunctionFactoryTest extends AbstractFunctionFactor
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [rnd_symbol_weighted('AAPL', 50, 'MSFT', 30, 'GOOGL', 20)]
                           1 - count: 10
                         """)
@@ -265,7 +265,7 @@ public class RndSymbolWeightedFunctionFactoryTest extends AbstractFunctionFactor
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [rnd_symbol_weighted('A', 70, 'B', 30)]
                           1 - count: 5
                         """)
@@ -286,7 +286,7 @@ public class RndSymbolWeightedFunctionFactoryTest extends AbstractFunctionFactor
                         |  0 | Projection      |               |       1 |
                         |  1 | └─Function Scan | long_sequence |       1 |
                         --------------------------------------------------
-
+                        
                           0 - columns: [rnd_symbol_weighted('X', 2.5, 'Y', 1.5)]
                           1 - count: 3
                         """)

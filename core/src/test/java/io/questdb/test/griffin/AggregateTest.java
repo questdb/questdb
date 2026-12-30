@@ -1439,7 +1439,7 @@ public class AggregateTest extends AbstractCairoTest {
                             |  0 | Group By     |       |       1 |
                             |  1 | └─Table Scan | tab   |       1 |
                             ---------------------------------------
-
+                            
                               0 - values: [min(ts), max(ts), first(ashort)]
                             """)
                     .returns("""
@@ -1605,7 +1605,7 @@ public class AggregateTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [skey]
                               1 - keys: [skey]
                                   values: [min(ashort), max(ashort)]
@@ -2507,7 +2507,7 @@ public class AggregateTest extends AbstractCairoTest {
                             |  1 | └─Group By     |       |       1 |
                             |  2 |   └─Table Scan | tab   |       1 |
                             -----------------------------------------
-
+                            
                               0 - keys: [skey]
                               1 - keys: [skey]
                                   values: [sum(along256)]
