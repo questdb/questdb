@@ -131,7 +131,8 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
                 try (SettingsStore store = new SettingsStore(conf)) {
                     store.init();
                     ff.fault = fault;
-                    TestUtils.assertContains(assertSaveFails(store, "{\"a\":\"1\",\"b\":\"2\"}", MERGE, 0), fault.message);
+                    // the large value makes the save grow the file
+                    TestUtils.assertContains(assertSaveFails(store, "{\"a\":\"" + "x".repeat((int) Files.PAGE_SIZE) + "\",\"b\":\"2\"}", MERGE, 0), fault.message);
                     assertPreferences(store, 0, "{}");
                     ff.fault = null;
 
@@ -713,6 +714,7 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
     private enum WriteFault {
         OPEN("could not open read-write"),
         NO_SPACE("No space left"),
+        REMAP("could not remap file"),
         FIRST_SYNC("could not sync 1"),
         SECOND_SYNC("could not sync 2");
 
@@ -731,6 +733,11 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
         @Override
         public boolean allocate(long fd, long size) {
             return (fault != WriteFault.NO_SPACE || fd != preferencesFd) && super.allocate(fd, size);
+        }
+
+        @Override
+        public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
+            return fault == WriteFault.REMAP && fd == preferencesFd ? MAP_FAILED : super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
         }
 
         @Override

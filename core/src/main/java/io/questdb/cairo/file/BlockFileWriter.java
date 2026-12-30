@@ -179,6 +179,8 @@ public class BlockFileWriter implements Closeable {
         close();
         if (file == null) {
             file = Vm.getCMARWInstance();
+            // commitOrRevert() reads the version after a commit that failed to grow the file
+            file.setMappingKeptOnFailedRemap(true);
         }
         file.of(ff, path, pageSize, ff.length(path), MemoryTag.MMAP_DEFAULT, CairoConfiguration.O_NONE);
 
