@@ -26,11 +26,16 @@ package io.questdb.test.cairo.mv;
 
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.mv.MatViewState;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * ALTER MATERIALIZED VIEW ... AS next to row-level retention (#7263, design section 11) and at the edges of its
@@ -386,6 +391,337 @@ public class MatViewAlterAsEdgeCasesTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testAlterAsRetriesWhenBaseTableReplacedBeforeCompile() throws Exception {
+        // Replacing the base table after ALTER MATERIALIZED VIEW ... AS resolved it, before the SQL compiles,
+        // must refresh the base table token and structure version instead of exhausting retries against the dropped id.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, k SYMBOL, v DOUBLE, version STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE base2 (ts TIMESTAMP, k SYMBOL, v DOUBLE, version STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base VALUES ('2024-01-01T00:00:00.000000Z', 'a', 1.0, 'v1')");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, k, sum(v) AS sv, version AS ver FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+
+            // 1. WITH BASE naming the current base table (the shape that failed in CI)
+            final AtomicInteger replaceCalls = new AtomicInteger();
+            SqlCompilerImpl.setMatViewAlterCompileBarrier(() -> {
+                if (replaceCalls.getAndIncrement() == 0) {
+                    replaceBaseTable("base", "(ts TIMESTAMP, k SYMBOL, v DOUBLE, version STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                }
+            });
+            try {
+                execute("ALTER MATERIALIZED VIEW mv WITH BASE base AS (SELECT ts, k, max(v) AS sv, version AS ver FROM base SAMPLE BY 1h)");
+            } finally {
+                SqlCompilerImpl.setMatViewAlterCompileBarrier(null);
+            }
+            Assert.assertEquals(2, replaceCalls.get());
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT view_status, base_table_name, view_sql FROM materialized_views() WHERE view_name = 'mv'")
+                    .noLeakCheck().noRandomAccess().returns("""
+                            view_status\tbase_table_name\tview_sql
+                            invalid\tbase\tSELECT ts, k, max(v) AS sv, version AS ver FROM base SAMPLE BY 1h
+                            """);
+
+            // 2. Without WITH BASE: retries with the replacement base table and refreshes against it
+            replaceCalls.set(0);
+            SqlCompilerImpl.setMatViewAlterCompileBarrier(() -> {
+                if (replaceCalls.getAndIncrement() == 0) {
+                    replaceBaseTable("base", "(ts TIMESTAMP, k SYMBOL, v DOUBLE, version STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                }
+            });
+            try {
+                execute("ALTER MATERIALIZED VIEW mv AS (SELECT ts, k, min(v) AS sv, version AS ver FROM base SAMPLE BY 1h)");
+            } finally {
+                SqlCompilerImpl.setMatViewAlterCompileBarrier(null);
+            }
+            Assert.assertEquals(2, replaceCalls.get());
+            drainWalAndMatViewQueues();
+            execute("INSERT INTO base VALUES ('2024-01-01T00:00:00.000000Z', 'a', 9.0, 'v2'), ('2024-01-01T00:10:00.000000Z', 'a', 3.0, 'v2')");
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW mv RESUME SKIP BACKLOG");
+            execute("REFRESH MATERIALIZED VIEW mv FULL");
+            drainWalAndMatViewQueues();
+            assertQuery("mv ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns("""
+                    ts\tk\tsv\tver
+                    2024-01-01T00:00:00.000000Z\ta\t3.0\tv2
+                    """);
+
+            // 3. WITH BASE changing to base2 when base2 is replaced before compile: also verifies that the definition
+            // event records base2's new table id and structure version so MatViewBareNameGuard catches a bare-name
+            // column drop on the replacement base2 before the event applies.
+            final MatViewState viewState = engine.getMatViewStateStore().getViewState(engine.verifyTableName("mv"));
+            final AtomicBoolean bareNameSwitchRecorded = new AtomicBoolean();
+            viewState.setOnBareNameSwitchRecordedForTesting(() -> bareNameSwitchRecorded.set(true));
+            replaceCalls.set(0);
+            SqlCompilerImpl.setMatViewAlterCompileBarrier(() -> {
+                if (replaceCalls.getAndIncrement() == 0) {
+                    replaceBaseTable("base2", "(ts TIMESTAMP, k SYMBOL, v DOUBLE, version STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                }
+            });
+            viewState.setOnAlterValidatedForTesting(() -> {
+                viewState.setOnAlterValidatedForTesting(null);
+                runDdl("ALTER TABLE base2 DROP COLUMN version");
+                drainWalQueue();
+            });
+            try {
+                execute("ALTER MATERIALIZED VIEW mv WITH BASE base2 AS (SELECT ts, k, sum(v) AS sv, version AS ver FROM base2 SAMPLE BY 1h)");
+                Assert.assertEquals(2, replaceCalls.get());
+                drainWalAndMatViewQueues();
+            } finally {
+                SqlCompilerImpl.setMatViewAlterCompileBarrier(null);
+                viewState.setOnAlterValidatedForTesting(null);
+                viewState.setOnBareNameSwitchRecordedForTesting(null);
+            }
+            Assert.assertTrue("MatViewBareNameGuard must see the replacement base table's id and structure version", bareNameSwitchRecorded.get());
+            execute("ALTER TABLE base2 ADD COLUMN version STRING");
+            execute("INSERT INTO base2 VALUES ('2024-01-02T00:00:00.000000Z', 'b', 7.0, 'v4')");
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW mv FULL");
+            drainWalAndMatViewQueues();
+            assertQuery("mv ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns("""
+                    ts\tk\tsv\tver
+                    2024-01-02T00:00:00.000000Z\tb\t7.0\tv4
+                    """);
+        });
+    }
+
+    @Test
+    public void testAlterAsPassthroughRetriesWhenBaseTableReplacedBeforeCompile() throws Exception {
+        // On a passthrough view, validatePlan() checks isPassthroughQuery() against baseTableToken before
+        // checkTimestampFromBase(). Replacing the base table before compile must trigger a retry rather than a false
+        // "non-aggregating materialized view takes only a non-aggregating query over its base table" error.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base VALUES ('2024-01-01T00:00:00.000000Z', 'a', 2.0)");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW pt AS (SELECT * FROM base)");
+            drainWalAndMatViewQueues();
+
+            final AtomicInteger replaceCalls = new AtomicInteger();
+            SqlCompilerImpl.setMatViewAlterCompileBarrier(() -> {
+                if (replaceCalls.getAndIncrement() == 0) {
+                    replaceBaseTable("base", "(ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                }
+            });
+            try {
+                execute("ALTER MATERIALIZED VIEW pt AS (SELECT ts, k, v * 10 AS v FROM base)");
+            } finally {
+                SqlCompilerImpl.setMatViewAlterCompileBarrier(null);
+            }
+            Assert.assertEquals(2, replaceCalls.get());
+            drainWalAndMatViewQueues();
+            execute("INSERT INTO base VALUES ('2024-01-02T00:00:00.000000Z', 'b', 3.0)");
+            drainWalAndMatViewQueues();
+            execute("REFRESH MATERIALIZED VIEW pt FULL");
+            drainWalAndMatViewQueues();
+            assertQuery("pt ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns("""
+                    ts\tk\tv
+                    2024-01-02T00:00:00.000000Z\tb\t30.0
+                    """);
+        });
+    }
+
+    @Test
+    public void testAlterAsRejectsInvalidOrMissingReplacementBaseTableOnRetry() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE base2 (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, k, sum(v) AS sv FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+
+            // Replaced with mismatched timestamp type (TIMESTAMP_NS)
+            final String withBaseSql = "ALTER MATERIALIZED VIEW mv WITH BASE base AS (SELECT ts, k, max(v) AS sv FROM base SAMPLE BY 1h)";
+            final AtomicInteger calls = new AtomicInteger();
+            SqlCompilerImpl.setMatViewAlterCompileBarrier(() -> {
+                if (calls.getAndIncrement() == 0) {
+                    replaceBaseTable("base", "(ts TIMESTAMP_NS, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                }
+            });
+            try {
+                assertExceptionNoLeakCheck(
+                        withBaseSql,
+                        withBaseSql.indexOf("base AS"),
+                        "base table designated timestamp type does not match the view's [view=mv, baseTable=base, viewType=TIMESTAMP, baseTableType=TIMESTAMP_NS]; "
+                                + "move the view to another base table with ALTER MATERIALIZED VIEW ... WITH BASE, or re-create the view"
+                );
+            } finally {
+                SqlCompilerImpl.setMatViewAlterCompileBarrier(null);
+            }
+
+            // Restore valid base, then replace with non-WAL table (without WITH BASE)
+            replaceBaseTable("base", "(ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String withoutBaseSql = "ALTER MATERIALIZED VIEW mv AS (SELECT ts, k, max(v) AS sv FROM base SAMPLE BY 1h)";
+            calls.set(0);
+            SqlCompilerImpl.setMatViewAlterCompileBarrier(() -> {
+                if (calls.getAndIncrement() == 0) {
+                    replaceBaseTable("base", "(ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                }
+            });
+            try {
+                assertExceptionNoLeakCheck(
+                        withoutBaseSql,
+                        withoutBaseSql.indexOf("base SAMPLE"),
+                        "base table has to be WAL enabled"
+                );
+            } finally {
+                SqlCompilerImpl.setMatViewAlterCompileBarrier(null);
+            }
+
+            // Restore valid base, then replace base2 with a materialized view depending on mv (circular dependency)
+            replaceBaseTable("base", "(ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String withBase2Sql = "ALTER MATERIALIZED VIEW mv WITH BASE base2 AS (SELECT ts, k, sum(v) AS sv FROM base2 SAMPLE BY 1h)";
+            calls.set(0);
+            SqlCompilerImpl.setMatViewAlterCompileBarrier(() -> {
+                if (calls.getAndIncrement() == 0) {
+                    runDdl("DROP TABLE base2");
+                    runDdl("CREATE MATERIALIZED VIEW base2 AS (SELECT ts, k, sum(sv) AS v FROM mv SAMPLE BY 1h) PARTITION BY DAY");
+                    drainWalAndMatViewQueues();
+                }
+            });
+            try {
+                assertExceptionNoLeakCheck(
+                        withBase2Sql,
+                        withBase2Sql.indexOf("base2 AS"),
+                        "circular dependency detected for materialized view [view=mv, baseTable=base2]"
+                );
+            } finally {
+                SqlCompilerImpl.setMatViewAlterCompileBarrier(null);
+            }
+
+            Assert.assertEquals(-1, engine.getMatViewStateStore().getViewState(engine.verifyTableName("mv")).getPendingDefinitionSeqTxn());
+            assertQuery("SELECT view_sql FROM materialized_views() WHERE view_name = 'mv'")
+                    .noLeakCheck().noRandomAccess().returns("""
+                            view_sql
+                            SELECT ts, k, sum(v) AS sv FROM base SAMPLE BY 1h
+                            """);
+        });
+    }
+
+    @Test
+    public void testAlterAsFailsAfterMaxRetriesWhenBaseTableKeepsChanging() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, k, sum(v) AS sv FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+
+            final AtomicInteger calls = new AtomicInteger();
+            SqlCompilerImpl.setMatViewAlterCompileBarrier(() -> {
+                calls.incrementAndGet();
+                replaceBaseTable("base", "(ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            });
+            final String sql = "ALTER MATERIALIZED VIEW mv WITH BASE base AS (SELECT ts, k, max(v) AS sv FROM base SAMPLE BY 1h)";
+            try {
+                assertExceptionNoLeakCheck(
+                        sql,
+                        sql.indexOf("SELECT"),
+                        "too many cached query plan cannot be used because table schema has changed [table=base'"
+                );
+            } finally {
+                SqlCompilerImpl.setMatViewAlterCompileBarrier(null);
+            }
+            Assert.assertEquals(configuration.getMaxSqlRecompileAttempts() + 1, calls.get());
+            Assert.assertEquals(-1, engine.getMatViewStateStore().getViewState(engine.verifyTableName("mv")).getPendingDefinitionSeqTxn());
+            assertQuery("SELECT view_sql FROM materialized_views() WHERE view_name = 'mv'")
+                    .noLeakCheck().noRandomAccess().returns("""
+                            view_sql
+                            SELECT ts, k, sum(v) AS sv FROM base SAMPLE BY 1h
+                            """);
+        });
+    }
+
+    @Test
+    public void testAlterAsRetriesWhenBaseTableReplacedBeforeBaseCheck() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, k, sum(v) AS sv FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+
+            // Base replaced once before checkAlterMatViewBaseTable (WITH BASE)
+            final AtomicInteger calls = new AtomicInteger();
+            SqlCompilerImpl.setMatViewAlterBaseCheckBarrier(() -> {
+                if (calls.getAndIncrement() == 0) {
+                    replaceBaseTable("base", "(ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                }
+            });
+            try {
+                execute("ALTER MATERIALIZED VIEW mv WITH BASE base AS (SELECT ts, k, max(v) AS sv FROM base SAMPLE BY 1h)");
+            } finally {
+                SqlCompilerImpl.setMatViewAlterBaseCheckBarrier(null);
+            }
+            Assert.assertEquals(2, calls.get());
+            drainWalAndMatViewQueues();
+
+            // Base replaced once before checkAlterMatViewBaseTable (without WITH BASE)
+            calls.set(0);
+            SqlCompilerImpl.setMatViewAlterBaseCheckBarrier(() -> {
+                if (calls.getAndIncrement() == 0) {
+                    replaceBaseTable("base", "(ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                }
+            });
+            try {
+                execute("ALTER MATERIALIZED VIEW mv AS (SELECT ts, k, sum(v) AS sv FROM base SAMPLE BY 1h)");
+            } finally {
+                SqlCompilerImpl.setMatViewAlterBaseCheckBarrier(null);
+            }
+            Assert.assertEquals(2, calls.get());
+            drainWalAndMatViewQueues();
+
+            // Missing base table with and without WITH BASE
+            final String missingWithBase = "ALTER MATERIALIZED VIEW mv WITH BASE nope AS (SELECT ts, k, max(v) AS sv FROM nope SAMPLE BY 1h)";
+            assertExceptionNoLeakCheck(missingWithBase, missingWithBase.indexOf("nope"), "table does not exist [table=nope]");
+            execute("DROP TABLE base");
+            drainWalQueue();
+            final String missingWithoutBase = "ALTER MATERIALIZED VIEW mv AS (SELECT ts, k, max(v) AS sv FROM base SAMPLE BY 1h)";
+            assertExceptionNoLeakCheck(
+                    missingWithoutBase,
+                    missingWithoutBase.indexOf("base SAMPLE"),
+                    "base table does not exist, name the new base table with WITH BASE [baseTable=base]"
+            );
+            execute("CREATE TABLE base (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+
+            // Exhausting retries in resolveAlterMatViewBaseTable
+            calls.set(0);
+            SqlCompilerImpl.setMatViewAlterBaseCheckBarrier(() -> {
+                calls.incrementAndGet();
+                replaceBaseTable("base", "(ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            });
+            final String sql = "ALTER MATERIALIZED VIEW mv WITH BASE base AS (SELECT ts, k, min(v) AS sv FROM base SAMPLE BY 1h)";
+            try {
+                assertExceptionNoLeakCheck(
+                        sql,
+                        sql.indexOf("base AS"),
+                        "too many cached query plan cannot be used because table schema has changed [table=base'"
+                );
+            } finally {
+                SqlCompilerImpl.setMatViewAlterBaseCheckBarrier(null);
+            }
+            Assert.assertEquals(configuration.getMaxSqlRecompileAttempts() + 1, calls.get());
+        });
+    }
+
+    private static void replaceBaseTable(String tableName, String schema) {
+        runDdl("DROP TABLE " + tableName);
+        runDdl("CREATE TABLE " + tableName + " " + schema);
+        drainWalQueue();
+    }
+
+    private static void runDdl(String sql) {
+        try {
+            execute(sql);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static long viewSeqTxn(String viewName) {
+        return engine.getTableSequencerAPI().getTxnTracker(engine.verifyTableName(viewName)).getSeqTxn();
+    }
+
     private void assertChildState(String status, String reason) throws Exception {
         assertQuery("SELECT view_status, invalidation_reason FROM materialized_views() WHERE view_name = 'child'")
                 .noLeakCheck().noRandomAccess().returns("view_status\tinvalidation_reason\n" + status + '\t' + reason + '\n');
@@ -403,10 +739,6 @@ public class MatViewAlterAsEdgeCasesTest extends AbstractCairoTest {
             restarted.buildViewGraphs();
             check.run(restarted, restartedContext);
         }
-    }
-
-    private static long viewSeqTxn(String viewName) {
-        return engine.getTableSequencerAPI().getTxnTracker(engine.verifyTableName(viewName)).getSeqTxn();
     }
 
     @FunctionalInterface
