@@ -460,6 +460,13 @@ public class FuzzRunner {
             throw new RuntimeException(e);
         }
 
+        if (waitApply) {
+            // Compaction can publish a WAL notification after the last apply worker
+            // stops polling. All jobs have now finished, so drain the queue once more.
+            try (ApplyWal2TableJob job = new ApplyWal2TableJob(engine, 0)) {
+                job.drain(0);
+            }
+        }
         engine.releaseInactive();
     }
 
@@ -3461,7 +3468,9 @@ public class FuzzRunner {
         } finally {
             Path.clearThreadLocals();
             Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
-            runningApplyThreads.decrementAndGet();
+            if (runningApplyThreads.decrementAndGet() == 0) {
+                onWalApplyWorkersDone();
+            }
         }
     }
 
@@ -3762,6 +3771,10 @@ public class FuzzRunner {
                     "select count() from " + tableNameWal + " where " + timestampColumnName + " > '1970-01-01' or " + timestampColumnName + " < '2100-01-01'"
             );
         }
+    }
+
+    // Test hook for publishing a notification after the last apply worker stops polling.
+    void onWalApplyWorkersDone() {
     }
 
     <T> T openWithRetries(Supplier<T> open, boolean isTableRecreateTolerated) {
