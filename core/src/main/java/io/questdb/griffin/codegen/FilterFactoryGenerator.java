@@ -61,6 +61,7 @@ import io.questdb.griffin.engine.table.RuntimeConstGateRecordCursorFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -135,6 +136,28 @@ final class FilterFactoryGenerator implements Mutable {
     public void clear() {
         if (latestByColumns.size() > 0) {
             latestByColumns.clear();
+        }
+    }
+
+    /**
+     * Adds to {@code columns} the columns that only the JIT reads: it compiles the call a constant was folded from, see
+     * {@link ConstantExpression#getSource()}, such as {@code d + null}, and a page frame may hold no data for a column
+     * the consumer of the filter doesn't know of. Skips a column the input no longer has, as the JIT declines its call.
+     */
+    private static void collectFoldedColumnIndexes(BoundExpression expression, OutputSchema input, IntHashSet columns, boolean isFolded) {
+        if (expression instanceof ColumnExpression column) {
+            final int index = isFolded ? input.getColumnIndexById(column.getColumnId()) : -1;
+            if (index >= 0) {
+                columns.add(index);
+            }
+        } else if (expression instanceof ConstantExpression constant) {
+            if (constant.getSource() != null) {
+                collectFoldedColumnIndexes(constant.getSource(), input, columns, true);
+            }
+        } else if (expression instanceof FunctionExpression call) {
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                collectFoldedColumnIndexes(call.argumentAt(i), input, columns, isFolded);
+            }
         }
     }
 
@@ -565,6 +588,7 @@ final class FilterFactoryGenerator implements Mutable {
             }
             latestByColumns.clear();
             collectColumnIndexes(predicate, input, latestByColumns);
+            collectFoldedColumnIndexes(predicate, input, latestByColumns, false);
             final IntList filterColumnIndexes = new IntList(latestByColumns.size());
             for (int i = 0, n = latestByColumns.size(); i < n; i++) {
                 filterColumnIndexes.add(latestByColumns.get(i));
@@ -862,6 +886,7 @@ final class FilterFactoryGenerator implements Mutable {
         collectColumnIndexes(predicate, input, columns);
         target.setColumns(columns);
         if (target.isJitAllowed() && tryCompileJit(frame, target, false, predicate, input, leaf.getMetadata(), true, executionContext)) {
+            collectFoldedColumnIndexes(predicate, input, columns, false);
             target.setBindVarMemory(Vm.getCARWInstance(
                     configuration.getSqlJitBindVarsMemoryPageSize(),
                     configuration.getSqlJitBindVarsMemoryMaxPages(),
@@ -911,6 +936,7 @@ final class FilterFactoryGenerator implements Mutable {
             LOG.debug().$("JIT enabled for (sub)query [fd=").$(executionContext.getRequestFd()).I$();
             jit.of(predicate, input, filter, true);
             isFilterOwnedByJit = true;
+            collectFoldedColumnIndexes(predicate, input, columns, false);
             jit.setColumns(columns);
             if (limitCount != null) {
                 fanOut = instantiateFanOut(frame, input, base.getMetadata(), executionContext);
