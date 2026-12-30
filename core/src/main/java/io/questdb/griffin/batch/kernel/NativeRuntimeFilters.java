@@ -50,6 +50,7 @@ public final class NativeRuntimeFilters {
     // Bit flags for qdb_rf_set_build_hints
     public static final int BUILD_HINT_UNFILTERED = 1;
     public static final int BUILD_HINT_HAS_PRUNING = 1 << 1;
+    public static final int BUILD_HINT_MINMAX_ONLY = 1 << 2;
 
     // MinMaxKind integer codes
     public static final int MINMAX_KIND_NONE = 0;

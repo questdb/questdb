@@ -68,6 +68,7 @@ pub const BYPASS_REASON_CARDINALITY: i32 = 1;
 pub const BYPASS_REASON_COST: i32 = 2;
 pub const BUILD_HINT_UNFILTERED: i32 = 1;
 pub const BUILD_HINT_HAS_PRUNING: i32 = 1 << 1;
+pub const BUILD_HINT_MINMAX_ONLY: i32 = 1 << 2;
 pub const UNFILTERED_BUILD_BLOOM_LIMIT: usize = 65_536;
 
 #[repr(i32)]
@@ -187,28 +188,19 @@ impl RuntimeFilterSpec {
     }
 }
 
-/// Returns `Some(form)` when `JoinBuild`'s stored key word at byte offset 0 of every build row
-/// matches `rf_spec`'s exact filter hash representation.
+/// Returns `Some(KeyForm::Hash)` when `JoinBuild`'s stored key hash at byte offset 0 of every
+/// build row matches `rf_spec`'s exact filter hash representation (single-key `VARCHAR`).
 pub(crate) fn can_use_join_stored_word(
     spec: &JoinSpec,
     key_indices: &[usize],
     rf_spec: &RuntimeFilterSpec,
 ) -> Option<KeyForm> {
-    if key_indices.len() != spec.keys().columns().len()
-        || !key_indices.iter().enumerate().all(|(i, &k)| i == k)
-    {
-        return None;
-    }
-    if rf_spec.is_single_key() {
-        return (rf_spec.primary_type().tag() == tag::VARCHAR).then_some(KeyForm::Hash);
-    }
-    (!rf_spec.keys().iter().any(|k| {
-        matches!(
-            k.ty.tag(),
-            tag::SYMBOL | tag::STRING | tag::BOOLEAN | tag::NULL
-        ) || (k.is_null_equal && is_nullable_type(k.ty))
-    }))
-    .then_some(spec.keys().form())
+    (rf_spec.is_single_key()
+        && key_indices.len() == 1
+        && spec.keys().columns().len() == 1
+        && key_indices[0] == 0
+        && rf_spec.primary_type().tag() == tag::VARCHAR)
+        .then_some(KeyForm::Hash)
 }
 
 pub(crate) struct FilterData {
@@ -675,28 +667,6 @@ impl RuntimeFilter {
     }
 
     /// # Safety
-    /// Same as [`Self::populate_from_seen_symbols_with_budget`].
-    #[cfg(test)]
-    pub unsafe fn populate_from_seen_symbols(
-        &self,
-        build_rows: usize,
-        has_null: bool,
-        build_symbols: Option<&Symbols>,
-        seen: &[u64],
-    ) -> KernelResult<()> {
-        // SAFETY: forwarded to caller.
-        unsafe {
-            self.populate_from_seen_symbols_with_budget(
-                build_rows,
-                has_null,
-                build_symbols,
-                seen,
-                usize::MAX,
-            )
-        }
-    }
-
-    /// # Safety
     /// `build_symbols` (if `Some`) is a live, valid dictionary for this build.
     pub unsafe fn populate_from_seen_symbols_with_budget(
         &self,
@@ -712,11 +682,13 @@ impl RuntimeFilter {
         };
         // SAFETY: `write_lock` held while `Unbuilt`.
         let data = unsafe { &mut *self.data.get() };
-        if should_bypass_for_cost(build_rows, probe_bound, hints) {
+        let cost_bypass = should_bypass_for_cost(build_rows, probe_bound, hints);
+        if cost_bypass && (hints & (BUILD_HINT_HAS_PRUNING | BUILD_HINT_MINMAX_ONLY)) == 0 {
             data.bypass_reason = BYPASS_REASON_COST;
             self.publish_state(FilterState::Bypassed);
             return Ok(());
         }
+        let minmax_only = cost_bypass || (hints & BUILD_HINT_MINMAX_ONLY) != 0;
         let null_state = |hn: bool| {
             if hn && self.spec.primary_is_null_equal() {
                 FilterState::Ready
@@ -737,9 +709,10 @@ impl RuntimeFilter {
             return Ok(());
         }
         let sym_count = symbols.count();
-        let has_bloom = data
-            .bloom
-            .prepare_with_budget(seen_bits, &self.allocator, max_bytes);
+        let has_bloom = !minmax_only
+            && data
+                .bloom
+                .prepare_with_budget(seen_bits, &self.allocator, max_bytes);
         let (mut utf8_buf, mut hashes) = (AcVec::new_in(self.allocator.clone()), [0u64; CHUNK]);
         let (mut hash_len, mut non_null, mut oom) = (0usize, 0usize, false);
         let mut track = data.exact_values.is_valid();
@@ -802,7 +775,9 @@ impl RuntimeFilter {
             self.publish_state(null_state(data.has_null));
             return Ok(());
         }
-        data.symbol_cache.capture_build_seen(symbols, seen);
+        if !minmax_only {
+            data.symbol_cache.capture_build_seen(symbols, seen);
+        }
         self.publish_state(
             if has_bloom || (data.exact_values.is_valid() && data.exact_values.count() > 0) {
                 FilterState::Ready
@@ -813,15 +788,6 @@ impl RuntimeFilter {
             },
         );
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub fn begin_join_build(
-        &self,
-        build_rows: usize,
-        known_range: Option<KeyRange>,
-    ) -> JoinBuildPlan {
-        self.begin_join_build_with_budget(build_rows, known_range, usize::MAX)
     }
 
     pub fn begin_join_build_with_budget(
@@ -851,8 +817,10 @@ impl RuntimeFilter {
                 (true, true, MinMax::Signed64 { min: r.min, max: r.max });
             None
         };
-        if should_bypass_for_cost(build_rows, probe_bound, hints) {
-            if (hints & BUILD_HINT_HAS_PRUNING) != 0 && self.spec.is_single_key() {
+        let cost_bypass = should_bypass_for_cost(build_rows, probe_bound, hints);
+        let minmax_only = (hints & BUILD_HINT_MINMAX_ONLY) != 0;
+        if cost_bypass || minmax_only {
+            if ((hints & BUILD_HINT_HAS_PRUNING) != 0 || minmax_only) && self.spec.is_single_key() {
                 let ty = self.spec.primary_type();
                 if let Some(r) = known_range.filter(|_| has_exact_key_range(ty)) {
                     let st = init_range(data, ty, r).unwrap_or_else(|| {
@@ -862,8 +830,15 @@ impl RuntimeFilter {
                     self.publish_state(st);
                     return JoinBuildPlan::Done;
                 }
+                if supports_minmax(ty) {
+                    return JoinBuildPlan::ScanRows;
+                }
             }
-            data.bypass_reason = BYPASS_REASON_COST;
+            data.bypass_reason = if cost_bypass {
+                BYPASS_REASON_COST
+            } else {
+                BYPASS_REASON_NONE
+            };
             self.publish_state(FilterState::Bypassed);
             return JoinBuildPlan::Done;
         }
@@ -926,23 +901,6 @@ impl RuntimeFilter {
     }
 
     /// # Safety
-    /// Same as [`Self::ingest_join_run_with_stored_word`].
-    #[cfg(test)]
-    pub unsafe fn ingest_join_run(
-        &self,
-        run: RowRun,
-        stride: usize,
-        fields: &[Field],
-        key_symbols: &[Option<Symbols>],
-    ) -> KernelResult<()> {
-        let mut buf = AcVec::new_in(self.allocator.clone());
-        // SAFETY: forwarded to caller.
-        unsafe {
-            self.ingest_join_run_with_stored_word(run, stride, fields, key_symbols, None, &mut buf)
-        }
-    }
-
-    /// # Safety
     /// `run` holds valid rows matching `fields`, `key_symbols` are live, and `stored_word` (when
     /// `Some`) matches byte offset 0 of every row.
     pub(crate) unsafe fn ingest_join_run_with_stored_word(
@@ -982,56 +940,6 @@ impl RuntimeFilter {
                 sink,
                 utf8_buf,
             })
-        }
-    }
-
-    /// # Safety
-    /// Same as [`Self::ingest_join_run_atomic_with_stored_word`].
-    #[cfg(test)]
-    pub unsafe fn ingest_join_run_atomic(
-        &self,
-        run: RowRun,
-        stride: usize,
-        fields: &[Field],
-        key_symbols: &[Option<Symbols>],
-        partial: &mut FilterPartial,
-    ) -> KernelResult<()> {
-        let mut buf = AcVec::new_in(self.allocator.clone());
-        // SAFETY: forwarded to caller.
-        unsafe {
-            self.ingest_join_run_atomic_with_stored_word(
-                run,
-                stride,
-                fields,
-                key_symbols,
-                None,
-                partial,
-                &mut buf,
-            )
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) unsafe fn ingest_join_run_atomic_with_buf(
-        &self,
-        run: RowRun,
-        stride: usize,
-        fields: &[Field],
-        key_symbols: &[Option<Symbols>],
-        partial: &mut FilterPartial,
-        utf8_buf: &mut AcVec<u8>,
-    ) -> KernelResult<()> {
-        // SAFETY: forwarded to caller.
-        unsafe {
-            self.ingest_join_run_atomic_with_stored_word(
-                run,
-                stride,
-                fields,
-                key_symbols,
-                None,
-                partial,
-                utf8_buf,
-            )
         }
     }
 
@@ -1117,69 +1025,6 @@ impl RuntimeFilter {
             FilterState::Bypassed
         };
         self.publish_state(state);
-    }
-
-    #[cfg(test)]
-    pub fn build_from_i64_values(&self, values: &[i64]) -> KernelResult<()> {
-        let g = self.lock();
-        if self.state.load(Ordering::Acquire) != FilterState::Unbuilt as i32 {
-            return Err(KernelError::invalid(
-                "cannot build an already published runtime filter",
-            ));
-        }
-        let Some(_) = self.start_build_locked(&g, values.len()) else {
-            return Ok(());
-        };
-        // SAFETY: `write_lock` held while `Unbuilt`.
-        let d = unsafe { &mut *self.data.get() };
-        let sentinel = minmax::signed64_null_sentinel(self.spec.primary_type());
-        let mut range = KeyRange::EMPTY;
-        for &v in values {
-            if sentinel == Some(v) {
-                range.has_sentinel = true;
-            } else {
-                (range.min, range.max) = (range.min.min(v), range.max.max(v));
-            }
-        }
-        d.has_null = range.has_sentinel;
-        if range.is_empty() {
-            let st = if d.has_null && self.spec.primary_is_null_equal() {
-                d.distinct_keys = 1;
-                FilterState::Ready
-            } else {
-                FilterState::Empty
-            };
-            self.publish_state(st);
-            return Ok(());
-        }
-        (d.has_non_null, d.minmax) = (true, MinMax::Signed64 { min: range.min, max: range.max });
-        let dist = range.distance();
-        let use_bs = ExactBitset::is_dense(dist, values.len())
-            && d.exact_bitset.prepare(range.min as u64, dist);
-        let use_bl = !use_bs
-            && values.len() <= MAX_BLOOM_KEYS
-            && d.bloom.prepare(values.len(), &self.allocator);
-        let w = d.exact_values.value_width();
-        for &v in values {
-            if sentinel == Some(v) {
-                continue;
-            }
-            if w > 0 && w <= 8 {
-                d.exact_values.insert_fixed(&v.to_le_bytes()[..w]);
-            }
-            if use_bs {
-                d.exact_bitset.insert_raw(v as u64);
-            } else if use_bl {
-                d.bloom.insert_hash(hash_word(v as u64));
-            }
-        }
-        d.distinct_keys = compute_distinct_keys(d, self.tier);
-        self.publish_state(if use_bs || use_bl {
-            FilterState::Ready
-        } else {
-            FilterState::MinMaxOnly
-        });
-        Ok(())
     }
 }
 
@@ -1352,59 +1197,8 @@ unsafe fn ingest_run(args: IngestArgs<'_>) -> KernelResult<()> {
     if !args.sink.has_bloom() {
         return Ok(());
     }
-    if let Some(form) = args.stored_word {
-        *args.acc.has_non_null = true;
-        dispatch(
-            args.tier,
-            IngestStoredWordsTask {
-                run: args.run,
-                stride: args.stride,
-                form,
-                sink: args.sink,
-            },
-        );
-        return Ok(());
-    }
     // SAFETY: forwarded to caller.
     unsafe { ingest_composite_fallback(args) }
-}
-
-struct IngestStoredWordsTask<'a> {
-    run: RowRun,
-    stride: usize,
-    form: KeyForm,
-    sink: Sink<'a>,
-}
-impl SimdTask for IngestStoredWordsTask<'_> {
-    type Output = ();
-    #[inline(always)]
-    fn run<S: Simd>(mut self, simd: S) {
-        let (rows, base, stride) = (self.run.rows, self.run.start as usize, self.stride);
-        let (mut words, mut hashes, mut r) = (Words::new(), [0u64; CHUNK], 0usize);
-        while r < rows {
-            let n = CHUNK.min(rows - r);
-            if self.form == KeyForm::Hash {
-                for (j, dst) in hashes[..n].iter_mut().enumerate() {
-                    // SAFETY: every build row starts with its `u64` key hash.
-                    *dst = unsafe { ((base + (r + j) * stride) as *const u64).read_unaligned() };
-                }
-            } else {
-                for (j, dst) in words.0[..n].iter_mut().enumerate() {
-                    let p = (base + (r + j) * stride) as *const u8;
-                    // SAFETY: every build row starts with its `u32`/`u64` packed word.
-                    *dst = if self.form == KeyForm::Word32 {
-                        unsafe { (p as *const u32).read_unaligned() as i32 as i64 as u64 }
-                    } else {
-                        unsafe { (p as *const u64).read_unaligned() }
-                    };
-                }
-                words.pad(n);
-                simd.hash_words(&words, &mut hashes, n);
-            }
-            self.sink.insert_bloom(&hashes[..n]);
-            r += n;
-        }
-    }
 }
 
 struct IngestSingleTask<'a> {

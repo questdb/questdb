@@ -668,6 +668,138 @@ pub extern "C" fn qdb_time_asof_rows_read(driver: *const Held<TableAsofDriver>) 
     })
 }
 
+/// Opens morsel `ordinal` in contiguous morsel-slice mode. Returns bitmask: bit `1` when active,
+/// [`MORSEL_WAKE_FLAG`] when slice mode transitioned to aborted and waiters must wake.
+#[no_mangle]
+pub extern "C" fn qdb_time_asof_open_morsel(
+    driver: *mut Held<TableAsofDriver>,
+    table: *const Held<Table>,
+    ordinal: i32,
+    master_cols: *const TypedColumn,
+    master_col_count: i32,
+) -> i64 {
+    // SAFETY: the thread owns `driver`, `table` is live, and `master_cols` has `master_col_count` entries.
+    let run = || unsafe {
+        let ordinal = size(ordinal as i64, "morsel ordinal")?;
+        let driver = &mut live_mut(driver, "driver")?.value;
+        let table = &live(table, "table")?.value;
+        let raw_cols = values_at(master_cols, master_col_count as i64, "master column")?;
+        let cols = match typed(raw_cols, table.allocator()) {
+            Ok(c) => c,
+            Err(err) if err.is_out_of_memory() => {
+                let _ = crate::allocator::take_last_alloc_error();
+                let needs_wake = driver.abort_open_morsel(table);
+                return Ok(
+                    crate::kernel::time::table::morsel_slice::MorselOpenStep::new(
+                        false, needs_wake,
+                    )
+                    .code(),
+                );
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(driver.open_morsel(table, ordinal, &cols)?.code())
+    };
+    call(CONTEXT, run)
+}
+
+/// Begins a left batch in morsel-slice mode, returning a [`MorselBatchAction`] code.
+#[no_mangle]
+pub extern "C" fn qdb_time_asof_begin_morsel_batch(
+    driver: *mut Held<TableAsofDriver>,
+    table: *const Held<Table>,
+    columns: *const ColumnDesc,
+    column_count: i32,
+    rows: i32,
+) -> i64 {
+    // SAFETY: see `qdb_time_begin_table_asof`.
+    let run = || unsafe {
+        let columns = values_at(columns, column_count as i64, "column")?;
+        let driver = &mut live_mut(driver, "driver")?.value;
+        let action =
+            driver.begin_morsel_batch(&live(table, "table")?.value, columns, batch_rows(rows)?)?;
+        Ok(action as i64)
+    };
+    call(CONTEXT, run)
+}
+
+/// Steps the current batch or flush in morsel-slice mode, returning a [`MorselBatchStep`] code.
+#[no_mangle]
+pub extern "C" fn qdb_time_asof_step_morsel_batch(
+    driver: *mut Held<TableAsofDriver>,
+    table: *const Held<Table>,
+    batch: *mut Held<RowBatch>,
+) -> i64 {
+    // SAFETY: see `qdb_time_next_table_asof`.
+    let run = || unsafe {
+        let driver = &mut live_mut(driver, "driver")?.value;
+        let step = driver.step_morsel_batch(&live(table, "table")?.value, output_at(batch)?)?;
+        let wake = if driver.take_morsel_wake() {
+            crate::kernel::time::table::morsel_slice::MORSEL_WAKE_FLAG
+        } else {
+            0
+        };
+        Ok((step as i64) | wake)
+    };
+    call(CONTEXT, run)
+}
+
+/// Drives `endMorsel` (or `drainBeforeError` when `is_drain != 0`) in morsel-slice mode.
+#[no_mangle]
+pub extern "C" fn qdb_time_asof_step_end_morsel(
+    driver: *mut Held<TableAsofDriver>,
+    table: *const Held<Table>,
+    batch: *mut Held<RowBatch>,
+    is_drain: i32,
+) -> i64 {
+    // SAFETY: see `qdb_time_next_table_asof`.
+    let run = || unsafe {
+        let driver = &mut live_mut(driver, "driver")?.value;
+        let step = driver.step_end_morsel(
+            &live(table, "table")?.value,
+            output_at(batch)?,
+            is_drain != 0,
+        )?;
+        Ok(step.code())
+    };
+    call(CONTEXT, run)
+}
+
+/// Leaves the active morsel, returning `1` if the coordinator was aborted and waiters must wake.
+#[no_mangle]
+pub extern "C" fn qdb_time_asof_leave_morsel(
+    driver: *mut Held<TableAsofDriver>,
+    table: *const Held<Table>,
+) -> i64 {
+    read(CONTEXT, || {
+        // SAFETY: the thread owns `driver` and `table` is live.
+        let driver = unsafe { live_mut(driver, "driver") }?;
+        let table = unsafe { live(table, "table") }?;
+        Ok(driver.value.leave_morsel(&table.value))
+    })
+}
+
+/// Aborts morsel-slice mode on `table`, returning `1` if transitioned to aborted.
+#[no_mangle]
+pub extern "C" fn qdb_time_asof_abort_morsels(table: *const Held<Table>) -> i64 {
+    read(CONTEXT, || {
+        // SAFETY: `table` is live.
+        let table = unsafe { live(table, "table") }?;
+        Ok(table.value.morsels().abort())
+    })
+}
+
+/// Returns `1` if morsel `ordinal` may proceed (predecessor linked or aborted), else `0`.
+#[no_mangle]
+pub extern "C" fn qdb_time_asof_is_morsel_ready(table: *const Held<Table>, ordinal: i32) -> i64 {
+    read(CONTEXT, || {
+        let ordinal = size(ordinal as i64, "morsel ordinal")?;
+        // SAFETY: `table` is live.
+        let table = unsafe { live(table, "table") }?;
+        Ok(table.value.morsels().is_ready_or_aborted(ordinal))
+    })
+}
+
 // ---- HORIZON JOIN ----
 
 /// # Safety

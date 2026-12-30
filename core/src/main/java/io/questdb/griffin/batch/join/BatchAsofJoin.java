@@ -28,23 +28,32 @@ import io.questdb.griffin.batch.BatchOpen;
 import io.questdb.griffin.batch.BatchOperator;
 import io.questdb.griffin.batch.BatchTraits;
 import io.questdb.griffin.batch.BatchView;
+import io.questdb.griffin.batch.BufferOwner;
+import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.ExecutionMemory;
+import io.questdb.griffin.batch.KeptBlock;
 import io.questdb.griffin.batch.KeptDriver;
 import io.questdb.griffin.batch.NativeBatch;
 import io.questdb.griffin.batch.NativeOutputs;
 import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.async.AsyncQueryErrorState;
+import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.kernel.NativeColumns;
 import io.questdb.griffin.batch.kernel.NativeExpressions;
 import io.questdb.griffin.batch.kernel.NativeRowBatch;
 import io.questdb.griffin.batch.kernel.NativeTimeJoins;
+import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -55,15 +64,15 @@ abstract class BatchAsofJoin implements BatchOperator {
     // a row per master row, with the columns of its slave row
     static final BatchTraits TRAITS = BatchTraits.sameRows().secondInput().demandTransparent();
     final NativeBatch master;
-    private final AsyncQueryErrorState error = new AsyncQueryErrorState();
+    final AsyncQueryErrorState error = new AsyncQueryErrorState();
     // the columns of the master that the join puts out
-    private final IntList masterColumns;
+    final IntList masterColumns;
     private final TimeSlave slave;
-    private final JoinedColumns slaveColumns;
-    private final KeptDriver state;
+    final JoinedColumns slaveColumns;
+    final KeptDriver state;
     SqlExecutionCircuitBreaker circuitBreaker;
     long driver;
-    private SymbolTableSource input;
+    SymbolTableSource input;
 
     private BatchAsofJoin(TimeSlave slave, KeptDriver state, AsofSide asof, IntList masterColumns, JoinedColumns slaveColumns,
                           @Nullable ExecutionMemory memory) {
@@ -219,12 +228,22 @@ abstract class BatchAsofJoin implements BatchOperator {
     }
 
     private static final class OverTable extends BatchAsofJoin {
+        private final RecordMetadata asofMetadata;
         // the filter over both sides that a match has to pass, or null
         private final @Nullable PairValues filter;
+        private final KeptBlock masterColsDesc;
+        private final ObjList<@Nullable BufferOwner> masterSymbolOwners;
+        private final FrameTable.MorselWait morselWait;
         private final FrameReader table;
-        // whether the driver has a batch that it did not finish
+        // whether the driver has a batch that it did not finish on the standard TableSearch path
         private boolean isBegun;
+        private boolean isMorselActive;
+        private boolean isMorselBegun;
+        private boolean isMorselEligible;
+        private boolean isMorselOpen;
+        private long masterColsAddress;
         private @Nullable PlanAnalysis metrics;
+        private int morselOrdinal = -1;
         private long reportedRowsRead;
 
         private OverTable(FrameReader table, AsofSide asof, @Nullable PairValues filter, IntList masterColumns, JoinedColumns slaveColumns,
@@ -247,18 +266,60 @@ abstract class BatchAsofJoin implements BatchOperator {
                     NativeTimeJoins.renewTableAsof(address, excess);
                 }
             }, asof, masterColumns, slaveColumns, memory);
+            this.asofMetadata = asof.metadata();
             this.table = table;
             this.filter = filter;
+            this.masterColsDesc = new KeptBlock(memory);
+            this.masterSymbolOwners = new ObjList<>(masterColumns.size());
+            this.morselWait = table.newMorselWait();
+        }
+
+        private static boolean hasRecordMasterColumn(RecordMetadata metadata, IntList masterColumns) {
+            for (int i = 0, n = masterColumns.size(); i < n; i++) {
+                if (ColumnType.tagOf(metadata.getColumnType(masterColumns.getQuick(i))) == ColumnType.RECORD) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static boolean isDenseEnough(long inputSize, long rightRows) {
+            return inputSize < 0 || rightRows <= 16_384 || inputSize >= rightRows / 1024L;
         }
 
         @Override
         public void beginOpen(SymbolTableSource input, long inputSize, BatchOpen open) throws SqlException {
             isBegun = false;
+            isMorselActive = false;
+            isMorselBegun = false;
+            isMorselOpen = false;
+            isMorselEligible = false;
+            masterColsAddress = 0;
+            morselOrdinal = -1;
             metrics = PlanAnalysis.metricsOf(open.getExecutionContext());
             reportedRowsRead = 0;
             super.beginOpen(input, inputSize, open);
             if (filter != null) {
                 filter.open(input, table.getSymbols(), table.getRecords(), open);
+            }
+            isMorselEligible = filter == null
+                    && table.getWorkerCount() > 1
+                    && !slaveColumns.hasWrappedKeys()
+                    && !hasRecordMasterColumn(asofMetadata, masterColumns)
+                    && isDenseEnough(inputSize, table.getRowCount());
+            masterSymbolOwners.clear();
+            final int masterCount = masterColumns.size();
+            if (isMorselEligible && masterCount > 0) {
+                masterSymbolOwners.setPos(masterCount);
+                masterColsAddress = masterColsDesc.get(NativeColumns.columnsSize(masterCount), open.getExecutionContext().getMemoryTracker());
+                for (int i = 0; i < masterCount; i++) {
+                    final int col = masterColumns.getQuick(i);
+                    NativeColumns.putColumn(
+                            masterColsAddress + (long) i * NativeColumns.COLUMN_SIZE,
+                            col,
+                            asofMetadata.getColumnType(col)
+                    );
+                }
             }
         }
 
@@ -270,14 +331,171 @@ abstract class BatchAsofJoin implements BatchOperator {
             } catch (Throwable th) {
                 failure = th;
             }
+            failure = Misc.freeBestEffort(failure, masterColsDesc);
             CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, filter));
         }
 
         @Override
+        public Progress drainBeforeError(BatchView output) {
+            return driveEndMorsel(output, true);
+        }
+
+        @Override
+        public Progress endMorsel(BatchView output) {
+            return driveEndMorsel(output, false);
+        }
+
+        @Override
+        public Progress execute(BatchView batch, BatchView output) {
+            if (!isMorselActive) {
+                return super.execute(batch, output);
+            }
+            if (error.hasError()) {
+                error.throwError();
+            }
+            captureMasterSymbolOwners(batch);
+            final NativeOutputs rows = output.getNativeOutputs(NativeOutputs.Kind.ROWS);
+            boolean isFallback = false;
+            state.setBusy(true);
+            table.enterStep();
+            try {
+                if (table.takeReleased()) {
+                    NativeTimeJoins.closeAsofFrame(driver);
+                }
+                final long rowsTable = table.getRows();
+                if (!isMorselBegun) {
+                    final int action = NativeTimeJoins.beginAsofMorselBatch(
+                            driver, rowsTable, master.describe(batch, 0), master.getColumnCount(), batch.getRowCount()
+                    );
+                    if (action == NativeTimeJoins.MORSEL_ACTION_FALLBACK) {
+                        isMorselActive = false;
+                        isMorselOpen = false;
+                        state.setBusy(false);
+                        table.wakeMorselWaiters();
+                        isFallback = true;
+                    } else {
+                        if (action == NativeTimeJoins.MORSEL_ACTION_FLUSH_THEN_FALLBACK) {
+                            table.wakeMorselWaiters();
+                        }
+                        isMorselBegun = true;
+                    }
+                }
+                if (!isFallback) {
+                    while (true) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                        int raw = NativeTimeJoins.stepAsofMorselBatch(driver, rowsTable, rows.getAddress());
+                        if ((raw & NativeTimeJoins.MORSEL_WAKE_FLAG) != 0) {
+                            table.wakeMorselWaiters();
+                            raw &= ~NativeTimeJoins.MORSEL_WAKE_FLAG;
+                        }
+                        switch (raw) {
+                            case NativeTimeJoins.MORSEL_STEP_NEED_FRAME ->
+                                    NativeTimeJoins.openAsofFrame(driver, rowsTable, table.openFrame((int) NativeTimeJoins.asofFrame(driver)));
+                            case NativeTimeJoins.MORSEL_STEP_DONE_BUFFERED -> {
+                                isMorselBegun = false;
+                                reportRowsRead();
+                                output.setRowCount(0);
+                                return Progress.NEED_INPUT;
+                            }
+                            case NativeTimeJoins.MORSEL_STEP_DONE_STREAMING -> {
+                                isMorselBegun = false;
+                                reportRowsRead();
+                                final int rowCount = NativeRowBatch.rowCount(rows.getAddress());
+                                final int masterColumnCount = masterColumns.size();
+                                for (int i = 0; i < masterColumnCount; i++) {
+                                    output.getColumn(i).copyFrom(batch.getColumn(masterColumns.getQuick(i)));
+                                }
+                                slaveColumns.publish(rows, 0, output, masterColumnCount);
+                                output.setRowCount(rowCount);
+                                return Progress.NEED_INPUT;
+                            }
+                            case NativeTimeJoins.MORSEL_STEP_FLUSH_MORE -> {
+                                reportRowsRead();
+                                publishBuffered(rows, output);
+                                return Progress.HAVE_MORE_OUTPUT;
+                            }
+                            case NativeTimeJoins.MORSEL_STEP_FALLBACK -> {
+                                isMorselBegun = false;
+                                isMorselActive = false;
+                                isMorselOpen = false;
+                                state.setBusy(false);
+                                isFallback = true;
+                            }
+                            default -> {
+                                isMorselBegun = false;
+                                isMorselActive = false;
+                                isMorselOpen = false;
+                                state.setBusy(false);
+                                reportRowsRead();
+                                publishBuffered(rows, output);
+                                return Progress.HAVE_MORE_OUTPUT;
+                            }
+                        }
+                        if (isFallback) {
+                            break;
+                        }
+                    }
+                }
+            } finally {
+                table.exitStep();
+            }
+            return super.execute(batch, output);
+        }
+
+        @Override
+        public @Nullable Throwable leaveMorsel(@Nullable Throwable failure) {
+            if (isMorselOpen && driver != 0) {
+                isMorselOpen = false;
+                isMorselActive = false;
+                isMorselBegun = false;
+                if (failure == null) {
+                    state.setBusy(false);
+                }
+                try {
+                    if (NativeTimeJoins.leaveAsofMorsel(driver, table.getRows())) {
+                        table.wakeMorselWaiters();
+                    }
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+            }
+            return failure;
+        }
+
+        @Override
+        public void openMorsel(int ordinal) {
+            morselOrdinal = ordinal;
+            isMorselBegun = false;
+            isMorselActive = false;
+            isMorselOpen = false;
+            for (int i = 0, n = masterSymbolOwners.size(); i < n; i++) {
+                masterSymbolOwners.setQuick(i, null);
+            }
+            if (isMorselEligible && driver != 0) {
+                final int raw = NativeTimeJoins.openAsofMorsel(driver, table.getRows(), ordinal, masterColsAddress, masterColumns.size());
+                if ((raw & NativeTimeJoins.MORSEL_WAKE_FLAG) != 0) {
+                    table.wakeMorselWaiters();
+                }
+                isMorselActive = (raw & NativeTimeJoins.MORSEL_OPEN_ACTIVE) != 0;
+                isMorselOpen = isMorselActive;
+            }
+        }
+
+        @Override
         public @Nullable Throwable release(@Nullable Throwable failure) {
-            reportRowsRead();
+            failure = leaveMorsel(failure);
+            try {
+                reportRowsRead();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
             metrics = null;
             reportedRowsRead = 0;
+            isMorselEligible = false;
+            masterColsAddress = 0;
+            morselOrdinal = -1;
+            masterSymbolOwners.clear();
+            masterColsDesc.release();
             if (filter != null) {
                 failure = filter.release(failure);
             }
@@ -314,6 +532,111 @@ abstract class BatchAsofJoin implements BatchOperator {
             } finally {
                 table.exitStep();
             }
+        }
+
+        private void captureMasterSymbolOwners(BatchView batch) {
+            for (int i = 0, n = masterSymbolOwners.size(); i < n; i++) {
+                if (masterSymbolOwners.getQuick(i) == null) {
+                    final BufferOwner owner = batch.getColumn(masterColumns.getQuick(i)).getSymbolOwner();
+                    if (owner != null) {
+                        masterSymbolOwners.setQuick(i, owner);
+                    }
+                }
+            }
+        }
+
+        private Progress driveEndMorsel(BatchView output, boolean isDrain) {
+            if (!isMorselActive) {
+                output.setRowCount(0);
+                return Progress.NEED_INPUT;
+            }
+            final NativeOutputs rows = output.getNativeOutputs(NativeOutputs.Kind.ROWS);
+            boolean isWaiting = false;
+            state.setBusy(true);
+            table.enterStep();
+            try {
+                if (table.takeReleased()) {
+                    NativeTimeJoins.closeAsofFrame(driver);
+                }
+                final long rowsTable = table.getRows();
+                while (true) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                    int raw = NativeTimeJoins.stepEndAsofMorsel(driver, rowsTable, rows.getAddress(), isDrain);
+                    if ((raw & NativeTimeJoins.MORSEL_WAKE_FLAG) != 0) {
+                        table.wakeMorselWaiters();
+                        raw &= ~NativeTimeJoins.MORSEL_WAKE_FLAG;
+                    }
+                    switch (raw) {
+                        case NativeTimeJoins.MORSEL_END_CONTINUE -> {
+                        }
+                        case NativeTimeJoins.MORSEL_END_NEED_FRAME ->
+                                NativeTimeJoins.openAsofFrame(driver, rowsTable, table.openFrame((int) NativeTimeJoins.asofFrame(driver)));
+                        case NativeTimeJoins.MORSEL_END_WAIT -> {
+                            if (TaskWait.current() == null) {
+                                if (NativeTimeJoins.abortAsofMorsels(rowsTable)) {
+                                    table.wakeMorselWaiters();
+                                }
+                            } else {
+                                isWaiting = true;
+                            }
+                        }
+                        case NativeTimeJoins.MORSEL_END_DONE -> {
+                            isMorselActive = false;
+                            isMorselOpen = false;
+                            isMorselBegun = false;
+                            state.setBusy(false);
+                            reportRowsRead();
+                            output.setRowCount(0);
+                            return Progress.NEED_INPUT;
+                        }
+                        case NativeTimeJoins.MORSEL_END_OUTPUT_MORE -> {
+                            reportRowsRead();
+                            publishBuffered(rows, output);
+                            return Progress.HAVE_MORE_OUTPUT;
+                        }
+                        default -> {
+                            isMorselActive = false;
+                            isMorselOpen = false;
+                            isMorselBegun = false;
+                            state.setBusy(false);
+                            reportRowsRead();
+                            publishBuffered(rows, output);
+                            return Progress.NEED_INPUT;
+                        }
+                    }
+                    if (isWaiting) {
+                        break;
+                    }
+                }
+            } finally {
+                table.exitStep();
+            }
+            final TaskWait.Sink sink = TaskWait.current();
+            assert sink != null;
+            morselWait.prepare(morselOrdinal);
+            sink.accept(morselWait);
+            throw QueryPendingException.INSTANCE;
+        }
+
+        private void publishBuffered(NativeOutputs rows, BatchView output) {
+            final long address = rows.getAddress();
+            final int rowCount = NativeRowBatch.rowCount(address);
+            final int masterColumnCount = masterColumns.size();
+            for (int i = 0; i < masterColumnCount; i++) {
+                final int masterCol = masterColumns.getQuick(i);
+                final ColumnView col = output.getColumn(i);
+                final SymbolTable symTab = ColumnType.isSymbol(asofMetadata.getColumnType(masterCol))
+                        ? input.getSymbolTable(masterCol) : null;
+                col.ofDescriptor(NativeRowBatch.column(address, i), rows.allocation, symTab);
+                if (i < masterSymbolOwners.size()) {
+                    final BufferOwner owner = masterSymbolOwners.getQuick(i);
+                    if (owner != null) {
+                        col.setSymbolOwner(owner);
+                    }
+                }
+            }
+            slaveColumns.publish(rows, masterColumnCount, output, masterColumnCount);
+            output.setRowCount(rowCount);
         }
 
         private void reportRowsRead() {

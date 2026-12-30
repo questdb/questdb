@@ -114,6 +114,10 @@ final class JoinedColumns implements SymbolTableSource {
         return columns != null ? columns.size() : metadata.getColumnCount();
     }
 
+    boolean hasWrappedKeys() {
+        return hasWrappedKeys;
+    }
+
     /**
      * Takes the symbol tables of {@code input}, which is open, and {@code records}, the values of its RECORD columns, or null
      * when it has none.

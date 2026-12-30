@@ -38,11 +38,9 @@ use crate::kernel::expr::types::SqlType;
 use crate::kernel::key_columns::{KeyPart, KeyReader, KeyShape, SymbolKeys, Translation};
 use crate::kernel::key_map::{KeyMap, NO_NUMBER};
 use crate::kernel::lists::{copied, renew_all, Excess, Renew};
-use crate::kernel::prefetch::prefetch_read;
 use crate::kernel::row_store::ColumnReader;
 use crate::kernel::simd::{dispatch, Simd, SimdTask, Tier};
-use crate::kernel::time::kept::NO_ROW;
-use crate::kernel::time::table::frames::{SegmentKeyKind, Table};
+use crate::kernel::time::table::frames::Table;
 use std::hint::select_unpredictable;
 use std::mem::{align_of, size_of};
 use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
@@ -132,28 +130,6 @@ impl TableKeySpec {
     pub fn single_symbol(&self) -> Option<bool> {
         match self.parts() {
             [part] if part.ty == SqlType::SYMBOL => Some(part.is_null_equal),
-            _ => None,
-        }
-    }
-
-    /// Whether the key consists of a single fixed-width 32/64-bit integer/time column
-    /// (`INT`, `LONG`, `DATE`, `TIMESTAMP_NANO`), returning `(ty, is_64, is_null_equal)`.
-    /// Excludes `TIMESTAMP_MICRO`, which may join against a finer `TIMESTAMP_NANO` column via
-    /// [`KeyReader`]'s mixed-precision rounding path.
-    pub fn single_fixed(&self) -> Option<(SqlType, bool, bool)> {
-        match self.parts() {
-            [part] => match part.ty.tag() {
-                crate::kernel::expr::types::tag::INT => Some((part.ty, false, part.is_null_equal)),
-                crate::kernel::expr::types::tag::LONG | crate::kernel::expr::types::tag::DATE => {
-                    Some((part.ty, true, part.is_null_equal))
-                }
-                crate::kernel::expr::types::tag::TIMESTAMP
-                    if part.ty == SqlType::TIMESTAMP_NANO =>
-                {
-                    Some((part.ty, true, part.is_null_equal))
-                }
-                _ => None,
-            },
             _ => None,
         }
     }
@@ -340,833 +316,42 @@ impl DirectSymbol {
     }
 }
 
+/// Returns a zero-copy `&[T]` slice over `rows` rows of a dense, aligned, error-free fixed-width
+/// column descriptor of SQL type `ty`, or `None` if the column uses a non-dense layout or carries
+/// cell errors.
+#[inline(always)]
+pub(crate) fn dense_slice<'a, T>(desc: &ColumnDesc, ty: SqlType, rows: usize) -> Option<&'a [T]> {
+    if rows == 0 {
+        return Some(&[]);
+    }
+    let is_dense = desc.layout == layout::FIXED
+        && SqlType::of(desc.ty) == ty
+        && desc.error_count == 0
+        && desc.data != 0
+        && desc.data.is_multiple_of(align_of::<T>() as u64)
+        && desc.index == 0
+        && desc.identity_step == 1
+        && desc.identity_start >= 0;
+    if !is_dense {
+        return None;
+    }
+    let start = desc.identity_start as u64;
+    let end = start.checked_add(rows as u64)?;
+    let bytes = end.checked_mul(size_of::<T>() as u64)?;
+    if bytes > desc.data_size || bytes > isize::MAX as u64 {
+        return None;
+    }
+    // SAFETY: validated layout, type, alignment, non-null, zero errors, and exact byte bounds.
+    let ptr = unsafe { (desc.data as *const T).add(start as usize) };
+    // SAFETY: slice covers `rows` readable `T` elements.
+    Some(unsafe { slice::from_raw_parts(ptr, rows) })
+}
+
 /// Returns a zero-copy `&[u32]` slice over `rows` rows of a dense, aligned, error-free `SYMBOL`
 /// column descriptor, or `None` if the column uses a non-dense layout or carries cell errors.
 #[inline(always)]
 pub(crate) fn dense_symbol_slice<'a>(desc: &ColumnDesc, rows: usize) -> Option<&'a [u32]> {
-    if rows == 0 {
-        return Some(&[]);
-    }
-    let is_dense = desc.layout == layout::FIXED
-        && SqlType::of(desc.ty) == SqlType::SYMBOL
-        && desc.error_count == 0
-        && desc.data != 0
-        && desc.data.is_multiple_of(align_of::<u32>() as u64)
-        && desc.index == 0
-        && desc.identity_step == 1
-        && desc.identity_start >= 0;
-    if !is_dense {
-        return None;
-    }
-    let start = desc.identity_start as u64;
-    let end = start.checked_add(rows as u64)?;
-    let bytes = end.checked_mul(size_of::<u32>() as u64)?;
-    if bytes > desc.data_size || bytes > isize::MAX as u64 {
-        return None;
-    }
-    // SAFETY: validated layout, type, alignment, non-null, zero errors, and exact byte bounds.
-    let ptr = unsafe { (desc.data as *const u32).add(start as usize) };
-    // SAFETY: slice covers `rows` readable `u32` elements.
-    Some(unsafe { slice::from_raw_parts(ptr, rows) })
-}
-
-/// Returns a zero-copy `&[i32]` slice over `rows` rows of a dense, aligned, error-free `INT`
-/// column descriptor matching `ty`, or `None`.
-#[inline(always)]
-pub(crate) fn dense_i32_slice<'a>(
-    desc: &ColumnDesc,
-    ty: SqlType,
-    rows: usize,
-) -> Option<&'a [i32]> {
-    if rows == 0 {
-        return Some(&[]);
-    }
-    let is_dense = desc.layout == layout::FIXED
-        && desc.ty == ty.code()
-        && desc.error_count == 0
-        && desc.data != 0
-        && desc.data.is_multiple_of(align_of::<i32>() as u64)
-        && desc.index == 0
-        && desc.identity_step == 1
-        && desc.identity_start >= 0;
-    if !is_dense {
-        return None;
-    }
-    let start = desc.identity_start as u64;
-    let end = start.checked_add(rows as u64)?;
-    let bytes = end.checked_mul(size_of::<i32>() as u64)?;
-    if bytes > desc.data_size || bytes > isize::MAX as u64 {
-        return None;
-    }
-    // SAFETY: validated layout, type, alignment, non-null, zero errors, and exact byte bounds.
-    let ptr = unsafe { (desc.data as *const i32).add(start as usize) };
-    // SAFETY: slice covers `rows` readable `i32` elements.
-    Some(unsafe { slice::from_raw_parts(ptr, rows) })
-}
-
-/// Returns a zero-copy `&[i64]` slice over `rows` rows of a dense, aligned, error-free 64-bit
-/// column descriptor matching `ty`, or `None`.
-#[inline(always)]
-pub(crate) fn dense_i64_slice<'a>(
-    desc: &ColumnDesc,
-    ty: SqlType,
-    rows: usize,
-) -> Option<&'a [i64]> {
-    if rows == 0 {
-        return Some(&[]);
-    }
-    let is_dense = desc.layout == layout::FIXED
-        && desc.ty == ty.code()
-        && desc.error_count == 0
-        && desc.data != 0
-        && desc.data.is_multiple_of(align_of::<i64>() as u64)
-        && desc.index == 0
-        && desc.identity_step == 1
-        && desc.identity_start >= 0;
-    if !is_dense {
-        return None;
-    }
-    let start = desc.identity_start as u64;
-    let end = start.checked_add(rows as u64)?;
-    let bytes = end.checked_mul(size_of::<i64>() as u64)?;
-    if bytes > desc.data_size || bytes > isize::MAX as u64 {
-        return None;
-    }
-    // SAFETY: validated layout, type, alignment, non-null, zero errors, and exact byte bounds.
-    let ptr = unsafe { (desc.data as *const i64).add(start as usize) };
-    // SAFETY: slice covers `rows` readable `i64` elements.
-    Some(unsafe { slice::from_raw_parts(ptr, rows) })
-}
-
-/// Raw key value corresponding to a [`SearchKeys`] key ID, used to query shared [`Table`] segments.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RawSearchKey {
-    U32(u32),
-    I64(i64),
-    Null,
-}
-
-/// Metadata for an active single fixed-width integer/time key fast path.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DirectFixedInfo {
-    pub ty: SqlType,
-    pub is_64: bool,
-    pub is_null_equal: bool,
-}
-
-#[derive(Copy, Clone)]
-#[repr(C)]
-struct FixedKeyEntry {
-    key: i64,
-    id: u32,
-    row: u32,
-}
-
-impl Default for FixedKeyEntry {
-    fn default() -> Self {
-        Self { key: 0, id: NO_NUMBER, row: NO_ROW }
-    }
-}
-
-impl alloc_checked::claim::Claim for FixedKeyEntry {}
-
-#[inline(always)]
-fn fixed_hash(key: i64, shift: u32) -> usize {
-    ((key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) as usize
-}
-
-/// Flat open-addressed hash table for a single `INT`/`LONG`/`DATE`/`TIMESTAMP` key column.
-///
-/// Stores `(key, id, sweep_row)` in one 16-byte entry so forward right-table sweeps update the
-/// latest row in the same cache line as the key lookup with software prefetching and zero `KeyMap`
-/// line indirection.
-pub(crate) struct DirectFixed {
-    ty: SqlType,
-    is_64: bool,
-    is_null_equal: bool,
-    null_sentinel: i64,
-    entries: AcVec<FixedKeyEntry>,
-    mask: usize,
-    shift: u32,
-    id_to_key: AcVec<i64>,
-    dirty_slots: AcVec<u32>,
-    dirty_overflow: bool,
-    null_id: u32,
-    null_row: u32,
-    count: u32,
-    /// Owning `TableSearch::driver_id` of the current per-frame forward sweep markers (`row` /
-    /// `null_row`), preventing cross-table corruption when multiple right tables share `SearchKeys`
-    /// in multi-table `HORIZON JOIN`.
-    sweep_owner: Option<u64>,
-    reader: ColumnReader,
-}
-
-impl Renew for DirectFixed {
-    fn renew(&mut self, excess: &mut Excess) {
-        self.clear();
-        let Self { entries, id_to_key, dirty_slots, reader, .. } = self;
-        renew_all(&mut [entries, id_to_key, dirty_slots, reader], excess);
-        self.mask = 0;
-        self.shift = 0;
-    }
-}
-
-impl DirectFixed {
-    fn new(
-        ty: SqlType,
-        is_64: bool,
-        is_null_equal: bool,
-        allocator: &QdbAllocator,
-    ) -> KernelResult<Self> {
-        Ok(Self {
-            ty,
-            is_64,
-            is_null_equal,
-            null_sentinel: if is_64 { i64::MIN } else { i32::MIN as i64 },
-            entries: AcVec::new_in(allocator.clone()),
-            mask: 0,
-            shift: 0,
-            id_to_key: AcVec::new_in(allocator.clone()),
-            dirty_slots: AcVec::new_in(allocator.clone()),
-            dirty_overflow: false,
-            null_id: NO_NUMBER,
-            null_row: NO_ROW,
-            count: 0,
-            sweep_owner: None,
-            reader: ColumnReader::new(ty, allocator)?,
-        })
-    }
-
-    #[inline(always)]
-    pub(crate) fn info(&self) -> DirectFixedInfo {
-        DirectFixedInfo {
-            ty: self.ty,
-            is_64: self.is_64,
-            is_null_equal: self.is_null_equal,
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn count(&self) -> usize {
-        self.count as usize
-    }
-
-    #[inline(always)]
-    pub(crate) fn sweep_owner(&self) -> Option<u64> {
-        self.sweep_owner
-    }
-
-    fn clear(&mut self) {
-        if self.count > 0 {
-            self.entries.fill(FixedKeyEntry::default());
-        }
-        self.id_to_key.clear();
-        self.dirty_slots.clear();
-        self.dirty_overflow = false;
-        self.null_id = NO_NUMBER;
-        self.null_row = NO_ROW;
-        self.count = 0;
-        self.sweep_owner = None;
-    }
-
-    /// Resets per-frame forward-sweep row markers in `O(active_in_frame)` when sparse, claiming
-    /// ownership for `owner`.
-    pub(crate) fn reset_sweep(&mut self, owner: u64) {
-        self.sweep_owner = Some(owner);
-        self.null_row = NO_ROW;
-        if self.dirty_overflow {
-            for entry in self.entries.iter_mut() {
-                entry.row = NO_ROW;
-            }
-            self.dirty_slots.clear();
-            self.dirty_overflow = false;
-        } else {
-            for &slot in self.dirty_slots.iter() {
-                if let Some(entry) = self.entries.get_mut(slot as usize) {
-                    entry.row = NO_ROW;
-                }
-            }
-            self.dirty_slots.clear();
-        }
-    }
-
-    #[inline(always)]
-    fn record_dirty(&mut self, slot: usize) {
-        if !self.dirty_overflow {
-            if self.dirty_slots.len() < (self.entries.len() >> 3).max(64) {
-                match self.dirty_slots.push(slot as u32) {
-                    Ok(()) => return,
-                    Err(_) => {
-                        let _ = crate::allocator::take_last_alloc_error();
-                    }
-                }
-            }
-            self.dirty_overflow = true;
-            self.dirty_slots.clear();
-        }
-    }
-
-    fn ensure_capacity(&mut self, extra: usize) -> KernelResult<()> {
-        let non_null = (self.count as usize).saturating_sub(usize::from(self.null_id != NO_NUMBER));
-        let needed = non_null.saturating_add(extra);
-        let cur = self.entries.len();
-        if cur > 0 && needed.saturating_mul(2) < cur {
-            return Ok(());
-        }
-        let min_cap = if cfg!(test) { 64 } else { 4_096 };
-        let new_cap = needed
-            .saturating_mul(2)
-            .saturating_add(1)
-            .max(min_cap)
-            .next_power_of_two();
-        let new_mask = new_cap - 1;
-        let new_shift = 64 - new_cap.trailing_zeros();
-        let alloc = self.entries.allocator().clone();
-        let mut new_entries = AcVec::new_in(alloc);
-        new_entries.resize(new_cap, FixedKeyEntry::default())?;
-        for &entry in self.entries.iter() {
-            if entry.id != NO_NUMBER {
-                let mut s = fixed_hash(entry.key, new_shift);
-                while new_entries[s].id != NO_NUMBER {
-                    s = (s + 1) & new_mask;
-                }
-                new_entries[s] = entry;
-            }
-        }
-        self.entries = new_entries;
-        self.mask = new_mask;
-        self.shift = new_shift;
-        self.dirty_overflow = true;
-        self.dirty_slots.clear();
-        Ok(())
-    }
-
-    #[inline(always)]
-    fn get_or_insert_null(&mut self, is_learning: bool) -> KernelResult<u32> {
-        if !self.is_null_equal {
-            return Ok(NO_NUMBER);
-        }
-        if self.null_id != NO_NUMBER {
-            return Ok(self.null_id);
-        }
-        if !is_learning {
-            return Ok(NO_NUMBER);
-        }
-        let id = self.count;
-        self.id_to_key.push(self.null_sentinel)?;
-        self.null_id = id;
-        self.count += 1;
-        Ok(id)
-    }
-
-    #[inline(always)]
-    fn lookup_or_insert(&mut self, key: i64, is_learning: bool) -> KernelResult<u32> {
-        if key == self.null_sentinel {
-            return self.get_or_insert_null(is_learning);
-        }
-        if self.entries.is_empty() {
-            if !is_learning {
-                return Ok(NO_NUMBER);
-            }
-            self.ensure_capacity(1)?;
-        }
-        let mut s = fixed_hash(key, self.shift);
-        loop {
-            // SAFETY: `s <= self.mask < self.entries.len()`.
-            let entry = unsafe { self.entries.get_unchecked(s) };
-            if entry.id == NO_NUMBER {
-                if !is_learning {
-                    return Ok(NO_NUMBER);
-                }
-                let id = self.count;
-                self.id_to_key.push(key)?;
-                self.count += 1;
-                // SAFETY: `s < self.entries.len()`.
-                unsafe {
-                    *self.entries.get_unchecked_mut(s) = FixedKeyEntry { key, id, row: NO_ROW };
-                }
-                return Ok(id);
-            }
-            if entry.key == key {
-                return Ok(entry.id);
-            }
-            s = (s + 1) & self.mask;
-        }
-    }
-
-    /// Reads `rows` left fixed-width keys directly into `out`.
-    ///
-    /// # Safety
-    /// As for [`KeyReader::read`].
-    unsafe fn read_left(
-        &mut self,
-        desc: &ColumnDesc,
-        rows: usize,
-        is_learning: bool,
-        tier: Tier,
-        out: &mut [u32],
-    ) -> KernelResult<Option<CellError>> {
-        if rows == 0 {
-            return Ok(None);
-        }
-        if is_learning {
-            self.ensure_capacity(rows)?;
-            self.id_to_key.reserve(rows)?;
-        }
-        if !self.is_64 {
-            if let Some(raw) = dense_i32_slice(desc, self.ty, rows) {
-                self.map_slice_i32(raw, is_learning, out)?;
-                return Ok(None);
-            }
-        } else if let Some(raw) = dense_i64_slice(desc, self.ty, rows) {
-            self.map_slice_i64(raw, is_learning, out)?;
-            return Ok(None);
-        }
-        for (chunk_idx, dst) in out.chunks_mut(READ_ROWS).enumerate() {
-            let first = chunk_idx * READ_ROWS;
-            let chunk_desc = if first == 0 {
-                *desc
-            } else {
-                column_from(desc, first)?
-            };
-            // SAFETY: forwarded to the caller.
-            unsafe { self.reader.read(&chunk_desc, 0, dst.len(), tier) }?;
-            let failure = self.reader.errors().iter().min_by_key(|e| e.row).copied();
-            let valid = failure.map_or(dst.len(), |e| e.row as usize);
-            if valid > 0 {
-                if is_learning {
-                    self.ensure_capacity(valid)?;
-                    self.id_to_key.reserve(valid)?;
-                }
-                let mut buf = [0i64; READ_ROWS];
-                if !self.is_64 {
-                    let vals = self.reader.vector().per_row::<i32>(dst.len())?;
-                    for (i, slot) in buf[..valid].iter_mut().enumerate() {
-                        *slot = vals.at(i) as i64;
-                    }
-                } else {
-                    let vals = self.reader.vector().per_row::<i64>(dst.len())?;
-                    for (i, slot) in buf[..valid].iter_mut().enumerate() {
-                        *slot = vals.at(i);
-                    }
-                }
-                for i in 0..valid {
-                    dst[i] = self.lookup_or_insert(buf[i], is_learning)?;
-                }
-            }
-            if let Some(error) = failure {
-                let row = first as u32 + error.row;
-                return Ok(Some(CellError { row, ..error }));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Reads right-frame fixed-width keys from `desc` into `numbers`.
-    ///
-    /// # Safety
-    /// As for [`KeyReader::read`].
-    unsafe fn read_frame(
-        &mut self,
-        desc: &ColumnDesc,
-        is_learning: bool,
-        tier: Tier,
-        numbers: &mut [u32],
-    ) -> KernelResult<()> {
-        let rows = numbers.len();
-        if rows == 0 {
-            return Ok(());
-        }
-        if is_learning {
-            self.ensure_capacity(rows)?;
-            self.id_to_key.reserve(rows)?;
-        }
-        if !self.is_64 {
-            if let Some(raw) = dense_i32_slice(desc, self.ty, rows) {
-                return self.map_slice_i32(raw, is_learning, numbers);
-            }
-        } else if let Some(raw) = dense_i64_slice(desc, self.ty, rows) {
-            return self.map_slice_i64(raw, is_learning, numbers);
-        }
-        for (chunk_idx, dst) in numbers.chunks_mut(READ_ROWS).enumerate() {
-            let first = chunk_idx * READ_ROWS;
-            let chunk_desc = if first == 0 {
-                *desc
-            } else {
-                column_from(desc, first)?
-            };
-            // SAFETY: forwarded to the caller.
-            unsafe { self.reader.read(&chunk_desc, 0, dst.len(), tier) }?;
-            if !self.reader.errors().is_empty() {
-                return Err(KernelError::invalid("a key of a table that failed"));
-            }
-            if is_learning {
-                self.ensure_capacity(dst.len())?;
-                self.id_to_key.reserve(dst.len())?;
-            }
-            let mut buf = [0i64; READ_ROWS];
-            let len = dst.len();
-            if !self.is_64 {
-                let vals = self.reader.vector().per_row::<i32>(len)?;
-                for (i, slot) in buf[..len].iter_mut().enumerate() {
-                    *slot = vals.at(i) as i64;
-                }
-            } else {
-                let vals = self.reader.vector().per_row::<i64>(len)?;
-                for (i, slot) in buf[..len].iter_mut().enumerate() {
-                    *slot = vals.at(i);
-                }
-            }
-            for (i, slot) in dst.iter_mut().enumerate() {
-                *slot = self.lookup_or_insert(buf[i], is_learning)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn map_slice_i32(
-        &mut self,
-        raw: &[i32],
-        is_learning: bool,
-        out: &mut [u32],
-    ) -> KernelResult<()> {
-        const PF: usize = 16;
-        let len = raw.len();
-        if !self.entries.is_empty() {
-            for i in 0..len {
-                if i + PF < len {
-                    let s = fixed_hash(raw[i + PF] as i64, self.shift);
-                    // SAFETY: `s <= self.mask < self.entries.len()`.
-                    prefetch_read(unsafe { self.entries.as_ptr().add(s) } as *const u8);
-                }
-                out[i] = self.lookup_or_insert(raw[i] as i64, is_learning)?;
-            }
-        } else {
-            for i in 0..len {
-                out[i] = self.lookup_or_insert(raw[i] as i64, is_learning)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn map_slice_i64(
-        &mut self,
-        raw: &[i64],
-        is_learning: bool,
-        out: &mut [u32],
-    ) -> KernelResult<()> {
-        const PF: usize = 16;
-        let len = raw.len();
-        if !self.entries.is_empty() {
-            for i in 0..len {
-                if i + PF < len {
-                    let s = fixed_hash(raw[i + PF], self.shift);
-                    // SAFETY: `s <= self.mask < self.entries.len()`.
-                    prefetch_read(unsafe { self.entries.as_ptr().add(s) } as *const u8);
-                }
-                out[i] = self.lookup_or_insert(raw[i], is_learning)?;
-            }
-        } else {
-            for i in 0..len {
-                out[i] = self.lookup_or_insert(raw[i], is_learning)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Sweeps right-frame `i32` keys `[start_row..start_row + raw.len())`, updating `entry.row`
-    /// in-place with 128-ahead prefetching. Returns `false` if learning had to stop due to key/memory cap.
-    pub(crate) fn sweep_right_i32(
-        &mut self,
-        raw: &[i32],
-        start_row: usize,
-        mut is_learning: bool,
-        max_learn_keys: usize,
-    ) -> bool {
-        const CHUNK: usize = 256;
-        const PF: usize = 128;
-        let mut is_complete = is_learning;
-        let mut offset = 0usize;
-        while offset < raw.len() {
-            let chunk = &raw[offset..(offset + CHUNK).min(raw.len())];
-            if is_learning {
-                let cant_learn = (self.count as usize) >= max_learn_keys
-                    || self.ensure_capacity(chunk.len()).is_err()
-                    || self.id_to_key.reserve(chunk.len()).is_err();
-                if cant_learn {
-                    let _ = crate::allocator::take_last_alloc_error();
-                    is_learning = false;
-                    is_complete = false;
-                }
-            }
-            if self.entries.is_empty() {
-                if self.is_null_equal {
-                    for (r, &v) in chunk.iter().enumerate() {
-                        if v == i32::MIN && self.null_id != NO_NUMBER {
-                            self.null_row = (start_row + offset + r) as u32;
-                        }
-                    }
-                }
-                offset += chunk.len();
-                continue;
-            }
-            let shift = self.shift;
-            let mask = self.mask;
-            let base = start_row + offset;
-            let clen = chunk.len();
-            for r in 0..clen {
-                if r + PF < clen {
-                    let s = fixed_hash(chunk[r + PF] as i64, shift);
-                    // SAFETY: `s <= mask < self.entries.len()`.
-                    prefetch_read(unsafe { self.entries.as_ptr().add(s) } as *const u8);
-                }
-                let k = chunk[r] as i64;
-                let row = (base + r) as u32;
-                if k == i32::MIN as i64 {
-                    if self.is_null_equal {
-                        if self.null_id == NO_NUMBER
-                            && is_learning
-                            && self.get_or_insert_null(true).is_err()
-                        {
-                            let _ = crate::allocator::take_last_alloc_error();
-                            is_learning = false;
-                            is_complete = false;
-                        }
-                        if self.null_id != NO_NUMBER {
-                            self.null_row = row;
-                        }
-                    }
-                    continue;
-                }
-                let mut s = fixed_hash(k, shift);
-                loop {
-                    // SAFETY: `s <= mask < self.entries.len()`.
-                    let entry = unsafe { self.entries.get_unchecked_mut(s) };
-                    if entry.id == NO_NUMBER {
-                        if is_learning {
-                            if (self.count as usize) < max_learn_keys {
-                                let id = self.count;
-                                if self.id_to_key.push(k).is_ok() {
-                                    self.count += 1;
-                                    *entry = FixedKeyEntry { key: k, id, row };
-                                    self.record_dirty(s);
-                                } else {
-                                    let _ = crate::allocator::take_last_alloc_error();
-                                    is_learning = false;
-                                    is_complete = false;
-                                }
-                            } else {
-                                is_learning = false;
-                                is_complete = false;
-                            }
-                        }
-                        break;
-                    }
-                    if entry.key == k {
-                        let was_empty = entry.row == NO_ROW;
-                        entry.row = row;
-                        if was_empty {
-                            self.record_dirty(s);
-                        }
-                        break;
-                    }
-                    s = (s + 1) & mask;
-                }
-            }
-            offset += clen;
-        }
-        is_complete
-    }
-
-    /// Sweeps right-frame `i64` keys `[start_row..start_row + raw.len())`, updating `entry.row`
-    /// in-place with 128-ahead prefetching. Returns `false` if learning had to stop due to key/memory cap.
-    pub(crate) fn sweep_right_i64(
-        &mut self,
-        raw: &[i64],
-        start_row: usize,
-        mut is_learning: bool,
-        max_learn_keys: usize,
-    ) -> bool {
-        const CHUNK: usize = 256;
-        const PF: usize = 128;
-        let mut is_complete = is_learning;
-        let mut offset = 0usize;
-        while offset < raw.len() {
-            let chunk = &raw[offset..(offset + CHUNK).min(raw.len())];
-            if is_learning {
-                let cant_learn = (self.count as usize) >= max_learn_keys
-                    || self.ensure_capacity(chunk.len()).is_err()
-                    || self.id_to_key.reserve(chunk.len()).is_err();
-                if cant_learn {
-                    let _ = crate::allocator::take_last_alloc_error();
-                    is_learning = false;
-                    is_complete = false;
-                }
-            }
-            if self.entries.is_empty() {
-                if self.is_null_equal {
-                    for (r, &v) in chunk.iter().enumerate() {
-                        if v == i64::MIN && self.null_id != NO_NUMBER {
-                            self.null_row = (start_row + offset + r) as u32;
-                        }
-                    }
-                }
-                offset += chunk.len();
-                continue;
-            }
-            let shift = self.shift;
-            let mask = self.mask;
-            let base = start_row + offset;
-            let clen = chunk.len();
-            for r in 0..clen {
-                if r + PF < clen {
-                    let s = fixed_hash(chunk[r + PF], shift);
-                    // SAFETY: `s <= mask < self.entries.len()`.
-                    prefetch_read(unsafe { self.entries.as_ptr().add(s) } as *const u8);
-                }
-                let k = chunk[r];
-                let row = (base + r) as u32;
-                if k == i64::MIN {
-                    if self.is_null_equal {
-                        if self.null_id == NO_NUMBER
-                            && is_learning
-                            && self.get_or_insert_null(true).is_err()
-                        {
-                            let _ = crate::allocator::take_last_alloc_error();
-                            is_learning = false;
-                            is_complete = false;
-                        }
-                        if self.null_id != NO_NUMBER {
-                            self.null_row = row;
-                        }
-                    }
-                    continue;
-                }
-                let mut s = fixed_hash(k, shift);
-                loop {
-                    // SAFETY: `s <= mask < self.entries.len()`.
-                    let entry = unsafe { self.entries.get_unchecked_mut(s) };
-                    if entry.id == NO_NUMBER {
-                        if is_learning {
-                            if (self.count as usize) < max_learn_keys {
-                                let id = self.count;
-                                if self.id_to_key.push(k).is_ok() {
-                                    self.count += 1;
-                                    *entry = FixedKeyEntry { key: k, id, row };
-                                    self.record_dirty(s);
-                                } else {
-                                    let _ = crate::allocator::take_last_alloc_error();
-                                    is_learning = false;
-                                    is_complete = false;
-                                }
-                            } else {
-                                is_learning = false;
-                                is_complete = false;
-                            }
-                        }
-                        break;
-                    }
-                    if entry.key == k {
-                        let was_empty = entry.row == NO_ROW;
-                        entry.row = row;
-                        if was_empty {
-                            self.record_dirty(s);
-                        }
-                        break;
-                    }
-                    s = (s + 1) & mask;
-                }
-            }
-            offset += clen;
-        }
-        is_complete
-    }
-
-    /// Returns the swept latest frame row for `key_id`, or [`NO_ROW`].
-    #[inline(always)]
-    pub(crate) fn sweep_row_of(&self, key_id: u32) -> u32 {
-        if key_id == self.null_id {
-            return self.null_row;
-        }
-        let Some(&k) = self.id_to_key.get(key_id as usize) else {
-            return NO_ROW;
-        };
-        if self.entries.is_empty() {
-            return NO_ROW;
-        }
-        let mut s = fixed_hash(k, self.shift);
-        loop {
-            // SAFETY: `s <= self.mask < self.entries.len()`.
-            let entry = unsafe { self.entries.get_unchecked(s) };
-            if entry.id == NO_NUMBER {
-                return NO_ROW;
-            }
-            if entry.key == k {
-                return entry.row;
-            }
-            s = (s + 1) & self.mask;
-        }
-    }
-
-    /// Number of distinct keys with an active sweep row in the current frame.
-    pub(crate) fn active_sweep_count(&self) -> usize {
-        let mut n = usize::from(self.null_id != NO_NUMBER && self.null_row != NO_ROW);
-        if !self.dirty_overflow {
-            for &slot in self.dirty_slots.iter() {
-                if let Some(e) = self.entries.get(slot as usize) {
-                    if e.id != NO_NUMBER && e.row != NO_ROW {
-                        n += 1;
-                    }
-                }
-            }
-        } else {
-            for e in self.entries.iter() {
-                if e.id != NO_NUMBER && e.row != NO_ROW {
-                    n += 1;
-                }
-            }
-        }
-        n
-    }
-
-    /// Visits every `(key_id, row)` pair recorded in the current frame sweep.
-    pub(crate) fn for_each_swept(
-        &self,
-        mut f: impl FnMut(u32, u32) -> KernelResult<()>,
-    ) -> KernelResult<()> {
-        if self.null_id != NO_NUMBER && self.null_row != NO_ROW {
-            f(self.null_id, self.null_row)?;
-        }
-        if !self.dirty_overflow {
-            for &slot in self.dirty_slots.iter() {
-                if let Some(e) = self.entries.get(slot as usize) {
-                    if e.id != NO_NUMBER && e.row != NO_ROW {
-                        f(e.id, e.row)?;
-                    }
-                }
-            }
-        } else {
-            for e in self.entries.iter() {
-                if e.id != NO_NUMBER && e.row != NO_ROW {
-                    f(e.id, e.row)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[inline(always)]
-    pub(crate) fn raw_key_of(&self, key_id: u32) -> Option<RawSearchKey> {
-        if key_id == self.null_id {
-            return Some(RawSearchKey::Null);
-        }
-        let &k = self.id_to_key.get(key_id as usize)?;
-        if self.is_64 {
-            Some(RawSearchKey::I64(k))
-        } else {
-            Some(RawSearchKey::U32(k as i32 as u32))
-        }
-    }
+    dense_slice::<u32>(desc, SqlType::SYMBOL, rows)
 }
 
 /// Maps raw or translated `SYMBOL` codes to direct key slots in one vectorizable pass.
@@ -1203,12 +388,10 @@ impl SimdTask for MapDirectSymbols<'_> {
 
 /// What one driver knows of the keys of its searches.
 pub struct SearchKeys {
-    /// `None` without a key, or when [`SearchKeys::direct`] / [`SearchKeys::direct_fixed`] handles the key.
+    /// `None` without a key, or when [`SearchKeys::direct`] handles the key.
     keys: Option<Box<Keys, QdbAllocator>>,
     /// Direct-code fast path for a single `SYMBOL` key on a table search.
     direct: Option<Box<DirectSymbol, QdbAllocator>>,
-    /// Direct flat hash-table fast path for a single `INT`/`LONG`/`DATE`/`TIMESTAMP` key.
-    direct_fixed: Option<Box<DirectFixed, QdbAllocator>>,
     /// The number of the key of each row of the left batch.
     left: AcVec<u32>,
     /// The key columns of the rows that the driver reads.
@@ -1225,7 +408,6 @@ impl Renew for SearchKeys {
         let Self {
             keys,
             direct,
-            direct_fixed,
             left,
             columns,
             left_rows,
@@ -1233,7 +415,7 @@ impl Renew for SearchKeys {
             tier: _,
         } = self;
         (*left_rows, *most) = (0, MIN_FORGOTTEN);
-        renew_all(&mut [keys, direct, direct_fixed, left, columns], excess);
+        renew_all(&mut [keys, direct, left, columns], excess);
     }
 }
 
@@ -1244,7 +426,6 @@ impl SearchKeys {
         Ok(Self {
             keys,
             direct: None,
-            direct_fixed: None,
             left: AcVec::new_in(allocator.clone()),
             columns: AcVec::new_in(allocator.clone()),
             left_rows: 0,
@@ -1253,8 +434,8 @@ impl SearchKeys {
         })
     }
 
-    /// Creates [`SearchKeys`] for a table search (`ASOF`, `LT`, `HORIZON`), enabling direct fast
-    /// paths for single `SYMBOL` or single fixed-width integer/time keys.
+    /// Creates [`SearchKeys`] for a table search (`ASOF`, `LT`, `HORIZON`), enabling the direct
+    /// fast path for a single `SYMBOL` key.
     pub fn new_for_table(spec: &TableKeySpec, allocator: &QdbAllocator) -> KernelResult<Self> {
         let tier = Tier::detect();
         if let Some(is_null_equal) = spec.single_symbol() {
@@ -1262,20 +443,6 @@ impl SearchKeys {
             return Ok(Self {
                 keys: None,
                 direct: Some(Box::try_new_in(direct, allocator.clone())?),
-                direct_fixed: None,
-                left: AcVec::new_in(allocator.clone()),
-                columns: AcVec::new_in(allocator.clone()),
-                left_rows: 0,
-                most: MIN_FORGOTTEN,
-                tier,
-            });
-        }
-        if let Some((ty, is_64, is_null_equal)) = spec.single_fixed() {
-            let direct_fixed = DirectFixed::new(ty, is_64, is_null_equal, allocator)?;
-            return Ok(Self {
-                keys: None,
-                direct: None,
-                direct_fixed: Some(Box::try_new_in(direct_fixed, allocator.clone())?),
                 left: AcVec::new_in(allocator.clone()),
                 columns: AcVec::new_in(allocator.clone()),
                 left_rows: 0,
@@ -1308,56 +475,6 @@ impl SearchKeys {
             .as_deref()
             .filter(|d| d.is_active)
             .map(DirectSymbol::info)
-    }
-
-    /// Returns direct-fixed metadata when this [`SearchKeys`] uses the direct integer/time fast path.
-    #[inline(always)]
-    pub(crate) fn direct_fixed_info(&self) -> Option<DirectFixedInfo> {
-        self.direct_fixed.as_deref().map(DirectFixed::info)
-    }
-
-    #[inline(always)]
-    pub(crate) fn direct_fixed(&self) -> Option<&DirectFixed> {
-        self.direct_fixed.as_deref()
-    }
-
-    #[inline(always)]
-    pub(crate) fn direct_fixed_mut(&mut self) -> Option<&mut DirectFixed> {
-        self.direct_fixed.as_deref_mut()
-    }
-
-    /// Returns the shared-segment key kind when this [`SearchKeys`] supports [`Table`] segment summaries.
-    #[inline(always)]
-    pub(crate) fn shared_segment_kind(&self) -> Option<SegmentKeyKind> {
-        if self.direct.as_deref().is_some_and(|d| d.is_active) {
-            Some(SegmentKeyKind::U32)
-        } else {
-            self.direct_fixed.as_deref().map(|df| {
-                if df.is_64 {
-                    SegmentKeyKind::I64
-                } else {
-                    SegmentKeyKind::U32
-                }
-            })
-        }
-    }
-
-    /// Converts a key ID back to its raw key value for shared [`Table`] segment lookups.
-    #[inline(always)]
-    pub(crate) fn raw_key_of(&self, key_id: u32) -> Option<RawSearchKey> {
-        if let Some(direct) = self.direct.as_deref().filter(|d| d.is_active) {
-            if direct.is_null_equal && key_id == direct.sym_count {
-                return Some(RawSearchKey::Null);
-            }
-            if key_id < direct.sym_count {
-                return Some(RawSearchKey::U32(key_id));
-            }
-            return None;
-        }
-        if let Some(df) = self.direct_fixed.as_deref() {
-            return df.raw_key_of(key_id);
-        }
-        None
     }
 
     /// Reads the keys of a left batch that looks for rows of `table`, and returns the error of
@@ -1406,19 +523,6 @@ impl SearchKeys {
                 let allocator = self.left.allocator().clone();
                 self.keys = Self::make_keys(spec, self.tier, &allocator)?;
             }
-        }
-        if let Some(df) = self.direct_fixed.as_deref_mut() {
-            let col_idx = *spec
-                .left
-                .first()
-                .ok_or_else(|| KernelError::invalid("a key without its column"))?;
-            let desc = columns
-                .get(col_idx as usize)
-                .ok_or_else(|| KernelError::invalid("a key without its column"))?;
-            // SAFETY: forwarded to the caller.
-            return unsafe {
-                df.read_left(desc, rows, is_learning, self.tier, &mut self.left[..rows])
-            };
         }
         let Self { keys, left, columns: own, tier, .. } = self;
         let (Some(keys), Some(shape)) = (keys, &spec.shape) else {
@@ -1478,13 +582,6 @@ impl SearchKeys {
             // SAFETY: forwarded to the caller.
             return unsafe { direct.read_frame(desc, self.tier, numbers) };
         }
-        if let Some(df) = self.direct_fixed.as_deref_mut() {
-            let desc = columns
-                .first()
-                .ok_or_else(|| KernelError::invalid("a key without its column"))?;
-            // SAFETY: forwarded to the caller.
-            return unsafe { df.read_frame(desc, is_learning, self.tier, numbers) };
-        }
         let (Some(keys), Some(shape)) = (&mut self.keys, &spec.shape) else {
             numbers.fill(0);
             return Ok(());
@@ -1506,9 +603,6 @@ impl SearchKeys {
                 return direct.info().key_count();
             }
             return self.keys.as_ref().map_or(0, |keys| keys.map.len());
-        }
-        if let Some(df) = self.direct_fixed.as_deref() {
-            return df.count();
         }
         self.keys.as_ref().map_or(1, |keys| keys.map.len())
     }
@@ -1547,9 +641,6 @@ impl SearchKeys {
         if let Some(direct) = self.direct.as_deref_mut() {
             direct.is_active = false;
             direct.sym_count = 0;
-        }
-        if let Some(df) = self.direct_fixed.as_deref_mut() {
-            df.clear();
         }
         self.left_rows = 0;
     }

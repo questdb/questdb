@@ -46,6 +46,7 @@ public final class RuntimeFilterSpec {
     private final Handle<RuntimeFilter> handle;
     private final boolean hasPruningConsumer;
     private final boolean isComposite;
+    private final boolean isPruningOnly;
     private final IntList joinKeyIndices;
     private final IntList keysNullEqual;
     private final String label;
@@ -59,7 +60,7 @@ public final class RuntimeFilterSpec {
         keyTypes.add(keyType);
         final IntList nullEqual = new IntList(1);
         nullEqual.add(1);
-        return new RuntimeFilterSpec(label, RuntimeFilterCatalog.Condition.ALWAYS, keyIndices, keyTypes, nullEqual, "b.k", "p.k", false);
+        return new RuntimeFilterSpec(label, RuntimeFilterCatalog.Condition.ALWAYS, keyIndices, keyTypes, nullEqual, "b.k", "p.k", false, false);
     }
 
     RuntimeFilterSpec(
@@ -70,7 +71,8 @@ public final class RuntimeFilterSpec {
             IntList keysNullEqual,
             String buildKeyText,
             String probeKeyText,
-            boolean hasPruningConsumer
+            boolean hasPruningConsumer,
+            boolean isPruningOnly
     ) {
         assert joinKeyIndices.size() > 0;
         assert joinKeyIndices.size() == buildKeyTypes.size();
@@ -83,6 +85,7 @@ public final class RuntimeFilterSpec {
         this.buildKeyText = buildKeyText;
         this.probeKeyText = probeKeyText;
         this.hasPruningConsumer = hasPruningConsumer;
+        this.isPruningOnly = isPruningOnly;
         this.isComposite = joinKeyIndices.size() > 1;
         this.handle = new Handle<>("runtime filter " + label);
     }
@@ -93,10 +96,14 @@ public final class RuntimeFilterSpec {
             sink.put(" -> ").put(probeKeyText);
         } else {
             sink.put(" [");
-            if (!isComposite) {
-                sink.put("min/max, ");
+            if (isPruningOnly) {
+                sink.put("min/max]");
+            } else {
+                if (!isComposite) {
+                    sink.put("min/max, ");
+                }
+                sink.put("bloom]");
             }
-            sink.put("bloom]");
         }
     }
 
@@ -134,6 +141,10 @@ public final class RuntimeFilterSpec {
 
     public boolean hasPruningConsumer() {
         return hasPruningConsumer;
+    }
+
+    public boolean isPruningOnly() {
+        return isPruningOnly;
     }
 
     public boolean isActiveFor(boolean isMasterBuilt) {

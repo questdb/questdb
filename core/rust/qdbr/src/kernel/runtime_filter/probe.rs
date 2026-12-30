@@ -209,7 +209,7 @@ impl ProbeScratch {
     }
 }
 
-trait MaskSink {
+pub(super) trait MaskSink {
     fn has_errors(&self) -> bool;
     fn emit<S: Simd>(&mut self, simd: S, mask: u64, base: usize, len: usize);
 }
@@ -244,9 +244,9 @@ impl MaskSink for RowSink<'_, '_> {
     }
 }
 
-struct BitSink<'a> {
-    out_bits: &'a mut [u64],
-    passed: usize,
+pub(super) struct BitSink<'a> {
+    pub(super) out_bits: &'a mut [u64],
+    pub(super) passed: usize,
 }
 impl MaskSink for BitSink<'_> {
     #[inline(always)]
@@ -261,12 +261,37 @@ impl MaskSink for BitSink<'_> {
     }
 }
 
-struct ProbeCtx<'a, M: MaskSink> {
-    data: &'a FilterData,
-    pass_null: bool,
-    sink: &'a mut M,
-    words: &'a mut Words,
-    hashes: &'a mut [u64; CHUNK],
+pub(super) struct ProbeCtx<'a, M: MaskSink> {
+    pub(super) data: &'a FilterData,
+    pub(super) pass_null: bool,
+    pub(super) sink: &'a mut M,
+    pub(super) words: &'a mut Words,
+    pub(super) hashes: &'a mut [u64; CHUNK],
+}
+
+#[inline(always)]
+fn pack_sparse_positions(in_range: &[u64; 4], n_words: usize, pos: &mut [u16; 32]) -> usize {
+    let mut k = 0usize;
+    for (w, &ir) in in_range[..n_words].iter().enumerate() {
+        let (mut rem, w_off) = (ir, w * WORD);
+        while rem != 0 {
+            let idx = w_off + rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            // SAFETY: caller ensures total set bits <= 32.
+            unsafe { *pos.get_unchecked_mut(k) = idx as u16 };
+            k += 1;
+        }
+    }
+    k
+}
+
+#[inline(always)]
+fn bloom_sparse_limit(bloom: &WordBloom, n_words: usize) -> usize {
+    if bloom.needs_prefetch() {
+        8 * n_words
+    } else {
+        4 * n_words
+    }
 }
 
 impl<M: MaskSink> ProbeCtx<'_, M> {
@@ -289,24 +314,14 @@ impl<M: MaskSink> ProbeCtx<'_, M> {
             }
             return;
         }
-        let sparse_limit = if bloom.needs_prefetch() {
-            8 * n_words
-        } else {
-            4 * n_words
-        };
-        if (total_cand as usize) <= sparse_limit {
-            let (mut packed_pos, mut k) = ([0u16; 32], 0usize);
-            for (w, &ir) in in_range[..n_words].iter().enumerate() {
-                let (mut rem, w_off) = (ir, w * WORD);
-                while rem != 0 {
-                    let idx = w_off + rem.trailing_zeros() as usize;
-                    rem &= rem - 1;
-                    // SAFETY: `idx < chunk_len` and `k < total_cand <= 32`.
-                    unsafe {
-                        *self.words.0.get_unchecked_mut(k) = chunk.get_unchecked(idx).to_u64();
-                        *packed_pos.get_unchecked_mut(k) = idx as u16;
-                    }
-                    k += 1;
+        if (total_cand as usize) <= bloom_sparse_limit(bloom, n_words) {
+            let mut packed_pos = [0u16; 32];
+            let k = pack_sparse_positions(in_range, n_words, &mut packed_pos);
+            for i in 0..k {
+                // SAFETY: `packed_pos[i] < chunk_len` and `i < k <= 32`.
+                unsafe {
+                    let idx = *packed_pos.get_unchecked(i) as usize;
+                    *self.words.0.get_unchecked_mut(i) = chunk.get_unchecked(idx).to_u64();
                 }
             }
             self.words.pad(k);
@@ -659,270 +674,6 @@ impl RuntimeFilter {
         Ok(count)
     }
 
-    #[cfg(test)]
-    fn begin_dict_probe(
-        &self,
-        probe_ty: SqlType,
-        count: usize,
-        out_bits: &mut [u64],
-    ) -> KernelResult<Result<&FilterData, usize>> {
-        if !self.spec.is_single_key() {
-            return Err(KernelError::invalid(
-                "dictionary slice probe requires a single-key runtime filter",
-            ));
-        }
-        if !are_key_types_compatible(self.spec.primary_type(), probe_ty) {
-            return Err(KernelError::invalid(format!(
-                "incompatible dictionary probe type {probe_ty} for filter key type {}",
-                self.spec.primary_type()
-            )));
-        }
-        let words_needed = count.div_ceil(64);
-        if out_bits.len() < words_needed {
-            return Err(KernelError::invalid(format!(
-                "output bitmask ({} words) smaller than required ({words_needed})",
-                out_bits.len()
-            )));
-        }
-        match self.state() {
-            FilterState::Unbuilt => Err(KernelError::invalid("probing an unbuilt runtime filter")),
-            FilterState::Empty => {
-                out_bits[..words_needed].fill(0);
-                Ok(Err(0))
-            }
-            FilterState::Bypassed => {
-                out_bits[..count / 64].fill(u64::MAX);
-                if !count.is_multiple_of(64) {
-                    out_bits[count / 64] = first_rows(count % 64);
-                }
-                Ok(Err(count))
-            }
-            // SAFETY: `state` Acquire load observed publication.
-            FilterState::Ready | FilterState::MinMaxOnly => {
-                Ok(Ok(unsafe { self.published_data() }))
-            }
-        }
-    }
-
-    #[cfg(test)]
-    unsafe fn probe_raw_bits(
-        &self,
-        probe_ty: SqlType,
-        ptr: *const u8,
-        count: usize,
-        out_bits: &mut [u64],
-    ) -> KernelResult<usize> {
-        let data = match self.begin_dict_probe(probe_ty, count, out_bits)? {
-            Ok(d) => d,
-            Err(n) => return Ok(n),
-        };
-        let (mut words, mut hashes, mut sink) =
-            (Words::new(), [0u64; CHUNK], BitSink { out_bits, passed: 0 });
-        let ctx = ProbeCtx {
-            data,
-            pass_null: self.spec.primary_is_null_equal() && data.has_null,
-            sink: &mut sink,
-            words: &mut words,
-            hashes: &mut hashes,
-        };
-        // SAFETY: forwarded to caller.
-        unsafe {
-            probe_typed_raw_slice(
-                self.tier,
-                ctx,
-                self.spec.primary_type(),
-                probe_ty,
-                ptr,
-                count,
-            )
-        };
-        Ok(sink.passed)
-    }
-
-    #[cfg(test)]
-    pub fn probe_i32_slice(
-        &self,
-        probe_ty: SqlType,
-        values: &[i32],
-        out_bits: &mut [u64],
-    ) -> KernelResult<usize> {
-        if !matches!(
-            probe_ty.tag(),
-            tag::BOOLEAN
-                | tag::BYTE
-                | tag::SHORT
-                | tag::CHAR
-                | tag::INT
-                | tag::IPV4
-                | tag::DECIMAL8
-                | tag::DECIMAL16
-                | tag::DECIMAL32
-                | tag::GEOBYTE
-                | tag::GEOSHORT
-                | tag::GEOINT
-        ) {
-            return Err(KernelError::invalid(format!(
-                "probe_i32_slice does not accept type {probe_ty}"
-            )));
-        }
-        let data = match self.begin_dict_probe(probe_ty, values.len(), out_bits)? {
-            Ok(d) => d,
-            Err(n) => return Ok(n),
-        };
-        let (mut words, mut hashes, mut sink) =
-            (Words::new(), [0u64; CHUNK], BitSink { out_bits, passed: 0 });
-        let ctx = ProbeCtx {
-            data,
-            pass_null: self.spec.primary_is_null_equal() && data.has_null,
-            sink: &mut sink,
-            words: &mut words,
-            hashes: &mut hashes,
-        };
-        match probe_ty.tag() {
-            tag::BOOLEAN => {
-                let (pf, pt) = (
-                    probe_single_i64_scalar(data, 0),
-                    probe_single_i64_scalar(data, 1),
-                );
-                for (w, ch) in values.chunks(WORD).enumerate() {
-                    let m = ch.iter().enumerate().fold(0u64, |acc, (i, &v)| {
-                        acc | ((if v != 0 { pt } else { pf } as u64) << i)
-                    });
-                    sink.out_bits[w] = m;
-                    sink.passed += m.count_ones() as usize;
-                }
-            }
-            tag::CHAR | tag::IPV4 => dispatch(
-                self.tier,
-                SliceTaskU32(ctx, unsafe {
-                    slice::from_raw_parts(values.as_ptr() as *const u32, values.len())
-                }),
-            ),
-            t => {
-                let (null_s, pn) = match t {
-                    tag::BYTE | tag::SHORT => (None, false),
-                    tag::DECIMAL8 => (Some(i8::MIN as i32), ctx.pass_null),
-                    tag::DECIMAL16 => (Some(i16::MIN as i32), ctx.pass_null),
-                    tag::INT | tag::DECIMAL32 => (Some(nulls::INT), ctx.pass_null),
-                    _ => (Some(-1), ctx.pass_null),
-                };
-                dispatch(
-                    self.tier,
-                    SliceTaskI32(ProbeCtx { pass_null: pn, ..ctx }, values, null_s),
-                );
-            }
-        }
-        Ok(sink.passed)
-    }
-
-    #[cfg(test)]
-    pub fn probe_i64_slice(
-        &self,
-        probe_ty: SqlType,
-        values: &[i64],
-        out_bits: &mut [u64],
-    ) -> KernelResult<usize> {
-        if !matches!(
-            probe_ty.tag(),
-            tag::LONG | tag::DATE | tag::TIMESTAMP | tag::DECIMAL64 | tag::GEOLONG
-        ) {
-            return Err(KernelError::invalid(format!(
-                "probe_i64_slice does not accept type {probe_ty}"
-            )));
-        }
-        unsafe {
-            self.probe_raw_bits(
-                probe_ty,
-                values.as_ptr() as *const u8,
-                values.len(),
-                out_bits,
-            )
-        }
-    }
-
-    #[cfg(test)]
-    pub fn probe_f32_slice(&self, values: &[f32], out_bits: &mut [u64]) -> KernelResult<usize> {
-        unsafe {
-            self.probe_raw_bits(
-                SqlType::FLOAT,
-                values.as_ptr() as *const u8,
-                values.len(),
-                out_bits,
-            )
-        }
-    }
-
-    #[cfg(test)]
-    pub fn probe_f64_slice(&self, values: &[f64], out_bits: &mut [u64]) -> KernelResult<usize> {
-        unsafe {
-            self.probe_raw_bits(
-                SqlType::DOUBLE,
-                values.as_ptr() as *const u8,
-                values.len(),
-                out_bits,
-            )
-        }
-    }
-
-    #[cfg(test)]
-    pub fn probe_utf8_slices(
-        &self,
-        values: &[Option<&[u8]>],
-        out_bits: &mut [u64],
-    ) -> KernelResult<usize> {
-        let data = match self.begin_dict_probe(SqlType::VARCHAR, values.len(), out_bits)? {
-            Ok(d) => d,
-            Err(n) => return Ok(n),
-        };
-        let (pass_null, bloom, mut passed) = (
-            self.spec.primary_is_null_equal() && data.has_null,
-            data.bloom.is_active().then_some(&data.bloom),
-            0,
-        );
-        for (w, ch) in values.chunks(WORD).enumerate() {
-            let m = ch.iter().enumerate().fold(0u64, |acc, (i, item)| {
-                let hit = match item {
-                    None => pass_null,
-                    Some(b) if data.has_non_null => {
-                        match_utf8_bytes(b, &data.minmax, &data.exact_values, bloom)
-                    }
-                    Some(_) => false,
-                };
-                acc | ((hit as u64) << i)
-            });
-            out_bits[w] = m;
-            passed += m.count_ones() as usize;
-        }
-        Ok(passed)
-    }
-
-    #[cfg(test)]
-    pub fn probe_fixed_bytes_slice(
-        &self,
-        probe_ty: SqlType,
-        elem_width: usize,
-        bytes: &[u8],
-        out_bits: &mut [u64],
-    ) -> KernelResult<usize> {
-        if !matches!(
-            probe_ty.tag(),
-            tag::DECIMAL128
-                | tag::UUID
-                | tag::LONG128
-                | tag::INTERVAL
-                | tag::DECIMAL256
-                | tag::LONG256
-        ) || elem_width == 0
-            || !bytes.len().is_multiple_of(elem_width)
-            || probe_ty.fixed_width() != Some(elem_width)
-        {
-            return Err(KernelError::invalid(format!(
-                "invalid fixed-width slice for type {probe_ty} width {elem_width}"
-            )));
-        }
-        unsafe { self.probe_raw_bits(probe_ty, bytes.as_ptr(), bytes.len() / elem_width, out_bits) }
-    }
-
     #[allow(clippy::too_many_arguments)]
     unsafe fn probe_single(
         &self,
@@ -1240,25 +991,14 @@ fn eval_prehashed_bloom<S: Simd, M: MaskSink>(
         }
         return;
     }
-    let sparse_limit = if bloom.needs_prefetch() {
-        8 * n_words
-    } else {
-        4 * n_words
-    };
-    if (total_cand as usize) <= sparse_limit {
-        let (mut ph, mut pp, mut k) = ([0u64; 32], [0u16; 32], 0usize);
-        for (w, &ir) in in_range[..n_words].iter().enumerate() {
-            let (mut rem, w_off) = (ir, w * WORD);
-            while rem != 0 {
-                let idx = w_off + rem.trailing_zeros() as usize;
-                rem &= rem - 1;
-                // SAFETY: `idx < chunk_len <= hashes.len()` and `k < total_cand <= 32`.
-                unsafe {
-                    *ph.get_unchecked_mut(k) = *hashes.get_unchecked(idx);
-                    *pp.get_unchecked_mut(k) = idx as u16;
-                }
-                k += 1;
-            }
+    if (total_cand as usize) <= bloom_sparse_limit(bloom, n_words) {
+        let (mut ph, mut pp) = ([0u64; 32], [0u16; 32]);
+        let k = pack_sparse_positions(in_range, n_words, &mut pp);
+        for i in 0..k {
+            // SAFETY: `pp[i] < chunk_len <= hashes.len()` and `i < k <= 32`.
+            unsafe {
+                *ph.get_unchecked_mut(i) = *hashes.get_unchecked(*pp.get_unchecked(i) as usize)
+            };
         }
         emit_bloom_masks(
             simd,
@@ -1283,22 +1023,19 @@ macro_rules! probe_int_core {
     ($simd:expr, $ctx:expr, $values:expr, $bounds:expr, $null_u:expr, $unsigned:ty, $vec:ty, $lanes:literal, $bitset_fn:ident $(, $bs_null:expr)?) => {{
         let (mut ctx, total) = ($ctx, $values.len());
         if ctx.data.has_non_null && ctx.data.exact_bitset.is_active() {
-            if let Some(reg) = ctx.data.exact_bitset.reg_bitset::<S>() {
-                let mut base = 0;
-                while base < total {
-                    let len = WORD.min(total - base);
-                    let m = ctx.data.exact_bitset.$bitset_fn($simd, Some(&reg), &$values[base..base + len], $($bs_null,)? ctx.pass_null);
-                    ctx.sink.emit($simd, m, base, len);
-                    base += len;
-                }
-            } else {
-                let mut base = 0;
-                while base < total {
-                    let len = WORD.min(total - base);
-                    let m = ctx.data.exact_bitset.$bitset_fn($simd, None, &$values[base..base + len], $($bs_null,)? ctx.pass_null);
-                    ctx.sink.emit($simd, m, base, len);
-                    base += len;
-                }
+            let reg = ctx.data.exact_bitset.reg_bitset::<S>();
+            let mut base = 0;
+            while base < total {
+                let len = WORD.min(total - base);
+                let m = ctx.data.exact_bitset.$bitset_fn(
+                    $simd,
+                    reg.as_ref(),
+                    &$values[base..base + len],
+                    $($bs_null,)?
+                    ctx.pass_null,
+                );
+                ctx.sink.emit($simd, m, base, len);
+                base += len;
             }
             return;
         }
@@ -1366,7 +1103,11 @@ macro_rules! probe_int_core {
 
 macro_rules! impl_int_probe {
     (signed, $task:ident, $signed:ty, $unsigned:ty, $vec:ty, $lanes:literal, $bitset_fn:ident) => {
-        struct $task<'a, M: MaskSink>(ProbeCtx<'a, M>, &'a [$signed], Option<$signed>);
+        pub(super) struct $task<'a, M: MaskSink>(
+            pub(super) ProbeCtx<'a, M>,
+            pub(super) &'a [$signed],
+            pub(super) Option<$signed>,
+        );
         impl<M: MaskSink> SimdTask for $task<'_, M> {
             type Output = ();
             #[inline(always)]
@@ -1416,7 +1157,10 @@ macro_rules! impl_int_probe {
         }
     };
     (unsigned, $task:ident, $unsigned:ty, $vec:ty, $lanes:literal, $bitset_fn:ident) => {
-        struct $task<'a, M: MaskSink>(ProbeCtx<'a, M>, &'a [$unsigned]);
+        pub(super) struct $task<'a, M: MaskSink>(
+            pub(super) ProbeCtx<'a, M>,
+            pub(super) &'a [$unsigned],
+        );
         impl<M: MaskSink> SimdTask for $task<'_, M> {
             type Output = ();
             #[inline(always)]
@@ -2048,7 +1792,7 @@ impl<M: MaskSink> SimdTask for ProbeOtherTask<'_, M> {
     }
 }
 
-unsafe fn probe_typed_raw_slice<M: MaskSink>(
+pub(super) unsafe fn probe_typed_raw_slice<M: MaskSink>(
     tier: Tier,
     ctx: ProbeCtx<'_, M>,
     filter_ty: SqlType,
@@ -2174,7 +1918,7 @@ fn probe_typed_vector<M: MaskSink>(
 }
 
 #[inline(always)]
-fn probe_single_i64_scalar(data: &FilterData, v: i64) -> bool {
+pub(super) fn probe_single_i64_scalar(data: &FilterData, v: i64) -> bool {
     if !data.has_non_null {
         return false;
     }

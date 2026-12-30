@@ -320,6 +320,22 @@ public final class FrameReader implements TimeSlave {
         return table.getMetadata();
     }
 
+    long getRowCount() {
+        return table.getRowCount();
+    }
+
+    int getWorkerCount() {
+        return table.getWorkerCount();
+    }
+
+    FrameTable.MorselWait newMorselWait() {
+        return table.newMorselWait();
+    }
+
+    void wakeMorselWaiters() {
+        table.wakeMorselWaiters();
+    }
+
     boolean isLimited() {
         return isLimited;
     }

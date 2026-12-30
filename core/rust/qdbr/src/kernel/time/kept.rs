@@ -216,7 +216,8 @@ impl KeptRows {
 
     /// Keeps the first rows of a batch, at most [`BATCH_ROWS`], one for each of `times`. A
     /// byte of `lasting` that is not 0 promises that the texts of its column last as long as
-    /// the rows.
+    /// the rows. Rolls back `rows`, `times`, and `failed` cleanly on error so partial writes
+    /// never leave torn state.
     ///
     /// # Safety
     /// As for [`ColumnReader::read`]. The dictionaries last as long as the rows.
@@ -227,20 +228,60 @@ impl KeptRows {
         lasting: &[u8],
     ) -> KernelResult<()> {
         let (first, rows) = (self.len(), times.len());
-        let len = first + rows;
-        if len > self.times.capacity() && self.times.allocator().query_limit().is_none() {
-            let target = len.max(self.times.capacity().saturating_mul(2));
-            self.times
-                .reserve(target.saturating_sub(self.times.len()))?;
+        let was_failed_empty = self.failed.is_empty();
+        let res = (|| {
+            let len = first + rows;
+            if len > self.times.capacity() && self.times.allocator().query_limit().is_none() {
+                let target = len.max(self.times.capacity().saturating_mul(2));
+                self.times
+                    .reserve(target.saturating_sub(self.times.len()))?;
+            }
+            self.times.extend(times)?;
+            self.add(rows)?;
+            let addresses = room_for(rows, &mut self.addresses)?;
+            for (at, address) in addresses.iter_mut().enumerate() {
+                *address = self.rows.row(first + at);
+            }
+            // SAFETY: forwarded to the caller.
+            unsafe { self.write(rows, |column| column_of(columns, column), lasting, false) }
+        })();
+        if res.is_err() {
+            self.times.truncate(first);
+            self.rows.truncate(first);
+            if was_failed_empty {
+                self.failed.clear();
+                self.errors.clear();
+            } else {
+                self.rollback_failed_at(first);
+            }
         }
-        self.times.extend(times)?;
-        self.add(rows)?;
-        let addresses = room_for(rows, &mut self.addresses)?;
-        for (at, address) in addresses.iter_mut().enumerate() {
-            *address = self.rows.row(first + at);
+        res
+    }
+
+    /// Truncates the tail back to `len` rows, preserving sorted `failed` metadata.
+    pub fn truncate_tail(&mut self, len: usize) {
+        if len >= self.rows.len() && len >= self.times.len() {
+            return;
         }
-        // SAFETY: forwarded to the caller.
-        unsafe { self.write(rows, |column| column_of(columns, column), lasting, false) }
+        self.times.truncate(len);
+        self.rows.truncate(len);
+        self.rollback_failed_at(len);
+    }
+
+    fn rollback_failed_at(&mut self, len: usize) {
+        if self.failed.is_empty() || self.layout.stride() == 0 {
+            return;
+        }
+        if len == 0 {
+            self.failed.clear();
+            self.errors.clear();
+            return;
+        }
+        self.failed.sort();
+        self.failed.truncate_from(self.rows.row(len));
+        if self.failed.is_empty() {
+            self.errors.clear();
+        }
     }
 
     /// Writes the rows `rows` of a batch to the rows `places`, in the place of others that
@@ -598,6 +639,19 @@ impl KeptRows {
     /// The bytes that the texts take, those of dropped rows included, but not the new ones.
     pub fn text_bytes(&self) -> usize {
         self.texts.as_ref().map_or(0, |texts| texts.arena().taken())
+    }
+
+    /// Approximate bytes held by fixed row storage, timestamps, and copied variable-size texts.
+    pub fn memory_bytes(&self) -> usize {
+        self.rows
+            .capacity()
+            .saturating_mul(self.layout.stride())
+            .saturating_add(
+                self.times
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<i64>()),
+            )
+            .saturating_add(self.text_bytes())
     }
 
     /// Drops the new texts, but for those of `rows`, some of which may come again.
@@ -1164,5 +1218,119 @@ mod tests {
                 assert_eq!(dst, expected, "tier={} len={len}", tier.isa().name());
             }
         }
+    }
+
+    #[test]
+    fn kept_rows_push_oom_rollback_preserves_existing_failed_cells_without_poisoning() {
+        use crate::kernel::expr::input::layout;
+
+        let make_varchar = |rows: usize, payload_len: usize| -> (Vec<u8>, Vec<u8>, ColumnDesc) {
+            let mut aux = Vec::with_capacity(rows * 16);
+            let mut data = Vec::with_capacity(rows * payload_len);
+            let text = vec![b'a'; payload_len];
+            for _ in 0..rows {
+                let offset = data.len() as u64;
+                data.extend_from_slice(&text);
+                // Non-inlined VARCHAR header (bit 0 = 0, bit 1 = ascii, bit 2 = not null, len << 4).
+                let header = ((payload_len as u32) << 4) | 0b0010;
+                aux.extend_from_slice(&header.to_le_bytes());
+                aux.extend_from_slice(&text[..6]);
+                aux.extend_from_slice(&offset.to_le_bytes()[..6]);
+            }
+            let desc = ColumnDesc {
+                layout: layout::VARCHAR,
+                ty: SqlType::VARCHAR.code(),
+                data: data.as_ptr() as u64,
+                data_size: data.len() as u64,
+                aux: aux.as_ptr() as u64,
+                aux_size: aux.len() as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            };
+            (aux, data, desc)
+        };
+
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        let alloc = tas.allocator();
+        let mut kept =
+            KeptRows::new(&[(0, SqlType::LONG), (1, SqlType::VARCHAR)], &[], &alloc).unwrap();
+
+        // Push 60 rows with lasting=1 (so SharedTexts is NOT allocated yet) and truncate to 40
+        // so `times`, `rows`, `addresses`, and `writer` already hold capacity for 60 rows.
+        let vals1: Vec<i64> = (0..60i64).collect();
+        let times1: Vec<i64> = (0..60i64).map(|i| 1_000 + i * 10).collect();
+        let (_aux1, _data1, vc1) = make_varchar(60, 16);
+        let cols1 = [dense(SqlType::LONG, &vals1), vc1];
+        unsafe { kept.push(&cols1, times1.iter().copied(), &[1, 1]) }.unwrap();
+        kept.truncate_tail(40);
+        assert_eq!(kept.len(), 40);
+
+        // Pre-populate failed cells on rows 5, 15, and 35 (6 cells total; AcVec cap >= 8).
+        let existing_errs = [
+            CellError { row: 5, ..CellError::default() },
+            CellError { row: 15, ..CellError::default() },
+            CellError { row: 35, ..CellError::default() },
+        ];
+        unsafe { kept.fail(&existing_errs) }.unwrap();
+        assert_eq!(kept.failed().iter().count(), 6);
+
+        // Build a second batch of 10 rows where col 0 records a new failed cell on row 3 (row 43)
+        // and col 1 (`lasting = 0`) triggers OOM allocating `SharedTexts` at 0 headroom!
+        let vals2: Vec<i64> = (40..50i64).collect();
+        let times2: Vec<i64> = (40..50i64).map(|i| 1_000 + i * 10).collect();
+        let col0_err = [CellError { row: 3, ..CellError::default() }];
+        let mut col0_desc = dense(SqlType::LONG, &vals2);
+        col0_desc.errors = col0_err.as_ptr() as u64;
+        col0_desc.error_count = col0_err.len() as u64;
+        let (_aux2, _data2, vc2) = make_varchar(10, 4_096);
+        let cols2 = [col0_desc, vc2];
+
+        // Tighten limit to 0 bytes headroom so `SharedTexts::new` (and any allocating rollback) OOMs.
+        tas.set_tracker_limit(tas.rss_mem_used());
+        let err = unsafe { kept.push(&cols2, times2.iter().copied(), &[0, 0]) }
+            .expect_err("second batch must hit OOM in SharedTexts");
+        assert!(err.is_out_of_memory(), "expected OOM, got {err}");
+        let _ = crate::allocator::take_last_alloc_error();
+        tas.set_tracker_limit(usize::MAX);
+
+        // Verify rollback left `kept` untorn with ZERO sentinel `u64::MAX` rows in `failed`.
+        assert_eq!(kept.len(), 40);
+        let cutoff = kept.rows.row(40);
+        let surviving: Vec<_> = kept.failed().iter().collect();
+        assert_eq!(surviving.len(), 6, "rolled-back row 43 must be truncated");
+        assert!(
+            surviving
+                .iter()
+                .all(|c| c.row < cutoff && c.row != u64::MAX),
+            "poison or rolled-back row leaked into failed cells: {surviving:?}"
+        );
+        for r in [5u32, 15, 35] {
+            let addr = kept.row(r);
+            assert!(kept.failed().find(addr, 0).is_some());
+            assert!(kept.failed().find(addr, 1).is_some());
+        }
+
+        // Subsequent `keep_errors` and `forget` MUST succeed without overflow/OOB panic.
+        kept.keep_errors(|r| r != 15).unwrap();
+        assert_eq!(kept.failed().iter().count(), 4);
+        assert!(kept.failed().find(kept.row(15), 0).is_none());
+
+        let mut keep_ref = 5u32;
+        let gone = kept.forget(30, 1, |f| f(&mut keep_ref)).unwrap();
+        assert_eq!(gone, 29);
+        assert_eq!(keep_ref, 0);
+        // Row 5 moved to 0; row 35 moved to 1 + (35 - 30) = 6.
+        assert!(kept.failed().find(kept.row(0), 0).is_some());
+        assert!(kept.failed().find(kept.row(6), 0).is_some());
+        assert_eq!(kept.failed().iter().count(), 4);
+
+        // Zero-stride `KeptRows` rollback must also be safe.
+        let mut empty_layout = KeptRows::new(&[], &[], &alloc).unwrap();
+        unsafe { empty_layout.push(&[], (0..10i32).map(i64::from), &[]) }.unwrap();
+        empty_layout.truncate_tail(4);
+        assert_eq!(empty_layout.len(), 4);
+
+        drop((empty_layout, kept, alloc));
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

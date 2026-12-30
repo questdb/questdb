@@ -229,6 +229,9 @@ public final class JoinBuild implements ExecutionMemory.Kept, PipelineSink, Segm
                     if (rf.getSpec().hasPruningConsumer()) {
                         flags |= NativeRuntimeFilters.BUILD_HINT_HAS_PRUNING;
                     }
+                    if (rf.getSpec().isPruningOnly()) {
+                        flags |= NativeRuntimeFilters.BUILD_HINT_MINMAX_ONLY;
+                    }
                     rf.setBuildHints(bound, flags);
                 }
             }

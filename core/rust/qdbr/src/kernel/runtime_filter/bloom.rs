@@ -149,8 +149,8 @@ impl Table {
 
 /// Power-of-two array of 64-bit words, each holding all 6 Bloom bits for its keys.
 pub struct WordBloom {
-    words: Block,
-    active_words: usize,
+    pub(super) words: Block,
+    pub(super) active_words: usize,
 }
 
 impl Renew for WordBloom {
@@ -175,17 +175,6 @@ impl WordBloom {
                 .next_power_of_two()
                 .clamp(MIN_BLOOM_WORDS, MAX_BLOOM_WORDS)
         })
-    }
-
-    #[cfg(test)]
-    pub fn try_new(n: usize, a: &QdbAllocator) -> Option<Self> {
-        let mut b = Self::empty(a);
-        b.prepare_with_budget(n, a, usize::MAX).then_some(b)
-    }
-
-    #[cfg(test)]
-    pub fn prepare(&mut self, n: usize, a: &QdbAllocator) -> bool {
-        self.prepare_with_budget(n, a, usize::MAX)
     }
 
     pub fn prepare_with_budget(
@@ -248,26 +237,6 @@ impl WordBloom {
         Some(Table { words: self.words.ptr() as *mut u64, last })
     }
 
-    #[cfg(test)]
-    pub fn words(&self) -> &[u64] {
-        if self.active_words == 0 {
-            &[]
-        } else {
-            // SAFETY: `prepare_with_budget` zeroed `active_words` words.
-            unsafe { slice::from_raw_parts(self.words.ptr() as *const u64, self.active_words) }
-        }
-    }
-
-    #[cfg(test)]
-    pub fn insert_hash(&mut self, h: u64) {
-        self.insert_hashes(&[h]);
-    }
-
-    #[cfg(test)]
-    pub fn insert_hash_atomic(&self, h: u64) {
-        self.insert_hashes_atomic(&[h]);
-    }
-
     #[inline(always)]
     pub fn insert_hashes(&mut self, hashes: &[u64]) {
         self.insert_hashes_inner::<false>(hashes);
@@ -297,19 +266,6 @@ impl WordBloom {
                 }
             }
         );
-    }
-
-    #[cfg(test)]
-    pub fn merge_from(&mut self, other: &Self) -> bool {
-        if self.active_words == 0 || self.active_words != other.active_words {
-            return false;
-        }
-        let dst = self.words.ptr() as *mut u64;
-        for (at, &bits) in other.words().iter().enumerate() {
-            // SAFETY: both filters hold `active_words` words.
-            unsafe { *dst.add(at) |= bits };
-        }
-        true
     }
 
     #[inline(always)]
@@ -401,11 +357,6 @@ impl ExactBitset {
         span <= SMALL_BITSET_DISTANCE || span < bytes as u64 * 8
     }
 
-    #[cfg(test)]
-    pub fn prepare(&mut self, min: u64, span: u64) -> bool {
-        self.prepare_with_budget(min, span, usize::MAX)
-    }
-
     pub fn prepare_with_budget(&mut self, min: u64, span: u64, max_bytes: usize) -> bool {
         debug_assert!(span < MAX_BLOOM_BYTES as u64 * 8);
         let word_count = (span as usize + 1).div_ceil(64);
@@ -439,11 +390,6 @@ impl ExactBitset {
     #[inline(always)]
     pub fn bytes(&self) -> usize {
         self.active_words * size_of::<u64>()
-    }
-
-    #[cfg(test)]
-    pub fn insert_raw(&mut self, value: u64) {
-        self.insert_raw_batch(&[value]);
     }
 
     #[inline(always)]
@@ -661,94 +607,58 @@ macro_rules! probe_u_words_core {
         let (chunks, _) = u_slice.as_chunks::<$lanes>();
         if let Some(reg) = $reg {
             if $fits_delta || $delta == 0 || $self.span < 256 {
-                match ($null_check, $delta == 0) {
-                    (None, true) => {
-                        let (mut d_buf, mut ok_mask) = ([vzero; 64 / $lanes], 0u64);
-                        for (i, ch) in chunks.iter().enumerate() {
-                            let d = <$vec>::from_array(*ch) - vmin;
-                            d_buf[i] = d;
-                            ok_mask |= d.simd_le(vspan).to_bitmask() << (i * $lanes);
+                let (vdelta, is_zero_delta) = (<$vec>::splat($delta as $unsigned), $delta == 0);
+                let (mut d_buf, mut ok_mask, mut null_mask) = ([vzero; 64 / $lanes], 0u64, 0u64);
+                if let Some(su) = $null_check {
+                    let vnull = <$vec>::splat(su);
+                    for (i, ch) in chunks.iter().enumerate() {
+                        let vu = <$vec>::from_array(*ch);
+                        let is_n = vu.simd_eq(vnull);
+                        let d = vu - vmin;
+                        let mut ok = d.simd_le(vspan);
+                        if $exclude_null {
+                            ok &= !is_n;
                         }
-                        return if ok_mask == 0 {
-                            0
-                        } else {
-                            RegProbe::probe_reg($simd, reg, &d_buf, ok_mask)
-                        };
+                        if $pass_null {
+                            null_mask |= is_n.to_bitmask() << (i * $lanes);
+                        }
+                        d_buf[i] = if is_zero_delta { d } else { d + vdelta };
+                        ok_mask |= ok.to_bitmask() << (i * $lanes);
                     }
-                    (None, false) => {
-                        let (vdelta, mut d_buf, mut ok_mask) =
-                            (<$vec>::splat($delta as $unsigned), [vzero; 64 / $lanes], 0u64);
-                        for (i, ch) in chunks.iter().enumerate() {
-                            let d = <$vec>::from_array(*ch) - vmin;
-                            d_buf[i] = d + vdelta;
-                            ok_mask |= d.simd_le(vspan).to_bitmask() << (i * $lanes);
-                        }
-                        return if ok_mask == 0 {
-                            0
-                        } else {
-                            RegProbe::probe_reg($simd, reg, &d_buf, ok_mask)
-                        };
-                    }
-                    (Some(su), is_zero_delta) => {
-                        let (vnull, vdelta) = (<$vec>::splat(su), <$vec>::splat($delta as $unsigned));
-                        let (mut d_buf, mut ok_mask, mut null_mask) =
-                            ([vzero; 64 / $lanes], 0u64, 0u64);
-                        for (i, ch) in chunks.iter().enumerate() {
-                            let vu = <$vec>::from_array(*ch);
-                            let is_n = vu.simd_eq(vnull);
-                            let d = vu - vmin;
-                            let mut ok = d.simd_le(vspan);
-                            if $exclude_null {
-                                ok &= !is_n;
-                            }
-                            if $pass_null {
-                                null_mask |= is_n.to_bitmask() << (i * $lanes);
-                            }
-                            d_buf[i] = if is_zero_delta { d } else { d + vdelta };
-                            ok_mask |= ok.to_bitmask() << (i * $lanes);
-                        }
-                        return if ok_mask == 0 {
-                            null_mask
-                        } else {
-                            RegProbe::probe_reg($simd, reg, &d_buf, ok_mask) | null_mask
-                        };
+                } else {
+                    for (i, ch) in chunks.iter().enumerate() {
+                        let d = <$vec>::from_array(*ch) - vmin;
+                        d_buf[i] = if is_zero_delta { d } else { d + vdelta };
+                        ok_mask |= d.simd_le(vspan).to_bitmask() << (i * $lanes);
                     }
                 }
+                return if ok_mask == 0 {
+                    null_mask
+                } else {
+                    RegProbe::probe_reg($simd, reg, &d_buf, ok_mask) | null_mask
+                };
             }
         }
         let mut hits = 0u64;
-        if let Some(su) = $null_check {
-            let vnull = <$vec>::splat(su);
-            for (i, ch) in chunks.iter().enumerate() {
-                let vu = <$vec>::from_array(*ch);
-                let is_n = vu.simd_eq(vnull);
-                let d = vu - vmin;
-                let mut ok = d.simd_le(vspan);
+        for (i, ch) in chunks.iter().enumerate() {
+            let vu = <$vec>::from_array(*ch);
+            let d = vu - vmin;
+            let mut ok = d.simd_le(vspan);
+            if let Some(su) = $null_check {
+                let is_n = vu.simd_eq(<$vec>::splat(su));
                 if $exclude_null {
                     ok &= !is_n;
                 }
                 if $pass_null {
                     hits |= is_n.to_bitmask() << (i * $lanes);
                 }
-                let ok_mask = ok.to_bitmask();
-                if ok_mask != 0 {
-                    // SAFETY: `ok.select(d, vzero)` is in `[0, u_span]` and `delta + u_span <= span`.
-                    hits |= unsafe {
-                        lookup_chunk(words, $delta, ok.select(d, vzero).to_array(), ok_mask)
-                    } << (i * $lanes);
-                }
             }
-        } else {
-            for (i, ch) in chunks.iter().enumerate() {
-                let d = <$vec>::from_array(*ch) - vmin;
-                let ok = d.simd_le(vspan);
-                let ok_mask = ok.to_bitmask();
-                if ok_mask != 0 {
-                    // SAFETY: `ok.select(d, vzero)` is in `[0, u_span]` and `delta + u_span <= span`.
-                    hits |= unsafe {
-                        lookup_chunk(words, $delta, ok.select(d, vzero).to_array(), ok_mask)
-                    } << (i * $lanes);
-                }
+            let ok_mask = ok.to_bitmask();
+            if ok_mask != 0 {
+                // SAFETY: `ok.select(d, vzero)` is in `[0, u_span]` and `delta + u_span <= span`.
+                hits |=
+                    unsafe { lookup_chunk(words, $delta, ok.select(d, vzero).to_array(), ok_mask) }
+                        << (i * $lanes);
             }
         }
         hits
@@ -773,7 +683,7 @@ macro_rules! null_only_mask {
 }
 
 macro_rules! impl_exact_probe {
-    (signed, $pub_simd:ident, $pub_test:ident, $signed:ty, $unsigned:ty, $vec:ty, $lanes:literal, $fits_delta:expr) => {
+    (signed, $pub_simd:ident, $signed:ty, $unsigned:ty, $vec:ty, $lanes:literal, $fits_delta:expr) => {
         impl ExactBitset {
             #[inline(always)]
             pub fn $pub_simd<S: Simd>(
@@ -831,26 +741,9 @@ macro_rules! impl_exact_probe {
                     $fits_delta
                 )
             }
-
-            #[cfg(test)]
-            pub fn $pub_test(
-                &self,
-                values: &[$signed],
-                null_sentinel: Option<$signed>,
-                pass_null: bool,
-            ) -> u64 {
-                struct T<'a>(&'a ExactBitset, &'a [$signed], Option<$signed>, bool);
-                impl crate::kernel::simd::SimdTask for T<'_> {
-                    type Output = u64;
-                    fn run<S: Simd>(self, simd: S) -> u64 {
-                        self.0.$pub_simd(simd, None, self.1, self.2, self.3)
-                    }
-                }
-                dispatch(Tier::detect(), T(self, values, null_sentinel, pass_null))
-            }
         }
     };
-    (unsigned, $pub_simd:ident, $pub_test:ident, $unsigned:ty, $vec:ty, $lanes:literal) => {
+    (unsigned, $pub_simd:ident, $unsigned:ty, $vec:ty, $lanes:literal) => {
         impl ExactBitset {
             #[inline(always)]
             pub fn $pub_simd<S: Simd>(
@@ -894,75 +787,13 @@ macro_rules! impl_exact_probe {
                     true
                 )
             }
-
-            #[cfg(test)]
-            pub fn $pub_test(&self, values: &[$unsigned], pass_null: bool) -> u64 {
-                struct T<'a>(&'a ExactBitset, &'a [$unsigned], bool);
-                impl crate::kernel::simd::SimdTask for T<'_> {
-                    type Output = u64;
-                    fn run<S: Simd>(self, simd: S) -> u64 {
-                        self.0.$pub_simd(simd, None, self.1, self.2)
-                    }
-                }
-                dispatch(Tier::detect(), T(self, values, pass_null))
-            }
         }
     };
 }
 
-impl_exact_probe!(
-    signed,
-    probe_i64_word_simd,
-    probe_i64_word,
-    i64,
-    u64,
-    u64x8,
-    8,
-    true
-);
-impl_exact_probe!(
-    signed,
-    probe_i32_word_simd,
-    probe_i32_word,
-    i32,
-    u32,
-    u32x16,
-    16,
-    true
-);
-impl_exact_probe!(
-    signed,
-    probe_i16_word_simd,
-    probe_i16_word,
-    i16,
-    u16,
-    u16x32,
-    32,
-    true
-);
-impl_exact_probe!(
-    signed,
-    probe_i8_word_simd,
-    probe_i8_word,
-    i8,
-    u8,
-    u8x64,
-    64,
-    false
-);
-impl_exact_probe!(
-    unsigned,
-    probe_u32_word_simd,
-    probe_u32_word,
-    u32,
-    u32x16,
-    16
-);
-impl_exact_probe!(
-    unsigned,
-    probe_u16_word_simd,
-    probe_u16_word,
-    u16,
-    u16x32,
-    32
-);
+impl_exact_probe!(signed, probe_i64_word_simd, i64, u64, u64x8, 8, true);
+impl_exact_probe!(signed, probe_i32_word_simd, i32, u32, u32x16, 16, true);
+impl_exact_probe!(signed, probe_i16_word_simd, i16, u16, u16x32, 32, true);
+impl_exact_probe!(signed, probe_i8_word_simd, i8, u8, u8x64, 64, false);
+impl_exact_probe!(unsigned, probe_u32_word_simd, u32, u32x16, 16);
+impl_exact_probe!(unsigned, probe_u16_word_simd, u16, u16x32, 32);

@@ -342,7 +342,7 @@ final class RuntimeFilterRegistry {
                     metadata.getColumnName(scanColIdx),
                     canPrunePartitions,
                     canPruneRowGroups,
-                    isSingleLate || isGrouped
+                    isSingleLate
             );
         }
 
@@ -628,7 +628,7 @@ final class RuntimeFilterRegistry {
         return false;
     }
 
-    private boolean isSinglePlanNeeded(RuntimeFilterPlan plan) {
+    private boolean hasRowProbeConsumer(RuntimeFilterPlan plan) {
         final ObjList<ConsumerTarget> targets = plan.getTargets();
         for (int i = 0, n = targets.size(); i < n; i++) {
             final ConsumerTarget target = targets.getQuick(i);
@@ -644,9 +644,6 @@ final class RuntimeFilterRegistry {
                 }
             } else {
                 final boolean isParquet = isParquetLeaf(target.getTargetPlan());
-                if (target.canPrunePartitions() || (target.canPruneRowGroups() && isParquet)) {
-                    return true;
-                }
                 if (target.canLateFilter() && !isCoveredByActiveComposite(target, isParquet)
                         && !isDirectKeySetSemiScan(target, isParquet)
                         && (isParquet || !isNativeTextKey(colType))) {
@@ -657,11 +654,16 @@ final class RuntimeFilterRegistry {
         return false;
     }
 
+    private boolean isSinglePlanNeeded(RuntimeFilterPlan plan) {
+        return hasPruningConsumer(plan) || hasRowProbeConsumer(plan);
+    }
+
     private boolean hasPruningConsumer(RuntimeFilterPlan plan) {
         final ObjList<ConsumerTarget> targets = plan.getTargets();
         for (int i = 0, n = targets.size(); i < n; i++) {
             final ConsumerTarget target = targets.getQuick(i);
             if (target.getPlacement() == Placement.LEAF_SCAN
+                    && target.getTargetPlan().getOutput().getColumnIndexById(target.getTargetColumnId()) >= 0
                     && (target.canPrunePartitions() || (target.canPruneRowGroups() && isParquetLeaf(target.getTargetPlan())))) {
                 return true;
             }
@@ -689,6 +691,8 @@ final class RuntimeFilterRegistry {
                 && step.getSourceOutput().getColumnIndexById(plan.getBuildColumnId()) < 0);
         final String buildText = formatColumnLabel(join, step, plan.getProducerStepPosition(), isMasterBuild, plan.getBuildColumnId());
         final String probeText = formatColumnLabel(join, step, plan.getProducerStepPosition(), !isMasterBuild, plan.getProbeColumnId());
+        final boolean hasPruning = hasPruningConsumer(plan);
+        final boolean isPruningOnly = hasPruning && !hasRowProbeConsumer(plan);
         spec = new RuntimeFilterSpec(
                 plan.getLabel(),
                 plan.getCondition(),
@@ -697,7 +701,8 @@ final class RuntimeFilterRegistry {
                 nullEqual,
                 buildText,
                 probeText,
-                hasPruningConsumer(plan)
+                hasPruning,
+                isPruningOnly
         );
         singleSpecs.put(plan, spec);
         return spec;
@@ -742,6 +747,7 @@ final class RuntimeFilterRegistry {
                 nullEqual,
                 buildSink.toString(),
                 probeSink.toString(),
+                false,
                 false
         );
         compositeSpecs.put(group, spec);

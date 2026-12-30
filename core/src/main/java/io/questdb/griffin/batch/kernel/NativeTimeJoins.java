@@ -79,6 +79,24 @@ public final class NativeTimeJoins {
     public static final int ASOF_SIZE = 72;
     public static final int ASOF_TIME_OFFSET = 0;
     public static final int ASOF_TOLERANCE_OFFSET = 16;
+    // morsel-slice ASOF batch actions, batch step statuses, and end-morsel statuses
+    public static final int MORSEL_ACTION_STEP = 0;
+    public static final int MORSEL_ACTION_FALLBACK = 1;
+    public static final int MORSEL_ACTION_FLUSH_THEN_FALLBACK = 2;
+    public static final int MORSEL_STEP_DONE_BUFFERED = 0;
+    public static final int MORSEL_STEP_DONE_STREAMING = 1;
+    public static final int MORSEL_STEP_NEED_FRAME = 2;
+    public static final int MORSEL_STEP_FLUSH_MORE = 3;
+    public static final int MORSEL_STEP_FLUSH_LAST = 4;
+    public static final int MORSEL_STEP_FALLBACK = 5;
+    public static final int MORSEL_END_DONE = 0;
+    public static final int MORSEL_END_WAIT = 1;
+    public static final int MORSEL_END_NEED_FRAME = 2;
+    public static final int MORSEL_END_OUTPUT_MORE = 3;
+    public static final int MORSEL_END_OUTPUT_LAST = 4;
+    public static final int MORSEL_END_CONTINUE = 5;
+    public static final int MORSEL_OPEN_ACTIVE = 1;
+    public static final int MORSEL_WAKE_FLAG = 0x100;
     // the descriptions, for sizeOf
     public static final int DESC_ASOF = 1;
     public static final int DESC_FRAME = 8;
@@ -177,9 +195,16 @@ public final class NativeTimeJoins {
     public static final int TABLE_OUTPUT_OFFSET = 16;
     public static final int TABLE_SIZE = 48;
     public static final int TABLE_TIME_OFFSET = 32;
+    private static final MethodHandle ASOF_ABORT_MORSELS = NativeCalls.bind("qdb_time_asof_abort_morsels", JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle ASOF_BEGIN_MORSEL_BATCH = NativeCalls.bind("qdb_time_asof_begin_morsel_batch", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT);
     private static final MethodHandle ASOF_FRAME = NativeCalls.bind("qdb_time_asof_frame", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle ASOF_HAS_PAIRS = NativeCalls.bindGetter("qdb_time_asof_has_pairs", JAVA_LONG);
+    private static final MethodHandle ASOF_IS_MORSEL_READY = NativeCalls.bind("qdb_time_asof_is_morsel_ready", JAVA_LONG, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle ASOF_LEAVE_MORSEL = NativeCalls.bind("qdb_time_asof_leave_morsel", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle ASOF_OPEN_MORSEL = NativeCalls.bind("qdb_time_asof_open_morsel", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
     private static final MethodHandle ASOF_ROWS_READ = NativeCalls.bindGetter("qdb_time_asof_rows_read", JAVA_LONG);
+    private static final MethodHandle ASOF_STEP_END_MORSEL = NativeCalls.bind("qdb_time_asof_step_end_morsel", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle ASOF_STEP_MORSEL_BATCH = NativeCalls.bind("qdb_time_asof_step_morsel_batch", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle BEGIN_HORIZON = NativeCalls.bind("qdb_time_begin_horizon", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT);
     private static final MethodHandle BEGIN_HORIZON_AGG = NativeCalls.bind("qdb_time_begin_horizon_agg", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT);
     private static final MethodHandle BEGIN_HORIZON_AGG_MORSEL = NativeCalls.bind("qdb_time_begin_horizon_agg_morsel", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT);
@@ -283,6 +308,62 @@ public final class NativeTimeJoins {
     public static long asofRowsRead(long driver) {
         try {
             return NativeCalls.check((long) ASOF_ROWS_READ.invokeExact(driver));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static int openAsofMorsel(long driver, long table, int ordinal, long masterCols, int masterColCount) {
+        try {
+            return (int) NativeCalls.check((long) ASOF_OPEN_MORSEL.invokeExact(driver, table, ordinal, masterCols, masterColCount));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static int beginAsofMorselBatch(long driver, long table, long columns, int columnCount, int rows) {
+        try {
+            return (int) NativeCalls.check((long) ASOF_BEGIN_MORSEL_BATCH.invokeExact(driver, table, columns, columnCount, rows));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static int stepAsofMorselBatch(long driver, long table, long batch) {
+        try {
+            return (int) NativeCalls.check((long) ASOF_STEP_MORSEL_BATCH.invokeExact(driver, table, batch));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static int stepEndAsofMorsel(long driver, long table, long batch, boolean isDrain) {
+        try {
+            return (int) NativeCalls.check((long) ASOF_STEP_END_MORSEL.invokeExact(driver, table, batch, isDrain ? 1 : 0));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static boolean leaveAsofMorsel(long driver, long table) {
+        try {
+            return NativeCalls.check((long) ASOF_LEAVE_MORSEL.invokeExact(driver, table)) != 0;
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static boolean abortAsofMorsels(long table) {
+        try {
+            return NativeCalls.check((long) ASOF_ABORT_MORSELS.invokeExact(table)) != 0;
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static boolean isAsofMorselReady(long table, int ordinal) {
+        try {
+            return NativeCalls.check((long) ASOF_IS_MORSEL_READY.invokeExact(table, ordinal)) != 0;
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

@@ -29,9 +29,13 @@ use super::minmax::{
     i128_to_decimal128, micro_to_exact_nano, nano_to_exact_micro, utf16_bytes_to_canonical_utf8,
     ExactValues, MinMax, MinMaxKind, MAX_EXACT_VALUES, MAX_MICRO_FOR_NANO, MIN_MICRO_FOR_NANO,
 };
-use super::probe::ProbeScratch;
-use super::symbol::{ProbeSymbolCache, TIER1_MAX_SYMBOLS};
-use super::{FilterState, RuntimeFilter, RuntimeFilterKeySpec, RuntimeFilterSpec};
+use super::probe::{self, ProbeScratch};
+use super::symbol::{self, ProbeSymbolCache, TIER1_MAX_SYMBOLS};
+use super::{
+    are_key_types_compatible, compute_distinct_keys, FilterData, FilterPartial, FilterState,
+    JoinBuildPlan, RuntimeFilter, RuntimeFilterKeySpec, RuntimeFilterSpec, BUILD_HINT_HAS_PRUNING,
+    BUILD_HINT_MINMAX_ONLY,
+};
 use crate::allocator::{take_last_alloc_error, AcVec, QdbAllocator, TestAllocatorState};
 use crate::kernel::dictionary::{Dictionary as SharedDictionary, Interner};
 use crate::kernel::error::KernelResult;
@@ -52,7 +56,7 @@ use crate::kernel::lists::{Excess, Renew};
 use crate::kernel::pipeline::{Pipeline, Sizing, Step, Use};
 use crate::kernel::progress::Progress;
 use crate::kernel::row_store::{Field, RowBatch, RowRun};
-use crate::kernel::simd::{Isa, Tier};
+use crate::kernel::simd::{Isa, KeyRange, Tier, Words, CHUNK};
 use crate::kernel::test_seed;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -1261,14 +1265,10 @@ fn cross_precision_timestamp_and_widened_signed_int_probes() {
         MAX_MICRO_FOR_NANO + 50,
     ];
     rf_micro.build_from_i64_values(&micros).unwrap();
-    let widened = rf_micro
-        .minmax()
-        .unwrap()
-        .1
-        .widened_micro_to_nano()
-        .unwrap();
-    assert_eq!(widened.0, -1_000_000_000);
-    assert_eq!(widened.1, MAX_MICRO_FOR_NANO * 1_000);
+    assert_eq!(
+        rf_micro.minmax().unwrap().1,
+        &MinMax::Signed64 { min: -1_000_000, max: MAX_MICRO_FOR_NANO + 50 }
+    );
 
     let probe_nanos = vec![
         nulls::LONG,       // 0: NULL -> pass
@@ -1364,12 +1364,10 @@ fn cross_precision_timestamp_and_widened_signed_int_probes() {
     rf_huge
         .build_from_i64_values(&[nulls::LONG, 10_000_000_000, 20_000_000_000])
         .unwrap();
-    assert!(rf_huge
-        .minmax()
-        .unwrap()
-        .1
-        .narrowed_signed_bounds(SqlType::INT)
-        .is_none());
+    assert_eq!(
+        rf_huge.minmax().unwrap().1,
+        &MinMax::Signed64 { min: 10_000_000_000, max: 20_000_000_000 }
+    );
     let out_disjoint = probe_single_desc(
         &rf_huge,
         fixed_desc(SqlType::INT, &probe_i32),
@@ -8815,5 +8813,670 @@ fn m4_part2b_l2_join_probe_dict_cache_oom_falls_back_cleanly() {
     drop(build);
     drop(spec);
     drop(alloc);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+// =============================================================================
+// Test-only helper methods (moved out of production files)
+// =============================================================================
+
+const fn signed64_null_sentinel(ty: SqlType) -> Option<i64> {
+    match ty.tag() {
+        tag::BOOLEAN | tag::BYTE | tag::SHORT => None,
+        tag::DECIMAL8 => Some(i8::MIN as i64),
+        tag::DECIMAL16 => Some(i16::MIN as i64),
+        tag::INT | tag::SYMBOL | tag::DECIMAL32 => Some(i32::MIN as i64),
+        tag::LONG | tag::DATE | tag::TIMESTAMP | tag::DECIMAL64 => Some(i64::MIN),
+        tag::GEOBYTE | tag::GEOSHORT | tag::GEOINT | tag::GEOLONG => Some(-1),
+        _ => None,
+    }
+}
+
+impl WordBloom {
+    pub fn try_new(n: usize, a: &QdbAllocator) -> Option<Self> {
+        let mut b = Self::empty(a);
+        b.prepare_with_budget(n, a, usize::MAX).then_some(b)
+    }
+
+    pub fn prepare(&mut self, n: usize, a: &QdbAllocator) -> bool {
+        self.prepare_with_budget(n, a, usize::MAX)
+    }
+
+    pub fn words(&self) -> &[u64] {
+        if self.active_words == 0 {
+            &[]
+        } else {
+            // SAFETY: `prepare_with_budget` zeroed `active_words` words.
+            unsafe { std::slice::from_raw_parts(self.words.ptr() as *const u64, self.active_words) }
+        }
+    }
+
+    pub fn insert_hash(&mut self, h: u64) {
+        self.insert_hashes(&[h]);
+    }
+
+    pub fn insert_hash_atomic(&self, h: u64) {
+        self.insert_hashes_atomic(&[h]);
+    }
+
+    pub fn merge_from(&mut self, other: &Self) -> bool {
+        if self.active_words == 0 || self.active_words != other.active_words {
+            return false;
+        }
+        let dst = self.words.ptr() as *mut u64;
+        for (at, &bits) in other.words().iter().enumerate() {
+            // SAFETY: both filters hold `active_words` words.
+            unsafe { *dst.add(at) |= bits };
+        }
+        true
+    }
+}
+
+impl ExactBitset {
+    pub fn prepare(&mut self, min: u64, span: u64) -> bool {
+        self.prepare_with_budget(min, span, usize::MAX)
+    }
+
+    pub fn insert_raw(&mut self, value: u64) {
+        self.insert_raw_batch(&[value]);
+    }
+}
+
+macro_rules! impl_exact_probe_test {
+    (signed, $pub_test:ident, $pub_simd:ident, $signed:ty) => {
+        impl ExactBitset {
+            pub fn $pub_test(
+                &self,
+                values: &[$signed],
+                null_sentinel: Option<$signed>,
+                pass_null: bool,
+            ) -> u64 {
+                struct T<'a>(&'a ExactBitset, &'a [$signed], Option<$signed>, bool);
+                impl crate::kernel::simd::SimdTask for T<'_> {
+                    type Output = u64;
+                    fn run<S: crate::kernel::simd::Simd>(self, simd: S) -> u64 {
+                        self.0.$pub_simd(simd, None, self.1, self.2, self.3)
+                    }
+                }
+                crate::kernel::simd::dispatch(
+                    Tier::detect(),
+                    T(self, values, null_sentinel, pass_null),
+                )
+            }
+        }
+    };
+    (unsigned, $pub_test:ident, $pub_simd:ident, $unsigned:ty) => {
+        impl ExactBitset {
+            pub fn $pub_test(&self, values: &[$unsigned], pass_null: bool) -> u64 {
+                struct T<'a>(&'a ExactBitset, &'a [$unsigned], bool);
+                impl crate::kernel::simd::SimdTask for T<'_> {
+                    type Output = u64;
+                    fn run<S: crate::kernel::simd::Simd>(self, simd: S) -> u64 {
+                        self.0.$pub_simd(simd, None, self.1, self.2)
+                    }
+                }
+                crate::kernel::simd::dispatch(Tier::detect(), T(self, values, pass_null))
+            }
+        }
+    };
+}
+
+impl_exact_probe_test!(signed, probe_i64_word, probe_i64_word_simd, i64);
+impl_exact_probe_test!(signed, probe_i32_word, probe_i32_word_simd, i32);
+impl_exact_probe_test!(signed, probe_i16_word, probe_i16_word_simd, i16);
+impl_exact_probe_test!(signed, probe_i8_word, probe_i8_word_simd, i8);
+impl_exact_probe_test!(unsigned, probe_u32_word, probe_u32_word_simd, u32);
+impl_exact_probe_test!(unsigned, probe_u16_word, probe_u16_word_simd, u16);
+
+impl RuntimeFilter {
+    /// # Safety
+    /// Same as [`Self::populate_from_seen_symbols_with_budget`].
+    pub unsafe fn populate_from_seen_symbols(
+        &self,
+        build_rows: usize,
+        has_null: bool,
+        build_symbols: Option<&Symbols>,
+        seen: &[u64],
+    ) -> KernelResult<()> {
+        // SAFETY: forwarded to caller.
+        unsafe {
+            self.populate_from_seen_symbols_with_budget(
+                build_rows,
+                has_null,
+                build_symbols,
+                seen,
+                usize::MAX,
+            )
+        }
+    }
+
+    pub fn begin_join_build(
+        &self,
+        build_rows: usize,
+        known_range: Option<KeyRange>,
+    ) -> JoinBuildPlan {
+        self.begin_join_build_with_budget(build_rows, known_range, usize::MAX)
+    }
+
+    /// # Safety
+    /// Same as [`Self::ingest_join_run_with_stored_word`].
+    pub unsafe fn ingest_join_run(
+        &self,
+        run: RowRun,
+        stride: usize,
+        fields: &[Field],
+        key_symbols: &[Option<Symbols>],
+    ) -> KernelResult<()> {
+        let mut buf = AcVec::new_in(self.allocator.clone());
+        // SAFETY: forwarded to caller.
+        unsafe {
+            self.ingest_join_run_with_stored_word(run, stride, fields, key_symbols, None, &mut buf)
+        }
+    }
+
+    /// # Safety
+    /// Same as [`Self::ingest_join_run_atomic_with_stored_word`].
+    pub unsafe fn ingest_join_run_atomic(
+        &self,
+        run: RowRun,
+        stride: usize,
+        fields: &[Field],
+        key_symbols: &[Option<Symbols>],
+        partial: &mut FilterPartial,
+    ) -> KernelResult<()> {
+        let mut buf = AcVec::new_in(self.allocator.clone());
+        // SAFETY: forwarded to caller.
+        unsafe {
+            self.ingest_join_run_atomic_with_stored_word(
+                run,
+                stride,
+                fields,
+                key_symbols,
+                None,
+                partial,
+                &mut buf,
+            )
+        }
+    }
+
+    pub(crate) unsafe fn ingest_join_run_atomic_with_buf(
+        &self,
+        run: RowRun,
+        stride: usize,
+        fields: &[Field],
+        key_symbols: &[Option<Symbols>],
+        partial: &mut FilterPartial,
+        utf8_buf: &mut AcVec<u8>,
+    ) -> KernelResult<()> {
+        // SAFETY: forwarded to caller.
+        unsafe {
+            self.ingest_join_run_atomic_with_stored_word(
+                run,
+                stride,
+                fields,
+                key_symbols,
+                None,
+                partial,
+                utf8_buf,
+            )
+        }
+    }
+
+    pub fn build_from_i64_values(&self, values: &[i64]) -> KernelResult<()> {
+        let g = self.lock();
+        if self.state.load(std::sync::atomic::Ordering::Acquire) != FilterState::Unbuilt as i32 {
+            return Err(crate::kernel::error::KernelError::invalid(
+                "cannot build an already published runtime filter",
+            ));
+        }
+        let Some(_) = self.start_build_locked(&g, values.len()) else {
+            return Ok(());
+        };
+        // SAFETY: `write_lock` held while `Unbuilt`.
+        let d = unsafe { &mut *self.data.get() };
+        let sentinel = signed64_null_sentinel(self.spec.primary_type());
+        let mut range = KeyRange::EMPTY;
+        for &v in values {
+            if sentinel == Some(v) {
+                range.has_sentinel = true;
+            } else {
+                (range.min, range.max) = (range.min.min(v), range.max.max(v));
+            }
+        }
+        d.has_null = range.has_sentinel;
+        if range.is_empty() {
+            let st = if d.has_null && self.spec.primary_is_null_equal() {
+                d.distinct_keys = 1;
+                FilterState::Ready
+            } else {
+                FilterState::Empty
+            };
+            self.publish_state(st);
+            return Ok(());
+        }
+        (d.has_non_null, d.minmax) = (true, MinMax::Signed64 { min: range.min, max: range.max });
+        let dist = range.distance();
+        let use_bs = ExactBitset::is_dense(dist, values.len())
+            && d.exact_bitset.prepare(range.min as u64, dist);
+        let use_bl = !use_bs
+            && values.len() <= MAX_BLOOM_KEYS
+            && d.bloom.prepare(values.len(), &self.allocator);
+        let w = d.exact_values.value_width();
+        for &v in values {
+            if sentinel == Some(v) {
+                continue;
+            }
+            if w > 0 && w <= 8 {
+                d.exact_values.insert_fixed(&v.to_le_bytes()[..w]);
+            }
+            if use_bs {
+                d.exact_bitset.insert_raw(v as u64);
+            } else if use_bl {
+                d.bloom.insert_hash(hash_word(v as u64));
+            }
+        }
+        d.distinct_keys = compute_distinct_keys(d, self.tier);
+        self.publish_state(if use_bs || use_bl {
+            FilterState::Ready
+        } else {
+            FilterState::MinMaxOnly
+        });
+        Ok(())
+    }
+
+    fn begin_dict_probe(
+        &self,
+        probe_ty: SqlType,
+        count: usize,
+        out_bits: &mut [u64],
+    ) -> KernelResult<Result<&FilterData, usize>> {
+        if !self.spec.is_single_key() {
+            return Err(crate::kernel::error::KernelError::invalid(
+                "dictionary slice probe requires a single-key runtime filter",
+            ));
+        }
+        if !are_key_types_compatible(self.spec.primary_type(), probe_ty) {
+            return Err(crate::kernel::error::KernelError::invalid(format!(
+                "incompatible dictionary probe type {probe_ty} for filter key type {}",
+                self.spec.primary_type()
+            )));
+        }
+        let words_needed = count.div_ceil(64);
+        if out_bits.len() < words_needed {
+            return Err(crate::kernel::error::KernelError::invalid(format!(
+                "output bitmask ({} words) smaller than required ({words_needed})",
+                out_bits.len()
+            )));
+        }
+        match self.state() {
+            FilterState::Unbuilt => Err(crate::kernel::error::KernelError::invalid(
+                "probing an unbuilt runtime filter",
+            )),
+            FilterState::Empty => {
+                out_bits[..words_needed].fill(0);
+                Ok(Err(0))
+            }
+            FilterState::Bypassed => {
+                out_bits[..count / 64].fill(u64::MAX);
+                if !count.is_multiple_of(64) {
+                    out_bits[count / 64] = crate::kernel::simd::first_rows(count % 64);
+                }
+                Ok(Err(count))
+            }
+            // SAFETY: `state` Acquire load observed publication.
+            FilterState::Ready | FilterState::MinMaxOnly => {
+                Ok(Ok(unsafe { self.published_data() }))
+            }
+        }
+    }
+
+    unsafe fn probe_raw_bits(
+        &self,
+        probe_ty: SqlType,
+        ptr: *const u8,
+        count: usize,
+        out_bits: &mut [u64],
+    ) -> KernelResult<usize> {
+        let data = match self.begin_dict_probe(probe_ty, count, out_bits)? {
+            Ok(d) => d,
+            Err(n) => return Ok(n),
+        };
+        let (mut words, mut hashes, mut sink) = (
+            Words::new(),
+            [0u64; CHUNK],
+            probe::BitSink { out_bits, passed: 0 },
+        );
+        let ctx = probe::ProbeCtx {
+            data,
+            pass_null: self.spec.primary_is_null_equal() && data.has_null,
+            sink: &mut sink,
+            words: &mut words,
+            hashes: &mut hashes,
+        };
+        // SAFETY: forwarded to caller.
+        unsafe {
+            probe::probe_typed_raw_slice(
+                self.tier,
+                ctx,
+                self.spec.primary_type(),
+                probe_ty,
+                ptr,
+                count,
+            )
+        };
+        Ok(sink.passed)
+    }
+
+    pub fn probe_i32_slice(
+        &self,
+        probe_ty: SqlType,
+        values: &[i32],
+        out_bits: &mut [u64],
+    ) -> KernelResult<usize> {
+        if !matches!(
+            probe_ty.tag(),
+            tag::BOOLEAN
+                | tag::BYTE
+                | tag::SHORT
+                | tag::CHAR
+                | tag::INT
+                | tag::IPV4
+                | tag::DECIMAL8
+                | tag::DECIMAL16
+                | tag::DECIMAL32
+                | tag::GEOBYTE
+                | tag::GEOSHORT
+                | tag::GEOINT
+        ) {
+            return Err(crate::kernel::error::KernelError::invalid(format!(
+                "probe_i32_slice does not accept type {probe_ty}"
+            )));
+        }
+        let data = match self.begin_dict_probe(probe_ty, values.len(), out_bits)? {
+            Ok(d) => d,
+            Err(n) => return Ok(n),
+        };
+        let (mut words, mut hashes, mut sink) = (
+            Words::new(),
+            [0u64; CHUNK],
+            probe::BitSink { out_bits, passed: 0 },
+        );
+        let ctx = probe::ProbeCtx {
+            data,
+            pass_null: self.spec.primary_is_null_equal() && data.has_null,
+            sink: &mut sink,
+            words: &mut words,
+            hashes: &mut hashes,
+        };
+        match probe_ty.tag() {
+            tag::BOOLEAN => {
+                let (pf, pt) = (
+                    probe::probe_single_i64_scalar(data, 0),
+                    probe::probe_single_i64_scalar(data, 1),
+                );
+                for (w, ch) in values.chunks(crate::kernel::simd::WORD).enumerate() {
+                    let m = ch.iter().enumerate().fold(0u64, |acc, (i, &v)| {
+                        acc | ((if v != 0 { pt } else { pf } as u64) << i)
+                    });
+                    sink.out_bits[w] = m;
+                    sink.passed += m.count_ones() as usize;
+                }
+            }
+            tag::CHAR | tag::IPV4 => crate::kernel::simd::dispatch(
+                self.tier,
+                probe::SliceTaskU32(ctx, unsafe {
+                    std::slice::from_raw_parts(values.as_ptr() as *const u32, values.len())
+                }),
+            ),
+            t => {
+                let (null_s, pn) = match t {
+                    tag::BYTE | tag::SHORT => (None, false),
+                    tag::DECIMAL8 => (Some(i8::MIN as i32), ctx.pass_null),
+                    tag::DECIMAL16 => (Some(i16::MIN as i32), ctx.pass_null),
+                    tag::INT | tag::DECIMAL32 => (Some(nulls::INT), ctx.pass_null),
+                    _ => (Some(-1), ctx.pass_null),
+                };
+                crate::kernel::simd::dispatch(
+                    self.tier,
+                    probe::SliceTaskI32(probe::ProbeCtx { pass_null: pn, ..ctx }, values, null_s),
+                );
+            }
+        }
+        Ok(sink.passed)
+    }
+
+    pub fn probe_i64_slice(
+        &self,
+        probe_ty: SqlType,
+        values: &[i64],
+        out_bits: &mut [u64],
+    ) -> KernelResult<usize> {
+        if !matches!(
+            probe_ty.tag(),
+            tag::LONG | tag::DATE | tag::TIMESTAMP | tag::DECIMAL64 | tag::GEOLONG
+        ) {
+            return Err(crate::kernel::error::KernelError::invalid(format!(
+                "probe_i64_slice does not accept type {probe_ty}"
+            )));
+        }
+        unsafe {
+            self.probe_raw_bits(
+                probe_ty,
+                values.as_ptr() as *const u8,
+                values.len(),
+                out_bits,
+            )
+        }
+    }
+
+    pub fn probe_f32_slice(&self, values: &[f32], out_bits: &mut [u64]) -> KernelResult<usize> {
+        unsafe {
+            self.probe_raw_bits(
+                SqlType::FLOAT,
+                values.as_ptr() as *const u8,
+                values.len(),
+                out_bits,
+            )
+        }
+    }
+
+    pub fn probe_f64_slice(&self, values: &[f64], out_bits: &mut [u64]) -> KernelResult<usize> {
+        unsafe {
+            self.probe_raw_bits(
+                SqlType::DOUBLE,
+                values.as_ptr() as *const u8,
+                values.len(),
+                out_bits,
+            )
+        }
+    }
+
+    pub fn probe_utf8_slices(
+        &self,
+        values: &[Option<&[u8]>],
+        out_bits: &mut [u64],
+    ) -> KernelResult<usize> {
+        let data = match self.begin_dict_probe(SqlType::VARCHAR, values.len(), out_bits)? {
+            Ok(d) => d,
+            Err(n) => return Ok(n),
+        };
+        let (pass_null, bloom, mut passed) = (
+            self.spec.primary_is_null_equal() && data.has_null,
+            data.bloom.is_active().then_some(&data.bloom),
+            0,
+        );
+        for (w, ch) in values.chunks(crate::kernel::simd::WORD).enumerate() {
+            let m = ch.iter().enumerate().fold(0u64, |acc, (i, item)| {
+                let hit = match item {
+                    None => pass_null,
+                    Some(b) if data.has_non_null => {
+                        symbol::match_utf8_bytes(b, &data.minmax, &data.exact_values, bloom)
+                    }
+                    Some(_) => false,
+                };
+                acc | ((hit as u64) << i)
+            });
+            out_bits[w] = m;
+            passed += m.count_ones() as usize;
+        }
+        Ok(passed)
+    }
+
+    pub fn probe_fixed_bytes_slice(
+        &self,
+        probe_ty: SqlType,
+        elem_width: usize,
+        bytes: &[u8],
+        out_bits: &mut [u64],
+    ) -> KernelResult<usize> {
+        if !matches!(
+            probe_ty.tag(),
+            tag::DECIMAL128
+                | tag::UUID
+                | tag::LONG128
+                | tag::INTERVAL
+                | tag::DECIMAL256
+                | tag::LONG256
+        ) || elem_width == 0
+            || !bytes.len().is_multiple_of(elem_width)
+            || probe_ty.fixed_width() != Some(elem_width)
+        {
+            return Err(crate::kernel::error::KernelError::invalid(format!(
+                "invalid fixed-width slice for type {probe_ty} width {elem_width}"
+            )));
+        }
+        unsafe { self.probe_raw_bits(probe_ty, bytes.as_ptr(), bytes.len() / elem_width, out_bits) }
+    }
+}
+
+#[test]
+fn parquet_minmax_preserved_on_cost_bypass_and_pruning_only() {
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+
+    // 1. Cost-bypassed DOUBLE RF with BUILD_HINT_HAS_PRUNING (known_range == None):
+    //    must preserve MinMaxOnly with zero Bloom/bitset allocation!
+    let rf_dbl = RuntimeFilter::new(single_spec(SqlType::DOUBLE, true, &alloc), &alloc);
+    rf_dbl.set_build_hints(10, BUILD_HINT_HAS_PRUNING);
+    assert_eq!(rf_dbl.begin_join_build(100, None), JoinBuildPlan::ScanRows);
+    let vals: Vec<f64> = (0..100).map(|i| 10.0 + i as f64).collect();
+    let run = RowRun {
+        start: vals.as_ptr() as *const u8,
+        rows: vals.len(),
+    };
+    unsafe {
+        rf_dbl
+            .ingest_join_run(
+                run,
+                std::mem::size_of::<f64>(),
+                &[Field { offset: 0, width: 8, ty: SqlType::DOUBLE }],
+                &[None],
+            )
+            .unwrap();
+    }
+    rf_dbl.finish_join_build();
+    assert_eq!(rf_dbl.state(), FilterState::MinMaxOnly);
+    let st = rf_dbl.stats();
+    assert_eq!(st.bloom_bytes, 0);
+    assert_eq!(st.bitset_bytes, 0);
+    assert_eq!(st.has_minmax, 1);
+    assert_eq!(
+        rf_dbl.minmax().unwrap().1,
+        &MinMax::Float64 {
+            min: 10.0,
+            max: 109.0,
+            has_finite: true,
+            has_neg_inf: false,
+            has_pos_inf: false,
+        }
+    );
+
+    // 2. Cost-bypassed SYMBOL RF with BUILD_HINT_HAS_PRUNING:
+    //    must preserve UTF-8 prefix MinMax with zero Bloom allocation!
+    let rf_sym = RuntimeFilter::new(single_spec(SqlType::SYMBOL, true, &alloc), &alloc);
+    rf_sym.set_build_hints(10, BUILD_HINT_HAS_PRUNING);
+    let texts: Vec<Vec<u8>> = (0..80)
+        .map(|i| {
+            format!("sym_{i:03}")
+                .encode_utf16()
+                .flat_map(|u| u.to_le_bytes())
+                .collect()
+        })
+        .collect();
+    let dict = Dictionary::new(texts, 1);
+    let sym = unsafe { Symbols::at(&*dict.desc as *const _ as u64) }
+        .unwrap()
+        .unwrap();
+    let seen = [u64::MAX, (1u64 << 16) - 1];
+    unsafe {
+        rf_sym
+            .populate_from_seen_symbols(100, false, Some(&sym), &seen)
+            .unwrap();
+    }
+    assert_eq!(rf_sym.state(), FilterState::MinMaxOnly);
+    assert_eq!(rf_sym.stats().bloom_bytes, 0);
+    let mm = rf_sym.minmax().unwrap().1;
+    assert!(mm.contains_utf8(b"sym_000"));
+    assert!(mm.contains_utf8(b"sym_079"));
+    assert!(!mm.contains_utf8(b"aaa_000"));
+    assert!(!mm.contains_utf8(b"zzz_999"));
+
+    // 2b. MEDIUM-4: Cost-bypassed SYMBOL RF with ONLY `BUILD_HINT_MINMAX_ONLY` (without
+    //     `BUILD_HINT_HAS_PRUNING`) must still build `MinMaxOnly` with 0 Bloom bytes.
+    let rf_sym_mm = RuntimeFilter::new(single_spec(SqlType::SYMBOL, true, &alloc), &alloc);
+    rf_sym_mm.set_build_hints(10, BUILD_HINT_MINMAX_ONLY);
+    unsafe {
+        rf_sym_mm
+            .populate_from_seen_symbols(100, false, Some(&sym), &seen)
+            .unwrap();
+    }
+    assert_eq!(rf_sym_mm.state(), FilterState::MinMaxOnly);
+    assert_eq!(rf_sym_mm.stats().bloom_bytes, 0);
+    assert!(rf_sym_mm.minmax().unwrap().1.contains_utf8(b"sym_042"));
+
+    // 3. Pruning-only RF (`BUILD_HINT_MINMAX_ONLY`) with known_range skips scan & allocates 0 bytes!
+    let rf_po = RuntimeFilter::new(single_spec(SqlType::LONG, true, &alloc), &alloc);
+    rf_po.set_build_hints(1_000_000, BUILD_HINT_HAS_PRUNING | BUILD_HINT_MINMAX_ONLY);
+    let range = KeyRange { min: 100, max: 200, has_sentinel: false };
+    assert_eq!(rf_po.begin_join_build(50, Some(range)), JoinBuildPlan::Done);
+    assert_eq!(rf_po.state(), FilterState::MinMaxOnly);
+    assert_eq!(rf_po.stats().bloom_bytes, 0);
+    assert_eq!(rf_po.stats().bitset_bytes, 0);
+    assert_eq!(
+        rf_po.minmax().unwrap().1,
+        &MinMax::Signed64 { min: 100, max: 200 }
+    );
+
+    // 4. Pruning-only RF without known_range (composite-join member on Parquet) scans rows for
+    //    MinMax + ExactValues (<= 64) with zero Bloom/bitset allocation!
+    let rf_po2 = RuntimeFilter::new(single_spec(SqlType::LONG, true, &alloc), &alloc);
+    rf_po2.set_build_hints(1_000_000, BUILD_HINT_HAS_PRUNING | BUILD_HINT_MINMAX_ONLY);
+    assert_eq!(rf_po2.begin_join_build(3, None), JoinBuildPlan::ScanRows);
+    let small = [500i64, 510, 520];
+    let run2 = RowRun {
+        start: small.as_ptr() as *const u8,
+        rows: small.len(),
+    };
+    unsafe {
+        rf_po2
+            .ingest_join_run(
+                run2,
+                std::mem::size_of::<i64>(),
+                &[Field { offset: 0, width: 8, ty: SqlType::LONG }],
+                &[None],
+            )
+            .unwrap();
+    }
+    rf_po2.finish_join_build();
+    assert_eq!(rf_po2.state(), FilterState::Ready);
+    assert_eq!(rf_po2.stats().bloom_bytes, 0);
+    assert_eq!(rf_po2.stats().bitset_bytes, 0);
+    assert_eq!(rf_po2.exact_values().unwrap().count(), 3);
+    assert_eq!(
+        rf_po2.minmax().unwrap().1,
+        &MinMax::Signed64 { min: 500, max: 520 }
+    );
+
+    drop((rf_dbl, rf_sym, rf_sym_mm, rf_po, rf_po2, dict, alloc));
     assert_eq!(tas.rss_mem_used(), 0);
 }

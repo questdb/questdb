@@ -60,20 +60,6 @@ pub const fn is_nullable_type(ty: SqlType) -> bool {
     !matches!(ty.tag(), tag::BOOLEAN | tag::BYTE | tag::SHORT)
 }
 
-#[cfg(test)]
-#[inline(always)]
-pub const fn signed64_null_sentinel(ty: SqlType) -> Option<i64> {
-    match ty.tag() {
-        tag::BOOLEAN | tag::BYTE | tag::SHORT => None,
-        tag::DECIMAL8 => Some(i8::MIN as i64),
-        tag::DECIMAL16 => Some(i16::MIN as i64),
-        tag::INT | tag::SYMBOL | tag::DECIMAL32 => Some(i32::MIN as i64),
-        tag::LONG | tag::DATE | tag::TIMESTAMP | tag::DECIMAL64 => Some(i64::MIN),
-        tag::GEOBYTE | tag::GEOSHORT | tag::GEOINT | tag::GEOLONG => Some(-1),
-        _ => None,
-    }
-}
-
 #[inline(always)]
 pub fn cmp_decimal256(a: [u64; 4], b: [u64; 4]) -> Ordering {
     (a[0] as i64, a[1], a[2], a[3]).cmp(&(b[0] as i64, b[1], b[2], b[3]))
@@ -487,35 +473,6 @@ impl MinMax {
             }
             _ => true,
         }
-    }
-
-    pub fn widened_micro_to_nano(&self) -> Option<(i64, i64)> {
-        let Self::Signed64 { min, max } = *self else {
-            return None;
-        };
-        (max >= MIN_MICRO_FOR_NANO && min <= MAX_MICRO_FOR_NANO).then(|| {
-            (
-                min.max(MIN_MICRO_FOR_NANO).wrapping_mul(1_000),
-                max.min(MAX_MICRO_FOR_NANO).wrapping_mul(1_000),
-            )
-        })
-    }
-
-    pub fn narrowed_signed_bounds(&self, probe_ty: SqlType) -> Option<(i64, i64)> {
-        let Self::Signed64 { min, max } = *self else {
-            return None;
-        };
-        let (t_min, t_max) = match probe_ty.tag() {
-            tag::BYTE => (i8::MIN as i64, i8::MAX as i64),
-            tag::SHORT => (i16::MIN as i64, i16::MAX as i64),
-            tag::INT | tag::DECIMAL32 => (i32::MIN as i64 + 1, i32::MAX as i64),
-            tag::LONG | tag::DATE | tag::TIMESTAMP | tag::DECIMAL64 => (i64::MIN + 1, i64::MAX),
-            tag::DECIMAL8 => (i8::MIN as i64 + 1, i8::MAX as i64),
-            tag::DECIMAL16 => (i16::MIN as i64 + 1, i16::MAX as i64),
-            _ => return Some((min, max)),
-        };
-        let (lo, hi) = (min.max(t_min), max.min(t_max));
-        (lo <= hi).then_some((lo, hi))
     }
 }
 

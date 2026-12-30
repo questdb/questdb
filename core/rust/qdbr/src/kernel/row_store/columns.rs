@@ -2316,6 +2316,16 @@ impl FailedCells {
             .sort_unstable_by_key(|cell| (cell.row, cell.field));
     }
 
+    /// Drops all cells with row address `>= cutoff` without allocating. The cells must be sorted,
+    /// and stay sorted.
+    pub fn truncate_from(&mut self, cutoff: u64) {
+        let end = self.cells.partition_point(|cell| cell.row < cutoff);
+        self.cells.truncate(end);
+        if end == 0 {
+            self.errors.clear();
+        }
+    }
+
     /// Gives each row between `from` and `to` the address `place` tells, which lies between
     /// them too, or behind them and before the next row with a cell. The cells are sorted,
     /// and stay so.

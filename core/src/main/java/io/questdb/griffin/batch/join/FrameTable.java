@@ -50,6 +50,8 @@ import io.questdb.griffin.engine.table.ConcurrentTimeFrameState;
 import io.questdb.griffin.engine.table.TablePageFrameCursor;
 import io.questdb.griffin.engine.table.parquet.ParquetDecodeProgress;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
+import io.questdb.mp.continuation.FiberWaitCoordinator;
+import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.LongList;
@@ -71,6 +73,7 @@ import org.jetbrains.annotations.Nullable;
 public final class FrameTable implements ExecutionMemory.Kept, QuietCloseable, SymbolTableSource {
     private final KeptBlock description;
     private final ObjList<NativeDictionary> dictionaries = new ObjList<>();
+    private final ObjList<MorselWait> morselWaiters = new ObjList<>(4);
     private final @Nullable ExecutionMemory memory;
     private final SharedOpen<SqlExecutionContext> opens = new SharedOpen<>(this::open, this::release);
     private final TimeRight right;
@@ -289,6 +292,38 @@ public final class FrameTable implements ExecutionMemory.Kept, QuietCloseable, S
             rowCount += rowCounts.get(i);
         }
         return rowCount;
+    }
+
+    int getWorkerCount() {
+        return workerCount;
+    }
+
+    MorselWait newMorselWait() {
+        return new MorselWait();
+    }
+
+    void wakeMorselWaiters() {
+        while (true) {
+            final Runnable wake;
+            synchronized (this) {
+                wake = popReadyMorselWaiterLocked(false);
+            }
+            if (wake == null) {
+                return;
+            }
+            wake.run();
+        }
+    }
+
+    private @Nullable Runnable popReadyMorselWaiterLocked(boolean isWakeAll) {
+        for (int i = 0, n = morselWaiters.size(); i < n; i++) {
+            final MorselWait waiter = morselWaiters.getQuick(i);
+            if (isWakeAll || table == 0 || NativeTimeJoins.isAsofMorselReady(table, waiter.ordinal)) {
+                morselWaiters.remove(i);
+                return waiter.fireLocked();
+            }
+        }
+        return null;
     }
 
     /**
@@ -566,6 +601,16 @@ public final class FrameTable implements ExecutionMemory.Kept, QuietCloseable, S
     }
 
     private @Nullable Throwable release(@Nullable Throwable failure) {
+        while (true) {
+            final Runnable wake;
+            synchronized (this) {
+                wake = popReadyMorselWaiterLocked(true);
+            }
+            if (wake == null) {
+                break;
+            }
+            wake.run();
+        }
         if (table != 0) {
             if (memory == null || failure != null || isTableDirty) {
                 destroy();
@@ -597,5 +642,61 @@ public final class FrameTable implements ExecutionMemory.Kept, QuietCloseable, S
         tracker = null;
         context = null;
         return failure;
+    }
+
+    final class MorselWait extends TaskWait {
+        private boolean isArmed;
+        private int ordinal;
+        private volatile int reason;
+        private @Nullable Runnable wake;
+
+        @Override
+        public void arm(Runnable wake) {
+            final boolean isReady;
+            synchronized (FrameTable.this) {
+                isReady = table == 0 || NativeTimeJoins.isAsofMorselReady(table, ordinal);
+                if (isReady) {
+                    reason = FiberWaitCoordinator.REASON_PROGRESS;
+                } else {
+                    this.wake = wake;
+                    this.isArmed = true;
+                    morselWaiters.add(this);
+                }
+            }
+            if (isReady) {
+                wake.run();
+            }
+        }
+
+        @Override
+        public void close() {
+            synchronized (FrameTable.this) {
+                if (isArmed) {
+                    morselWaiters.remove(this);
+                    isArmed = false;
+                }
+                wake = null;
+            }
+        }
+
+        @Override
+        public int getReason() {
+            return reason;
+        }
+
+        void prepare(int ordinal) {
+            this.ordinal = ordinal;
+            this.reason = FiberWaitCoordinator.REASON_NONE;
+            this.wake = null;
+            this.isArmed = false;
+        }
+
+        private @Nullable Runnable fireLocked() {
+            isArmed = false;
+            reason = FiberWaitCoordinator.REASON_PROGRESS;
+            final Runnable callback = wake;
+            wake = null;
+            return callback;
+        }
     }
 }

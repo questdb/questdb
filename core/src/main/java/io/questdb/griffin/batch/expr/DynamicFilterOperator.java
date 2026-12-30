@@ -294,18 +294,7 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
             resolveFilters();
         }
         final int rowCount = input.getRowCount();
-        if (rowCount == 0) {
-            if (lateRows != null && lateRows.isKept()) {
-                final BatchMapping selection = output.getIntList(0);
-                selection.clear();
-                if (lateRows.collect(input, selection, false)) {
-                    return emit(output);
-                }
-            }
-            output.setRowCount(0);
-            return Progress.NEED_INPUT;
-        }
-        if (hasEmptyFilter) {
+        if (rowCount == 0 || hasEmptyFilter) {
             if (lateRows != null && lateRows.isKept()) {
                 final BatchMapping selection = output.getIntList(0);
                 selection.clear();
@@ -346,36 +335,11 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
                     localKept[idx] += kept;
                 }
             }
-            if (lateRows != null && lateRows.collect(input, outputSelection, false)) {
-                return emit(output);
-            }
-            if (kept == rowCount) {
-                output.slice(input, 0, rowCount);
-            } else {
-                BatchView.select(input, outputSelection, output, mappingKeys);
-            }
-            return Progress.NEED_INPUT;
+            return finishSelection(input, output, outputSelection, kept, rowCount);
         }
 
         if (isPerRowProbeDisabled) {
-            if (isDictTested && dictionaries.isRangeWithDroppedRows()) {
-                final int kept = dictionaries.collectKeptBatchRows(rowCount, outputSelection);
-                if (isAnalyzed) {
-                    recordDictProvenRowStats(rowCount, kept);
-                }
-                if (lateRows != null && lateRows.collect(input, outputSelection, false)) {
-                    return emit(output);
-                }
-                if (kept == 0) {
-                    output.setRowCount(0);
-                } else if (kept == rowCount) {
-                    output.slice(input, 0, rowCount);
-                } else {
-                    BatchView.select(input, outputSelection, output, mappingKeys);
-                }
-                return Progress.NEED_INPUT;
-            }
-            return passThroughAll(input, output, rowCount);
+            return finishDictOrPassThrough(input, output, outputSelection, rowCount, isDictTested, true);
         }
 
         // Check adaptive selectivity bypass rest period (skipping only remaining non-dictionary-proven probes).
@@ -383,24 +347,7 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
             if (restRemaining > 0) {
                 restRemaining--;
                 adaptiveBypassedBatches++;
-                if (isDictTested && dictionaries.isRangeWithDroppedRows()) {
-                    final int kept = dictionaries.collectKeptBatchRows(rowCount, outputSelection);
-                    if (isAnalyzed) {
-                        recordDictProvenRowStats(rowCount, kept);
-                    }
-                    if (lateRows != null && lateRows.collect(input, outputSelection, false)) {
-                        return emit(output);
-                    }
-                    if (kept == 0) {
-                        output.setRowCount(0);
-                    } else if (kept == rowCount) {
-                        output.slice(input, 0, rowCount);
-                    } else {
-                        BatchView.select(input, outputSelection, output, mappingKeys);
-                    }
-                    return Progress.NEED_INPUT;
-                }
-                return passThroughAll(input, output, rowCount);
+                return finishDictOrPassThrough(input, output, outputSelection, rowCount, isDictTested, true);
             }
             // Rest finished: re-enter sampling for a short probe window.
             enterReprobe();
@@ -498,32 +445,11 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
         }
 
         if (isProbeOom) {
-            if (isDictTested && dictionaries.isRangeWithDroppedRows()) {
-                kept = dictionaries.collectKeptBatchRows(rowCount, outputSelection);
-                if (isAnalyzed && !hasDictRowStats) {
-                    recordDictProvenRowStats(rowCount, kept);
-                }
-                if (lateRows != null && lateRows.collect(input, outputSelection, false)) {
-                    return emit(output);
-                }
-                if (kept == 0) {
-                    output.setRowCount(0);
-                } else if (kept == rowCount) {
-                    output.slice(input, 0, rowCount);
-                } else {
-                    BatchView.select(input, outputSelection, output, mappingKeys);
-                }
-                return Progress.NEED_INPUT;
-            }
-            return passThroughAll(input, output, rowCount);
+            return finishDictOrPassThrough(input, output, outputSelection, rowCount, isDictTested, !hasDictRowStats);
         }
 
         if (isDictEliminated) {
-            if (lateRows != null && lateRows.collect(input, outputSelection, false)) {
-                return emit(output);
-            }
-            output.setRowCount(0);
-            return Progress.NEED_INPUT;
+            return finishSelection(input, output, outputSelection, 0, rowCount);
         }
 
         // Update adaptive selectivity controller during sampling.
@@ -553,17 +479,7 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
             }
         }
 
-        if (lateRows != null && lateRows.collect(input, outputSelection, false)) {
-            return emit(output);
-        }
-        if (kept == 0) {
-            output.setRowCount(0);
-        } else if (kept == rowCount) {
-            output.slice(input, 0, rowCount);
-        } else {
-            BatchView.select(input, outputSelection, output, mappingKeys);
-        }
-        return Progress.NEED_INPUT;
+        return finishSelection(input, output, outputSelection, kept, rowCount);
     }
 
     @Override
@@ -801,6 +717,44 @@ final class DynamicFilterOperator implements BatchOperator, LiveViewWalInput.Scr
         sampledBatches = 0;
         sampledTested = 0;
         sampledKept = 0;
+    }
+
+    private Progress finishDictOrPassThrough(
+            BatchView input,
+            BatchView output,
+            BatchMapping outputSelection,
+            int rowCount,
+            boolean isDictTested,
+            boolean isRecordingStats
+    ) {
+        if (isDictTested && dictionaries.isRangeWithDroppedRows()) {
+            final int kept = dictionaries.collectKeptBatchRows(rowCount, outputSelection);
+            if (isAnalyzed && isRecordingStats) {
+                recordDictProvenRowStats(rowCount, kept);
+            }
+            return finishSelection(input, output, outputSelection, kept, rowCount);
+        }
+        return passThroughAll(input, output, rowCount);
+    }
+
+    private Progress finishSelection(
+            BatchView input,
+            BatchView output,
+            BatchMapping selection,
+            int kept,
+            int rowCount
+    ) {
+        if (lateRows != null && lateRows.collect(input, selection, false)) {
+            return emit(output);
+        }
+        if (kept == 0) {
+            output.setRowCount(0);
+        } else if (kept == rowCount) {
+            output.slice(input, 0, rowCount);
+        } else {
+            BatchView.select(input, selection, output, mappingKeys);
+        }
+        return Progress.NEED_INPUT;
     }
 
     private Progress passThroughAll(BatchView input, BatchView output, int rowCount) {
