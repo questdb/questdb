@@ -603,7 +603,8 @@ public class WalReader implements Closeable {
                 path.trimTo(rootLen),
                 metadata.getColumnName(col),
                 COLUMN_NAME_TXN_NONE,
-                cleanSymbolCount
+                cleanSymbolCount,
+                true
         );
         cleanSymbolReaders.extendAndSet(col, cleanReader);
         return cleanReader;
@@ -666,7 +667,7 @@ public class WalReader implements Closeable {
         if (mem != null && mem != NullMemoryCMR.INSTANCE) {
             mem.of(ff, path.$(), columnSize, columnSize, MemoryTag.MMAP_TABLE_WAL_READER);
         } else {
-            mem = Vm.getCMRInstance(configuration.getBypassWalFdCache());
+            mem = Vm.getCMRInstance(configuration);
             mem.of(ff, path.$(), columnSize, columnSize, MemoryTag.MMAP_TABLE_WAL_READER);
             columns.setQuick(primaryIndex, mem);
         }
