@@ -133,7 +133,8 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
                     perWorkerLocks,
                     workerCount,
                     Math.max(configuration.getSqlSmallMapKeyCapacity() / SHARD_SIZE_DIVISOR, 1),
-                    shardPageSize(configuration, keyTypes)
+                    shardPageSize(configuration, keyTypes),
+                    true
             );
 
             final Class<RecordSink> sinkClass = RecordSinkFactory.getInstanceClass(

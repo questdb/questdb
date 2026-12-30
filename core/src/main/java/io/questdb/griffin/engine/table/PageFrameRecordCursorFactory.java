@@ -58,6 +58,7 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
     private final int[] fwdIndexedCursorFactoriesIdx = new int[]{0};
     private final ObjList<SymbolIndexRowCursorFactory> fwdIndexedRowCursorFactories = new ObjList<>();
     private final boolean isTimeFrameSupported;
+    private final int maxPageFrameWorkerCount;
     private final boolean singleRowFactory;
     private final boolean supportsRandomAccess;
     protected FwdTableReaderPageFrameCursor fwdPageFrameCursor;
@@ -89,8 +90,42 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
             boolean isTimeFrameSupported,
             boolean singleRowFactory
     ) {
+        this(
+                configuration,
+                metadata,
+                partitionFrameCursorFactory,
+                rowCursorFactory,
+                followsOrderByAdvice,
+                filter,
+                framingSupported,
+                columnIndexes,
+                columnSizeShifts,
+                supportsRandomAccess,
+                isTimeFrameSupported,
+                singleRowFactory,
+                Integer.MAX_VALUE
+        );
+    }
+
+    public PageFrameRecordCursorFactory(
+            @NotNull CairoConfiguration configuration,
+            RecordMetadata metadata,
+            PartitionFrameCursorFactory partitionFrameCursorFactory,
+            RowCursorFactory rowCursorFactory,
+            boolean followsOrderByAdvice,
+            // filter included here only for lifecycle management of the latter
+            @Nullable Function filter,
+            boolean framingSupported,
+            @NotNull IntList columnIndexes,
+            @NotNull IntList columnSizeShifts,
+            boolean supportsRandomAccess,
+            boolean isTimeFrameSupported,
+            boolean singleRowFactory,
+            int maxPageFrameWorkerCount
+    ) {
         super(metadata, partitionFrameCursorFactory, columnIndexes, columnSizeShifts);
 
+        assert maxPageFrameWorkerCount > 0;
         this.configuration = configuration;
         this.rowCursorFactory = rowCursorFactory;
         this.filter = filter;
@@ -110,6 +145,7 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         this.framingSupported = framingSupported;
         this.supportsRandomAccess = supportsRandomAccess;
         this.isTimeFrameSupported = isTimeFrameSupported;
+        this.maxPageFrameWorkerCount = maxPageFrameWorkerCount;
         this.singleRowFactory = singleRowFactory;
     }
 
@@ -736,7 +772,7 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
                     columnIndexes,
                     columnSizeShifts,
                     partitionFrameCursorFactory.getPushdownFilterConditions(),
-                    executionContext.getSharedQueryWorkerCount()
+                    Math.min(executionContext.getSharedQueryWorkerCount(), maxPageFrameWorkerCount)
             );
         }
         return fwdPageFrameCursor.of(executionContext, partitionFrameCursor);

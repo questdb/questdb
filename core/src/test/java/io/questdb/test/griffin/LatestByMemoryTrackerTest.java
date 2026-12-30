@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
+import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.CompiledQuery;
@@ -304,6 +305,70 @@ public class LatestByMemoryTrackerTest extends AbstractCairoTest {
                             TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
                             TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
                         }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testParquetMonotonicCacheCapsBufferedFramesUnderTightLimit() throws Exception {
+        // D1 regression: PageFrameMemoryPool.maxCachedBuffers(MONOTONIC) must remain capped at 4
+        // even when setRecordAtRows() declares winning rows across many Parquet partitions, so
+        // monotonic Pass-2 emission evicts visited frames instead of retaining all partitions and
+        // breaching a per-query MemoryTracker limit.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 20_000);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_pq_mono ("
+                    + "ts TIMESTAMP, k LONG,"
+                    + " v1 VARCHAR, v2 VARCHAR, v3 VARCHAR, v4 VARCHAR,"
+                    + " v5 VARCHAR, v6 VARCHAR, v7 VARCHAR, v8 VARCHAR"
+                    + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            for (int day = 1; day <= 20; day++) {
+                final String d = day < 10 ? "0" + day : String.valueOf(day);
+                final int keyBase = (day - 1) * 10;
+                execute("INSERT INTO tab_pq_mono SELECT"
+                        + " timestamp_sequence('2024-01-" + d + "', 1_000_000L),"
+                        + " " + keyBase + " + (x % 10),"
+                        + " ('p1_' || x)::VARCHAR, ('p2_' || x)::VARCHAR, ('p3_' || x)::VARCHAR, ('p4_' || x)::VARCHAR,"
+                        + " ('p5_' || x)::VARCHAR, ('p6_' || x)::VARCHAR, ('p7_' || x)::VARCHAR, ('p8_' || x)::VARCHAR"
+                        + " FROM long_sequence(20_000)");
+            }
+            drainWalQueue();
+            execute("ALTER TABLE tab_pq_mono CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            drainWalQueue();
+
+            final String narrowQuery = "SELECT ts, k, v1 FROM tab_pq_mono LATEST ON ts PARTITION BY k";
+            final String wideQuery = "SELECT * FROM tab_pq_mono LATEST ON ts PARTITION BY k";
+
+            try (SqlExecutionContextImpl ctx = TestUtils.createSqlExecutionCtx(engine, 2)) {
+                ctx.setParallelLatestByEnabled(true);
+                for (int i = 0; i < 2; i++) {
+                    final String query = i == 0 ? narrowQuery : wideQuery;
+                    // 20 frames x 20K rows:
+                    // - narrow (ts, k, v1): ~640 KiB/frame -> 4 MONOTONIC frames fit under 4 MiB (20 frames would need ~13 MiB)
+                    // - wide (ts, k, v1..v8): ~2.9 MiB/frame -> 4 MONOTONIC frames fit under 16 MiB (20 frames would need ~58 MiB)
+                    final long limitBytes = i == 0 ? 4 * 1024 * 1024L : 16 * 1024 * 1024L;
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limitBytes);
+                    try (SqlCompiler compiler = engine.getSqlCompiler();
+                         RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
+                        assertInTree(factory, AsyncLatestByRecordCursorFactory.class);
+                        final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, query);
+                        final PageFrameMemoryPool ownerPool = atom.getFilterContext().getOwnerMemoryPool();
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            long rows = 0;
+                            while (cursor.hasNext()) {
+                                rows++;
+                                Assert.assertTrue(
+                                        "MONOTONIC Pass-2 must cap cached frames at " + ParquetDecodeHint.MONOTONIC.getMaxCachedBuffers()
+                                                + ", observed " + ownerPool.getCachedFrameCount(),
+                                        ownerPool.getCachedFrameCount() <= ParquetDecodeHint.MONOTONIC.getMaxCachedBuffers()
+                                );
+                            }
+                            Assert.assertEquals(200L, rows);
+                        }
+                    } finally {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
                     }
                 }
             }

@@ -831,7 +831,19 @@ final class FilterFactoryGenerator implements Mutable {
             Function filter,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        final int workerCount = ParallelWorkers.count(executionContext);
+        return instantiatePatternWorkers(frame, pattern, residual, input, metadata, filter, ParallelWorkers.count(executionContext), executionContext);
+    }
+
+    @Nullable ObjList<Function> instantiatePatternWorkers(
+            GenerationFrame frame,
+            FunctionExpression pattern,
+            @Nullable BoundExpression residual,
+            OutputSchema input,
+            RecordMetadata metadata,
+            Function filter,
+            int workerCount,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
         if (workerCount <= 0 || filter.isThreadSafe()) {
             return null;
         }
@@ -883,7 +895,7 @@ final class FilterFactoryGenerator implements Mutable {
                 ? ParallelWorkers.cloneFunction(functionInstantiator, predicate, input, leaf.getMetadata(), target.getFilter(),
                 workerCount, executionContext)
                 : instantiatePatternWorkers(frame, pattern, target.getPatternResidual(), input, leaf.getMetadata(),
-                target.getFilter(), executionContext));
+                target.getFilter(), workerCount, executionContext));
         shareResidual(target);
     }
 

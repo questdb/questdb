@@ -328,6 +328,16 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                                 }
                                 continue;
                             }
+                            if (reduceStartedCounter.get() + doneLatch.getCount() >= maxInFlight) {
+                                // All maxInFlight slots are actively running on workers; pause briefly
+                                // so the owner refills the queue as soon as a worker finishes instead
+                                // of stalling refill with a synchronous local reduce.
+                                Os.pause();
+                                continue;
+                            }
+                            if (!workStealingStrategy.shouldSteal(localCount)) {
+                                continue;
+                            }
                             reduceLocally(i);
                             localCount++;
                             break;

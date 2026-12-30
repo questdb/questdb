@@ -98,20 +98,6 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             @Transient @NotNull ListColumnFilter keyColumnFilter,
             @Transient @NotNull ArrayColumnTypes keyTypes,
             @NotNull AsyncFilterResources filterResources,
-            int workerCount
-    ) {
-        this(engine, configuration, messageBus, asm, base, keyColumnFilter, keyTypes, filterResources, workerCount, Integer.MAX_VALUE);
-    }
-
-    public AsyncLatestByRecordCursorFactory(
-            @NotNull CairoEngine engine,
-            @NotNull CairoConfiguration configuration,
-            @NotNull MessageBus messageBus,
-            @Transient @NotNull BytecodeAssembler asm,
-            @NotNull RecordCursorFactory base,
-            @Transient @NotNull ListColumnFilter keyColumnFilter,
-            @Transient @NotNull ArrayColumnTypes keyTypes,
-            @NotNull AsyncFilterResources filterResources,
             int workerCount,
             int maxInFlight
     ) {
@@ -203,6 +189,27 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
         return frameSequence.getAtom().getFilterContext().getCompiledFilter() != null;
     }
 
+    private static boolean checkMidFrameCancelled(
+            SqlExecutionCircuitBreaker circuitBreaker,
+            UnorderedPageFrameSequence<?> frameSequence
+    ) {
+        if (!frameSequence.isActive()) {
+            return true;
+        }
+        if (frameSequence.isUninterruptible()) {
+            return false;
+        }
+        final int cbState = circuitBreaker.getStateOrYield(
+                frameSequence.getStartTime(),
+                frameSequence.getCircuitBreaker().getFd()
+        );
+        if (cbState != SqlExecutionCircuitBreaker.STATE_OK) {
+            frameSequence.cancel(cbState);
+            return true;
+        }
+        return false;
+    }
+
     private static MapValue createShardValue(
             PageFrameMemoryRecord record,
             Map lookupShard,
@@ -275,16 +282,16 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             final long baseRowId = Rows.toRowID(frameIndex, 0);
             try {
                 if (fragment.isNotSharded()) {
-                    updateFilteredNonSharded(record, filteredRecord, rows, baseRowId, fragment, mapSink, atom, eagerShardKeyThreshold);
+                    updateFilteredNonSharded(record, filteredRecord, rows, baseRowId, fragment, mapSink, atom, eagerShardKeyThreshold, circuitBreaker, frameSequence);
                 } else {
-                    updateFilteredSharded(record, filteredRecord, rows, 0, baseRowId, fragment, mapSink);
+                    updateFilteredSharded(record, filteredRecord, rows, 0, baseRowId, fragment, mapSink, circuitBreaker, frameSequence);
                 }
             } finally {
                 if (filteredRecord != null) {
                     filteredRecord.clear();
                 }
             }
-            if (fragment.isNotSharded() && shouldShardFragment(atom, fragment, eagerShardKeyThreshold)) {
+            if (frameSequence.isActive() && fragment.isNotSharded() && shouldShardFragment(atom, fragment, eagerShardKeyThreshold)) {
                 fragment.shard();
             }
         } catch (Throwable th) {
@@ -330,11 +337,11 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             final long eagerShardKeyThreshold = Math.min(EAGER_SHARD_KEY_THRESHOLD, atom.getShardingThreshold());
             final long baseRowId = Rows.toRowID(frameIndex, 0);
             if (fragment.isNotSharded()) {
-                updateNonSharded(record, frameRowCount, baseRowId, fragment, mapSink, atom, eagerShardKeyThreshold);
+                updateNonSharded(record, frameRowCount, baseRowId, fragment, mapSink, atom, eagerShardKeyThreshold, circuitBreaker, frameSequence);
             } else {
-                updateSharded(record, 0, frameRowCount, baseRowId, fragment, mapSink);
+                updateSharded(record, 0, frameRowCount, baseRowId, fragment, mapSink, circuitBreaker, frameSequence);
             }
-            if (fragment.isNotSharded() && shouldShardFragment(atom, fragment, eagerShardKeyThreshold)) {
+            if (frameSequence.isActive() && fragment.isNotSharded() && shouldShardFragment(atom, fragment, eagerShardKeyThreshold)) {
                 fragment.shard();
             }
         } catch (Throwable th) {
@@ -396,7 +403,9 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             GroupByMapFragment fragment,
             RecordSink mapSink,
             AsyncLatestByAtom atom,
-            long eagerShardKeyThreshold
+            long eagerShardKeyThreshold,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            UnorderedPageFrameSequence<?> frameSequence
     ) {
         final Map map = fragment.reopenMap();
         final PageFrameMemoryRecord keyRecord = filteredRecord != null ? filteredRecord : record;
@@ -410,10 +419,15 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             final MapKey key = map.withKey();
             mapSink.copy(keyRecord, key);
             update(key.createValue(), keyRecord, baseRowId + r);
-            if ((p & SHARD_CHECK_MASK) == SHARD_CHECK_MASK && shouldShardFragment(atom, fragment, eagerShardKeyThreshold)) {
-                fragment.shard();
-                updateFilteredSharded(record, filteredRecord, rows, p + 1, baseRowId, fragment, mapSink);
-                return;
+            if ((p & SHARD_CHECK_MASK) == SHARD_CHECK_MASK) {
+                if (checkMidFrameCancelled(circuitBreaker, frameSequence)) {
+                    return;
+                }
+                if (shouldShardFragment(atom, fragment, eagerShardKeyThreshold)) {
+                    fragment.shard();
+                    updateFilteredSharded(record, filteredRecord, rows, p + 1, baseRowId, fragment, mapSink, circuitBreaker, frameSequence);
+                    return;
+                }
             }
         }
     }
@@ -425,12 +439,17 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             long startPos,
             long baseRowId,
             GroupByMapFragment fragment,
-            RecordSink mapSink
+            RecordSink mapSink,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            UnorderedPageFrameSequence<?> frameSequence
     ) {
         // The first shard is used to write the keys.
         final Map lookupShard = fragment.getShards().getQuick(0);
         final PageFrameMemoryRecord keyRecord = filteredRecord != null ? filteredRecord : record;
         for (long p = startPos, n = rows.size(); p < n; p++) {
+            if ((p & SHARD_CHECK_MASK) == SHARD_CHECK_MASK && checkMidFrameCancelled(circuitBreaker, frameSequence)) {
+                return;
+            }
             final long r = rows.get(p);
             if (filteredRecord != null) {
                 filteredRecord.setFilteredRowIndex(r, p);
@@ -448,7 +467,9 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             GroupByMapFragment fragment,
             RecordSink mapSink,
             AsyncLatestByAtom atom,
-            long eagerShardKeyThreshold
+            long eagerShardKeyThreshold,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            UnorderedPageFrameSequence<?> frameSequence
     ) {
         final Map map = fragment.reopenMap();
         for (long r = 0; r < frameRowCount; r++) {
@@ -456,10 +477,15 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             final MapKey key = map.withKey();
             mapSink.copy(record, key);
             update(key.createValue(), record, baseRowId + r);
-            if ((r & SHARD_CHECK_MASK) == SHARD_CHECK_MASK && shouldShardFragment(atom, fragment, eagerShardKeyThreshold)) {
-                fragment.shard();
-                updateSharded(record, r + 1, frameRowCount, baseRowId, fragment, mapSink);
-                return;
+            if ((r & SHARD_CHECK_MASK) == SHARD_CHECK_MASK) {
+                if (checkMidFrameCancelled(circuitBreaker, frameSequence)) {
+                    return;
+                }
+                if (shouldShardFragment(atom, fragment, eagerShardKeyThreshold)) {
+                    fragment.shard();
+                    updateSharded(record, r + 1, frameRowCount, baseRowId, fragment, mapSink, circuitBreaker, frameSequence);
+                    return;
+                }
             }
         }
     }
@@ -470,11 +496,16 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             long frameRowCount,
             long baseRowId,
             GroupByMapFragment fragment,
-            RecordSink mapSink
+            RecordSink mapSink,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            UnorderedPageFrameSequence<?> frameSequence
     ) {
         // The first shard is used to write the keys.
         final Map lookupShard = fragment.getShards().getQuick(0);
         for (long r = startRow; r < frameRowCount; r++) {
+            if ((r & SHARD_CHECK_MASK) == SHARD_CHECK_MASK && checkMidFrameCancelled(circuitBreaker, frameSequence)) {
+                return;
+            }
             record.setRowIndex(r);
             update(createShardValue(record, lookupShard, fragment, mapSink), record, baseRowId + r);
         }

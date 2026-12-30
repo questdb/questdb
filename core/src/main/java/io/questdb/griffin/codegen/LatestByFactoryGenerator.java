@@ -200,7 +200,8 @@ final class LatestByFactoryGenerator {
                 columnSizeShifts,
                 true,
                 false,
-                false
+                false,
+                workerCount
         ));
         final AsyncFilterResources filterResources;
         if (filter != null) {

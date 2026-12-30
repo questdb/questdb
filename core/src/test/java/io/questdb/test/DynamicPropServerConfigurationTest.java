@@ -2369,10 +2369,7 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
                     final String sql = "SELECT * FROM t_lb LATEST ON ts PARTITION BY k";
                     Assert.assertFalse(executionContext.isParallelLatestByEnabled());
                     try (RecordCursorFactory factory = engine.select(sql, executionContext)) {
-                        Assert.assertTrue(
-                                "expected serial factory before reload",
-                                findFactory(factory, LatestByAllFilteredRecordCursorFactory.class) != null
-                        );
+                        TestUtils.assertFactoryInTree(factory, LatestByAllFilteredRecordCursorFactory.class, "expected serial factory before reload");
                     }
 
                     // Dynamically enable parallel LATEST ON without restarting.
@@ -2385,10 +2382,7 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
 
                     final Sequence reducePubSeq = engine.getMessageBus().getUnorderedPageFrameReducePubSeq();
                     try (RecordCursorFactory cachedFactory = engine.select(sql, executionContext)) {
-                        Assert.assertTrue(
-                                "expected parallel factory after reload=true",
-                                findFactory(cachedFactory, AsyncLatestByRecordCursorFactory.class) != null
-                        );
+                        TestUtils.assertFactoryInTree(cachedFactory, AsyncLatestByRecordCursorFactory.class, "expected parallel factory after reload=true");
                         long reduceBefore = reducePubSeq.current();
                         try (RecordCursor cursor = cachedFactory.getCursor(executionContext)) {
                             long count = 0;
@@ -2422,10 +2416,7 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
                                 reducePubSeq.current()
                         );
                         try (RecordCursorFactory freshFactory = engine.select(sql, executionContext)) {
-                            Assert.assertTrue(
-                                    "expected serial factory after reload=false",
-                                    findFactory(freshFactory, LatestByAllFilteredRecordCursorFactory.class) != null
-                            );
+                            TestUtils.assertFactoryInTree(freshFactory, LatestByAllFilteredRecordCursorFactory.class, "expected serial factory after reload=false");
                         }
                     }
                 }
@@ -2487,10 +2478,7 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
                             RecordCursorFactory factory = engine.select(sql, executionContext);
                             RecordCursor cursor = factory.getCursor(executionContext)
                     ) {
-                        Assert.assertNotNull(
-                                "expected parallel factory after reload=true",
-                                findFactory(factory, AsyncLatestByRecordCursorFactory.class)
-                        );
+                        TestUtils.assertFactoryInTree(factory, AsyncLatestByRecordCursorFactory.class, "expected parallel factory after reload=true");
                         long count = 0;
                         while (cursor.hasNext()) {
                             count++;
@@ -2499,6 +2487,105 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
                     }
                     Assert.assertTrue("expected reduce tasks dispatched", reducePubSeq.current() > reduceBefore);
                     Assert.assertTrue("expected shard merge tasks dispatched", mergePubSeq.current() > mergeBefore);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSqlParallelLatestByReloadWithSelectCache() throws Exception {
+        // Verifies live PGWire SelectCache behavior documented in server.conf:
+        // - enabling takes effect on newly compiled plans or after flush_query_cache(),
+        // - disabling takes effect immediately on already-cached parallel plans without flushing.
+        assertMemoryLeak(() -> {
+            final String baseConf = "shared.query.worker.count=2\n";
+            try (FileWriter w = new FileWriter(serverConf)) {
+                w.write(baseConf);
+                w.write("cairo.sql.parallel.latest.by.enabled=false\n");
+            }
+            try (ServerMain serverMain = new ServerMain(getBootstrap())) {
+                serverMain.start();
+
+                final CairoEngine engine = serverMain.getEngine();
+                final Sequence reducePubSeq = engine.getMessageBus().getUnorderedPageFrameReducePubSeq();
+                final String sql = "SELECT * FROM t_lb_cache LATEST ON ts PARTITION BY k";
+                try (Connection conn = getConnection("admin", "quest")) {
+                    try (PreparedStatement s = conn.prepareStatement(
+                            "CREATE TABLE t_lb_cache (ts TIMESTAMP, k VARCHAR, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL"
+                    )) {
+                        s.execute();
+                    }
+                    for (int day = 1; day <= 4; day++) {
+                        try (PreparedStatement s = conn.prepareStatement(
+                                "INSERT INTO t_lb_cache SELECT timestamp_sequence('2024-01-0" + day + "', 1_000_000L),"
+                                        + " ('k' || (x % 50))::VARCHAR, x FROM long_sequence(500)"
+                        )) {
+                            s.execute();
+                        }
+                    }
+
+                    // 1. Cold run with enabled=false populates SelectCache with the serial plan.
+                    long reduceBefore = reducePubSeq.current();
+                    try (PreparedStatement s = conn.prepareStatement(sql); ResultSet rs = s.executeQuery()) {
+                        int count = 0;
+                        while (rs.next()) {
+                            count++;
+                        }
+                        Assert.assertEquals(50, count);
+                    }
+                    Assert.assertEquals(reduceBefore, reducePubSeq.current());
+
+                    // 2. Reload enabled=true: cached serial plan stays serial until flush_query_cache().
+                    try (FileWriter w = new FileWriter(serverConf)) {
+                        w.write(baseConf);
+                        w.write("cairo.sql.parallel.latest.by.enabled=true\n");
+                    }
+                    assertReloadConfigEventually();
+
+                    reduceBefore = reducePubSeq.current();
+                    try (PreparedStatement s = conn.prepareStatement(sql); ResultSet rs = s.executeQuery()) {
+                        int count = 0;
+                        while (rs.next()) {
+                            count++;
+                        }
+                        Assert.assertEquals(50, count);
+                    }
+                    Assert.assertEquals("cached serial plan stays serial until flush_query_cache()", reduceBefore, reducePubSeq.current());
+
+                    // 3. After flush_query_cache(), recompilation picks AsyncLatestByRecordCursorFactory.
+                    try (PreparedStatement s = conn.prepareStatement("SELECT flush_query_cache()"); ResultSet rs = s.executeQuery()) {
+                        Assert.assertTrue(rs.next());
+                    }
+                    reduceBefore = reducePubSeq.current();
+                    try (PreparedStatement s = conn.prepareStatement(sql); ResultSet rs = s.executeQuery()) {
+                        int count = 0;
+                        while (rs.next()) {
+                            count++;
+                        }
+                        Assert.assertEquals(50, count);
+                    }
+                    Assert.assertTrue("expected parallel reduce after flush_query_cache()", reducePubSeq.current() > reduceBefore);
+
+                    // 4. Reload enabled=false WITHOUT flushing: cached parallel plan stops dispatching immediately.
+                    try (FileWriter w = new FileWriter(serverConf)) {
+                        w.write(baseConf);
+                        w.write("cairo.sql.parallel.latest.by.enabled=false\n");
+                    }
+                    assertReloadConfigEventually();
+
+                    reduceBefore = reducePubSeq.current();
+                    try (PreparedStatement s = conn.prepareStatement(sql); ResultSet rs = s.executeQuery()) {
+                        int count = 0;
+                        while (rs.next()) {
+                            count++;
+                        }
+                        Assert.assertEquals(50, count);
+                    }
+                    Assert.assertEquals(
+                            "cached parallel plan must stop dispatching immediately after reload=false without flushing",
+                            reduceBefore,
+                            reducePubSeq.current()
+                    );
                 }
             }
         });
@@ -2738,17 +2825,6 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
                 Assert.assertNull("the compile bound a window map group with fusion off", states);
             }
         }
-    }
-
-    private static <T extends RecordCursorFactory> @Nullable T findFactory(RecordCursorFactory root, Class<T> target) {
-        RecordCursorFactory current = root;
-        while (current != null) {
-            if (target.isInstance(current)) {
-                return target.cast(current);
-            }
-            current = current.getBaseFactory();
-        }
-        return null;
     }
 
     private static String createHttpSessionCookie(int port) {

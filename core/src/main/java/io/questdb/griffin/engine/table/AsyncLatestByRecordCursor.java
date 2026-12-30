@@ -536,6 +536,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
             // Release per-worker decoder pools and Cold Delta window leases before merging shards
             // or reading rows back so they do not occupy per-query MemoryTracker headroom.
             atom.getFilterContext().releasePerWorkerMemoryPools();
+            circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
 
             if (atom.isSharded() && !shardingCtx.hasShardedFragments()) {
                 // Every fragment stayed unsharded (e.g. a cached factory with stale shardedHint
@@ -546,6 +547,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
             if (!atom.isSharded()) {
                 // Collect directly from a single non-empty map or merge the small maps on the owner.
                 final Map merged = shardingCtx.mergeUnshardedOrSingleMap();
+                circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
                 if (merged != null) {
                     collectRowIds(merged);
                 }
@@ -562,6 +564,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
                 if (postAggregationCircuitBreaker.checkIfTrippedOrYield()) {
                     throwPostAggregationException();
                 }
+                circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
                 long totalKeys = 0;
                 for (int i = 0, n = shards.size(); i < n; i++) {
                     totalKeys += shards.getQuick(i).size();
@@ -577,6 +580,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
             }
             atom.releaseMaps();
             atom.setPreferLocalSmallDecoded(isDecodedSmallScan && rows.size() * 2L >= maxTotalRows);
+            circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
         } catch (Throwable th) {
             // Drain any in-flight tasks before freeing maps, worker decoder pools, and presize
             // state so cached factories do not stay poisoned or leak worker leases on retries.
@@ -617,7 +621,11 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
         }
         final MapRecordCursor mapCursor = map.getCursor();
         final MapRecord mapRecord = mapCursor.getRecord();
+        long count = 0;
         while (mapCursor.hasNext()) {
+            if ((count++ & CIRCUIT_BREAKER_CHECK_MASK) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+            }
             rows.add(mapRecord.getValue().getLong(LatestByRowIdUpdater.ROW_ID_VALUE_INDEX));
         }
     }

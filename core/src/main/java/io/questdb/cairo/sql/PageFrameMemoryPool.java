@@ -2252,11 +2252,13 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         b.next = null;
     }
 
-    // Row-filtered buffers retain only the declared rows, so a declaration may need
-    // more entries than the hint's cap before the byte budget binds; it never needs
-    // more than the declared frame count.
+    // Row-filtered buffers retain only the declared rows, so a revisiting walk
+    // (SCATTERED / CYCLIC) may need more entries than the hint's cap before the byte
+    // budget binds; a MONOTONIC walk visits each frame once and keeps the 4-buffer cap.
     private int maxCachedBuffers(ParquetDecodeHint hint) {
-        return Math.max(hint.maxCachedBuffers, recordAtSlices.size());
+        return hint == ParquetDecodeHint.MONOTONIC
+                ? hint.maxCachedBuffers
+                : Math.max(hint.maxCachedBuffers, recordAtSlices.size());
     }
 
     /**

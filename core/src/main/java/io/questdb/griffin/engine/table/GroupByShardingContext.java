@@ -70,6 +70,7 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
     private static final Log LOG = LogFactory.getLog(GroupByShardingContext.class);
     private final CairoConfiguration configuration;
     private final ObjList<Map> destShards;
+    private final boolean isLockFreeMerge;
     private final ColumnTypes keyTypes;
     private final GroupByMapStats lastOwnerStats;
     private final ObjList<GroupByMapStats> lastShardStats;
@@ -110,7 +111,8 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
                 perWorkerLocks,
                 workerCount,
                 configuration.getSqlSmallMapKeyCapacity(),
-                configuration.getSqlSmallMapPageSize()
+                configuration.getSqlSmallMapPageSize(),
+                false
         );
     }
 
@@ -119,6 +121,8 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
      *                         stats from an earlier run presize it
      * @param shardPageSize    the heap size that a shard, of a worker's map or of the merge, starts at until stats
      *                         from an earlier run presize it
+     * @param isLockFreeMerge  when true, shard merge workers skip {@code perWorkerLocks} and use the stateless
+     *                         {@code ownerFunctionUpdater} directly (requires {@code perWorkerFunctionUpdaters == null})
      */
     GroupByShardingContext(
             CairoConfiguration configuration,
@@ -129,9 +133,11 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
             PerWorkerLocks perWorkerLocks,
             int workerCount,
             int shardKeyCapacity,
-            long shardPageSize
+            long shardPageSize,
+            boolean isLockFreeMerge
     ) {
         try {
+            assert !isLockFreeMerge || perWorkerFunctionUpdaters == null;
             this.configuration = configuration;
             this.keyTypes = keyTypes;
             this.valueTypes = valueTypes;
@@ -140,6 +146,7 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
             this.perWorkerFunctionUpdaters = perWorkerFunctionUpdaters;
             this.shardKeyCapacity = shardKeyCapacity;
             this.shardPageSize = shardPageSize;
+            this.isLockFreeMerge = isLockFreeMerge;
 
             lastShardStats = new ObjList<>(NUM_SHARDS);
             for (int i = 0; i < NUM_SHARDS; i++) {
@@ -227,7 +234,7 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
 
     @Override
     public int maybeAcquire(int carrierId, boolean owner, ExecutionCircuitBreaker circuitBreaker) {
-        if ((carrierId == -1 && owner) || perWorkerFunctionUpdaters == null) {
+        if ((carrierId == -1 && owner) || isLockFreeMerge) {
             return -1;
         }
         return perWorkerLocks.acquireSlot(carrierId, circuitBreaker);

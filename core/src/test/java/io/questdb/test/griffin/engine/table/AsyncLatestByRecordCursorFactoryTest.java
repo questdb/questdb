@@ -57,10 +57,12 @@ import io.questdb.mp.Sequence;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.WorkerPoolUtils;
+import io.questdb.mp.continuation.FiberCancellationSignal;
 import io.questdb.mp.continuation.FiberTask;
 import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
+import io.questdb.std.Os;
 import io.questdb.std.Rows;
 import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
@@ -77,6 +79,7 @@ import org.junit.Test;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -326,6 +329,143 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCancellationDuringTailAndLargeFrame() throws Exception {
+        factoryProvider = SlotGatedWorkStealingStrategy.newFactoryProvider();
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 1_000);
+        assertMemoryLeak(() -> {
+            // (a) Unsharded tail cancellation: cancelling on the final worker slot release must be
+            // observed by buildRows() before merging/collecting rows instead of returning results.
+            execute("CREATE TABLE tab_tail AS (SELECT ('k' || (x % 100))::VARCHAR v, x,"
+                    + " timestamp_sequence('2024-01-01', 1_000_000L) ts FROM long_sequence(4_000))"
+                    + " TIMESTAMP(ts) PARTITION BY DAY");
+            withPool(ctx -> {
+                ctx.changePageFrameSizes(1, 1_000);
+                final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
+                ctx.with(breaker);
+                final String query = "SELECT * FROM tab_tail LATEST ON ts PARTITION BY v";
+                try (RecordCursorFactory factory = select(query, ctx)) {
+                    assertAsync(factory, query);
+                    final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, query);
+                    final PerWorkerLocks locks = atom.getPerWorkerLocks();
+                    final AtomicInteger releases = new AtomicInteger();
+                    // Gate stealing until all 4 frames have been picked up by workers so the 4th
+                    // slot release deterministically cancels right at the end of the reduce phase.
+                    final CountDownLatch acquired = new CountDownLatch(4);
+                    locks.setTestAcquireLatch(acquired);
+                    locks.setTestBeforeSlotRelease(() -> {
+                        if (releases.incrementAndGet() == 4) {
+                            breaker.cancel();
+                        }
+                    });
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        //noinspection StatementWithEmptyBody
+                        while (cursor.hasNext()) {
+                        }
+                        Assert.fail("expected cancellation on final worker release");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isInterruption());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
+                    } finally {
+                        locks.setTestBeforeSlotRelease(null);
+                        locks.setTestAcquireLatch(null);
+                    }
+                    Assert.assertEquals(0L, acquired.getCount());
+                    Assert.assertEquals(0, locks.getAcquiredSlotCount());
+                    breaker.reset();
+                    assertFactoryMatchesSerial(factory, ctx, query);
+                }
+            });
+
+            // (b) Sharded post-merge / collectRowIds cancellation: cancelling once collectRowIds starts
+            // must interrupt row collection before rows.sortAsUnsigned() completes.
+            execute("CREATE TABLE tab_tail_sharded AS (SELECT ('k' || (x % 5_000))::VARCHAR v, x,"
+                    + " timestamp_sequence('2024-01-01', 100_000L) ts FROM long_sequence(20_000))"
+                    + " TIMESTAMP(ts) PARTITION BY HOUR");
+            withPool(ctx -> {
+                final AtomicBoolean cancelInCollect = new AtomicBoolean(true);
+                final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine) {
+                    @Override
+                    public void statefulThrowExceptionIfTrippedTimeThrottledOrYield() {
+                        if (cancelInCollect.compareAndSet(true, false)) {
+                            cancel();
+                        }
+                        super.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                    }
+                };
+                ctx.with(breaker);
+                final String query = "SELECT * FROM tab_tail_sharded LATEST ON ts PARTITION BY v";
+                try (RecordCursorFactory factory = select(query, ctx)) {
+                    assertAsync(factory, query);
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        //noinspection StatementWithEmptyBody
+                        while (cursor.hasNext()) {
+                        }
+                        Assert.fail("expected cancellation during collectRowIds");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isInterruption());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
+                    }
+                    Assert.assertFalse("expected collectRowIds breaker hook to fire", cancelInCollect.get());
+                    breaker.reset();
+                    assertFactoryMatchesSerial(factory, ctx, query);
+                }
+            });
+
+            // (c) Mid-large-frame cancellation (> 4,096 rows per frame, both unfiltered and filtered):
+            // cancel the shared circuit-breaker flag from a helper thread as soon as a worker
+            // acquires a slot and enters a large frame, exercising checkMidFrameCancelled() inside
+            // the reducer loop (workers wrap the shared cancelledFlag rather than the breaker instance).
+            execute("CREATE TABLE tab_large_frame (v VARCHAR, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            for (int day = 1; day <= 4; day++) {
+                execute("INSERT INTO tab_large_frame SELECT ('k' || (x % 60_000))::VARCHAR, x,"
+                        + " timestamp_sequence('2024-01-0" + day + "', 1_000L) FROM long_sequence(100_000)");
+            }
+            withPool(ctx -> {
+                for (String query : new String[]{
+                        "SELECT * FROM tab_large_frame LATEST ON ts PARTITION BY v",
+                        "SELECT * FROM tab_large_frame WHERE x > 0 LATEST ON ts PARTITION BY v"
+                }) {
+                    final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
+                    ctx.with(breaker);
+                    try (RecordCursorFactory factory = select(query, ctx)) {
+                        assertAsync(factory, query);
+                        final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, query);
+                        final PerWorkerLocks locks = atom.getPerWorkerLocks();
+                        final CountDownLatch acquired = new CountDownLatch(1);
+                        locks.setTestAcquireLatch(acquired);
+                        final Thread canceller = new Thread(() -> {
+                            try {
+                                if (acquired.await(10, TimeUnit.SECONDS)) {
+                                    breaker.cancel();
+                                }
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        });
+                        canceller.start();
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            //noinspection StatementWithEmptyBody
+                            while (cursor.hasNext()) {
+                            }
+                            Assert.fail("expected mid-frame cancellation on " + query);
+                        } catch (CairoException e) {
+                            Assert.assertTrue(e.isInterruption());
+                            TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
+                        } finally {
+                            acquired.countDown();
+                            canceller.join(10_000);
+                            locks.setTestAcquireLatch(null);
+                        }
+                        Assert.assertEquals(0, locks.getAcquiredSlotCount());
+                        breaker.reset();
+                        assertFactoryMatchesSerial(factory, ctx, query);
+                    }
+                }
+            });
+        });
+    }
+
+    @Test
     public void testCursorStateBeforeAndAfterBuild() throws Exception {
         assertMemoryLeak(() -> {
             createMatrixTable(1_000);
@@ -482,6 +622,119 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFilteredParquetLateMaterializationSharded() throws Exception {
+        // Exercises updateFilteredSharded() with non-null PageFrameFilteredMemoryRecord on Parquet
+        // frames having > 4,096 passing rows (both mid-frame transition from updateFilteredNonSharded
+        // at startPos = p + 1 and direct sharded entry at startPos = 0 on subsequent/warm frames),
+        // across JIT and Java filters and multiple key shapes including column-top VARCHAR and ties.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 500);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50_000);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_pq_lm_sharded ("
+                    + "f INT,"
+                    + " k_vc VARCHAR,"
+                    + " k_long LONG,"
+                    + " k_str STRING,"
+                    + " k_sym SYMBOL,"
+                    + " payload VARCHAR,"
+                    + " ts TIMESTAMP"
+                    + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            for (int day = 1; day <= 4; day++) {
+                execute("INSERT INTO tab_pq_lm_sharded SELECT"
+                        + " (x % 20)::INT,"
+                        + " CASE WHEN x % 250 = 0 THEN NULL WHEN x % 250 = 1 THEN '' ELSE ('vc_é_' || (x % 2_000)) END::VARCHAR,"
+                        + " x % 1_500,"
+                        + " CASE WHEN x % 300 = 0 THEN NULL ELSE ('str_' || (x % 2_000)) END::STRING,"
+                        + " ('sym_' || (x % 64))::SYMBOL,"
+                        + " ('pay_' || " + day + " || '_' || x)::VARCHAR,"
+                        + " timestamp_sequence('2024-01-0" + day + "', 1_000_000L)"
+                        + " FROM long_sequence(25_000)");
+            }
+            drainWalQueue();
+            execute("ALTER TABLE tab_pq_lm_sharded ADD COLUMN k_top VARCHAR");
+            for (int day = 5; day <= 6; day++) {
+                execute("INSERT INTO tab_pq_lm_sharded SELECT"
+                        + " (x % 20)::INT,"
+                        + " CASE WHEN x % 250 = 0 THEN NULL WHEN x % 250 = 1 THEN '' ELSE ('vc_é_' || (x % 2_000)) END::VARCHAR,"
+                        + " x % 1_500,"
+                        + " CASE WHEN x % 300 = 0 THEN NULL ELSE ('str_' || (x % 2_000)) END::STRING,"
+                        + " ('sym_' || (x % 64))::SYMBOL,"
+                        + " ('pay_' || " + day + " || '_' || x)::VARCHAR,"
+                        + " timestamp_sequence('2024-01-0" + day + "', 1_000_000L),"
+                        + " CASE WHEN x % 100 = 0 THEN NULL ELSE ('top_' || (x % 2_000)) END::VARCHAR"
+                        + " FROM long_sequence(25_000)");
+            }
+            // Exact 4,096 and 4,097 passing-row boundary partitions with timestamp ties.
+            execute("INSERT INTO tab_pq_lm_sharded SELECT"
+                    + " CASE WHEN x <= 4_096 THEN 0 ELSE 10 END::INT,"
+                    + " ('vc_é_' || (x % 2_000))::VARCHAR,"
+                    + " x % 1_500,"
+                    + " ('str_' || (x % 2_000))::STRING,"
+                    + " ('sym_' || (x % 64))::SYMBOL,"
+                    + " ('pay_7_' || x)::VARCHAR,"
+                    + " ('2024-01-07T00:00:00.000000Z'::TIMESTAMP + (x / 3) * 1_000L),"
+                    + " ('top_' || (x % 2_000))::VARCHAR"
+                    + " FROM long_sequence(25_000)");
+            execute("INSERT INTO tab_pq_lm_sharded SELECT"
+                    + " CASE WHEN x <= 4_097 THEN 0 ELSE 10 END::INT,"
+                    + " CASE WHEN x % 199 = 0 THEN NULL WHEN x % 199 = 1 THEN '' ELSE ('vc_é_' || (x % 2_000)) END::VARCHAR,"
+                    + " x % 1_500,"
+                    + " ('str_' || (x % 2_000))::STRING,"
+                    + " ('sym_' || (x % 64))::SYMBOL,"
+                    + " ('pay_8_' || x)::VARCHAR,"
+                    + " ('2024-01-08T00:00:00.000000Z'::TIMESTAMP + (x / 3) * 1_000L),"
+                    + " ('top_' || (x % 2_000))::VARCHAR"
+                    + " FROM long_sequence(25_000)");
+            drainWalQueue();
+            execute("ALTER TABLE tab_pq_lm_sharded CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            drainWalQueue();
+
+            final String[] queries = {
+                    "SELECT ts, k_vc, payload FROM tab_pq_lm_sharded WHERE f < 4 LATEST ON ts PARTITION BY k_vc",
+                    "SELECT ts, k_vc, k_long, payload FROM tab_pq_lm_sharded WHERE f < 4 LATEST ON ts PARTITION BY k_vc, k_long",
+                    "SELECT ts, k_str, payload FROM tab_pq_lm_sharded WHERE f < 4 LATEST ON ts PARTITION BY k_str",
+                    "SELECT ts, f, k_str, payload FROM tab_pq_lm_sharded WHERE f < 4 LATEST ON ts PARTITION BY f, k_str",
+                    "SELECT ts, k_sym, k_vc, payload FROM tab_pq_lm_sharded WHERE f < 4 LATEST ON ts PARTITION BY k_sym, k_vc",
+                    "SELECT ts, k_top, payload FROM tab_pq_lm_sharded WHERE f < 4 LATEST ON ts PARTITION BY k_top"
+            };
+            final int[] jitModes = JitUtil.isJitSupported()
+                    ? new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}
+                    : new int[]{SqlJitMode.JIT_MODE_DISABLED};
+
+            withPool(ctx -> {
+                final Sequence mergePubSeq = engine.getMessageBus().getGroupByMergeShardPubSeq();
+                final int savedJitMode = ctx.getJitMode();
+                try {
+                    for (int jitMode : jitModes) {
+                        ctx.setJitMode(jitMode);
+                        for (String query : queries) {
+                            try (RecordCursorFactory factory = select(query, ctx)) {
+                                assertAsync(factory, query);
+                                // Cold run triggers mid-frame non-sharded -> sharded transition.
+                                final long mergeBeforeCold = mergePubSeq.current();
+                                assertFactoryMatchesSerial(factory, ctx, query);
+                                Assert.assertTrue(
+                                        "expected sharding on cold Parquet late-mat run (jit=" + jitMode + "): " + query,
+                                        mergePubSeq.current() > mergeBeforeCold
+                                );
+                                // Warm reuse enters updateFilteredSharded directly via shardedHint.
+                                final long mergeBeforeWarm = mergePubSeq.current();
+                                assertFactoryMatchesSerial(factory, ctx, query);
+                                Assert.assertTrue(
+                                        "expected sharding on warm Parquet late-mat run (jit=" + jitMode + "): " + query,
+                                        mergePubSeq.current() > mergeBeforeWarm
+                                );
+                            }
+                        }
+                    }
+                } finally {
+                    ctx.setJitMode(savedJitMode);
+                }
+            });
+        });
+    }
+
+    @Test
     public void testHighCardinalityShardsTheMaps() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 10);
         assertMemoryLeak(() -> {
@@ -562,6 +815,338 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                 // regexp_replace() is not thread-safe, so every worker reads through its own copy of the filter.
                 assertParallelMatchesSerial(ctx, "SELECT * FROM tab WHERE regexp_replace(c_varchar_long, 'long', 'x') LIKE 'x%' LATEST ON ts PARTITION BY c_int");
             });
+        });
+    }
+
+    @Test
+    public void testMaxInFlightThrottlingCancellationAndErrorsOnFiberHost() throws Exception {
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 1_000);
+        assertMemoryLeak(() -> {
+            // 120 hourly partitions x 400 rows (12,000 keys) >> MAX_WORKERS (8) so owner must throttle
+            // in-flight dispatch on a 16-worker FIBER_HOST pool.
+            execute("CREATE TABLE tab_w16_ctrl (v VARCHAR, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("INSERT INTO tab_w16_ctrl SELECT ('k' || (x % 12_000))::VARCHAR, x,"
+                    + " timestamp_sequence('2024-01-01', 9_000_000L) FROM long_sequence(48_000)");
+
+            final String plainQuery = "SELECT * FROM tab_w16_ctrl LATEST ON ts PARTITION BY v";
+            final String faultQuery = "SELECT * FROM tab_w16_ctrl WHERE " + TestFaultFunctionFactory.CALL
+                    + " AND x > 0 LATEST ON ts PARTITION BY v";
+            final StringSink expected = new StringSink();
+            sqlExecutionContext.setParallelLatestByEnabled(false);
+            try {
+                TestUtils.printSql(engine, sqlExecutionContext, plainQuery, expected);
+            } finally {
+                sqlExecutionContext.setParallelLatestByEnabled(true);
+            }
+
+            final int poolWorkers = 16;
+            final WorkerPool queryPool = new TestWorkerPool("latestByW16Ctrl", poolWorkers, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+            WorkerPoolUtils.setupQueryJobs(queryPool, engine, true);
+            final WorkerPool ownerPool = new TestWorkerPool("latestByW16CtrlOwner", 1, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+            queryPool.start(LOG);
+            ownerPool.start(LOG);
+            try (SqlExecutionContextImpl ctx = TestUtils.createSqlExecutionCtx(engine, poolWorkers)) {
+                final long satBefore = queryPool.getFiberRuntime().getSaturationCount();
+
+                // (a) User cancellation while all 8 slots are held and owner fiber is parked at maxInFlight=8,
+                // tested with both plain AtomicBooleanCircuitBreaker and FiberCancellationSignal-backed owner.
+                try (RecordCursorFactory factory = select(plainQuery, ctx)) {
+                    assertAsync(factory, plainQuery);
+                    final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, plainQuery);
+                    final PerWorkerLocks locks = atom.getPerWorkerLocks();
+
+                    for (boolean withFiberSignal : new boolean[]{false, true}) {
+                        final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
+                        final FiberCancellationSignal fiberSignal = withFiberSignal ? new FiberCancellationSignal() : null;
+                        ctx.with(breaker);
+
+                        final CountDownLatch all8Held = new CountDownLatch(AsyncLatestByRecordCursorFactory.MAX_WORKERS);
+                        final CountDownLatch releaseWorkers = new CountDownLatch(1);
+                        locks.setTestBeforeSlotRelease(() -> {
+                            all8Held.countDown();
+                            try {
+                                releaseWorkers.await(10, TimeUnit.SECONDS);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        });
+
+                        final CountDownLatch ownerDone = new CountDownLatch(1);
+                        final AtomicReference<Throwable> ownerError = new AtomicReference<>();
+                        final FiberTask owner = new FiberTask() {
+                            @Override
+                            public FiberCancellationSignal getCancellationSignal() {
+                                return fiberSignal;
+                            }
+
+                            @Override
+                            protected void onDone() {
+                                ownerDone.countDown();
+                            }
+
+                            @Override
+                            protected void onError(Throwable th) {
+                                ownerError.compareAndSet(null, th);
+                            }
+
+                            @Override
+                            protected boolean runStep() {
+                                try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                    //noinspection StatementWithEmptyBody
+                                    while (cursor.hasNext()) {
+                                    }
+                                } catch (Throwable th) {
+                                    ownerError.compareAndSet(null, th);
+                                }
+                                return true;
+                            }
+                        };
+                        try {
+                            Assert.assertSame(LaunchResult.LAUNCHED, ownerPool.getFiberRuntime().launch(owner));
+                            Assert.assertTrue("expected all 8 worker slots to be held", all8Held.await(10, TimeUnit.SECONDS));
+                            // Give owner fiber a moment to enter awaitProgress() while all 8 slots are held.
+                            Os.sleep(10);
+                            breaker.cancel();
+                            if (fiberSignal != null) {
+                                fiberSignal.cancel();
+                            }
+                        } finally {
+                            releaseWorkers.countDown();
+                        }
+                        Assert.assertTrue("cancelled throttled owner timed out", ownerDone.await(10, TimeUnit.SECONDS));
+                        locks.setTestBeforeSlotRelease(null);
+
+                        final Throwable err = ownerError.get();
+                        Assert.assertTrue("expected CairoException interruption, got: " + err, err instanceof CairoException);
+                        final CairoException ce = (CairoException) err;
+                        Assert.assertTrue("expected isInterruption(), got: " + ce.getFlyweightMessage(), ce.isInterruption());
+                        TestUtils.assertContains(ce.getFlyweightMessage(), "cancelled by user");
+                        Assert.assertEquals(0, locks.getAcquiredSlotCount());
+                    }
+
+                    // (d) Non-fiber (!canPark) owner on W=16 FIBER_HOST: normal execution + cancellation.
+                    final AtomicBooleanCircuitBreaker nonFiberBreaker = new AtomicBooleanCircuitBreaker(engine);
+                    ctx.with(nonFiberBreaker);
+                    final StringSink nonFiberActual = new StringSink();
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        CursorPrinter.println(cursor, factory.getMetadata(), nonFiberActual);
+                    }
+                    TestUtils.assertEquals(expected, nonFiberActual);
+                    Assert.assertEquals(0, locks.getAcquiredSlotCount());
+
+                    final AtomicInteger nonFiberReleases = new AtomicInteger();
+                    locks.setTestBeforeSlotRelease(() -> {
+                        if (nonFiberReleases.incrementAndGet() == AsyncLatestByRecordCursorFactory.MAX_WORKERS) {
+                            nonFiberBreaker.cancel();
+                        }
+                    });
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        //noinspection StatementWithEmptyBody
+                        while (cursor.hasNext()) {
+                        }
+                        Assert.fail("expected non-fiber throttled cancellation");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isInterruption());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
+                    } finally {
+                        locks.setTestBeforeSlotRelease(null);
+                    }
+                    Assert.assertEquals(0, locks.getAcquiredSlotCount());
+
+                    // (c2) Worker OOM while throttled on FIBER_HOST: tiny limit fails with OOM, medium limit
+                    // falls back to local scan cleanly, and factory remains reusable afterward.
+                    nonFiberBreaker.reset();
+                    for (long limit : new long[]{64 * 1024L, 1_500_000L}) {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
+                        final CountDownLatch done = new CountDownLatch(1);
+                        final AtomicReference<Throwable> error = new AtomicReference<>();
+                        final StringSink sink = new StringSink();
+                        final FiberTask task = new FiberTask() {
+                            @Override
+                            protected void onDone() {
+                                done.countDown();
+                            }
+
+                            @Override
+                            protected void onError(Throwable th) {
+                                error.compareAndSet(null, th);
+                            }
+
+                            @Override
+                            protected boolean runStep() {
+                                try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                    CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                                } catch (Throwable th) {
+                                    error.compareAndSet(null, th);
+                                }
+                                return true;
+                            }
+                        };
+                        try {
+                            Assert.assertSame(LaunchResult.LAUNCHED, ownerPool.getFiberRuntime().launch(task));
+                            Assert.assertTrue("throttled OOM fiber timed out", done.await(30, TimeUnit.SECONDS));
+                        } finally {
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                        }
+                        if (limit == 64 * 1024L) {
+                            Assert.assertTrue("expected CairoException OOM, got: " + error.get(), error.get() instanceof CairoException);
+                            final CairoException ce = (CairoException) error.get();
+                            Assert.assertTrue("expected isOutOfMemory(), got: " + ce.getFlyweightMessage(), ce.isOutOfMemory());
+                        } else {
+                            if (error.get() != null) {
+                                throw new AssertionError("expected local OOM fallback to succeed under " + limit, error.get());
+                            }
+                            TestUtils.assertEquals(expected, sink);
+                        }
+                        Assert.assertEquals(0, locks.getAcquiredSlotCount());
+                    }
+                }
+
+                // (b) & (c1) Worker filter fault while throttled + superseded interruption hitting
+                // UnorderedPageFrameSequence's break DISPATCH on the maxInFlight throttle branch.
+                try (RecordCursorFactory faultFactory = select(faultQuery, ctx)) {
+                    assertAsync(faultFactory, faultQuery);
+                    final AsyncLatestByAtom faultAtom = (AsyncLatestByAtom) TestUtils.findAtom(faultFactory, faultQuery);
+                    final PerWorkerLocks faultLocks = faultAtom.getPerWorkerLocks();
+
+                    // Plain worker filter fault while throttled at maxInFlight=8.
+                    ctx.with(new AtomicBooleanCircuitBreaker(engine));
+                    TestFaultFunctionFactory.armToFailAfter(5_000);
+                    final CountDownLatch faultDone = new CountDownLatch(1);
+                    final AtomicReference<Throwable> faultError = new AtomicReference<>();
+                    final FiberTask faultOwner = new FiberTask() {
+                        @Override
+                        protected void onDone() {
+                            faultDone.countDown();
+                        }
+
+                        @Override
+                        protected void onError(Throwable th) {
+                            faultError.compareAndSet(null, th);
+                        }
+
+                        @Override
+                        protected boolean runStep() {
+                            try (RecordCursor cursor = faultFactory.getCursor(ctx)) {
+                                //noinspection StatementWithEmptyBody
+                                while (cursor.hasNext()) {
+                                }
+                            } catch (Throwable th) {
+                                faultError.compareAndSet(null, th);
+                            }
+                            return true;
+                        }
+                    };
+                    try {
+                        Assert.assertSame(LaunchResult.LAUNCHED, ownerPool.getFiberRuntime().launch(faultOwner));
+                        Assert.assertTrue("faulted throttled owner timed out", faultDone.await(15, TimeUnit.SECONDS));
+                    } finally {
+                        TestFaultFunctionFactory.disarm();
+                    }
+                    Assert.assertTrue("expected test_fault, got: " + faultError.get(), faultError.get() instanceof CairoException);
+                    TestUtils.assertContains(((CairoException) faultError.get()).getFlyweightMessage(), "test_fault");
+                    Assert.assertEquals(0, faultLocks.getAcquiredSlotCount());
+
+                    // Superseded interruption while throttled: 7 slots held, 8th frame fails with test_fault,
+                    // then owner's workStealCircuitBreaker trips inside maxInFlight throttle -> break DISPATCH
+                    // -> surfaces test_fault rather than query cancelled.
+                    final AtomicInteger slotReleases = new AtomicInteger();
+                    final CountDownLatch faultedWorkerReleased = new CountDownLatch(1);
+                    final CountDownLatch releaseHeldWorkers = new CountDownLatch(1);
+                    final AtomicBoolean triggeredSupercede = new AtomicBoolean();
+                    final AtomicBooleanCircuitBreaker supersededBreaker = new AtomicBooleanCircuitBreaker(engine) {
+                        @Override
+                        public void statefulThrowExceptionIfTrippedOrYield() {
+                            if (triggeredSupercede.compareAndSet(true, false)) {
+                                try {
+                                    Assert.assertTrue("expected faulted worker to release slot", faultedWorkerReleased.await(10, TimeUnit.SECONDS));
+                                    // Allow PageFrameFiberTask to record setError(test_fault) before tripping breaker.
+                                    Os.sleep(50);
+                                    cancel();
+                                    super.statefulThrowExceptionIfTrippedOrYield();
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                } finally {
+                                    releaseHeldWorkers.countDown();
+                                }
+                                return;
+                            }
+                            super.statefulThrowExceptionIfTrippedOrYield();
+                        }
+                    };
+                    ctx.with(supersededBreaker);
+                    // 7 frames x 400 rows = 2,800 rows; fail in the 8th frame (around row 2,900).
+                    TestFaultFunctionFactory.armToFailAfter(2_900);
+                    faultLocks.setTestBeforeSlotRelease(() -> {
+                        final int n = slotReleases.incrementAndGet();
+                        if (n <= AsyncLatestByRecordCursorFactory.MAX_WORKERS - 1) {
+                            try {
+                                releaseHeldWorkers.await(10, TimeUnit.SECONDS);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        } else if (n == AsyncLatestByRecordCursorFactory.MAX_WORKERS) {
+                            faultedWorkerReleased.countDown();
+                        }
+                    });
+                    triggeredSupercede.set(true);
+                    final CountDownLatch supersededDone = new CountDownLatch(1);
+                    final AtomicReference<Throwable> supersededError = new AtomicReference<>();
+                    final FiberTask supersededOwner = new FiberTask() {
+                        @Override
+                        protected void onDone() {
+                            supersededDone.countDown();
+                        }
+
+                        @Override
+                        protected void onError(Throwable th) {
+                            supersededError.compareAndSet(null, th);
+                        }
+
+                        @Override
+                        protected boolean runStep() {
+                            try (RecordCursor cursor = faultFactory.getCursor(ctx)) {
+                                //noinspection StatementWithEmptyBody
+                                while (cursor.hasNext()) {
+                                }
+                            } catch (Throwable th) {
+                                supersededError.compareAndSet(null, th);
+                            }
+                            return true;
+                        }
+                    };
+                    try {
+                        Assert.assertSame(LaunchResult.LAUNCHED, ownerPool.getFiberRuntime().launch(supersededOwner));
+                        Assert.assertTrue("superseded throttled owner timed out", supersededDone.await(15, TimeUnit.SECONDS));
+                    } finally {
+                        releaseHeldWorkers.countDown();
+                        faultLocks.setTestBeforeSlotRelease(null);
+                        TestFaultFunctionFactory.disarm();
+                    }
+                    Assert.assertFalse("expected superseded breaker check to run", triggeredSupercede.get());
+                    Assert.assertTrue("expected test_fault, got: " + supersededError.get(), supersededError.get() instanceof CairoException);
+                    TestUtils.assertContains(((CairoException) supersededError.get()).getFlyweightMessage(), "test_fault");
+                    Assert.assertEquals(0, faultLocks.getAcquiredSlotCount());
+
+                    // Factory recovers cleanly after errors and cancellations.
+                    supersededBreaker.reset();
+                    final StringSink recovered = new StringSink();
+                    try (RecordCursor cursor = faultFactory.getCursor(ctx)) {
+                        CursorPrinter.println(cursor, faultFactory.getMetadata(), recovered);
+                    }
+                    TestUtils.assertEquals(expected, recovered);
+                }
+
+                Assert.assertEquals(
+                        "throttled W=16 cancellation/error scenarios must not saturate FiberRuntime",
+                        satBefore,
+                        queryPool.getFiberRuntime().getSaturationCount()
+                );
+            } finally {
+                ownerPool.halt();
+                queryPool.halt();
+            }
         });
     }
 
@@ -1532,18 +2117,25 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
         // D1 regression: filterAndLatestBy() and unretained multi-frame buildLocalFrames() use
         // fillWithNulls=false + PageFrameFilteredMemoryRecord so selective non-key Parquet filters
         // decode compact key buffers instead of allocating full frameRowCount null-filled arrays.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50_000);
+        setProperty(PropertyKey.CAIRO_SQL_MAP_PAGE_SIZE, 32 * 1024);
+        setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, 32 * 1024);
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE tab_compact_pq (k_long LONG, k_var VARCHAR, f LONG, payload VARCHAR, ts TIMESTAMP)"
+            execute("CREATE TABLE tab_compact_pq (k_long LONG, k_var VARCHAR, f INT, payload VARCHAR, ts TIMESTAMP)"
                     + " TIMESTAMP(ts) PARTITION BY DAY WAL");
             for (int day = 1; day <= 6; day++) {
-                execute("INSERT INTO tab_compact_pq SELECT x, ('key_' || (x % 1_000))::VARCHAR, x % 1_000,"
+                execute("INSERT INTO tab_compact_pq SELECT x, ('key_' || (x % 1_009))::VARCHAR, (x % 5_000)::INT,"
                         + " ('p_' || x)::VARCHAR, timestamp_sequence('2024-01-0" + day + "', 1_000_000L)"
-                        + " FROM long_sequence(20_000)");
+                        + " FROM long_sequence(50_000)");
             }
             drainWalQueue();
             execute("ALTER TABLE tab_compact_pq CONVERT PARTITION TO PARQUET WHERE ts >= 0");
             drainWalQueue();
 
+            // Each 50,000-row frame matches only 10 rows for f = 777:
+            // - filter column f (INT) decodes ~200 KiB/frame
+            // - null-filled k_var (VARCHAR) would decode 50,000 * 16 = 800 KiB/frame (+ data)
+            // - compact fillWithNulls=false k_var decodes 10 rows (< 1 KiB/frame)
             withPool(ctx -> {
                 for (String query : new String[]{
                         "SELECT ts, k_long, payload FROM tab_compact_pq WHERE f = 777 LATEST ON ts PARTITION BY k_long",
@@ -1551,6 +2143,52 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                         "SELECT ts, k_long, k_var, payload FROM tab_compact_pq WHERE f = 777 LATEST ON ts PARTITION BY k_long, k_var"
                 }) {
                     assertParallelMatchesSerial(ctx, query);
+                }
+
+                // 1. Parallel filterAndLatestBy() stays under 3 MiB across 4 workers during Pass 1
+                //    without triggering OOM fallback (calculateSize triggers buildRows without Pass-2
+                //    payload decode; null-filled k_var across 4 workers would require > 5.5 MiB).
+                final Sequence reducePubSeq = engine.getMessageBus().getUnorderedPageFrameReducePubSeq();
+                final String keyQuery = "SELECT ts, k_var, payload FROM tab_compact_pq WHERE f = 777 LATEST ON ts PARTITION BY k_var";
+                try (RecordCursorFactory factory = select(keyQuery, ctx)) {
+                    assertAsync(factory, keyQuery);
+                    final RecordCursorFactory inner = factory instanceof QueryProgress ? factory.getBaseFactory() : factory;
+                    final RecordCursor.Counter counter = new RecordCursor.Counter();
+                    final long reduceBeforeParallel = reducePubSeq.current();
+                    try (LimitedMemoryTracker parallelTracker = new LimitedMemoryTracker(3 * 1024 * 1024L)) {
+                        ctx.setMemoryTracker(parallelTracker);
+                        try (RecordCursor cursor = inner.getCursor(ctx)) {
+                            counter.clear();
+                            cursor.calculateSize(ctx.getCircuitBreaker(), counter);
+                            Assert.assertEquals(10L, counter.get());
+                        } finally {
+                            ctx.setMemoryTracker(null);
+                        }
+                        Assert.assertEquals(0L, parallelTracker.getUsed());
+                    }
+                    Assert.assertTrue("expected parallel filterAndLatestBy() to dispatch reduce tasks", reducePubSeq.current() > reduceBeforeParallel);
+
+                    // 2. Unretained multi-frame buildLocalFrames() (6 frames > 4 MONOTONIC frames,
+                    //    forced local via setParallelLatestByEnabled(false) on the cached parallel factory)
+                    //    caches up to 4 frames of filter column f (~200 KiB each) + compact k_var
+                    //    (10-row aux = 160 B instead of 50,000 * 16 = 800 KiB/frame), staying under
+                    //    3 MiB during Pass 1 (~2.14 MiB actual vs > 5.4 MiB with fillWithNulls=true).
+                    final long reduceBeforeLocal = reducePubSeq.current();
+                    ctx.setParallelLatestByEnabled(false);
+                    try (LimitedMemoryTracker localTracker = new LimitedMemoryTracker(3 * 1024 * 1024L)) {
+                        ctx.setMemoryTracker(localTracker);
+                        try (RecordCursor cursor = inner.getCursor(ctx)) {
+                            counter.clear();
+                            cursor.calculateSize(ctx.getCircuitBreaker(), counter);
+                            Assert.assertEquals(10L, counter.get());
+                        } finally {
+                            ctx.setMemoryTracker(null);
+                        }
+                        Assert.assertEquals(0L, localTracker.getUsed());
+                    } finally {
+                        ctx.setParallelLatestByEnabled(true);
+                    }
+                    Assert.assertEquals("expected local buildLocalFrames() without reduce dispatch", reduceBeforeLocal, reducePubSeq.current());
                 }
             });
         });
@@ -2270,6 +2908,8 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                             assertAsync(factory, query);
                             ctx.changePageFrameSizes(1, 500);
                             final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, query);
+                            final PerWorkerLocks locks = atom.getPerWorkerLocks();
+                            locks.setTestAcquireLatch(new CountDownLatch(1));
                             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 128 * 1024);
                             try (RecordCursor cursor = factory.getCursor(ctx)) {
                                 //noinspection StatementWithEmptyBody
@@ -2279,8 +2919,10 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                             } catch (CairoException e) {
                                 Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
                                 TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                            } finally {
+                                locks.setTestAcquireLatch(null);
                             }
-                            Assert.assertEquals(0, atom.getPerWorkerLocks().getAcquiredSlotCount());
+                            Assert.assertEquals(0, locks.getAcquiredSlotCount());
                             // Factory stays reusable once the memory limit is raised (and shardedHint was cleared).
                             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
                             assertFactoryMatchesSerial(factory, ctx, query);
@@ -2302,7 +2944,9 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                             assertAsync(factory, query);
                             final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, query);
                             final PerWorkerLocks locks = atom.getPerWorkerLocks();
+                            final CountDownLatch acquired = new CountDownLatch(1);
                             final AtomicInteger releases = new AtomicInteger();
+                            locks.setTestAcquireLatch(acquired);
                             locks.setTestBeforeSlotRelease(() -> {
                                 if (releases.incrementAndGet() == 1) {
                                     breaker.cancel();
@@ -2318,7 +2962,9 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                                 TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
                             } finally {
                                 locks.setTestBeforeSlotRelease(null);
+                                locks.setTestAcquireLatch(null);
                             }
+                            Assert.assertEquals("expected worker to acquire a slot before cancellation", 0L, acquired.getCount());
                             Assert.assertEquals(0, locks.getAcquiredSlotCount());
                             breaker.reset();
                             assertFactoryMatchesSerial(factory, ctx, query);
