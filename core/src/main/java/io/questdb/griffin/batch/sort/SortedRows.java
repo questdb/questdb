@@ -46,6 +46,7 @@ import io.questdb.griffin.batch.PlanAnalysis;
 import io.questdb.griffin.batch.scan.RowFetch;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.SymbolMapReader;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
@@ -59,6 +60,7 @@ import io.questdb.griffin.batch.kernel.NativeSort;
 import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.orderby.SortColumn;
 import io.questdb.griffin.plan.logical.LimitPlan;
+import io.questdb.std.DirectIntList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
@@ -83,6 +85,8 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
     private static final int LOCATOR_COUNT = (int) (NativeOrderBy.DESC_SIZE / Long.BYTES);
     // what a reader takes about
     private static final long READER_BYTES = 128 << 10;
+    // matches Rust ROWS_PER_SYMBOL: hand over the reader's cached sorted order when unfiltered rows cover at least 4x symbols
+    private static final long ROWS_PER_SYMBOL = 4;
     // by driver
     private final DriverBatches batches;
     private final @Nullable LimitBounds bounds;
@@ -92,6 +96,8 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
     private final KeptBlock description;
     // of the SYMBOL keys whose dictionary is there from the start, by key, null for any other
     private final ObjList<NativeDictionary> dictionaries;
+    // reusable scratch buffers for copying SymbolMapReader's cached sorted key order during beginOrder()
+    private final ObjList<DirectIntList> sortedKeys;
     // how the input comes by the first key
     private final PhysicalSortedInput.InputOrder inputOrder;
     private final IntList keys;
@@ -140,11 +146,14 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
         this.keys = keys;
         this.inputOrder = inputOrder;
         this.dictionaries = new ObjList<>(keys.size());
+        this.sortedKeys = new ObjList<>(keys.size());
         final IntHashSet keyColumns = new IntHashSet();
         for (int i = 0, n = keys.size(); i < n; i++) {
             final int column = keyColumn(i);
             keyColumns.add(column);
-            dictionaries.add(ColumnType.isSymbol(metadata.getColumnType(column)) && metadata.isSymbolTableStatic(column) ? new NativeDictionary(memory) : null);
+            final boolean isStaticSymbol = ColumnType.isSymbol(metadata.getColumnType(column)) && metadata.isSymbolTableStatic(column);
+            dictionaries.add(isStaticSymbol ? new NativeDictionary(memory) : null);
+            sortedKeys.add(isStaticSymbol ? new DirectIntList(0, MemoryTag.NATIVE_TREE_CHAIN, true) : null);
         }
         this.batches = new DriverBatches(metadata, keyColumns, driverCount, memory);
         // rows that come in an order of the first key are about in the places they leave in, or in those from the other end
@@ -305,6 +314,7 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
         description.destroy();
         failure = Misc.freeBestEffort(failure, batches);
         failure = Misc.freeObjListBestEffort(failure, dictionaries);
+        failure = Misc.freeObjListBestEffort(failure, sortedKeys);
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, bounds));
     }
 
@@ -442,42 +452,78 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
                 canEndInput = true;
             }
         }
-        final long description = this.description.get(NativeOrderBy.DESC_SIZE + (long) keys.size() * (NativeSort.KEY_SIZE + Long.BYTES)
-                + NativeColumns.columnsSize(metadata.getColumnCount()), tracker);
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            describeKey(i, description + NativeOrderBy.DESC_SIZE + (long) i * NativeSort.KEY_SIZE);
-            final NativeDictionary dictionary = dictionaries.getQuick(i);
-            long address = 0;
-            if (dictionary != null) {
-                final StaticSymbolTable symbols = input.getSymbolTable(keyColumn(i)).getStaticSymbolTable();
-                assert symbols != null;
-                address = dictionary.describe(symbols, tracker);
+        final long description = this.description.get(
+                NativeOrderBy.DESC_SIZE
+                        + (long) keys.size() * (NativeSort.KEY_SIZE + Long.BYTES + NativeOrderBy.SORTED_ORDER_SIZE)
+                        + NativeColumns.columnsSize(metadata.getColumnCount()),
+                tracker
+        );
+        try {
+            boolean hasSortedOrder = false;
+            for (int i = 0, n = keys.size(); i < n; i++) {
+                describeKey(i, description + NativeOrderBy.DESC_SIZE + (long) i * NativeSort.KEY_SIZE);
+                final NativeDictionary dictionary = dictionaries.getQuick(i);
+                long address = 0;
+                long orderKeysAddr = 0;
+                long orderCount = 0;
+                if (dictionary != null) {
+                    final StaticSymbolTable symbols = input.getSymbolTable(keyColumn(i)).getStaticSymbolTable();
+                    assert symbols != null;
+                    address = dictionary.describe(symbols, tracker);
+                    // beginOrder() runs serially on the query owner thread before drivers start,
+                    // so reading the backing SymbolMapReader's cached sorted key order is safe even
+                    // when symbols is a SymbolTableView from a parallel TableScan / IoTableScan.
+                    final SymbolMapReader reader = symbols.getBackingSymbolMapReader();
+                    if (reader != null && expectedRows > 0) {
+                        final int symbolCount = reader.getSymbolCount();
+                        if (symbolCount > 0
+                                && (long) symbolCount * ROWS_PER_SYMBOL <= expectedRows
+                                && (long) symbolCount * Integer.BYTES * 2L <= freeBytes()) {
+                            final DirectIntList list = sortedKeys.getQuick(i);
+                            list.setMemoryTracker(tracker);
+                            list.clear();
+                            list.setCapacity(symbolCount);
+                            reader.copySortedKeysTo(list);
+                            if (list.size() == symbolCount) {
+                                orderKeysAddr = list.getAddress();
+                                orderCount = symbolCount;
+                                hasSortedOrder = true;
+                            }
+                        }
+                    }
+                }
+                Unsafe.putLong(dictionaryAddress(i), address);
+                final long orderAddr = sortedOrderAddress(i);
+                Unsafe.putLong(orderAddr + NativeOrderBy.SORTED_ORDER_KEYS_OFFSET, orderKeysAddr);
+                Unsafe.putLong(orderAddr + NativeOrderBy.SORTED_ORDER_COUNT_OFFSET, orderCount);
             }
-            Unsafe.putLong(dictionaryAddress(i), address);
-        }
-        final int columnCount = copiedColumns.size();
-        final long columns = dictionaryAddress(keys.size());
-        NativeColumns.putValueColumns(columns, metadata, copiedColumns);
-        Unsafe.putLong(description + NativeOrderBy.DESC_KEYS_OFFSET, description + NativeOrderBy.DESC_SIZE);
-        Unsafe.putLong(description + NativeOrderBy.DESC_DICTIONARIES_OFFSET, dictionaryAddress(0));
-        Unsafe.putLong(description + NativeOrderBy.DESC_KEY_COUNT_OFFSET, keys.size());
-        Unsafe.putLong(description + NativeOrderBy.DESC_COLUMNS_OFFSET, columns);
-        Unsafe.putLong(description + NativeOrderBy.DESC_COLUMN_COUNT_OFFSET, columnCount);
-        Unsafe.putLong(description + NativeOrderBy.DESC_FLAGS_OFFSET, flags);
-        Unsafe.putLong(description + NativeOrderBy.DESC_LOCATOR_OFFSET_OFFSET, RetainedRows.LOCATOR_OFFSET);
-        Unsafe.putLong(description + NativeOrderBy.DESC_LIMIT_OFFSET, limit);
-        Unsafe.putLong(description + NativeOrderBy.DESC_SKIP_FIRST_OFFSET, bounds != null ? bounds.getValues().getSkipFirst() : 0);
-        Unsafe.putLong(description + NativeOrderBy.DESC_SKIP_LAST_OFFSET, bounds != null ? bounds.getValues().getSkipLast() : 0);
-        Unsafe.putLong(description + NativeOrderBy.DESC_DRIVERS_OFFSET, drivers);
-        Unsafe.putLong(description + NativeOrderBy.DESC_EXPECTED_ROWS_OFFSET, Math.max(expectedRows, 0));
-        Unsafe.putLong(description + NativeOrderBy.DESC_TIE_MASK_OFFSET, ties.mask());
-        if (orderBy == 0) {
-            orderBy = NativeOrderBy.create(ExecutionMemory.allocator(memory, getMemoryTag(), tracker), description);
-            if (memory != null) {
-                memory.add(this);
+            final int columnCount = copiedColumns.size();
+            final long columns = sortedOrderAddress(keys.size());
+            NativeColumns.putValueColumns(columns, metadata, copiedColumns);
+            Unsafe.putLong(description + NativeOrderBy.DESC_KEYS_OFFSET, description + NativeOrderBy.DESC_SIZE);
+            Unsafe.putLong(description + NativeOrderBy.DESC_DICTIONARIES_OFFSET, dictionaryAddress(0));
+            Unsafe.putLong(description + NativeOrderBy.DESC_KEY_COUNT_OFFSET, keys.size());
+            Unsafe.putLong(description + NativeOrderBy.DESC_COLUMNS_OFFSET, columns);
+            Unsafe.putLong(description + NativeOrderBy.DESC_COLUMN_COUNT_OFFSET, columnCount);
+            Unsafe.putLong(description + NativeOrderBy.DESC_FLAGS_OFFSET, flags);
+            Unsafe.putLong(description + NativeOrderBy.DESC_LOCATOR_OFFSET_OFFSET, RetainedRows.LOCATOR_OFFSET);
+            Unsafe.putLong(description + NativeOrderBy.DESC_LIMIT_OFFSET, limit);
+            Unsafe.putLong(description + NativeOrderBy.DESC_SKIP_FIRST_OFFSET, bounds != null ? bounds.getValues().getSkipFirst() : 0);
+            Unsafe.putLong(description + NativeOrderBy.DESC_SKIP_LAST_OFFSET, bounds != null ? bounds.getValues().getSkipLast() : 0);
+            Unsafe.putLong(description + NativeOrderBy.DESC_DRIVERS_OFFSET, drivers);
+            Unsafe.putLong(description + NativeOrderBy.DESC_EXPECTED_ROWS_OFFSET, Math.max(expectedRows, 0));
+            Unsafe.putLong(description + NativeOrderBy.DESC_TIE_MASK_OFFSET, ties.mask());
+            Unsafe.putLong(description + NativeOrderBy.DESC_SORTED_ORDERS_OFFSET, hasSortedOrder ? sortedOrderAddress(0) : 0L);
+            if (orderBy == 0) {
+                orderBy = NativeOrderBy.create(ExecutionMemory.allocator(memory, getMemoryTag(), tracker), description);
+                if (memory != null) {
+                    memory.add(this);
+                }
+            } else {
+                NativeOrderBy.renew(orderBy, description);
             }
-        } else {
-            NativeOrderBy.renew(orderBy, description);
+        } finally {
+            releaseSortedKeys();
         }
         if (topKScanColumn >= 0 && limit > 0 && orderBy != 0 && segment != null) {
             segment.setTopKPruner(orderBy, topKScanColumn, topKScanColumnType);
@@ -514,6 +560,20 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
 
     private long dictionaryAddress(int key) {
         return description.getAddress() + NativeOrderBy.DESC_SIZE + (long) keys.size() * NativeSort.KEY_SIZE + (long) key * Long.BYTES;
+    }
+
+    private long sortedOrderAddress(int key) {
+        return dictionaryAddress(keys.size()) + (long) key * NativeOrderBy.SORTED_ORDER_SIZE;
+    }
+
+    private void releaseSortedKeys() {
+        for (int i = 0, n = sortedKeys.size(); i < n; i++) {
+            final DirectIntList list = sortedKeys.getQuick(i);
+            if (list != null) {
+                list.close();
+                list.setMemoryTracker(null);
+            }
+        }
     }
 
     /**
@@ -713,6 +773,7 @@ final class SortedRows implements ExecutionMemory.Kept, PipelineSink, QuietClose
         failure = batches.release(failure);
         activeDrivers = 0;
         failure = NativeDictionary.releaseAll(dictionaries, failure);
+        releaseSortedKeys();
         if (records != null) {
             failure = records.release(failure);
         }

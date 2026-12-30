@@ -1286,4 +1286,46 @@ public class BatchGroupLimitTest extends AbstractCairoTest {
         Assert.assertEquals(label + ": row count mismatch", expectedRowCount, rows);
         return transcript.toString();
     }
+
+    @Test
+    public void testHighMatchLimit900Of1000AndDecimalOverflowExclusion() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 2_048);
+        final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            try {
+                engine.getBatchTestHooks().setSmallDataShared(true);
+                createHitsTable(engine, context, 40_000, 1_000);
+
+                // P1-27: high-match GROUP BY k1000 LIMIT 900 auto-disables admission cap and matches full oracle.
+                final String singleSql = "SELECT UserID, count(*) c, sum(v) s FROM hits GROUP BY UserID";
+                final HashMap<String, String> singleRef = buildFullGroupOracle(compiler, context, singleSql, 1);
+                Assert.assertEquals(1_000, singleRef.size());
+                assertUnorderedMatchesOracle(compiler, context, singleSql + " LIMIT 900", 1, 900, singleRef);
+
+                final String pairSql = "SELECT UserID, SearchPhrase, count(*) c, sum(v) s FROM hits GROUP BY UserID, SearchPhrase";
+                final HashMap<String, String> pairRef = buildFullGroupOracle(compiler, context, pairSql, 2);
+                Assert.assertEquals(1_000, pairRef.size());
+                assertUnorderedMatchesOracle(compiler, context, pairSql + " LIMIT 900", 2, 900, pairRef);
+
+                // L1: SUM/AVG over high-magnitude DECIMAL must not falsely overflow via a shared dummy slot under LIMIT.
+                engine.execute(
+                        "CREATE TABLE dec_lim AS ("
+                                + "SELECT (x % 1_000)::LONG k, "
+                                + "CASE WHEN x <= 1_000 THEN 5000000000000000000000000000000000000m ELSE 1m END::DECIMAL(38, 0) d, "
+                                + "timestamp_sequence(0, 1_000) ts "
+                                + "FROM long_sequence(10_000)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY",
+                        context
+                );
+                final String decBase = "SELECT k, sum(d) sd, avg(d) ad, min(d) mnd, max(d) mxd FROM dec_lim GROUP BY k";
+                final HashMap<String, String> decRef = buildFullGroupOracle(compiler, context, decBase, 1);
+                Assert.assertEquals(1_000, decRef.size());
+                assertUnorderedMatchesOracle(compiler, context, decBase + " LIMIT 10", 1, 10, decRef);
+                assertUnorderedMatchesOracle(compiler, context, decBase + " LIMIT 900", 1, 900, decRef);
+            } finally {
+                engine.getBatchTestHooks().setSmallDataShared(false);
+                pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        }, configuration, LOG));
+    }
 }

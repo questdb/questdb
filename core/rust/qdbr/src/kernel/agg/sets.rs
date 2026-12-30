@@ -135,7 +135,7 @@ use crate::kernel::agg::fold::each_pair;
 use crate::kernel::agg::heap::Heap;
 use crate::kernel::agg::union::Union;
 use crate::kernel::agg::{Groups, SharedStates, State, States};
-use crate::kernel::error::KernelResult;
+use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::vector::Sel;
 use crate::kernel::prefetch::prefetch_read;
 use crate::kernel::simd::{dispatch, Simd as IsaSimd, SimdTask, Tier};
@@ -980,7 +980,7 @@ impl<S: Slot> Set<S> {
         heap: &mut Heap,
     ) -> KernelResult<Result<Self, SetMergeStep<S>>> {
         if self.is_counted() || other.is_counted() {
-            return Ok(Ok(self.merge_counted(other)));
+            return Ok(Ok(self.merge_counted(other)?));
         }
         if self.has_bytes() || other.has_bytes() {
             return Ok(Ok(self.merge_with(other, Tier::detect(), heap)?));
@@ -1035,17 +1035,16 @@ impl<S: Slot> Set<S> {
     }
 
     #[inline(always)]
-    fn merge_counted(self, other: Self) -> Self {
+    fn merge_counted(self, other: Self) -> KernelResult<Self> {
         match (self.is_counted(), other.is_counted()) {
-            (true, true) => Self::of_counted(self.counted_value() + other.counted_value()),
-            (true, false) => {
-                debug_assert_eq!(other.count, 0);
-                self
-            }
-            (false, true) => {
-                debug_assert_eq!(self.count, 0);
-                other
-            }
+            (true, true) => Ok(Self::of_counted(
+                self.counted_value() + other.counted_value(),
+            )),
+            (true, false) if other.count == 0 => Ok(self),
+            (false, true) if self.count == 0 => Ok(other),
+            (true, false) | (false, true) => Err(KernelError::invalid(
+                "cannot merge pre-counted distinct set with non-empty set",
+            )),
             (false, false) => unreachable!(),
         }
     }
@@ -1053,7 +1052,7 @@ impl<S: Slot> Set<S> {
     /// Adds the elements of `other`, using `tier` for SIMD merges of byte arrays.
     pub fn merge_with(self, other: Self, tier: Tier, heap: &mut Heap) -> KernelResult<Self> {
         if self.is_counted() || other.is_counted() {
-            return Ok(self.merge_counted(other));
+            return self.merge_counted(other);
         }
         if self.has_bytes() || other.has_bytes() {
             return self.merge_numbers(other, tier, heap);
@@ -2226,6 +2225,35 @@ mod tests {
             );
             let actual: HashSet<u64> = grown.iter().map(|slot| slot.0).collect();
             assert_eq!(actual, expected);
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn merge_counted_rejects_mixing_with_non_empty_set() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        {
+            let mut heap = Heap::new(alloc);
+            let counted_a = Set::<i64>::of_counted(7);
+            let counted_b = Set::<i64>::of_counted(5);
+            let empty = Set::<i64>::EMPTY;
+            let mut non_empty = Set::<i64>::EMPTY;
+            non_empty
+                .add::<true>(&42i64, 42i64.hash(), &mut heap)
+                .unwrap();
+
+            assert_eq!(
+                counted_a.merge(counted_b, &mut heap).unwrap().elements(),
+                12
+            );
+            assert_eq!(counted_a.merge(empty, &mut heap).unwrap().elements(), 7);
+            assert_eq!(empty.merge(counted_b, &mut heap).unwrap().elements(), 5);
+
+            assert!(counted_a.merge(non_empty, &mut heap).is_err());
+            assert!(non_empty.merge(counted_a, &mut heap).is_err());
+            assert!(counted_a.prepare_merge_step(non_empty, &mut heap).is_err());
+            assert!(non_empty.prepare_merge_step(counted_a, &mut heap).is_err());
         }
         assert_eq!(tas.rss_mem_used(), 0);
     }

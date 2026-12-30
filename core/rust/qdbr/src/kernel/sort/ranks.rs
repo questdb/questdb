@@ -128,6 +128,31 @@ pub unsafe fn ranks(
     Ok(ranks)
 }
 
+/// Builds 1-based dense ranks directly from a pre-sorted permutation `sorted_keys` of `0..count`
+/// (e.g., `SymbolMapReaderImpl.copySortedKeysTo`) in O(N) without touching any symbol text.
+/// Returns `Ok(None)` if `sorted_keys` is not a valid permutation of `0..count`.
+pub fn ranks_from_sorted_order(
+    sorted_keys: &[i32],
+    count: usize,
+    allocator: &QdbAllocator,
+) -> KernelResult<Option<AcVec<u32>>> {
+    if sorted_keys.len() != count || count > i32::MAX as usize {
+        return Ok(None);
+    }
+    let mut ranks: AcVec<u32> = AcVec::new_in(allocator.clone());
+    ranks.resize(count, 0)?;
+    for (pos, &key) in sorted_keys.iter().enumerate() {
+        let Ok(idx) = usize::try_from(key) else {
+            return Ok(None);
+        };
+        let Some(slot @ 0) = ranks.get_mut(idx) else {
+            return Ok(None);
+        };
+        *slot = (pos + 1) as u32;
+    }
+    Ok(Some(ranks))
+}
+
 impl SortKeys {
     /// Ranks the symbols of the key at `index` by their texts in its dictionary
     /// `symbols`: all of them, or those that `occurring` lists, in any order.
@@ -149,6 +174,23 @@ impl SortKeys {
             }
         }?;
         self.set_ranks(index, ranks)
+    }
+
+    /// Ranks the symbols of the key at `index` directly from a cached ascending key permutation
+    /// `sorted_keys` of `0..count`. Returns `false` without mutating ranks if `sorted_keys` is not
+    /// a valid permutation of `0..count`.
+    pub fn rank_from_sorted_order(
+        &mut self,
+        index: usize,
+        sorted_keys: &[i32],
+        count: usize,
+    ) -> KernelResult<bool> {
+        let allocator = self.allocator();
+        let Some(ranks) = ranks_from_sorted_order(sorted_keys, count, allocator)? else {
+            return Ok(false);
+        };
+        self.set_ranks(index, ranks)?;
+        Ok(true)
     }
 }
 
@@ -258,5 +300,38 @@ mod tests {
         ] {
             check(&symbols, &twice, keys, &tas);
         }
+    }
+
+    #[test]
+    fn ranks_from_sorted_order_inverts_permutation_and_rejects_malformed() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        // Sorted keys [2, 0, 3, 1] -> key 2 has rank 1, key 0 rank 2, key 3 rank 3, key 1 rank 4.
+        let ranks = ranks_from_sorted_order(&[2, 0, 3, 1], 4, &alloc)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&ranks[..], &[2, 4, 1, 3]);
+
+        // Empty permutation succeeds.
+        assert_eq!(
+            &ranks_from_sorted_order(&[], 0, &alloc).unwrap().unwrap()[..],
+            &[] as &[u32]
+        );
+        // Wrong length, duplicate key, negative key, and out-of-range key return Ok(None).
+        assert!(ranks_from_sorted_order(&[0, 1], 3, &alloc)
+            .unwrap()
+            .is_none());
+        assert!(ranks_from_sorted_order(&[0, 1, 1], 3, &alloc)
+            .unwrap()
+            .is_none());
+        assert!(ranks_from_sorted_order(&[0, -1, 2], 3, &alloc)
+            .unwrap()
+            .is_none());
+        assert!(ranks_from_sorted_order(&[0, 1, 3], 3, &alloc)
+            .unwrap()
+            .is_none());
+        drop(ranks);
+        drop(alloc);
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

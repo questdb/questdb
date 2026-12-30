@@ -808,6 +808,7 @@ public final class GroupSpec {
                      ARRAY_ELEM_MIN, ARRAY_ELEM_SUM, SPARKLINE -> true;
                 case FIRST, FIRST_NOT_NULL, LAST, LAST_NOT_NULL, ARG_MIN, ARG_MAX ->
                         ColumnType.isArray(call.getDataType());
+                case SUM, AVG -> ColumnType.isDecimal(call.getDataType());
                 default -> false;
             };
             if (isUpdateFallible) {

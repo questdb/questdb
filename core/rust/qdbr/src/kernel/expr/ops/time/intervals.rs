@@ -502,26 +502,33 @@ fn between_date_shared(
         .ok_or_else(|| KernelError::invalid("date column shorter than batch"))?;
     let (low_ms, high_ms) = date_bounds_from_micros(low_us, high_us);
     if let Sel::Rows(selected) = cx.sel {
-        let dst = out.dense::<u8>(cx.rows)?;
-        for &row in selected {
-            let row = row as usize;
-            let (&d, slot) = (
-                xs.get(row)
-                    .ok_or_else(|| KernelError::invalid(format!("row {row} outside the batch")))?,
-                dst.get_mut(row)
-                    .ok_or_else(|| KernelError::invalid(format!("row {row} outside the batch")))?,
-            );
-            let is_within = if d == LONG_NULL {
-                false
-            } else if ((d.wrapping_add(SAFE_DATE_BIAS) as u64) & SAFE_DATE_MASK) == 0 {
-                low_ms <= d && d <= high_ms
-            } else {
-                let us = d.wrapping_mul(MICRO);
-                us != LONG_NULL && low_us <= us && us <= high_us
-            };
-            *slot = is_within as u8;
+        // Dense selections (`>= 25%` of batch rows) run the branchless SIMD path below instead
+        // of the scalar loop (`expr.md` M3); sparse selections evaluate only the selected rows
+        // with branchless range comparison on the common safe-date path.
+        if selected.len().saturating_mul(4) < cx.rows {
+            let dst = out.dense::<u8>(cx.rows)?;
+            for &row in selected {
+                let row = row as usize;
+                let (&d, slot) = (
+                    xs.get(row).ok_or_else(|| {
+                        KernelError::invalid(format!("row {row} outside the batch"))
+                    })?,
+                    dst.get_mut(row).ok_or_else(|| {
+                        KernelError::invalid(format!("row {row} outside the batch"))
+                    })?,
+                );
+                let is_safe = d == LONG_NULL
+                    || ((d.wrapping_add(SAFE_DATE_BIAS) as u64) & SAFE_DATE_MASK) == 0;
+                let is_within = if is_safe {
+                    (d != LONG_NULL) & (d >= low_ms) & (d <= high_ms)
+                } else {
+                    let us = d.wrapping_mul(MICRO);
+                    us != LONG_NULL && low_us <= us && us <= high_us
+                };
+                *slot = is_within as u8;
+            }
+            return Ok(());
         }
-        return Ok(());
     }
     if low_ms > high_ms {
         if !dispatch(cx.tier, HasOutOfRangeDate { xs }) {
@@ -558,54 +565,31 @@ impl SimdTask for BetweenDate<'_> {
         let bias = splat(SAFE_DATE_BIAS);
         let null_v = splat(LONG_NULL);
         let mut or_bits = Simd::<u64, LANES>::splat(0);
-        if low_ms == high_ms {
-            let target = splat(low_ms);
-            let (x_chunks, x_tail) = xs.as_chunks::<32>();
-            let (o_chunks, o_tail) = out.as_chunks_mut::<32>();
-            for (x_chunk, o_chunk) in x_chunks.iter().zip(o_chunks.iter_mut()) {
-                let mut masks = [0i64; 32];
-                for lane in 0..4 {
-                    let x = V::<i64>::from_slice(&x_chunk[lane * LANES..]);
-                    or_bits |= x.simd_ne(null_v).to_simd().cast::<u64>() & (x + bias).cast::<u64>();
-                    masks[lane * LANES..(lane + 1) * LANES]
-                        .copy_from_slice(&x.simd_eq(target).to_simd().to_array());
-                }
-                // SAFETY: every lane came from `Mask::to_simd()`.
-                let combined = unsafe { Mask::from_simd_unchecked(Simd::from_array(masks)) };
-                *o_chunk = simd.booleans(combined).to_array();
+        // `low_ms >= -MAX_MICROS_DATE > i64::MIN` and `high_ms <= MAX_MICROS_DATE`, so the shifted
+        // signed test `(x - start) < end` works for both `low_ms == high_ms` (`end = i64::MIN + 1`)
+        // and `low_ms < high_ms`, never overflows, and always rejects `LONG_NULL`.
+        let start = low_ms.wrapping_sub(i64::MIN);
+        let end = high_ms.wrapping_sub(start).wrapping_add(1);
+        let (start_v, end_v) = (splat(start), splat(end));
+        let (x_chunks, x_tail) = xs.as_chunks::<32>();
+        let (o_chunks, o_tail) = out.as_chunks_mut::<32>();
+        for (x_chunk, o_chunk) in x_chunks.iter().zip(o_chunks.iter_mut()) {
+            let mut masks = [0i64; 32];
+            for lane in 0..4 {
+                let x = V::<i64>::from_slice(&x_chunk[lane * LANES..]);
+                or_bits |= x.simd_ne(null_v).to_simd().cast::<u64>() & (x + bias).cast::<u64>();
+                masks[lane * LANES..(lane + 1) * LANES]
+                    .copy_from_slice(&(x - start_v).simd_lt(end_v).to_simd().to_array());
             }
-            for (&d, slot) in x_tail.iter().zip(o_tail.iter_mut()) {
-                if d != LONG_NULL {
-                    or_bits[0] |= d.wrapping_add(SAFE_DATE_BIAS) as u64;
-                }
-                *slot = (d == low_ms) as u8;
+            // SAFETY: every lane came from `Mask::to_simd()`.
+            let combined = unsafe { Mask::from_simd_unchecked(Simd::from_array(masks)) };
+            *o_chunk = simd.booleans(combined).to_array();
+        }
+        for (&d, slot) in x_tail.iter().zip(o_tail.iter_mut()) {
+            if d != LONG_NULL {
+                or_bits[0] |= d.wrapping_add(SAFE_DATE_BIAS) as u64;
             }
-        } else {
-            // `low_ms >= -MAX_MICROS_DATE > i64::MIN` and `high_ms <= MAX_MICROS_DATE`, so the
-            // shifted range `[low_ms, high_ms]` never overflows and always rejects `LONG_NULL`.
-            let start = low_ms.wrapping_sub(i64::MIN);
-            let end = high_ms.wrapping_sub(start).wrapping_add(1);
-            let (start_v, end_v) = (splat(start), splat(end));
-            let (x_chunks, x_tail) = xs.as_chunks::<32>();
-            let (o_chunks, o_tail) = out.as_chunks_mut::<32>();
-            for (x_chunk, o_chunk) in x_chunks.iter().zip(o_chunks.iter_mut()) {
-                let mut masks = [0i64; 32];
-                for lane in 0..4 {
-                    let x = V::<i64>::from_slice(&x_chunk[lane * LANES..]);
-                    or_bits |= x.simd_ne(null_v).to_simd().cast::<u64>() & (x + bias).cast::<u64>();
-                    masks[lane * LANES..(lane + 1) * LANES]
-                        .copy_from_slice(&(x - start_v).simd_lt(end_v).to_simd().to_array());
-                }
-                // SAFETY: every lane came from `Mask::to_simd()`.
-                let combined = unsafe { Mask::from_simd_unchecked(Simd::from_array(masks)) };
-                *o_chunk = simd.booleans(combined).to_array();
-            }
-            for (&d, slot) in x_tail.iter().zip(o_tail.iter_mut()) {
-                if d != LONG_NULL {
-                    or_bits[0] |= d.wrapping_add(SAFE_DATE_BIAS) as u64;
-                }
-                *slot = (low_ms <= d && d <= high_ms) as u8;
-            }
+            *slot = (low_ms <= d && d <= high_ms) as u8;
         }
         (or_bits.reduce_or() & SAFE_DATE_MASK) != 0
     }

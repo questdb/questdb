@@ -130,8 +130,10 @@ const fn case_map<const UPPER: bool>() -> &'static CaseMap {
 /// The units [`change_units`] changes at once in its base vector loop.
 const UNITS: usize = 8;
 
-/// Changes the case of one `N`-unit UTF-16 chunk in SIMD when the only letters
-/// with another case in the chunk are ASCII, falling back to `map` otherwise.
+/// Changes the case of one `N`-unit UTF-16 chunk: when more than half of the lanes lie outside
+/// ASCII / CJK-Yi / Hangul / surrogates, runs scalar `map` over the whole chunk; otherwise
+/// SIMD-transforms all ASCII lanes and patches only the remaining lanes bit-by-bit (`new-simd.md`
+/// M1).
 #[inline(always)]
 fn change_units_chunk<const N: usize, const UPPER: bool>(chunk: &mut [[u8; 2]; N], map: &CaseMap) {
     // SAFETY: `[[u8; 2]; N]` has identical size to `Simd<u16, N>` and kernels are little-endian.
@@ -139,19 +141,27 @@ fn change_units_chunk<const N: usize, const UPPER: bool>(chunk: &mut [[u8; 2]; N
     let is_within =
         #[inline(always)]
         |from: u16, to: u16| (units - Simd::splat(from)).simd_lt(Simd::splat(to - from));
-    // ASCII, the scripts from CJK to Yi, Hangul and the halves of pairs
-    if (is_within(0, 0x80) | is_within(0x2E80, 0xA4D0) | is_within(0xAC00, 0xFF00)).all() {
-        let first = if UPPER { b'a' } else { b'A' } as u16;
-        let is_changed = is_within(first, first + 26);
-        let changed = is_changed.select(units ^ Simd::splat(0x20), units);
-        // SAFETY: `chunk` holds `N` writable `[u8; 2]` units.
-        unsafe {
-            (chunk.as_mut_ptr() as *mut Simd<u16, N>).write_unaligned(changed);
-        }
-    } else {
+    // ASCII, the scripts from CJK to Yi, Hangul and the halves of pairs.
+    let needs_map = !(is_within(0, 0x80) | is_within(0x2E80, 0xA4D0) | is_within(0xAC00, 0xFF00));
+    let mut mask = needs_map.to_bitmask();
+    if mask != 0 && mask.count_ones() as usize > N / 2 {
         for unit in chunk.iter_mut() {
             *unit = map.map(u16::from_le_bytes(*unit)).to_le_bytes();
         }
+        return;
+    }
+    let first = if UPPER { b'a' } else { b'A' } as u16;
+    let is_changed = is_within(first, first + 26);
+    let changed = is_changed.select(units ^ Simd::splat(0x20), units);
+    // SAFETY: `chunk` holds `N` writable `[u8; 2]` units.
+    unsafe {
+        (chunk.as_mut_ptr() as *mut Simd<u16, N>).write_unaligned(changed);
+    }
+    while mask != 0 {
+        let lane = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let slot = &mut chunk[lane % N];
+        *slot = map.map(u16::from_le_bytes(*slot)).to_le_bytes();
     }
 }
 
@@ -637,6 +647,30 @@ mod tests {
         }
         check::<true>();
         check::<false>();
+        // M1 regression: sparse accented Latin (1-2 accents per 32/16/8-unit chunk), half-mixed
+        // threshold boundaries, and dense Cyrillic/Greek strings across all SIMD tiers.
+        for &isa in SimdIsa::ALL {
+            let Ok(tier) = Tier::new(isa) else { continue };
+            for text in [
+                "Caf\u{00E9} du monde et cr\u{00E8}me br\u{00FB}l\u{00E9}e with mostly ASCII letters 0123456789",
+                "M\u{00FC}nchen, Z\u{00FC}rich, K\u{00F6}ln, Stra\u{00DF}e, \u{00C9}cole, \u{00D1}and\u{00FA}!",
+                "\u{041F}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442} \u{043C}\u{0438}\u{0440} \u{0391}\u{03B2}\u{0393}\u{03B4} \u{0416}\u{0437}\u{0429}\u{044F}0123456789",
+            ] {
+                let units: Vec<u16> = text.encode_utf16().collect();
+                for (upper, map) in [(true, &TO_UPPER), (false, &TO_LOWER)] {
+                    let mut buf: Vec<[u8; 2]> = units.iter().map(|x| x.to_le_bytes()).collect();
+                    let len = buf.len();
+                    if upper {
+                        dispatch(tier, ChangeUnits::<true> { units: &mut buf, len });
+                    } else {
+                        dispatch(tier, ChangeUnits::<false> { units: &mut buf, len });
+                    }
+                    for (&u, out) in units.iter().zip(buf) {
+                        assert_eq!(u16::from_le_bytes(out), map.map(u));
+                    }
+                }
+            }
+        }
         // the table against the standard library
         for (map, change) in [
             (&TO_UPPER, char::to_ascii_uppercase as fn(&char) -> char),

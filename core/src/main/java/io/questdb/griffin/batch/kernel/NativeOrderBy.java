@@ -64,11 +64,17 @@ public final class NativeOrderBy {
     public static final int DESC_LIMIT_OFFSET = 56;
     // what the locator of a row is above its id
     public static final int DESC_LOCATOR_OFFSET_OFFSET = 48;
-    public static final int DESC_SIZE = 104;
+    public static final int DESC_SIZE = 112;
     public static final int DESC_SKIP_FIRST_OFFSET = 64;
     public static final int DESC_SKIP_LAST_OFFSET = 72;
+    // the address of a SORTED_ORDER_SIZE entry per key (cached sorted symbol keys), or 0 when absent
+    public static final int DESC_SORTED_ORDERS_OFFSET = 104;
     // the bits, of an id or of a place in the input, that order rows of equal keys the other way round
     public static final int DESC_TIE_MASK_OFFSET = 96;
+    // per-key cached sorted symbol order: address of an int array of count keys in ascending text order
+    public static final int SORTED_ORDER_COUNT_OFFSET = 8;
+    public static final int SORTED_ORDER_KEYS_OFFSET = 0;
+    public static final int SORTED_ORDER_SIZE = 16;
     // rows of equal keys go by their ids, rather than in the order of the input
     public static final int FLAG_HAS_IDS = 4;
     // the rows have locators: with columns, the last column that a read returns, otherwise all that it returns

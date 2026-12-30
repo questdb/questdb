@@ -531,7 +531,6 @@ public final class NativeExpressions {
     private static final MethodHandle SIZE_OF_SYMBOLS_DESC = NativeCalls.bindGetter("qdb_expr_symbols_desc_size");
     private static final MethodHandle SIZE_OF_VALUES_DESC = NativeCalls.bindGetter("qdb_expr_values_desc_size");
     private static final MethodHandle TESTABLE_COLUMNS = NativeCalls.bind("qdb_expr_testable_columns", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
-    private static final MethodHandle TO_TOP = NativeCalls.bind("qdb_expr_to_top", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle TRUNCATE_ERRORS = NativeCalls.bind("qdb_expr_truncate_errors", JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle VALUES = NativeCalls.bindGetter("qdb_expr_values", JAVA_LONG);
     private static final MethodHandle VARIABLE_BYTES = NativeCalls.bindGetter("qdb_expr_variable_bytes", JAVA_LONG);
@@ -1178,17 +1177,6 @@ public final class NativeExpressions {
     public static void testableColumns(long program, int columnCount, long target, int count) {
         try {
             NativeCalls.check((long) TESTABLE_COLUMNS.invokeExact(program, columnCount, target, count));
-        } catch (Throwable th) {
-            throw NativeCalls.rethrow(th);
-        }
-    }
-
-    /**
-     * Rewinds what the kernels keep from row to row, such as the next value of a sequence, for another pass.
-     */
-    public static void toTop(long state) {
-        try {
-            NativeCalls.check((long) TO_TOP.invokeExact(state));
         } catch (Throwable th) {
             throw NativeCalls.rethrow(th);
         }

@@ -94,7 +94,7 @@ use crate::kernel::expr::errors::{CellError, CellErrors};
 use crate::kernel::expr::input::{layout, ColumnDesc};
 use crate::kernel::expr::symbols::{Symbols, SymbolsDesc};
 use crate::kernel::expr::types::{tag, SqlType};
-use crate::kernel::held::TypedColumn;
+use crate::kernel::held::{values_at, TypedColumn};
 use crate::kernel::lists::Excess;
 use crate::kernel::order_by::rows::{Places, Shape, StoredRows};
 use crate::kernel::per_driver::PerDriver;
@@ -124,8 +124,12 @@ const ROWS_PER_WORKER: usize = 1 << 15;
 /// Symbols get their ranks before the first row when the rows are at least this many times
 /// as many.
 const ROWS_PER_SYMBOL: u64 = 4;
-/// The rows that a query is taken to have when nothing tells.
-const UNKNOWN_ROWS: u64 = 1 << 18;
+/// Dictionaries at or below this size are cheap enough to pre-rank even under filters or small
+/// LIMITs without a cached reader order.
+const SMALL_PRE_RANK_SYMBOLS: u32 = 256;
+/// Without a cached reader order, a LIMIT query only pre-ranks a large dictionary when the
+/// dictionary is small relative to `limit * LIMIT_RANK_MULTIPLIER`.
+const LIMIT_RANK_MULTIPLIER: u64 = 64;
 
 /// The parts of the free memory, one of which is the most that the drivers make room for at a
 /// time, all together.
@@ -152,6 +156,21 @@ const COUNTING: ColumnDesc = ColumnDesc {
     slice_pages: 0,
     slice_pages_count: 0,
 };
+
+/// Per-key cached ascending symbol key permutation supplied by Java (e.g., from
+/// `SymbolMapReader.copySortedKeysTo`), valid for the duration of `OrderBy::new` / `renew`.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct SortedOrderDesc {
+    pub keys: *const i32,
+    pub count: i64,
+}
+
+impl Default for SortedOrderDesc {
+    fn default() -> Self {
+        Self { keys: std::ptr::null(), count: 0 }
+    }
+}
 
 /// What an ORDER BY does.
 pub struct Spec<'a> {
@@ -289,9 +308,23 @@ impl OrderBy {
     /// # Safety
     /// Each address of a dictionary is 0 or as for [`Symbols::at`].
     pub unsafe fn new(spec: &Spec, allocator: &QdbAllocator) -> KernelResult<Self> {
+        // SAFETY: forwarded to the caller.
+        unsafe { Self::new_with_sorted_orders(spec, &[], allocator) }
+    }
+
+    /// Creates an [`OrderBy`] using optional per-key cached ascending symbol key permutations
+    /// (valid for the duration of this call only).
+    ///
+    /// # Safety
+    /// As for [`OrderBy::new`], and each non-null [`SortedOrderDesc`] points to `count` valid keys.
+    pub unsafe fn new_with_sorted_orders(
+        spec: &Spec,
+        sorted_orders: &[SortedOrderDesc],
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
         check_spec(spec)?;
         // SAFETY: forwarded to the caller.
-        let (naming, keys) = unsafe { plan_keys(spec, allocator) }?;
+        let (naming, keys) = unsafe { plan_keys(spec, sorted_orders, allocator) }?;
         // rows that need no sort have no entries
         let told = (!spec.is_reversed).then_some(&keys);
         let shape = Shape::new(spec.columns, spec.locator, told, allocator)?;
@@ -329,6 +362,19 @@ impl OrderBy {
     /// # Safety
     /// As for [`OrderBy::new`], and no other call uses the operator.
     pub unsafe fn renew(&mut self, spec: &Spec) -> KernelResult<()> {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.renew_with_sorted_orders(spec, &[]) }
+    }
+
+    /// Renews the operator using optional per-key cached ascending symbol key permutations.
+    ///
+    /// # Safety
+    /// As for [`OrderBy::new_with_sorted_orders`], and no other call uses the operator.
+    pub unsafe fn renew_with_sorted_orders(
+        &mut self,
+        spec: &Spec,
+        sorted_orders: &[SortedOrderDesc],
+    ) -> KernelResult<()> {
         check_spec(spec)?;
         let expected_naming = match self.naming {
             Naming::Locator(_) if !spec.is_reversed => match spec.locator {
@@ -349,7 +395,7 @@ impl OrderBy {
         let mut keys = spec.keys.iter();
         if is_same && keys.any(|key| SqlType::of(key.ty) == SqlType::SYMBOL) {
             // SAFETY: forwarded to the caller, here and below.
-            let (naming, keys) = unsafe { plan_keys(spec, &allocator) }?;
+            let (naming, keys) = unsafe { plan_keys(spec, sorted_orders, &allocator) }?;
             // the size of the entries and choice of naming depend on the number of symbols
             is_same = naming == self.naming && keys.words() == self.keys.words();
             if is_same {
@@ -362,7 +408,7 @@ impl OrderBy {
             }
             self.begin(spec);
         } else {
-            *self = unsafe { Self::new(spec, &allocator) }?;
+            *self = unsafe { Self::new_with_sorted_orders(spec, sorted_orders, &allocator) }?;
         }
         Ok(())
     }
@@ -1034,12 +1080,16 @@ impl Copies {
 ///
 /// # Safety
 /// As for [`OrderBy::new`].
-unsafe fn plan_keys(spec: &Spec, allocator: &QdbAllocator) -> KernelResult<(Naming, SortKeys)> {
+unsafe fn plan_keys(
+    spec: &Spec,
+    sorted_orders: &[SortedOrderDesc],
+    allocator: &QdbAllocator,
+) -> KernelResult<(Naming, SortKeys)> {
     if !spec.is_reversed {
         if let Some(offset) = spec.locator {
             let locator_naming = Naming::Locator(offset);
             // SAFETY: forwarded to the caller.
-            let keys = unsafe { keys_of(spec, locator_naming, allocator) }?;
+            let keys = unsafe { keys_of(spec, sorted_orders, locator_naming, allocator) }?;
             let is_all_told = spec.columns.iter().all(|column| {
                 let (col, ty) = column.parts();
                 keys.value_key(col as usize, ty).is_some()
@@ -1054,12 +1104,16 @@ unsafe fn plan_keys(spec: &Spec, allocator: &QdbAllocator) -> KernelResult<(Nami
                 return Ok((naming, keys));
             }
             // SAFETY: forwarded to the caller.
-            return Ok((naming, unsafe { keys_of(spec, naming, allocator) }?));
+            return Ok((naming, unsafe {
+                keys_of(spec, sorted_orders, naming, allocator)
+            }?));
         }
     }
     let naming = Naming::of(spec, false);
     // SAFETY: forwarded to the caller.
-    Ok((naming, unsafe { keys_of(spec, naming, allocator) }?))
+    Ok((naming, unsafe {
+        keys_of(spec, sorted_orders, naming, allocator)
+    }?))
 }
 
 /// The keys of `spec`, with the ranks of the symbols of the dictionaries that are known and
@@ -1067,8 +1121,13 @@ unsafe fn plan_keys(spec: &Spec, allocator: &QdbAllocator) -> KernelResult<(Nami
 /// last key.
 ///
 /// # Safety
-/// As for [`OrderBy::new`].
-unsafe fn keys_of(spec: &Spec, naming: Naming, allocator: &QdbAllocator) -> KernelResult<SortKeys> {
+/// As for [`OrderBy::new_with_sorted_orders`].
+unsafe fn keys_of(
+    spec: &Spec,
+    sorted_orders: &[SortedOrderDesc],
+    naming: Naming,
+    allocator: &QdbAllocator,
+) -> KernelResult<SortKeys> {
     // what names the rows otherwise orders those of equal keys too
     let is_ordered = naming == Naming::Driver || spec.tie_mask != 0;
     let keys_of = |descs: &[KeyDesc]| {
@@ -1079,10 +1138,6 @@ unsafe fn keys_of(spec: &Spec, naming: Naming, allocator: &QdbAllocator) -> Kern
     if !spec.keys.iter().any(is_symbol) {
         return keys_of(spec.keys);
     }
-    let rows = match spec.expected_rows {
-        0 => UNKNOWN_ROWS,
-        rows => rows,
-    };
     let mut descs = AcVec::with_capacity_in(spec.keys.len(), allocator.clone())?;
     let mut ranked = AcVec::new_in(allocator.clone());
     for (at, desc) in spec.keys.iter().enumerate() {
@@ -1090,13 +1145,47 @@ unsafe fn keys_of(spec: &Spec, naming: Naming, allocator: &QdbAllocator) -> Kern
         if is_symbol(&desc) {
             let address = spec.dictionaries.get(at).copied().unwrap_or(0);
             // SAFETY: forwarded to the caller.
-            let symbols = unsafe { Symbols::at(address) }?.filter(|symbols| {
-                !symbols.is_shared() && symbols.count() as u64 * ROWS_PER_SYMBOL <= rows
-            });
+            let sym = unsafe { Symbols::at(address) }?.filter(|symbols| !symbols.is_shared());
+            let cached = match (sym, sorted_orders.get(at)) {
+                (Some(symbols), Some(order))
+                    if symbols.is_unique()
+                        && symbols.count() > 0
+                        && order.count > 0
+                        && !order.keys.is_null() =>
+                {
+                    // SAFETY: forwarded to the caller.
+                    let slice =
+                        unsafe { values_at(order.keys, order.count, "sorted symbol keys") }?;
+                    (slice.len() == symbols.count() as usize).then_some(slice)
+                }
+                _ => None,
+            };
+            let should_rank = match sym {
+                Some(_) if cached.is_some() => true,
+                Some(symbols) => {
+                    let count = symbols.count();
+                    if count <= SMALL_PRE_RANK_SYMBOLS {
+                        true
+                    } else if spec.expected_rows == 0 {
+                        // Filtered or unknown-row input without cached reader order: defer to
+                        // `Step::Rank` so only occurring symbols are ranked (or unranked under LIMIT).
+                        false
+                    } else if spec.limit.rows != u64::MAX {
+                        let budget = spec
+                            .expected_rows
+                            .min(spec.limit.rows.saturating_mul(LIMIT_RANK_MULTIPLIER));
+                        (count as u64).saturating_mul(ROWS_PER_SYMBOL) <= budget
+                    } else {
+                        (count as u64).saturating_mul(ROWS_PER_SYMBOL) <= spec.expected_rows
+                    }
+                }
+                None => false,
+            };
+            let symbols = sym.filter(|_| should_rank);
             desc.flags |= flags::IS_RANKED;
             desc.symbol_count = symbols.map_or(GROWING, |symbols| symbols.count() as i32);
             if let Some(symbols) = symbols.filter(|symbols| symbols.count() > 0) {
-                ranked.push((at, symbols))?;
+                ranked.push((at, symbols, cached))?;
             }
         }
         descs.push(desc)?;
@@ -1109,7 +1198,12 @@ unsafe fn keys_of(spec: &Spec, naming: Naming, allocator: &QdbAllocator) -> Kern
         }
         keys = keys_of(&descs)?;
     }
-    for (at, symbols) in ranked.iter() {
+    for (at, symbols, cached) in ranked.iter() {
+        if let Some(sorted_keys) = cached {
+            if keys.rank_from_sorted_order(*at, sorted_keys, symbols.count() as usize)? {
+                continue;
+            }
+        }
         // SAFETY: forwarded to the caller.
         unsafe { keys.rank(*at, symbols, None) }?;
     }

@@ -5220,38 +5220,28 @@ unsafe fn for_each_slice_run(
     let mut has_ool = false;
     let mut is_all_ascii = true;
 
-    for i in 0..=n {
-        let next_entry = if i < n {
-            let physical = start + i;
-            // SAFETY: caller verified `start + n` lies within `entries.aux`.
-            let [low, address] =
-                unsafe { read_at::<[u64; 2]>(entries.aux, physical * SliceEntries::SIZE) };
-            if low & VARCHAR_NULL != 0 {
-                continue;
-            }
-            let size = (low as u32 >> 4) as usize;
-            if size < min_len || size > max_len || size == 0 {
-                continue;
-            }
-            if low & VARCHAR_ASCII == 0 {
-                is_all_ascii = false;
-            }
-            if address == 0 {
-                return Err(BufferChunkStatus::Malformed(physical));
-            }
-            let Some(addr_end) = address.checked_add(size as u64) else {
-                return Err(BufferChunkStatus::Malformed(physical));
-            };
-            Some((address, addr_end, size))
-        } else {
-            None
+    for i in 0..n {
+        let physical = start + i;
+        // SAFETY: caller verified `start + n` lies within `entries.aux`.
+        let [low, address] =
+            unsafe { read_at::<[u64; 2]>(entries.aux, physical * SliceEntries::SIZE) };
+        if low & VARCHAR_NULL != 0 {
+            continue;
+        }
+        let size = (low as u32 >> 4) as usize;
+        if size < min_len || size > max_len || size == 0 {
+            continue;
+        }
+        if low & VARCHAR_ASCII == 0 {
+            is_all_ascii = false;
+        }
+        if address == 0 {
+            return Err(BufferChunkStatus::Malformed(physical));
+        }
+        let Some(addr_end) = address.checked_add(size as u64) else {
+            return Err(BufferChunkStatus::Malformed(physical));
         };
-
-        let needs_flush = match next_entry {
-            None => true,
-            Some((address, addr_end, _)) => address < page_start || addr_end > page_end,
-        };
-        if needs_flush {
+        if address < page_start || addr_end > page_end {
             if ool_count > 0 {
                 let span = prev_end - first_off;
                 if page_start == 0
@@ -5274,9 +5264,6 @@ unsafe fn for_each_slice_run(
                 has_ool = false;
                 total_bytes = 0;
             }
-            let Some((address, addr_end, _)) = next_entry else {
-                break;
-            };
             let Some((next_idx, next_start, next_end)) =
                 backing.find_page(*cur_page, address, addr_end)
             else {
@@ -5286,9 +5273,6 @@ unsafe fn for_each_slice_run(
             page_start = next_start;
             page_end = next_end;
         }
-        let Some((address, addr_end, size)) = next_entry else {
-            break;
-        };
         let off = address - page_start;
         let end = addr_end - page_start;
         if !has_ool {
@@ -5305,6 +5289,22 @@ unsafe fn for_each_slice_run(
         ool_ends[ool_count] = (end - first_off) as u32;
         ool_count += 1;
         total_bytes += size as u64;
+    }
+    if ool_count > 0 {
+        let span = prev_end - first_off;
+        if page_start == 0 || span == 0 || span > total_bytes.saturating_mul(2).saturating_add(4096)
+        {
+            return Err(BufferChunkStatus::Fallback);
+        }
+        // SAFETY: `first_off <= prev_end <= page_end - page_start` inside one page.
+        let buf =
+            unsafe { slice::from_raw_parts((page_start + first_off) as *const u8, span as usize) };
+        handler.on_run(
+            buf,
+            &ool_rows[..ool_count],
+            &ool_offs[..ool_count],
+            &ool_ends[..ool_count],
+        );
     }
 
     Ok(is_all_ascii)
@@ -5698,14 +5698,256 @@ pub enum BufferOutcome {
     Handled(Option<usize>),
 }
 
-/// Evaluates `load_substring_matches` over native `VarcharEntries`. Returns
-/// `Ok(BufferOutcome::Unhandled)` when the mapping is not a unit-stride run so the caller falls
-/// back to `load_pattern_matches`.
-///
-/// # Safety
-/// As for [`load`].
+#[inline(always)]
+fn mask_chunk_candidates(
+    candidates: &mut [u64; CANDIDATE_WORDS],
+    chunk_sel: Option<&[u32]>,
+    chunk_start: usize,
+) {
+    if let Some(list) = chunk_sel {
+        let mask = build_chunk_sel_mask(list, chunk_start);
+        for w in 0..CANDIDATE_WORDS {
+            candidates[w] &= mask[w];
+        }
+    }
+}
+
+#[inline(always)]
+fn mark_candidates(candidates: &[u64; CANDIDATE_WORDS], out: &mut [u8], val: u8) {
+    for (word_idx, &word) in candidates.iter().enumerate() {
+        let mut bits = word;
+        let base = word_idx << 6;
+        while bits != 0 {
+            let i = base + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            out[i] = val;
+        }
+    }
+}
+
+/// Text entry layout supporting per-row fallback/candidate verification and single-needle SIMD
+/// buffer scanning across native `VARCHAR`, `STRING`, and `VARCHAR_SLICE`.
+trait TextBufferEntry: Copy {
+    /// Reads row `physical` if non-NULL and within `[min_len, max_len]`.
+    ///
+    /// # Safety
+    /// `physical` lies within the entry bounds validated by `entries_of`.
+    unsafe fn fallback_text(
+        self,
+        physical: usize,
+        min_len: usize,
+        max_len: usize,
+    ) -> Result<Option<(&'static [u8], bool)>, usize>;
+
+    /// Reads candidate row `physical` (already confirmed non-NULL in Sub-pass 1).
+    ///
+    /// # Safety
+    /// `physical` lies within the entry bounds validated by `entries_of`.
+    unsafe fn verified_text(self, physical: usize) -> Result<(&'static [u8], bool), usize>;
+}
+
+impl TextBufferEntry for VarcharEntries {
+    #[inline(always)]
+    unsafe fn fallback_text(
+        self,
+        physical: usize,
+        min_len: usize,
+        max_len: usize,
+    ) -> Result<Option<(&'static [u8], bool)>, usize> {
+        let first = unsafe { read_at::<u32>(self.aux, physical * VarcharEntries::SIZE) };
+        if first & (VARCHAR_NULL as u32) != 0 {
+            return Ok(None);
+        }
+        let is_inlined = first & (VARCHAR_INLINED as u32) != 0;
+        let len = if is_inlined {
+            (first >> 4) & 0xF
+        } else {
+            first >> 4
+        } as usize;
+        if len < min_len || len > max_len {
+            return Ok(None);
+        }
+        let Some((bytes, is_ascii)) = (unsafe { self.text(physical) }) else {
+            return Err(physical);
+        };
+        // SAFETY: buffer lifetime is tied to the enclosing `ColumnDesc` call.
+        Ok(Some((
+            unsafe { slice::from_raw_parts(bytes.as_ptr(), bytes.len()) },
+            is_ascii,
+        )))
+    }
+
+    #[inline(always)]
+    unsafe fn verified_text(self, physical: usize) -> Result<(&'static [u8], bool), usize> {
+        let Some((bytes, is_ascii)) = (unsafe { self.text(physical) }) else {
+            return Err(physical);
+        };
+        Ok((
+            unsafe { slice::from_raw_parts(bytes.as_ptr(), bytes.len()) },
+            is_ascii,
+        ))
+    }
+}
+
+impl TextBufferEntry for StringEntries {
+    #[inline(always)]
+    unsafe fn fallback_text(
+        self,
+        physical: usize,
+        min_len: usize,
+        max_len: usize,
+    ) -> Result<Option<(&'static [u8], bool)>, usize> {
+        let offset = unsafe { offset_at(self.aux, physical) };
+        let Some(at) = self.data.at(offset, 4) else {
+            return Err(physical);
+        };
+        let len = unsafe { read_at::<i32>(at, 0) };
+        if len < 0 {
+            return if len == -1 { Ok(None) } else { Err(physical) };
+        }
+        let len_usize = len as usize;
+        let Some(units_addr) = self.data.at(offset + 4, (len as u64) * 2) else {
+            return Err(physical);
+        };
+        if len_usize < min_len || len_usize > max_len {
+            return Ok(None);
+        }
+        let bytes = unsafe { slice::from_raw_parts(units_addr as *const u8, len_usize * 2) };
+        Ok(Some((bytes, false)))
+    }
+
+    #[inline(always)]
+    unsafe fn verified_text(self, physical: usize) -> Result<(&'static [u8], bool), usize> {
+        let offset = unsafe { offset_at(self.aux, physical) };
+        let Some(at) = self.data.at(offset, 4) else {
+            return Err(physical);
+        };
+        let Ok(len) = usize::try_from(unsafe { read_at::<i32>(at, 0) }) else {
+            return Err(physical);
+        };
+        let Some(units_addr) = self.data.at(offset + 4, (len as u64) * 2) else {
+            return Err(physical);
+        };
+        let bytes = unsafe { slice::from_raw_parts(units_addr as *const u8, len * 2) };
+        Ok((bytes, false))
+    }
+}
+
+impl TextBufferEntry for SliceEntries {
+    #[inline(always)]
+    unsafe fn fallback_text(
+        self,
+        physical: usize,
+        min_len: usize,
+        max_len: usize,
+    ) -> Result<Option<(&'static [u8], bool)>, usize> {
+        let first = unsafe { read_at::<u32>(self.aux, physical * SliceEntries::SIZE) };
+        if first & (VARCHAR_NULL as u32) != 0 {
+            return Ok(None);
+        }
+        let len = (first >> 4) as usize;
+        if len < min_len || len > max_len {
+            return Ok(None);
+        }
+        let Some((bytes, is_ascii)) = (unsafe { self.text(physical) }) else {
+            return Err(physical);
+        };
+        Ok(Some((
+            unsafe { slice::from_raw_parts(bytes.as_ptr(), bytes.len()) },
+            is_ascii,
+        )))
+    }
+
+    #[inline(always)]
+    unsafe fn verified_text(self, physical: usize) -> Result<(&'static [u8], bool), usize> {
+        let Some((bytes, is_ascii)) = (unsafe { self.text(physical) }) else {
+            return Err(physical);
+        };
+        Ok((
+            unsafe { slice::from_raw_parts(bytes.as_ptr(), bytes.len()) },
+            is_ascii,
+        ))
+    }
+}
+
+/// Unified SIMD verification/fallback pass for `match_{varchar,string,slice}_buffer` and
+/// `match_{varchar,slice}_multi_buffer`.
+struct BufferVerify<'a, B, E, F, V, const CHECKED: bool, const EXACT_CONTAINS: bool> {
+    entries: B,
+    start: usize,
+    chunk_start: usize,
+    chunk_sel: Option<&'a [u32]>,
+    min_len: usize,
+    max_len: usize,
+    direct_out: &'a mut [u8],
+    candidates: &'a [u64; CANDIDATE_WORDS],
+    is_fallback: bool,
+    f: F,
+    is_valid: V,
+    encoding: std::marker::PhantomData<E>,
+}
+
+impl<
+        B: TextBufferEntry,
+        E: SearchEncoding,
+        F: TextPred<E::Unit>,
+        V: Fn(&[E::Unit]) -> bool + Copy,
+        const CHECKED: bool,
+        const EXACT_CONTAINS: bool,
+    > SimdTask for BufferVerify<'_, B, E, F, V, CHECKED, EXACT_CONTAINS>
+{
+    type Output = Result<(), usize>;
+
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) -> Result<(), usize> {
+        if self.is_fallback {
+            let out_len = self.direct_out.len();
+            let mut eval_one = #[inline(always)]
+            |i: usize| -> Result<(), usize> {
+                let Some((bytes, is_ascii)) = (unsafe {
+                    self.entries
+                        .fallback_text(self.start + i, self.min_len, self.max_len)
+                })?
+                else {
+                    return Ok(());
+                };
+                let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                let matched = self.f.test(simd, units, is_ascii)
+                    && (!CHECKED || is_ascii || (self.is_valid)(units));
+                self.direct_out[i] = matched as u8;
+                Ok(())
+            };
+            if let Some(list) = self.chunk_sel {
+                for &r in list {
+                    eval_one(r as usize - self.chunk_start)?;
+                }
+            } else {
+                for i in 0..out_len {
+                    eval_one(i)?;
+                }
+            }
+            return Ok(());
+        }
+        for (word_idx, &word) in self.candidates.iter().enumerate() {
+            let mut bits = word;
+            let base = word_idx << 6;
+            while bits != 0 {
+                let i = base + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let (bytes, is_ascii) = unsafe { self.entries.verified_text(self.start + i) }?;
+                let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                let matched = (EXACT_CONTAINS || self.f.test(simd, units, is_ascii))
+                    && (!CHECKED || is_ascii || (self.is_valid)(units));
+                self.direct_out[i] = matched as u8;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-unsafe fn match_varchar_buffer<
+fn run_single_buffer_match<
+    B: TextBufferEntry,
     E: SearchEncoding,
     const CHECKED: bool,
     const EXACT_CONTAINS: bool,
@@ -5713,18 +5955,19 @@ unsafe fn match_varchar_buffer<
     desc: &ColumnDesc,
     column: u32,
     cx: &Cx,
+    entries: B,
+    start: usize,
     head: PatternHead,
-    needle: &SearchNeedle<Utf8>,
     f: impl TextPred<E::Unit>,
     is_valid: impl Fn(&[E::Unit]) -> bool + Copy,
     out: &mut Vector,
+    mut scan_chunk: impl FnMut(
+        usize,
+        usize,
+        &mut [u8],
+        &mut [u64; CANDIDATE_WORDS],
+    ) -> BufferChunkStatus,
 ) -> KernelResult<BufferOutcome> {
-    // SAFETY: forwarded to the caller.
-    let (entries, mapping) = unsafe { entries_of::<VarcharEntries>(desc, column, cx) }?;
-    let Mapping::Run { start, step: 1 } = mapping else {
-        return Ok(BufferOutcome::Unhandled);
-    };
-    let start = start as usize;
     let rows = cx.rows;
     let values = out.dense::<u8>(rows)?;
     values.fill(0);
@@ -5747,60 +5990,7 @@ unsafe fn match_varchar_buffer<
         }
         let mut candidates = [0u64; CANDIDATE_WORDS];
         let direct_out = &mut values[chunk_start..chunk_start + n];
-        let status = match (EXACT_CONTAINS && !CHECKED, needle.has_fold()) {
-            (true, false) => dispatch(
-                cx.tier,
-                VarcharBufferScan::<true, false> {
-                    entries,
-                    start: start + chunk_start,
-                    n,
-                    min_len,
-                    max_len,
-                    needle,
-                    direct_out,
-                    candidates: &mut candidates,
-                },
-            ),
-            (true, true) => dispatch(
-                cx.tier,
-                VarcharBufferScan::<true, true> {
-                    entries,
-                    start: start + chunk_start,
-                    n,
-                    min_len,
-                    max_len,
-                    needle,
-                    direct_out,
-                    candidates: &mut candidates,
-                },
-            ),
-            (false, false) => dispatch(
-                cx.tier,
-                VarcharBufferScan::<false, false> {
-                    entries,
-                    start: start + chunk_start,
-                    n,
-                    min_len,
-                    max_len,
-                    needle,
-                    direct_out,
-                    candidates: &mut candidates,
-                },
-            ),
-            (false, true) => dispatch(
-                cx.tier,
-                VarcharBufferScan::<false, true> {
-                    entries,
-                    start: start + chunk_start,
-                    n,
-                    min_len,
-                    max_len,
-                    needle,
-                    direct_out,
-                    candidates: &mut candidates,
-                },
-            ),
-        };
+        let status = scan_chunk(start + chunk_start, n, direct_out, &mut candidates);
         match status {
             BufferChunkStatus::Malformed(physical) if chunk_sel.is_none() => {
                 return Err(outside(desc, column, physical));
@@ -5810,7 +6000,7 @@ unsafe fn match_varchar_buffer<
                 direct_out.fill(0);
                 if let Err(physical) = dispatch(
                     cx.tier,
-                    VarcharBufferVerify::<E, _, _, CHECKED, EXACT_CONTAINS> {
+                    BufferVerify::<B, E, _, _, CHECKED, EXACT_CONTAINS> {
                         entries,
                         start: start + chunk_start,
                         chunk_start,
@@ -5829,18 +6019,13 @@ unsafe fn match_varchar_buffer<
                 }
             }
             BufferChunkStatus::Done if !(EXACT_CONTAINS && !CHECKED) => {
-                if let Some(list) = chunk_sel {
-                    let mask = build_chunk_sel_mask(list, chunk_start);
-                    for w in 0..CANDIDATE_WORDS {
-                        candidates[w] &= mask[w];
-                    }
-                }
+                mask_chunk_candidates(&mut candidates, chunk_sel, chunk_start);
                 for &word in &candidates {
                     candidate_total += word.count_ones() as usize;
                 }
                 if let Err(physical) = dispatch(
                     cx.tier,
-                    VarcharBufferVerify::<E, _, _, CHECKED, EXACT_CONTAINS> {
+                    BufferVerify::<B, E, _, _, CHECKED, EXACT_CONTAINS> {
                         entries,
                         start: start + chunk_start,
                         chunk_start,
@@ -5870,25 +6055,18 @@ unsafe fn match_varchar_buffer<
     Ok(BufferOutcome::Handled(measured))
 }
 
-/// Evaluates `load_multi_contains_matches_cached` over contiguous native `VarcharEntries`.
-///
-/// # Safety
-/// As for [`load`].
-unsafe fn match_varchar_multi_buffer(
+#[allow(clippy::too_many_arguments)]
+fn run_multi_buffer_match<B: TextBufferEntry>(
     desc: &ColumnDesc,
     column: u32,
     cx: &Cx,
-    prefilter: &MultiPrefilter,
+    entries: B,
+    start: usize,
     min_len: usize,
     needles: &[SearchNeedle<Utf8>],
     out: &mut Vector,
+    mut scan_chunk: impl FnMut(usize, usize, &mut [u64; CANDIDATE_WORDS]) -> BufferChunkStatus,
 ) -> KernelResult<bool> {
-    // SAFETY: forwarded to the caller.
-    let (entries, mapping) = unsafe { entries_of::<VarcharEntries>(desc, column, cx) }?;
-    let Mapping::Run { start, step: 1 } = mapping else {
-        return Ok(false);
-    };
-    let start = start as usize;
     let rows = cx.rows;
     let values = out.dense::<u8>(rows)?;
     values.fill(0);
@@ -5915,27 +6093,15 @@ unsafe fn match_varchar_multi_buffer(
         }
         let mut candidates = [0u64; CANDIDATE_WORDS];
         let direct_out = &mut values[chunk_start..chunk_start + n];
-        let mut is_all_ascii = false;
-        let status = dispatch(
-            cx.tier,
-            VarcharMultiBufferScan {
-                entries,
-                start: start + chunk_start,
-                n,
-                min_len,
-                prefilter,
-                candidates: &mut candidates,
-                is_all_ascii: &mut is_all_ascii,
-            },
-        );
-        match status {
+        match scan_chunk(start + chunk_start, n, &mut candidates) {
             BufferChunkStatus::Malformed(physical) if chunk_sel.is_none() => {
                 return Err(outside(desc, column, physical));
             }
             BufferChunkStatus::Malformed(_) | BufferChunkStatus::Fallback => {
+                direct_out.fill(0);
                 if let Err(physical) = dispatch(
                     cx.tier,
-                    VarcharBufferVerify::<Utf8, _, _, false, false> {
+                    BufferVerify::<B, Utf8, _, _, false, false> {
                         entries,
                         start: start + chunk_start,
                         chunk_start,
@@ -5955,23 +6121,10 @@ unsafe fn match_varchar_multi_buffer(
                 }
             }
             BufferChunkStatus::Done => {
-                if let Some(list) = chunk_sel {
-                    let mask = build_chunk_sel_mask(list, chunk_start);
-                    for w in 0..CANDIDATE_WORDS {
-                        candidates[w] &= mask[w];
-                    }
-                }
+                mask_chunk_candidates(&mut candidates, chunk_sel, chunk_start);
                 // `MultiPrefilter::new` matches the exact literal needles without truncation,
                 // so every candidate row is already confirmed.
-                for (word_idx, &word) in candidates.iter().enumerate() {
-                    let mut bits = word;
-                    let base = word_idx << 6;
-                    while bits != 0 {
-                        let i = base + bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        direct_out[i] = 1;
-                    }
-                }
+                mark_candidates(&candidates, direct_out, 1);
             }
         }
         chunk_start += n;
@@ -5979,93 +6132,115 @@ unsafe fn match_varchar_multi_buffer(
     Ok(true)
 }
 
-struct VarcharBufferVerify<'a, E, F, V, const CHECKED: bool, const EXACT_CONTAINS: bool> {
-    entries: VarcharEntries,
-    start: usize,
-    chunk_start: usize,
-    chunk_sel: Option<&'a [u32]>,
-    min_len: usize,
-    max_len: usize,
-    direct_out: &'a mut [u8],
-    candidates: &'a [u64; CANDIDATE_WORDS],
-    is_fallback: bool,
-    f: F,
-    is_valid: V,
-    encoding: std::marker::PhantomData<E>,
+macro_rules! dispatch_buffer_scan {
+    ($tier:expr, $direct:expr, $fold:expr, $task:ident { $($fields:tt)* }) => {
+        match ($direct, $fold) {
+            (true, false) => dispatch($tier, $task::<true, false> { $($fields)* }),
+            (true, true) => dispatch($tier, $task::<true, true> { $($fields)* }),
+            (false, false) => dispatch($tier, $task::<false, false> { $($fields)* }),
+            (false, true) => dispatch($tier, $task::<false, true> { $($fields)* }),
+        }
+    };
 }
 
-impl<
-        E: SearchEncoding,
-        F: TextPred<E::Unit>,
-        V: Fn(&[E::Unit]) -> bool + Copy,
-        const CHECKED: bool,
-        const EXACT_CONTAINS: bool,
-    > SimdTask for VarcharBufferVerify<'_, E, F, V, CHECKED, EXACT_CONTAINS>
-{
-    type Output = Result<(), usize>;
+/// Evaluates `load_substring_matches` over native `VarcharEntries`.
+///
+/// # Safety
+/// As for [`load`].
+#[allow(clippy::too_many_arguments)]
+unsafe fn match_varchar_buffer<
+    E: SearchEncoding,
+    const CHECKED: bool,
+    const EXACT_CONTAINS: bool,
+>(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    head: PatternHead,
+    needle: &SearchNeedle<Utf8>,
+    f: impl TextPred<E::Unit>,
+    is_valid: impl Fn(&[E::Unit]) -> bool + Copy,
+    out: &mut Vector,
+) -> KernelResult<BufferOutcome> {
+    // SAFETY: forwarded to the caller.
+    let (entries, mapping) = unsafe { entries_of::<VarcharEntries>(desc, column, cx) }?;
+    let Mapping::Run { start, step: 1 } = mapping else {
+        return Ok(BufferOutcome::Unhandled);
+    };
+    let (min_len, max_len) = (head.min_len as usize, head.max_len as usize);
+    run_single_buffer_match::<_, E, CHECKED, EXACT_CONTAINS>(
+        desc,
+        column,
+        cx,
+        entries,
+        start as usize,
+        head,
+        f,
+        is_valid,
+        out,
+        |start, n, direct_out, candidates| {
+            dispatch_buffer_scan!(
+                cx.tier,
+                EXACT_CONTAINS && !CHECKED,
+                needle.has_fold(),
+                VarcharBufferScan {
+                    entries,
+                    start,
+                    n,
+                    min_len,
+                    max_len,
+                    needle,
+                    direct_out,
+                    candidates,
+                }
+            )
+        },
+    )
+}
 
-    #[inline(always)]
-    fn run<S: Simd>(self, simd: S) -> Result<(), usize> {
-        if self.is_fallback {
-            let out_len = self.direct_out.len();
-            let mut eval_one = #[inline(always)]
-            |i: usize| -> Result<(), usize> {
-                let physical = self.start + i;
-                // SAFETY: `mapping` guarantees `physical` lies in `entries`.
-                let first =
-                    unsafe { read_at::<u32>(self.entries.aux, physical * VarcharEntries::SIZE) };
-                if first & (VARCHAR_NULL as u32) != 0 {
-                    return Ok(());
-                }
-                let is_inlined = first & (VARCHAR_INLINED as u32) != 0;
-                let len = if is_inlined {
-                    (first >> 4) & 0xF
-                } else {
-                    first >> 4
-                } as usize;
-                if len < self.min_len || len > self.max_len {
-                    return Ok(());
-                }
-                // SAFETY: `physical` lies in `entries`.
-                let Some((bytes, is_ascii)) = (unsafe { self.entries.text(physical) }) else {
-                    return Err(physical);
-                };
-                let units = crate::kernel::expr::view::units_of::<E>(bytes);
-                let matched = self.f.test(simd, units, is_ascii)
-                    && (!CHECKED || is_ascii || (self.is_valid)(units));
-                self.direct_out[i] = matched as u8;
-                Ok(())
-            };
-            if let Some(list) = self.chunk_sel {
-                for &r in list {
-                    eval_one(r as usize - self.chunk_start)?;
-                }
-            } else {
-                for i in 0..out_len {
-                    eval_one(i)?;
-                }
-            }
-            return Ok(());
-        }
-        for (word_idx, &word) in self.candidates.iter().enumerate() {
-            let mut bits = word;
-            let base = word_idx << 6;
-            while bits != 0 {
-                let i = base + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let physical = self.start + i;
-                // SAFETY: `physical` lies in `entries` and passed bounds check in Sub-pass 1.
-                let Some((bytes, is_ascii)) = (unsafe { self.entries.text(physical) }) else {
-                    return Err(physical);
-                };
-                let units = crate::kernel::expr::view::units_of::<E>(bytes);
-                let matched = (EXACT_CONTAINS || self.f.test(simd, units, is_ascii))
-                    && (!CHECKED || is_ascii || (self.is_valid)(units));
-                self.direct_out[i] = matched as u8;
-            }
-        }
-        Ok(())
-    }
+/// Evaluates `load_multi_contains_matches_cached` over contiguous native `VarcharEntries`.
+///
+/// # Safety
+/// As for [`load`].
+unsafe fn match_varchar_multi_buffer(
+    desc: &ColumnDesc,
+    column: u32,
+    cx: &Cx,
+    prefilter: &MultiPrefilter,
+    min_len: usize,
+    needles: &[SearchNeedle<Utf8>],
+    out: &mut Vector,
+) -> KernelResult<bool> {
+    // SAFETY: forwarded to the caller.
+    let (entries, mapping) = unsafe { entries_of::<VarcharEntries>(desc, column, cx) }?;
+    let Mapping::Run { start, step: 1 } = mapping else {
+        return Ok(false);
+    };
+    run_multi_buffer_match(
+        desc,
+        column,
+        cx,
+        entries,
+        start as usize,
+        min_len,
+        needles,
+        out,
+        |start, n, candidates| {
+            let mut is_all_ascii = false;
+            dispatch(
+                cx.tier,
+                VarcharMultiBufferScan {
+                    entries,
+                    start,
+                    n,
+                    min_len,
+                    prefilter,
+                    candidates,
+                    is_all_ascii: &mut is_all_ascii,
+                },
+            )
+        },
+    )
 }
 
 /// Evaluates `load_substring_matches` over native `StringEntries`.
@@ -6092,251 +6267,35 @@ unsafe fn match_string_buffer<
     let Mapping::Run { start, step: 1 } = mapping else {
         return Ok(BufferOutcome::Unhandled);
     };
-    let start = start as usize;
-    let rows = cx.rows;
-    let values = out.dense::<u8>(rows)?;
-    values.fill(0);
-    let min_len = head.min_len as usize;
-    let max_len = head.max_len as usize;
-    let sel_rows = match cx.sel {
-        Sel::All(_) => None,
-        Sel::Rows(list) => Some(list),
-    };
-    let mut sel_pos = 0usize;
-    let mut candidate_total = 0usize;
-    let mut has_fallback = false;
-    let mut chunk_start = 0usize;
-    while chunk_start < rows {
-        let n = (rows - chunk_start).min(BUFFER_CHUNK);
-        let chunk_sel = sel_rows.map(|list| next_chunk_sel(list, &mut sel_pos, chunk_start + n));
-        if chunk_sel.is_some_and(|list| list.is_empty()) {
-            chunk_start += n;
-            continue;
-        }
-        let mut candidates = [0u64; CANDIDATE_WORDS];
-        let direct_out = &mut values[chunk_start..chunk_start + n];
-        let status = match (EXACT_CONTAINS && !CHECKED, needle.has_fold()) {
-            (true, false) => dispatch(
+    let (min_len, max_len) = (head.min_len as usize, head.max_len as usize);
+    run_single_buffer_match::<_, E, CHECKED, EXACT_CONTAINS>(
+        desc,
+        column,
+        cx,
+        entries,
+        start as usize,
+        head,
+        f,
+        is_valid,
+        out,
+        |start, n, direct_out, candidates| {
+            dispatch_buffer_scan!(
                 cx.tier,
-                StringBufferScan::<true, false> {
+                EXACT_CONTAINS && !CHECKED,
+                needle.has_fold(),
+                StringBufferScan {
                     entries,
-                    start: start + chunk_start,
+                    start,
                     n,
                     min_len,
                     max_len,
                     needle,
                     direct_out,
-                    candidates: &mut candidates,
-                },
-            ),
-            (true, true) => dispatch(
-                cx.tier,
-                StringBufferScan::<true, true> {
-                    entries,
-                    start: start + chunk_start,
-                    n,
-                    min_len,
-                    max_len,
-                    needle,
-                    direct_out,
-                    candidates: &mut candidates,
-                },
-            ),
-            (false, false) => dispatch(
-                cx.tier,
-                StringBufferScan::<false, false> {
-                    entries,
-                    start: start + chunk_start,
-                    n,
-                    min_len,
-                    max_len,
-                    needle,
-                    direct_out,
-                    candidates: &mut candidates,
-                },
-            ),
-            (false, true) => dispatch(
-                cx.tier,
-                StringBufferScan::<false, true> {
-                    entries,
-                    start: start + chunk_start,
-                    n,
-                    min_len,
-                    max_len,
-                    needle,
-                    direct_out,
-                    candidates: &mut candidates,
-                },
-            ),
-        };
-        match status {
-            BufferChunkStatus::Malformed(physical) if chunk_sel.is_none() => {
-                return Err(outside(desc, column, physical));
-            }
-            BufferChunkStatus::Malformed(_) | BufferChunkStatus::Fallback => {
-                has_fallback = true;
-                direct_out.fill(0);
-                if let Err(physical) = dispatch(
-                    cx.tier,
-                    StringBufferVerify::<E, _, _, CHECKED, EXACT_CONTAINS> {
-                        entries,
-                        start: start + chunk_start,
-                        chunk_start,
-                        chunk_sel,
-                        min_len,
-                        max_len,
-                        direct_out,
-                        candidates: &candidates,
-                        is_fallback: true,
-                        f,
-                        is_valid,
-                        encoding: std::marker::PhantomData,
-                    },
-                ) {
-                    return Err(outside(desc, column, physical));
+                    candidates,
                 }
-            }
-            BufferChunkStatus::Done if !(EXACT_CONTAINS && !CHECKED) => {
-                if let Some(list) = chunk_sel {
-                    let mask = build_chunk_sel_mask(list, chunk_start);
-                    for w in 0..CANDIDATE_WORDS {
-                        candidates[w] &= mask[w];
-                    }
-                }
-                for &word in &candidates {
-                    candidate_total += word.count_ones() as usize;
-                }
-                if let Err(physical) = dispatch(
-                    cx.tier,
-                    StringBufferVerify::<E, _, _, CHECKED, EXACT_CONTAINS> {
-                        entries,
-                        start: start + chunk_start,
-                        chunk_start,
-                        chunk_sel: None,
-                        min_len,
-                        max_len,
-                        direct_out,
-                        candidates: &candidates,
-                        is_fallback: false,
-                        f,
-                        is_valid,
-                        encoding: std::marker::PhantomData,
-                    },
-                ) {
-                    return Err(outside(desc, column, physical));
-                }
-            }
-            BufferChunkStatus::Done => {}
-        }
-        chunk_start += n;
-    }
-    let measured = if has_fallback || (EXACT_CONTAINS && !CHECKED) {
-        None
-    } else {
-        Some(candidate_total)
-    };
-    Ok(BufferOutcome::Handled(measured))
-}
-
-struct StringBufferVerify<'a, E, F, V, const CHECKED: bool, const EXACT_CONTAINS: bool> {
-    entries: StringEntries,
-    start: usize,
-    chunk_start: usize,
-    chunk_sel: Option<&'a [u32]>,
-    min_len: usize,
-    max_len: usize,
-    direct_out: &'a mut [u8],
-    candidates: &'a [u64; CANDIDATE_WORDS],
-    is_fallback: bool,
-    f: F,
-    is_valid: V,
-    encoding: std::marker::PhantomData<E>,
-}
-
-impl<
-        E: SearchEncoding,
-        F: TextPred<E::Unit>,
-        V: Fn(&[E::Unit]) -> bool + Copy,
-        const CHECKED: bool,
-        const EXACT_CONTAINS: bool,
-    > SimdTask for StringBufferVerify<'_, E, F, V, CHECKED, EXACT_CONTAINS>
-{
-    type Output = Result<(), usize>;
-
-    #[inline(always)]
-    fn run<S: Simd>(self, simd: S) -> Result<(), usize> {
-        if self.is_fallback {
-            let out_len = self.direct_out.len();
-            let mut eval_one = #[inline(always)]
-            |i: usize| -> Result<(), usize> {
-                let physical = self.start + i;
-                // SAFETY: `physical` lies in `entries`.
-                let offset = unsafe { offset_at(self.entries.aux, physical) };
-                let Some(at) = self.entries.data.at(offset, 4) else {
-                    return Err(physical);
-                };
-                // SAFETY: 4 readable bytes at `at`.
-                let len = unsafe { read_at::<i32>(at, 0) };
-                if len < 0 {
-                    if len != -1 {
-                        return Err(physical);
-                    }
-                    return Ok(());
-                }
-                let Some(units_addr) = self.entries.data.at(offset + 4, (len as u64) * 2) else {
-                    return Err(physical);
-                };
-                let len_usize = len as usize;
-                if len_usize < self.min_len || len_usize > self.max_len {
-                    return Ok(());
-                }
-                // SAFETY: `entries.data.at` confirmed `len * 2` bytes.
-                let bytes =
-                    unsafe { slice::from_raw_parts(units_addr as *const u8, len_usize * 2) };
-                let units = crate::kernel::expr::view::units_of::<E>(bytes);
-                let matched =
-                    self.f.test(simd, units, false) && (!CHECKED || (self.is_valid)(units));
-                self.direct_out[i] = matched as u8;
-                Ok(())
-            };
-            if let Some(list) = self.chunk_sel {
-                for &r in list {
-                    eval_one(r as usize - self.chunk_start)?;
-                }
-            } else {
-                for i in 0..out_len {
-                    eval_one(i)?;
-                }
-            }
-            return Ok(());
-        }
-        for (word_idx, &word) in self.candidates.iter().enumerate() {
-            let mut bits = word;
-            let base = word_idx << 6;
-            while bits != 0 {
-                let i = base + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let physical = self.start + i;
-                // SAFETY: validated in Sub-pass 1.
-                let offset = unsafe { offset_at(self.entries.aux, physical) };
-                let Some(at) = self.entries.data.at(offset, 4) else {
-                    return Err(physical);
-                };
-                // SAFETY: 4 readable bytes at `at`.
-                let len = unsafe { read_at::<i32>(at, 0) } as usize;
-                let Some(units_addr) = self.entries.data.at(offset + 4, (len as u64) * 2) else {
-                    return Err(physical);
-                };
-                // SAFETY: `entries.data.at` confirmed `len * 2` bytes.
-                let bytes = unsafe { slice::from_raw_parts(units_addr as *const u8, len * 2) };
-                let units = crate::kernel::expr::view::units_of::<E>(bytes);
-                let matched = (EXACT_CONTAINS || self.f.test(simd, units, false))
-                    && (!CHECKED || (self.is_valid)(units));
-                self.direct_out[i] = matched as u8;
-            }
-        }
-        Ok(())
-    }
+            )
+        },
+    )
 }
 
 /// Evaluates `load_substring_matches` over contiguous `SliceEntries` pointing into `desc.data`.
@@ -6362,159 +6321,38 @@ unsafe fn match_slice_buffer<E: SearchEncoding, const CHECKED: bool, const EXACT
     let Some(backing) = (unsafe { SliceBacking::from_desc(desc) }) else {
         return Ok(BufferOutcome::Unhandled);
     };
-    let start = start as usize;
-    let rows = cx.rows;
-    let values = out.dense::<u8>(rows)?;
-    values.fill(0);
-    let min_len = head.min_len as usize;
-    let max_len = head.max_len as usize;
-    let sel_rows = match cx.sel {
-        Sel::All(_) => None,
-        Sel::Rows(list) => Some(list),
-    };
-    let mut sel_pos = 0usize;
-    let mut candidate_total = 0usize;
-    let mut has_fallback = false;
+    let (min_len, max_len) = (head.min_len as usize, head.max_len as usize);
     let mut cur_page = 0usize;
-    let mut chunk_start = 0usize;
-    while chunk_start < rows {
-        let n = (rows - chunk_start).min(BUFFER_CHUNK);
-        let chunk_sel = sel_rows.map(|list| next_chunk_sel(list, &mut sel_pos, chunk_start + n));
-        if chunk_sel.is_some_and(|list| list.is_empty()) {
-            chunk_start += n;
-            continue;
-        }
-        let mut candidates = [0u64; CANDIDATE_WORDS];
-        let direct_out = &mut values[chunk_start..chunk_start + n];
-        let status = match (EXACT_CONTAINS && !CHECKED, needle.has_fold()) {
-            (true, false) => dispatch(
+    run_single_buffer_match::<_, E, CHECKED, EXACT_CONTAINS>(
+        desc,
+        column,
+        cx,
+        entries,
+        start as usize,
+        head,
+        f,
+        is_valid,
+        out,
+        |start, n, direct_out, candidates| {
+            dispatch_buffer_scan!(
                 cx.tier,
-                SliceBufferScan::<true, false> {
+                EXACT_CONTAINS && !CHECKED,
+                needle.has_fold(),
+                SliceBufferScan {
                     entries,
                     backing,
                     cur_page: &mut cur_page,
-                    start: start + chunk_start,
+                    start,
                     n,
                     min_len,
                     max_len,
                     needle,
                     direct_out,
-                    candidates: &mut candidates,
-                },
-            ),
-            (true, true) => dispatch(
-                cx.tier,
-                SliceBufferScan::<true, true> {
-                    entries,
-                    backing,
-                    cur_page: &mut cur_page,
-                    start: start + chunk_start,
-                    n,
-                    min_len,
-                    max_len,
-                    needle,
-                    direct_out,
-                    candidates: &mut candidates,
-                },
-            ),
-            (false, false) => dispatch(
-                cx.tier,
-                SliceBufferScan::<false, false> {
-                    entries,
-                    backing,
-                    cur_page: &mut cur_page,
-                    start: start + chunk_start,
-                    n,
-                    min_len,
-                    max_len,
-                    needle,
-                    direct_out,
-                    candidates: &mut candidates,
-                },
-            ),
-            (false, true) => dispatch(
-                cx.tier,
-                SliceBufferScan::<false, true> {
-                    entries,
-                    backing,
-                    cur_page: &mut cur_page,
-                    start: start + chunk_start,
-                    n,
-                    min_len,
-                    max_len,
-                    needle,
-                    direct_out,
-                    candidates: &mut candidates,
-                },
-            ),
-        };
-        match status {
-            BufferChunkStatus::Malformed(physical) if chunk_sel.is_none() => {
-                return Err(outside(desc, column, physical));
-            }
-            BufferChunkStatus::Malformed(_) | BufferChunkStatus::Fallback => {
-                has_fallback = true;
-                direct_out.fill(0);
-                if let Err(physical) = dispatch(
-                    cx.tier,
-                    SliceBufferVerify::<E, _, _, CHECKED, EXACT_CONTAINS> {
-                        entries,
-                        start: start + chunk_start,
-                        chunk_start,
-                        chunk_sel,
-                        min_len,
-                        max_len,
-                        direct_out,
-                        candidates: &candidates,
-                        is_fallback: true,
-                        f,
-                        is_valid,
-                        encoding: std::marker::PhantomData,
-                    },
-                ) {
-                    return Err(outside(desc, column, physical));
+                    candidates,
                 }
-            }
-            BufferChunkStatus::Done if !(EXACT_CONTAINS && !CHECKED) => {
-                if let Some(list) = chunk_sel {
-                    let mask = build_chunk_sel_mask(list, chunk_start);
-                    for w in 0..CANDIDATE_WORDS {
-                        candidates[w] &= mask[w];
-                    }
-                }
-                for &word in &candidates {
-                    candidate_total += word.count_ones() as usize;
-                }
-                if let Err(physical) = dispatch(
-                    cx.tier,
-                    SliceBufferVerify::<E, _, _, CHECKED, EXACT_CONTAINS> {
-                        entries,
-                        start: start + chunk_start,
-                        chunk_start,
-                        chunk_sel: None,
-                        min_len,
-                        max_len,
-                        direct_out,
-                        candidates: &candidates,
-                        is_fallback: false,
-                        f,
-                        is_valid,
-                        encoding: std::marker::PhantomData,
-                    },
-                ) {
-                    return Err(outside(desc, column, physical));
-                }
-            }
-            BufferChunkStatus::Done => {}
-        }
-        chunk_start += n;
-    }
-    let measured = if has_fallback || (EXACT_CONTAINS && !CHECKED) {
-        None
-    } else {
-        Some(candidate_total)
-    };
-    Ok(BufferOutcome::Handled(measured))
+            )
+        },
+    )
 }
 
 /// Evaluates `load_multi_contains_matches_cached` over `VARCHAR_SLICE` columns backed by one or
@@ -6539,181 +6377,34 @@ unsafe fn match_slice_multi_buffer(
     let Some(backing) = (unsafe { SliceBacking::from_desc(desc) }) else {
         return Ok(false);
     };
-    let start = start as usize;
-    let rows = cx.rows;
-    let values = out.dense::<u8>(rows)?;
-    values.fill(0);
-    let sel_rows = match cx.sel {
-        Sel::All(_) => None,
-        Sel::Rows(list) => Some(list),
-    };
-    #[derive(Copy, Clone)]
-    struct MultiVerify<'a>(&'a [SearchNeedle<Utf8>]);
-    impl TextPred<u8> for MultiVerify<'_> {
-        #[inline(always)]
-        fn test<S: Simd>(self, simd: S, text: &[u8], _: bool) -> bool {
-            self.0.iter().any(|n| n.find_with(simd, text, 0).is_some())
-        }
-    }
-    let mut sel_pos = 0usize;
     let mut cur_page = 0usize;
-    let mut chunk_start = 0usize;
-    while chunk_start < rows {
-        let n = (rows - chunk_start).min(BUFFER_CHUNK);
-        let chunk_sel = sel_rows.map(|list| next_chunk_sel(list, &mut sel_pos, chunk_start + n));
-        if chunk_sel.is_some_and(|list| list.is_empty()) {
-            chunk_start += n;
-            continue;
-        }
-        let mut candidates = [0u64; CANDIDATE_WORDS];
-        let direct_out = &mut values[chunk_start..chunk_start + n];
-        let mut is_all_ascii = false;
-        let status = dispatch(
-            cx.tier,
-            SliceMultiBufferScan {
-                entries,
-                backing,
-                cur_page: &mut cur_page,
-                start: start + chunk_start,
-                n,
-                min_len,
-                prefilter,
-                candidates: &mut candidates,
-                is_all_ascii: &mut is_all_ascii,
-            },
-        );
-        match status {
-            BufferChunkStatus::Malformed(physical) if chunk_sel.is_none() => {
-                return Err(outside(desc, column, physical));
-            }
-            BufferChunkStatus::Malformed(_) | BufferChunkStatus::Fallback => {
-                direct_out.fill(0);
-                if let Err(physical) = dispatch(
-                    cx.tier,
-                    SliceBufferVerify::<Utf8, _, _, false, false> {
-                        entries,
-                        start: start + chunk_start,
-                        chunk_start,
-                        chunk_sel,
-                        min_len,
-                        max_len: usize::MAX,
-                        direct_out,
-                        candidates: &candidates,
-                        is_fallback: true,
-                        f: MultiVerify(needles),
-                        is_valid: #[inline(always)]
-                        |_: &[u8]| true,
-                        encoding: std::marker::PhantomData,
-                    },
-                ) {
-                    return Err(outside(desc, column, physical));
-                }
-            }
-            BufferChunkStatus::Done => {
-                if let Some(list) = chunk_sel {
-                    let mask = build_chunk_sel_mask(list, chunk_start);
-                    for w in 0..CANDIDATE_WORDS {
-                        candidates[w] &= mask[w];
-                    }
-                }
-                for (word_idx, &word) in candidates.iter().enumerate() {
-                    let mut bits = word;
-                    let base = word_idx << 6;
-                    while bits != 0 {
-                        let i = base + bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        direct_out[i] = 1;
-                    }
-                }
-            }
-        }
-        chunk_start += n;
-    }
-    Ok(true)
-}
-
-struct SliceBufferVerify<'a, E, F, V, const CHECKED: bool, const EXACT_CONTAINS: bool> {
-    entries: SliceEntries,
-    start: usize,
-    chunk_start: usize,
-    chunk_sel: Option<&'a [u32]>,
-    min_len: usize,
-    max_len: usize,
-    direct_out: &'a mut [u8],
-    candidates: &'a [u64; CANDIDATE_WORDS],
-    is_fallback: bool,
-    f: F,
-    is_valid: V,
-    encoding: std::marker::PhantomData<E>,
-}
-
-impl<
-        E: SearchEncoding,
-        F: TextPred<E::Unit>,
-        V: Fn(&[E::Unit]) -> bool + Copy,
-        const CHECKED: bool,
-        const EXACT_CONTAINS: bool,
-    > SimdTask for SliceBufferVerify<'_, E, F, V, CHECKED, EXACT_CONTAINS>
-{
-    type Output = Result<(), usize>;
-
-    #[inline(always)]
-    fn run<S: Simd>(self, simd: S) -> Result<(), usize> {
-        if self.is_fallback {
-            let out_len = self.direct_out.len();
-            let mut eval_one = #[inline(always)]
-            |i: usize| -> Result<(), usize> {
-                let physical = self.start + i;
-                // SAFETY: `physical` lies in `entries`.
-                let first =
-                    unsafe { read_at::<u32>(self.entries.aux, physical * SliceEntries::SIZE) };
-                if first & (VARCHAR_NULL as u32) != 0 {
-                    return Ok(());
-                }
-                let len = (first >> 4) as usize;
-                if len < self.min_len || len > self.max_len {
-                    return Ok(());
-                }
-                // SAFETY: `physical` lies in `entries`.
-                let Some((bytes, is_ascii)) = (unsafe { self.entries.text(physical) }) else {
-                    return Err(physical);
-                };
-                let units = crate::kernel::expr::view::units_of::<E>(bytes);
-                let matched = self.f.test(simd, units, is_ascii)
-                    && (!CHECKED || is_ascii || (self.is_valid)(units));
-                self.direct_out[i] = matched as u8;
-                Ok(())
-            };
-            if let Some(list) = self.chunk_sel {
-                for &r in list {
-                    eval_one(r as usize - self.chunk_start)?;
-                }
-            } else {
-                for i in 0..out_len {
-                    eval_one(i)?;
-                }
-            }
-            return Ok(());
-        }
-        for (word_idx, &word) in self.candidates.iter().enumerate() {
-            let mut bits = word;
-            let base = word_idx << 6;
-            while bits != 0 {
-                let i = base + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let physical = self.start + i;
-                // SAFETY: `physical` lies in `entries`.
-                let Some((bytes, is_ascii)) = (unsafe { self.entries.text(physical) }) else {
-                    return Err(physical);
-                };
-                let units = crate::kernel::expr::view::units_of::<E>(bytes);
-                let matched = (EXACT_CONTAINS || self.f.test(simd, units, is_ascii))
-                    && (!CHECKED || is_ascii || (self.is_valid)(units));
-                self.direct_out[i] = matched as u8;
-            }
-        }
-        Ok(())
-    }
+    run_multi_buffer_match(
+        desc,
+        column,
+        cx,
+        entries,
+        start as usize,
+        min_len,
+        needles,
+        out,
+        |start, n, candidates| {
+            let mut is_all_ascii = false;
+            dispatch(
+                cx.tier,
+                SliceMultiBufferScan {
+                    entries,
+                    backing,
+                    cur_page: &mut cur_page,
+                    start,
+                    n,
+                    min_len,
+                    prefilter,
+                    candidates,
+                    is_all_ascii: &mut is_all_ascii,
+                },
+            )
+        },
+    )
 }
 
 /// Outcome of evaluating a [`RegexPrefilter`] on a single row.
@@ -6837,15 +6528,18 @@ fn test_regex_prefilter_utf16<E: SearchEncoding>(
     }
 }
 
+/// Evaluates a regex predicate across any contiguous entry layout (`VarcharEntries`,
+/// `SliceEntries`, or `StringEntries`) with shared scalar/buffer-scan/fallback orchestration.
 #[allow(clippy::too_many_arguments)]
-unsafe fn regex_over_varchar<
+unsafe fn regex_over_entries<
+    B: TextBufferEntry,
     E: SearchEncoding,
-    const NEGATED: bool,
+    const IS_UTF8: bool,
     F: FnMut(usize, &[E::Unit], bool) -> KernelResult<Option<bool>>,
 >(
     desc: &ColumnDesc,
     column: u32,
-    entries: VarcharEntries,
+    entries: B,
     mapping: &Mapping,
     cx: &mut Cx,
     prefilter: Option<RegexPrefilter<'_, E>>,
@@ -6854,39 +6548,36 @@ unsafe fn regex_over_varchar<
     hit_val: u8,
     verify: &mut F,
     on_out_of_steps: &impl Fn() -> crate::kernel::expr::errors::RowError,
+    is_bufferable: bool,
+    mut scan_chunk: impl FnMut(
+        Tier,
+        RegexPrefilter<'_, E>,
+        usize,
+        usize,
+        &mut [u8],
+        &mut [u64; CANDIDATE_WORDS],
+    ) -> KernelResult<(BufferChunkStatus, bool, bool)>,
 ) -> KernelResult<()> {
     let tier = cx.tier;
+    let test_pf = |bytes: &[u8], units: &[E::Unit], is_ascii: bool| {
+        if IS_UTF8 {
+            test_regex_prefilter_utf8(prefilter, tier, bytes, units, is_ascii)
+        } else {
+            test_regex_prefilter_utf16(prefilter, tier, units)
+        }
+    };
     let eval_row = |row: usize,
                     physical: usize,
                     verify: &mut F,
                     failures: &mut crate::kernel::expr::errors::Failures|
      -> KernelResult<u8> {
-        let entry_offset = physical * VarcharEntries::SIZE;
-        // SAFETY: `mapping` guarantees `physical` lies in `entries`.
-        let [low, high] = unsafe { read_at::<[u64; 2]>(entries.aux, entry_offset) };
-        if low & VARCHAR_NULL != 0 {
+        let Some((bytes, is_ascii)) = (unsafe { entries.fallback_text(physical, 0, usize::MAX) })
+            .map_err(|p| outside(desc, column, p))?
+        else {
             return Ok(miss_val);
-        }
-        let is_ascii = low & VARCHAR_ASCII != 0;
-        let bytes = if low & VARCHAR_INLINED != 0 {
-            let size = (low >> 4 & 0xF) as usize;
-            let addr = (entries.aux + entry_offset as u64 + 1) as *const u8;
-            // SAFETY: inlined text sits inside bytes 1..=15 of the 16-byte aux entry.
-            unsafe { slice::from_raw_parts(addr, size) }
-        } else {
-            let size = (low >> 4) as usize & VARCHAR_MAX_SIZE;
-            if size == 0 {
-                &[]
-            } else {
-                let Some(addr) = entries.data.at(high >> 16, size as u64) else {
-                    return Err(outside(desc, column, physical));
-                };
-                // SAFETY: `entries.data.at` confirmed `size` bytes lie in `data`.
-                unsafe { slice::from_raw_parts(addr as *const u8, size) }
-            }
         };
         let units = crate::kernel::expr::view::units_of::<E>(bytes);
-        match test_regex_prefilter_utf8(prefilter, tier, bytes, units, is_ascii) {
+        match test_pf(bytes, units, is_ascii) {
             PrefilterDecision::Miss => return Ok(miss_val),
             PrefilterDecision::ExactHit => return Ok(hit_val),
             PrefilterDecision::Verify => {}
@@ -6904,15 +6595,13 @@ unsafe fn regex_over_varchar<
         if cx.sel.is_empty() {
             return out.set_scalar(miss_val);
         }
-        let first = unsafe { read_at::<u32>(entries.aux, physical * VarcharEntries::SIZE) };
-        if first & (VARCHAR_NULL as u32) != 0 {
+        let Some((bytes, is_ascii)) = (unsafe { entries.fallback_text(physical, 0, usize::MAX) })
+            .map_err(|p| outside(desc, column, p))?
+        else {
             return out.set_scalar(miss_val);
-        }
-        let Some((bytes, is_ascii)) = (unsafe { entries.text(physical) }) else {
-            return Err(outside(desc, column, physical));
         };
         let units = crate::kernel::expr::view::units_of::<E>(bytes);
-        match test_regex_prefilter_utf8(prefilter, tier, bytes, units, is_ascii) {
+        match test_pf(bytes, units, is_ascii) {
             PrefilterDecision::Miss => return out.set_scalar(miss_val),
             PrefilterDecision::ExactHit => return out.set_scalar(hit_val),
             PrefilterDecision::Verify => {}
@@ -6933,180 +6622,81 @@ unsafe fn regex_over_varchar<
         Sel::All(_) => true,
         Sel::Rows(sel_rows) => cx.rows >= 64 && sel_rows.len().saturating_mul(2) >= cx.rows,
     };
-    if let (Some(pf), true, &Mapping::Run { start, step: 1 }) = (prefilter, is_dense_sel, mapping) {
-        let is_bufferable = match pf {
-            RegexPrefilter::Single(needle) => E::as_utf8(needle).is_some(),
-            RegexPrefilter::Multi { .. } | RegexPrefilter::ClassRun { .. } => {
-                E::TYPE.tag() == tag::VARCHAR
-            }
-            RegexPrefilter::AnchoredPrefixes(_) | RegexPrefilter::AnchoredSuffix(_) => false,
+    if let (Some(pf), true, true, &Mapping::Run { start, step: 1 }) =
+        (prefilter, is_dense_sel, is_bufferable, mapping)
+    {
+        values.fill(miss_val);
+        let start = start as usize;
+        let rows = cx.rows;
+        let sel_rows = match cx.sel {
+            Sel::All(_) => None,
+            Sel::Rows(list) => Some(list),
         };
-        if is_bufferable {
-            values.fill(miss_val);
-            let start = start as usize;
-            let rows = cx.rows;
-            let sel_rows = match cx.sel {
-                Sel::All(_) => None,
-                Sel::Rows(list) => Some(list),
-            };
-            let mut sel_pos = 0usize;
-            let mut chunk_start = 0usize;
-            let failures = &mut *cx.failures;
-            while chunk_start < rows {
-                let n = (rows - chunk_start).min(BUFFER_CHUNK);
-                let chunk_sel =
-                    sel_rows.map(|list| next_chunk_sel(list, &mut sel_pos, chunk_start + n));
-                if chunk_sel.is_some_and(|list| list.is_empty()) {
-                    chunk_start += n;
-                    continue;
-                }
-                let mut candidates = [0u64; CANDIDATE_WORDS];
-                let chunk_out = &mut values[chunk_start..chunk_start + n];
-                let mut is_exact_chunk = false;
-                let mut is_exact_per_ascii_row = false;
-                let status = match pf {
-                    RegexPrefilter::Single(needle) => {
-                        let Some(utf8_needle) = E::as_utf8(needle) else {
-                            return Err(another_layout(desc, column, E::TYPE));
-                        };
-                        let min_len = utf8_needle.len();
-                        let max_len = usize::MAX;
-                        if utf8_needle.has_fold() {
-                            dispatch(
-                                tier,
-                                VarcharBufferScan::<false, true> {
-                                    entries,
-                                    start: start + chunk_start,
-                                    n,
-                                    min_len,
-                                    max_len,
-                                    needle: utf8_needle,
-                                    direct_out: chunk_out,
-                                    candidates: &mut candidates,
-                                },
-                            )
-                        } else {
-                            dispatch(
-                                tier,
-                                VarcharBufferScan::<false, false> {
-                                    entries,
-                                    start: start + chunk_start,
-                                    n,
-                                    min_len,
-                                    max_len,
-                                    needle: utf8_needle,
-                                    direct_out: chunk_out,
-                                    candidates: &mut candidates,
-                                },
-                            )
-                        }
-                    }
-                    RegexPrefilter::Multi { prefilter, min_len, is_exact } => {
-                        let mut is_all_ascii = false;
-                        let st = dispatch(
-                            tier,
-                            VarcharMultiBufferScan {
-                                entries,
-                                start: start + chunk_start,
-                                n,
-                                min_len,
-                                prefilter,
-                                candidates: &mut candidates,
-                                is_all_ascii: &mut is_all_ascii,
-                            },
-                        );
-                        is_exact_chunk = is_exact && is_all_ascii;
-                        is_exact_per_ascii_row = is_exact;
-                        st
-                    }
-                    RegexPrefilter::ClassRun { set, min_run, is_exact } => {
-                        let mut is_all_ascii = false;
-                        let st = dispatch(
-                            tier,
-                            VarcharClassRunBufferScan {
-                                entries,
-                                start: start + chunk_start,
-                                n,
-                                set,
-                                min_run,
-                                candidates: &mut candidates,
-                                is_all_ascii: &mut is_all_ascii,
-                            },
-                        );
-                        is_exact_chunk = is_exact && is_all_ascii;
-                        is_exact_per_ascii_row = is_exact;
-                        st
-                    }
-                    RegexPrefilter::AnchoredPrefixes(_) | RegexPrefilter::AnchoredSuffix(_) => {
-                        BufferChunkStatus::Fallback
-                    }
-                };
-                match status {
-                    BufferChunkStatus::Malformed(physical) if chunk_sel.is_none() => {
-                        return Err(outside(desc, column, physical));
-                    }
-                    BufferChunkStatus::Malformed(_) | BufferChunkStatus::Fallback => {
-                        if let Some(list) = chunk_sel {
-                            for &r in list {
-                                let row = r as usize;
-                                chunk_out[row - chunk_start] =
-                                    eval_row(row, start + row, verify, failures)?;
-                            }
-                        } else {
-                            for (i, slot) in chunk_out.iter_mut().enumerate() {
-                                let row = chunk_start + i;
-                                *slot = eval_row(row, start + row, verify, failures)?;
-                            }
-                        }
-                    }
-                    BufferChunkStatus::Done => {
-                        if let Some(list) = chunk_sel {
-                            let mask = build_chunk_sel_mask(list, chunk_start);
-                            for w in 0..CANDIDATE_WORDS {
-                                candidates[w] &= mask[w];
-                            }
-                        }
-                        if is_exact_chunk {
-                            for (word_idx, &word) in candidates.iter().enumerate() {
-                                let mut bits = word;
-                                let base = word_idx << 6;
-                                while bits != 0 {
-                                    let i = base + bits.trailing_zeros() as usize;
-                                    bits &= bits - 1;
-                                    chunk_out[i] = hit_val;
-                                }
-                            }
-                        } else {
-                            for_each_candidate(&candidates, |i| {
-                                let row = chunk_start + i;
-                                let physical = start + row;
-                                let Some((bytes, is_ascii)) = (unsafe { entries.text(physical) })
-                                else {
-                                    return Err(outside(desc, column, physical));
-                                };
-                                if is_exact_per_ascii_row && is_ascii {
-                                    chunk_out[i] = hit_val;
-                                    return Ok(());
-                                }
-                                let units = crate::kernel::expr::view::units_of::<E>(bytes);
-                                match verify(row, units, is_ascii)? {
-                                    Some(is_match) => {
-                                        chunk_out[i] = if is_match { hit_val } else { miss_val };
-                                    }
-                                    None => {
-                                        chunk_out[i] = 0;
-                                        failures.fail(row, on_out_of_steps())?;
-                                    }
-                                }
-                                Ok(())
-                            })?;
-                        }
-                    }
-                }
+        let mut sel_pos = 0usize;
+        let mut chunk_start = 0usize;
+        let failures = &mut *cx.failures;
+        while chunk_start < rows {
+            let n = (rows - chunk_start).min(BUFFER_CHUNK);
+            let chunk_sel =
+                sel_rows.map(|list| next_chunk_sel(list, &mut sel_pos, chunk_start + n));
+            if chunk_sel.is_some_and(|list| list.is_empty()) {
                 chunk_start += n;
+                continue;
             }
-            return Ok(());
+            let mut candidates = [0u64; CANDIDATE_WORDS];
+            let chunk_out = &mut values[chunk_start..chunk_start + n];
+            let (status, is_exact_chunk, is_exact_per_ascii_row) =
+                scan_chunk(tier, pf, start + chunk_start, n, chunk_out, &mut candidates)?;
+            match status {
+                BufferChunkStatus::Malformed(physical) if chunk_sel.is_none() => {
+                    return Err(outside(desc, column, physical));
+                }
+                BufferChunkStatus::Malformed(_) | BufferChunkStatus::Fallback => {
+                    if let Some(list) = chunk_sel {
+                        for &r in list {
+                            let row = r as usize;
+                            chunk_out[row - chunk_start] =
+                                eval_row(row, start + row, verify, failures)?;
+                        }
+                    } else {
+                        for (i, slot) in chunk_out.iter_mut().enumerate() {
+                            let row = chunk_start + i;
+                            *slot = eval_row(row, start + row, verify, failures)?;
+                        }
+                    }
+                }
+                BufferChunkStatus::Done => {
+                    mask_chunk_candidates(&mut candidates, chunk_sel, chunk_start);
+                    if is_exact_chunk {
+                        mark_candidates(&candidates, chunk_out, hit_val);
+                    } else {
+                        for_each_candidate(&candidates, |i| {
+                            let row = chunk_start + i;
+                            let physical = start + row;
+                            let (bytes, is_ascii) = (unsafe { entries.verified_text(physical) })
+                                .map_err(|p| outside(desc, column, p))?;
+                            if is_exact_per_ascii_row && is_ascii {
+                                chunk_out[i] = hit_val;
+                                return Ok(());
+                            }
+                            let units = crate::kernel::expr::view::units_of::<E>(bytes);
+                            match verify(row, units, is_ascii)? {
+                                Some(is_match) => {
+                                    chunk_out[i] = if is_match { hit_val } else { miss_val };
+                                }
+                                None => {
+                                    chunk_out[i] = 0;
+                                    failures.fail(row, on_out_of_steps())?;
+                                }
+                            }
+                            Ok(())
+                        })?;
+                    }
+                }
+            }
+            chunk_start += n;
         }
+        return Ok(());
     }
 
     let failures = &mut *cx.failures;
@@ -7114,6 +6704,109 @@ unsafe fn regex_over_varchar<
         values[row] = eval_row(row, mapping.physical(row), verify, failures)?;
         Ok(())
     })
+}
+
+fn is_utf8_regex_bufferable<E: SearchEncoding>(pf: Option<RegexPrefilter<'_, E>>) -> bool {
+    match pf {
+        Some(RegexPrefilter::Single(needle)) => E::as_utf8(needle).is_some(),
+        Some(RegexPrefilter::Multi { .. } | RegexPrefilter::ClassRun { .. }) => {
+            E::TYPE.tag() == tag::VARCHAR
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn regex_over_varchar<
+    E: SearchEncoding,
+    const NEGATED: bool,
+    F: FnMut(usize, &[E::Unit], bool) -> KernelResult<Option<bool>>,
+>(
+    desc: &ColumnDesc,
+    column: u32,
+    entries: VarcharEntries,
+    mapping: &Mapping,
+    cx: &mut Cx,
+    prefilter: Option<RegexPrefilter<'_, E>>,
+    out: &mut Vector,
+    miss_val: u8,
+    hit_val: u8,
+    verify: &mut F,
+    on_out_of_steps: &impl Fn() -> crate::kernel::expr::errors::RowError,
+) -> KernelResult<()> {
+    let is_bufferable = is_utf8_regex_bufferable(prefilter);
+    unsafe {
+        regex_over_entries::<_, E, true, _>(
+            desc,
+            column,
+            entries,
+            mapping,
+            cx,
+            prefilter,
+            out,
+            miss_val,
+            hit_val,
+            verify,
+            on_out_of_steps,
+            is_bufferable,
+            |tier, pf, start, n, direct_out, candidates| match pf {
+                RegexPrefilter::Single(needle) => {
+                    let Some(utf8_needle) = E::as_utf8(needle) else {
+                        return Err(another_layout(desc, column, E::TYPE));
+                    };
+                    let st = dispatch_buffer_scan!(
+                        tier,
+                        false,
+                        utf8_needle.has_fold(),
+                        VarcharBufferScan {
+                            entries,
+                            start,
+                            n,
+                            min_len: utf8_needle.len(),
+                            max_len: usize::MAX,
+                            needle: utf8_needle,
+                            direct_out,
+                            candidates,
+                        }
+                    );
+                    Ok((st, false, false))
+                }
+                RegexPrefilter::Multi { prefilter, min_len, is_exact } => {
+                    let mut is_all_ascii = false;
+                    let st = dispatch(
+                        tier,
+                        VarcharMultiBufferScan {
+                            entries,
+                            start,
+                            n,
+                            min_len,
+                            prefilter,
+                            candidates,
+                            is_all_ascii: &mut is_all_ascii,
+                        },
+                    );
+                    Ok((st, is_exact && is_all_ascii, is_exact))
+                }
+                RegexPrefilter::ClassRun { set, min_run, is_exact } => {
+                    let mut is_all_ascii = false;
+                    let st = dispatch(
+                        tier,
+                        VarcharClassRunBufferScan {
+                            entries,
+                            start,
+                            n,
+                            set,
+                            min_run,
+                            candidates,
+                            is_all_ascii: &mut is_all_ascii,
+                        },
+                    );
+                    Ok((st, is_exact && is_all_ascii, is_exact))
+                }
+                _ => Ok((BufferChunkStatus::Fallback, false, false)),
+            },
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7134,153 +6827,50 @@ unsafe fn regex_over_slice<
     verify: &mut F,
     on_out_of_steps: &impl Fn() -> crate::kernel::expr::errors::RowError,
 ) -> KernelResult<()> {
-    let tier = cx.tier;
-    let eval_row = |row: usize,
-                    physical: usize,
-                    verify: &mut F,
-                    failures: &mut crate::kernel::expr::errors::Failures|
-     -> KernelResult<u8> {
-        // SAFETY: `mapping` guarantees `physical` lies in `entries`.
-        let [low, address] =
-            unsafe { read_at::<[u64; 2]>(entries.aux, physical * SliceEntries::SIZE) };
-        if low & VARCHAR_NULL != 0 {
-            return Ok(miss_val);
-        }
-        let size = (low as u32 >> 4) as usize;
-        let (bytes, is_ascii) = if size == 0 {
-            (&[][..], true)
-        } else {
-            if address == 0 {
-                return Err(outside(desc, column, physical));
-            }
-            // SAFETY: caller guarantees the slice entry points to `size` readable bytes.
-            (
-                unsafe { slice::from_raw_parts(address as *const u8, size) },
-                low & VARCHAR_ASCII != 0,
-            )
-        };
-        let units = crate::kernel::expr::view::units_of::<E>(bytes);
-        match test_regex_prefilter_utf8(prefilter, tier, bytes, units, is_ascii) {
-            PrefilterDecision::Miss => return Ok(miss_val),
-            PrefilterDecision::ExactHit => return Ok(hit_val),
-            PrefilterDecision::Verify => {}
-        }
-        match verify(row, units, is_ascii)? {
-            Some(is_match) => Ok(if is_match { hit_val } else { miss_val }),
-            None => {
-                failures.fail(row, on_out_of_steps())?;
-                Ok(0)
-            }
-        }
-    };
-
-    if let &Mapping::Shared(physical) = mapping {
-        if cx.sel.is_empty() {
-            return out.set_scalar(miss_val);
-        }
-        let first = unsafe { read_at::<u32>(entries.aux, physical * SliceEntries::SIZE) };
-        if first & (VARCHAR_NULL as u32) != 0 {
-            return out.set_scalar(miss_val);
-        }
-        let Some((bytes, is_ascii)) = (unsafe { entries.text(physical) }) else {
-            return Err(outside(desc, column, physical));
-        };
-        let units = crate::kernel::expr::view::units_of::<E>(bytes);
-        match test_regex_prefilter_utf8(prefilter, tier, bytes, units, is_ascii) {
-            PrefilterDecision::Miss => return out.set_scalar(miss_val),
-            PrefilterDecision::ExactHit => return out.set_scalar(hit_val),
-            PrefilterDecision::Verify => {}
-        }
-        return match verify(0, units, is_ascii)? {
-            Some(is_match) => out.set_scalar(if is_match { hit_val } else { miss_val }),
-            None => {
-                out.set_scalar(0u8)?;
-                let failures = &mut *cx.failures;
-                cx.sel
-                    .try_for_each(|row| failures.fail(row, on_out_of_steps()))
-            }
-        };
-    }
-
-    let values = out.dense::<u8>(cx.rows)?;
-    let is_dense_sel = match cx.sel {
-        Sel::All(_) => true,
-        Sel::Rows(sel_rows) => cx.rows >= 64 && sel_rows.len().saturating_mul(2) >= cx.rows,
-    };
-    if let (Some(pf), true, &Mapping::Run { start, step: 1 }) = (prefilter, is_dense_sel, mapping) {
-        let backing = unsafe { SliceBacking::from_desc(desc) };
-        let is_bufferable = backing.is_some()
-            && match pf {
-                RegexPrefilter::Single(needle) => E::as_utf8(needle).is_some(),
-                RegexPrefilter::Multi { .. } | RegexPrefilter::ClassRun { .. } => {
-                    E::TYPE.tag() == tag::VARCHAR
-                }
-                RegexPrefilter::AnchoredPrefixes(_) | RegexPrefilter::AnchoredSuffix(_) => false,
-            };
-        if let (true, Some(backing)) = (is_bufferable, backing) {
-            values.fill(miss_val);
-            let start = start as usize;
-            let rows = cx.rows;
-            let sel_rows = match cx.sel {
-                Sel::All(_) => None,
-                Sel::Rows(list) => Some(list),
-            };
-            let mut sel_pos = 0usize;
-            let mut cur_page = 0usize;
-            let mut chunk_start = 0usize;
-            let failures = &mut *cx.failures;
-            while chunk_start < rows {
-                let n = (rows - chunk_start).min(BUFFER_CHUNK);
-                let chunk_sel =
-                    sel_rows.map(|list| next_chunk_sel(list, &mut sel_pos, chunk_start + n));
-                if chunk_sel.is_some_and(|list| list.is_empty()) {
-                    chunk_start += n;
-                    continue;
-                }
-                let mut candidates = [0u64; CANDIDATE_WORDS];
-                let chunk_out = &mut values[chunk_start..chunk_start + n];
-                let mut is_exact_chunk = false;
-                let mut is_exact_per_ascii_row = false;
-                let status = match pf {
+    let backing = unsafe { SliceBacking::from_desc(desc) };
+    let is_bufferable = backing.is_some() && is_utf8_regex_bufferable(prefilter);
+    let mut cur_page = 0usize;
+    unsafe {
+        regex_over_entries::<_, E, true, _>(
+            desc,
+            column,
+            entries,
+            mapping,
+            cx,
+            prefilter,
+            out,
+            miss_val,
+            hit_val,
+            verify,
+            on_out_of_steps,
+            is_bufferable,
+            |tier, pf, start, n, direct_out, candidates| {
+                let Some(backing) = backing else {
+                    return Ok((BufferChunkStatus::Fallback, false, false));
+                };
+                match pf {
                     RegexPrefilter::Single(needle) => {
                         let Some(utf8_needle) = E::as_utf8(needle) else {
                             return Err(another_layout(desc, column, E::TYPE));
                         };
-                        let min_len = utf8_needle.len();
-                        let max_len = usize::MAX;
-                        if utf8_needle.has_fold() {
-                            dispatch(
-                                tier,
-                                SliceBufferScan::<false, true> {
-                                    entries,
-                                    backing,
-                                    cur_page: &mut cur_page,
-                                    start: start + chunk_start,
-                                    n,
-                                    min_len,
-                                    max_len,
-                                    needle: utf8_needle,
-                                    direct_out: chunk_out,
-                                    candidates: &mut candidates,
-                                },
-                            )
-                        } else {
-                            dispatch(
-                                tier,
-                                SliceBufferScan::<false, false> {
-                                    entries,
-                                    backing,
-                                    cur_page: &mut cur_page,
-                                    start: start + chunk_start,
-                                    n,
-                                    min_len,
-                                    max_len,
-                                    needle: utf8_needle,
-                                    direct_out: chunk_out,
-                                    candidates: &mut candidates,
-                                },
-                            )
-                        }
+                        let st = dispatch_buffer_scan!(
+                            tier,
+                            false,
+                            utf8_needle.has_fold(),
+                            SliceBufferScan {
+                                entries,
+                                backing,
+                                cur_page: &mut cur_page,
+                                start,
+                                n,
+                                min_len: utf8_needle.len(),
+                                max_len: usize::MAX,
+                                needle: utf8_needle,
+                                direct_out,
+                                candidates,
+                            }
+                        );
+                        Ok((st, false, false))
                     }
                     RegexPrefilter::Multi { prefilter, min_len, is_exact } => {
                         let mut is_all_ascii = false;
@@ -7290,17 +6880,15 @@ unsafe fn regex_over_slice<
                                 entries,
                                 backing,
                                 cur_page: &mut cur_page,
-                                start: start + chunk_start,
+                                start,
                                 n,
                                 min_len,
                                 prefilter,
-                                candidates: &mut candidates,
+                                candidates,
                                 is_all_ascii: &mut is_all_ascii,
                             },
                         );
-                        is_exact_chunk = is_exact && is_all_ascii;
-                        is_exact_per_ascii_row = is_exact;
-                        st
+                        Ok((st, is_exact && is_all_ascii, is_exact))
                     }
                     RegexPrefilter::ClassRun { set, min_run, is_exact } => {
                         let mut is_all_ascii = false;
@@ -7310,95 +6898,21 @@ unsafe fn regex_over_slice<
                                 entries,
                                 backing,
                                 cur_page: &mut cur_page,
-                                start: start + chunk_start,
+                                start,
                                 n,
                                 set,
                                 min_run,
-                                candidates: &mut candidates,
+                                candidates,
                                 is_all_ascii: &mut is_all_ascii,
                             },
                         );
-                        is_exact_chunk = is_exact && is_all_ascii;
-                        is_exact_per_ascii_row = is_exact;
-                        st
+                        Ok((st, is_exact && is_all_ascii, is_exact))
                     }
-                    RegexPrefilter::AnchoredPrefixes(_) | RegexPrefilter::AnchoredSuffix(_) => {
-                        BufferChunkStatus::Fallback
-                    }
-                };
-                match status {
-                    BufferChunkStatus::Malformed(physical) if chunk_sel.is_none() => {
-                        return Err(outside(desc, column, physical));
-                    }
-                    BufferChunkStatus::Malformed(_) | BufferChunkStatus::Fallback => {
-                        if let Some(list) = chunk_sel {
-                            for &r in list {
-                                let row = r as usize;
-                                chunk_out[row - chunk_start] =
-                                    eval_row(row, start + row, verify, failures)?;
-                            }
-                        } else {
-                            for (i, slot) in chunk_out.iter_mut().enumerate() {
-                                let row = chunk_start + i;
-                                *slot = eval_row(row, start + row, verify, failures)?;
-                            }
-                        }
-                    }
-                    BufferChunkStatus::Done => {
-                        if let Some(list) = chunk_sel {
-                            let mask = build_chunk_sel_mask(list, chunk_start);
-                            for w in 0..CANDIDATE_WORDS {
-                                candidates[w] &= mask[w];
-                            }
-                        }
-                        if is_exact_chunk {
-                            for (word_idx, &word) in candidates.iter().enumerate() {
-                                let mut bits = word;
-                                let base = word_idx << 6;
-                                while bits != 0 {
-                                    let i = base + bits.trailing_zeros() as usize;
-                                    bits &= bits - 1;
-                                    chunk_out[i] = hit_val;
-                                }
-                            }
-                        } else {
-                            for_each_candidate(&candidates, |i| {
-                                let row = chunk_start + i;
-                                let physical = start + row;
-                                let Some((bytes, is_ascii)) = (unsafe { entries.text(physical) })
-                                else {
-                                    return Err(outside(desc, column, physical));
-                                };
-                                if is_exact_per_ascii_row && is_ascii {
-                                    chunk_out[i] = hit_val;
-                                    return Ok(());
-                                }
-                                let units = crate::kernel::expr::view::units_of::<E>(bytes);
-                                match verify(row, units, is_ascii)? {
-                                    Some(is_match) => {
-                                        chunk_out[i] = if is_match { hit_val } else { miss_val };
-                                    }
-                                    None => {
-                                        chunk_out[i] = 0;
-                                        failures.fail(row, on_out_of_steps())?;
-                                    }
-                                }
-                                Ok(())
-                            })?;
-                        }
-                    }
+                    _ => Ok((BufferChunkStatus::Fallback, false, false)),
                 }
-                chunk_start += n;
-            }
-            return Ok(());
-        }
+            },
+        )
     }
-
-    let failures = &mut *cx.failures;
-    cx.sel.try_for_each(|row| {
-        values[row] = eval_row(row, mapping.physical(row), verify, failures)?;
-        Ok(())
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7415,252 +6929,58 @@ unsafe fn regex_over_string<E: SearchEncoding, const NEGATED: bool>(
     verify: &mut impl FnMut(usize, &[E::Unit], bool) -> KernelResult<Option<bool>>,
     on_out_of_steps: &impl Fn() -> crate::kernel::expr::errors::RowError,
 ) -> KernelResult<()> {
-    let tier = cx.tier;
-    let read_str = |physical: usize| -> KernelResult<Option<&[E::Unit]>> {
-        // SAFETY: `mapping` guarantees `physical` lies in `entries`.
-        let offset = unsafe { offset_at(entries.aux, physical) };
-        let Some(at) = entries.data.at(offset, 4) else {
-            return Err(outside(desc, column, physical));
-        };
-        let len = unsafe { read_at::<i32>(at, 0) };
-        if len < 0 {
-            return if len == -1 {
-                Ok(None)
-            } else {
-                Err(outside(desc, column, physical))
-            };
-        }
-        let len_usize = len as usize;
-        let Some(units_addr) = entries.data.at(offset + 4, (len as u64) * 2) else {
-            return Err(outside(desc, column, physical));
-        };
-        let bytes = unsafe { slice::from_raw_parts(units_addr as *const u8, len_usize * 2) };
-        Ok(Some(crate::kernel::expr::view::units_of::<E>(bytes)))
+    let is_bufferable = match prefilter {
+        Some(RegexPrefilter::Single(needle)) => E::as_utf16(needle).is_some(),
+        Some(RegexPrefilter::ClassRun { .. }) => E::TYPE.tag() == tag::STRING,
+        _ => false,
     };
-
-    if let &Mapping::Shared(physical) = mapping {
-        if cx.sel.is_empty() {
-            return out.set_scalar(miss_val);
-        }
-        let Some(units) = read_str(physical)? else {
-            return out.set_scalar(miss_val);
-        };
-        match test_regex_prefilter_utf16(prefilter, tier, units) {
-            PrefilterDecision::Miss => return out.set_scalar(miss_val),
-            PrefilterDecision::ExactHit => return out.set_scalar(hit_val),
-            PrefilterDecision::Verify => {}
-        }
-        return match verify(0, units, false)? {
-            Some(is_match) => out.set_scalar(if is_match { hit_val } else { miss_val }),
-            None => {
-                out.set_scalar(0u8)?;
-                let failures = &mut *cx.failures;
-                cx.sel
-                    .try_for_each(|row| failures.fail(row, on_out_of_steps()))
-            }
-        };
-    }
-
-    let values = out.dense::<u8>(cx.rows)?;
-    let is_dense_sel = match cx.sel {
-        Sel::All(_) => true,
-        Sel::Rows(sel_rows) => cx.rows >= 64 && sel_rows.len().saturating_mul(2) >= cx.rows,
-    };
-    if let (Some(pf), true, &Mapping::Run { start, step: 1 }) = (prefilter, is_dense_sel, mapping) {
-        let is_bufferable = match pf {
-            RegexPrefilter::Single(needle) => E::as_utf16(needle).is_some(),
-            RegexPrefilter::ClassRun { .. } => E::TYPE.tag() == tag::STRING,
-            RegexPrefilter::Multi { .. }
-            | RegexPrefilter::AnchoredPrefixes(_)
-            | RegexPrefilter::AnchoredSuffix(_) => false,
-        };
-        if is_bufferable {
-            values.fill(miss_val);
-            let start = start as usize;
-            let rows = cx.rows;
-            let sel_rows = match cx.sel {
-                Sel::All(_) => None,
-                Sel::Rows(list) => Some(list),
-            };
-            let mut sel_pos = 0usize;
-            let mut chunk_start = 0usize;
-            let failures = &mut *cx.failures;
-            while chunk_start < rows {
-                let n = (rows - chunk_start).min(BUFFER_CHUNK);
-                let chunk_sel =
-                    sel_rows.map(|list| next_chunk_sel(list, &mut sel_pos, chunk_start + n));
-                if chunk_sel.is_some_and(|list| list.is_empty()) {
-                    chunk_start += n;
-                    continue;
+    unsafe {
+        regex_over_entries::<_, E, false, _>(
+            desc,
+            column,
+            entries,
+            mapping,
+            cx,
+            prefilter,
+            out,
+            miss_val,
+            hit_val,
+            verify,
+            on_out_of_steps,
+            is_bufferable,
+            |tier, pf, start, n, direct_out, candidates| match pf {
+                RegexPrefilter::Single(needle) => {
+                    let Some(utf16_needle) = E::as_utf16(needle) else {
+                        return Err(another_layout(desc, column, E::TYPE));
+                    };
+                    let st = dispatch_buffer_scan!(
+                        tier,
+                        false,
+                        utf16_needle.has_fold(),
+                        StringBufferScan {
+                            entries,
+                            start,
+                            n,
+                            min_len: utf16_needle.len(),
+                            max_len: usize::MAX,
+                            needle: utf16_needle,
+                            direct_out,
+                            candidates,
+                        }
+                    );
+                    Ok((st, false, false))
                 }
-                let mut candidates = [0u64; CANDIDATE_WORDS];
-                let chunk_out = &mut values[chunk_start..chunk_start + n];
-                let mut is_exact_chunk = false;
-                let status = match pf {
-                    RegexPrefilter::Single(needle) => {
-                        let Some(utf16_needle) = E::as_utf16(needle) else {
-                            return Err(another_layout(desc, column, E::TYPE));
-                        };
-                        let min_len = utf16_needle.len();
-                        let max_len = usize::MAX;
-                        if utf16_needle.has_fold() {
-                            dispatch(
-                                tier,
-                                StringBufferScan::<false, true> {
-                                    entries,
-                                    start: start + chunk_start,
-                                    n,
-                                    min_len,
-                                    max_len,
-                                    needle: utf16_needle,
-                                    direct_out: chunk_out,
-                                    candidates: &mut candidates,
-                                },
-                            )
-                        } else {
-                            dispatch(
-                                tier,
-                                StringBufferScan::<false, false> {
-                                    entries,
-                                    start: start + chunk_start,
-                                    n,
-                                    min_len,
-                                    max_len,
-                                    needle: utf16_needle,
-                                    direct_out: chunk_out,
-                                    candidates: &mut candidates,
-                                },
-                            )
-                        }
-                    }
-                    RegexPrefilter::ClassRun { set, min_run, is_exact } => {
-                        is_exact_chunk = is_exact;
-                        dispatch(
-                            tier,
-                            StringClassRunBufferScan {
-                                entries,
-                                start: start + chunk_start,
-                                n,
-                                set,
-                                min_run,
-                                candidates: &mut candidates,
-                            },
-                        )
-                    }
-                    _ => BufferChunkStatus::Fallback,
-                };
-                match status {
-                    BufferChunkStatus::Malformed(physical) if chunk_sel.is_none() => {
-                        return Err(outside(desc, column, physical));
-                    }
-                    BufferChunkStatus::Malformed(_) | BufferChunkStatus::Fallback => {
-                        let mut eval_one = |i: usize| -> KernelResult<()> {
-                            let row = chunk_start + i;
-                            let Some(units) = read_str(start + row)? else {
-                                chunk_out[i] = miss_val;
-                                return Ok(());
-                            };
-                            match test_regex_prefilter_utf16(prefilter, tier, units) {
-                                PrefilterDecision::Miss => {
-                                    chunk_out[i] = miss_val;
-                                    return Ok(());
-                                }
-                                PrefilterDecision::ExactHit => {
-                                    chunk_out[i] = hit_val;
-                                    return Ok(());
-                                }
-                                PrefilterDecision::Verify => {}
-                            }
-                            match verify(row, units, false)? {
-                                Some(is_match) => {
-                                    chunk_out[i] = if is_match { hit_val } else { miss_val };
-                                }
-                                None => {
-                                    chunk_out[i] = 0;
-                                    failures.fail(row, on_out_of_steps())?;
-                                }
-                            }
-                            Ok(())
-                        };
-                        if let Some(list) = chunk_sel {
-                            for &r in list {
-                                eval_one(r as usize - chunk_start)?;
-                            }
-                        } else {
-                            for i in 0..n {
-                                eval_one(i)?;
-                            }
-                        }
-                    }
-                    BufferChunkStatus::Done => {
-                        if let Some(list) = chunk_sel {
-                            let mask = build_chunk_sel_mask(list, chunk_start);
-                            for w in 0..CANDIDATE_WORDS {
-                                candidates[w] &= mask[w];
-                            }
-                        }
-                        if is_exact_chunk {
-                            for (word_idx, &word) in candidates.iter().enumerate() {
-                                let mut bits = word;
-                                let base = word_idx << 6;
-                                while bits != 0 {
-                                    let i = base + bits.trailing_zeros() as usize;
-                                    bits &= bits - 1;
-                                    chunk_out[i] = hit_val;
-                                }
-                            }
-                        } else {
-                            for_each_candidate(&candidates, |i| {
-                                let row = chunk_start + i;
-                                let Some(units) = read_str(start + row)? else {
-                                    return Ok(());
-                                };
-                                match verify(row, units, false)? {
-                                    Some(is_match) => {
-                                        chunk_out[i] = if is_match { hit_val } else { miss_val };
-                                    }
-                                    None => {
-                                        chunk_out[i] = 0;
-                                        failures.fail(row, on_out_of_steps())?;
-                                    }
-                                }
-                                Ok(())
-                            })?;
-                        }
-                    }
+                RegexPrefilter::ClassRun { set, min_run, is_exact } => {
+                    let st = dispatch(
+                        tier,
+                        StringClassRunBufferScan { entries, start, n, set, min_run, candidates },
+                    );
+                    Ok((st, is_exact, false))
                 }
-                chunk_start += n;
-            }
-            return Ok(());
-        }
+                _ => Ok((BufferChunkStatus::Fallback, false, false)),
+            },
+        )
     }
-
-    let failures = &mut *cx.failures;
-    cx.sel.try_for_each(|row| {
-        let Some(units) = read_str(mapping.physical(row))? else {
-            values[row] = miss_val;
-            return Ok(());
-        };
-        match test_regex_prefilter_utf16(prefilter, tier, units) {
-            PrefilterDecision::Miss => {
-                values[row] = miss_val;
-                return Ok(());
-            }
-            PrefilterDecision::ExactHit => {
-                values[row] = hit_val;
-                return Ok(());
-            }
-            PrefilterDecision::Verify => {}
-        }
-        match verify(row, units, false)? {
-            Some(is_match) => values[row] = if is_match { hit_val } else { miss_val },
-            None => {
-                values[row] = 0;
-                failures.fail(row, on_out_of_steps())?;
-            }
-        }
-        Ok(())
-    })
 }
 
 #[cold]
@@ -11062,154 +10382,7 @@ unsafe fn regex_over_dict_slice<
 ) -> KernelResult<()> {
     let tier = cx.tier;
     let slices = SliceEntries { aux: dict.aux };
-    let read_entry = |code: u32, physical: usize| -> KernelResult<Option<(&[u8], bool)>> {
-        // SAFETY: `code < dict_len` lies in `dict.aux`.
-        let first = unsafe { read_at::<u32>(slices.aux, code as usize * SliceEntries::SIZE) };
-        if first & (VARCHAR_NULL as u32) != 0 {
-            return Ok(None);
-        }
-        // SAFETY: as above.
-        let Some(text) = (unsafe { slices.text(code as usize) }) else {
-            return Err(outside(desc, column, physical));
-        };
-        Ok(Some(text))
-    };
-
-    if let Some(cache) = cache {
-        if cache.bits.is_ready(dict) {
-            return cache.bits.lookup(dict, column, cx, out);
-        }
-        if cache.prepare(dict)? {
-            if let Mapping::Shared(physical) = dict.mapping {
-                if cx.sel.is_empty() {
-                    return out.set_scalar(miss_val);
-                }
-                let code = dict.code_at_physical(physical);
-                if code == -1 {
-                    return out.set_scalar(miss_val);
-                }
-                if (code as u32) >= dict.dict_len {
-                    return Err(DictInput::invalid_code(
-                        column,
-                        physical,
-                        code,
-                        dict.dict_len,
-                    ));
-                }
-                let entry_idx = code as usize;
-                let state = if cache.entries[entry_idx] != REGEX_UNSEEN {
-                    cache.entries[entry_idx]
-                } else {
-                    let s = match read_entry(code as u32, physical)? {
-                        None => miss_val,
-                        Some((bytes, is_ascii)) => {
-                            let units = crate::kernel::expr::view::units_of::<E>(bytes);
-                            match test_regex_prefilter_utf8(prefilter, tier, bytes, units, is_ascii)
-                            {
-                                PrefilterDecision::Miss => miss_val,
-                                PrefilterDecision::ExactHit => hit_val,
-                                PrefilterDecision::Verify => match verify(0, units, is_ascii)? {
-                                    Some(is_match) => {
-                                        if is_match {
-                                            hit_val
-                                        } else {
-                                            miss_val
-                                        }
-                                    }
-                                    None => {
-                                        cache.has_failure = true;
-                                        REGEX_OUT_OF_STEPS
-                                    }
-                                },
-                            }
-                        }
-                    };
-                    cache.entries[entry_idx] = s;
-                    cache.resolved += 1;
-                    if cache.resolved == dict.dict_len && !cache.has_failure {
-                        cache
-                            .bits
-                            .populate_from_bytes(dict, miss_val != 0, &cache.entries)?;
-                    }
-                    s
-                };
-                return if state == REGEX_OUT_OF_STEPS {
-                    out.set_scalar(0u8)?;
-                    let failures = &mut *cx.failures;
-                    cx.sel
-                        .try_for_each(|row| failures.fail(row, on_out_of_steps()))
-                } else {
-                    out.set_scalar(state)
-                };
-            }
-
-            let values = out.dense::<u8>(cx.rows)?;
-            let failures = &mut *cx.failures;
-            cx.sel.try_for_each(|row| {
-                let physical = dict.mapping.physical(row);
-                let code = dict.code_at_physical(physical);
-                if code == -1 {
-                    values[row] = miss_val;
-                    return Ok(());
-                }
-                if (code as u32) >= dict.dict_len {
-                    return Err(DictInput::invalid_code(
-                        column,
-                        physical,
-                        code,
-                        dict.dict_len,
-                    ));
-                }
-                let entry_idx = code as usize;
-                let state = if cache.entries[entry_idx] != REGEX_UNSEEN {
-                    cache.entries[entry_idx]
-                } else {
-                    let s = match read_entry(code as u32, physical)? {
-                        None => miss_val,
-                        Some((bytes, is_ascii)) => {
-                            let units = crate::kernel::expr::view::units_of::<E>(bytes);
-                            match test_regex_prefilter_utf8(prefilter, tier, bytes, units, is_ascii)
-                            {
-                                PrefilterDecision::Miss => miss_val,
-                                PrefilterDecision::ExactHit => hit_val,
-                                PrefilterDecision::Verify => match verify(row, units, is_ascii)? {
-                                    Some(is_match) => {
-                                        if is_match {
-                                            hit_val
-                                        } else {
-                                            miss_val
-                                        }
-                                    }
-                                    None => {
-                                        cache.has_failure = true;
-                                        REGEX_OUT_OF_STEPS
-                                    }
-                                },
-                            }
-                        }
-                    };
-                    cache.entries[entry_idx] = s;
-                    cache.resolved += 1;
-                    s
-                };
-                if state == REGEX_OUT_OF_STEPS {
-                    values[row] = 0;
-                    failures.fail(row, on_out_of_steps())?;
-                } else {
-                    values[row] = state;
-                }
-                Ok(())
-            })?;
-            if cache.resolved == dict.dict_len && !cache.has_failure {
-                cache
-                    .bits
-                    .populate_from_bytes(dict, miss_val != 0, &cache.entries)?;
-            }
-            return Ok(());
-        }
-    }
-
-    let read_text = |physical: usize| -> KernelResult<Option<(&[u8], bool)>> {
+    let eval_code = |physical: usize| -> KernelResult<Option<usize>> {
         let code = dict.code_at_physical(physical);
         if code == -1 {
             return Ok(None);
@@ -11222,61 +10395,108 @@ unsafe fn regex_over_dict_slice<
                 dict.dict_len,
             ));
         }
-        read_entry(code as u32, physical)
+        Ok(Some(code as usize))
+    };
+    let eval_entry = |row: usize, code: u32, physical: usize, verify: &mut F| -> KernelResult<u8> {
+        // SAFETY: `code < dict_len` lies in `dict.aux`.
+        let first = unsafe { read_at::<u32>(slices.aux, code as usize * SliceEntries::SIZE) };
+        if first & (VARCHAR_NULL as u32) != 0 {
+            return Ok(miss_val);
+        }
+        // SAFETY: as above.
+        let Some((bytes, is_ascii)) = (unsafe { slices.text(code as usize) }) else {
+            return Err(outside(desc, column, physical));
+        };
+        let units = crate::kernel::expr::view::units_of::<E>(bytes);
+        match test_regex_prefilter_utf8(prefilter, tier, bytes, units, is_ascii) {
+            PrefilterDecision::Miss => Ok(miss_val),
+            PrefilterDecision::ExactHit => Ok(hit_val),
+            PrefilterDecision::Verify => match verify(row, units, is_ascii)? {
+                Some(is_match) => Ok(if is_match { hit_val } else { miss_val }),
+                None => Ok(REGEX_OUT_OF_STEPS),
+            },
+        }
+    };
+
+    let mut active_cache = match cache {
+        Some(cache) => {
+            if cache.bits.is_ready(dict) {
+                return cache.bits.lookup(dict, column, cx, out);
+            }
+            if cache.prepare(dict)? {
+                Some(cache)
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+
+    let mut eval_row_state = |row: usize,
+                              physical: usize,
+                              cache: &mut Option<&mut DictRegexCache>|
+     -> KernelResult<u8> {
+        let Some(entry_idx) = eval_code(physical)? else {
+            return Ok(miss_val);
+        };
+        if let Some(cache) = cache.as_deref_mut() {
+            let cached = cache.entries[entry_idx];
+            if cached != REGEX_UNSEEN {
+                return Ok(cached);
+            }
+            let state = eval_entry(row, entry_idx as u32, physical, verify)?;
+            if state == REGEX_OUT_OF_STEPS {
+                cache.has_failure = true;
+            }
+            cache.entries[entry_idx] = state;
+            cache.resolved += 1;
+            return Ok(state);
+        }
+        eval_entry(row, entry_idx as u32, physical, verify)
     };
 
     if let Mapping::Shared(physical) = dict.mapping {
         if cx.sel.is_empty() {
             return out.set_scalar(miss_val);
         }
-        let Some((bytes, is_ascii)) = read_text(physical)? else {
-            return out.set_scalar(miss_val);
-        };
-        let units = crate::kernel::expr::view::units_of::<E>(bytes);
-        match test_regex_prefilter_utf8(prefilter, tier, bytes, units, is_ascii) {
-            PrefilterDecision::Miss => return out.set_scalar(miss_val),
-            PrefilterDecision::ExactHit => return out.set_scalar(hit_val),
-            PrefilterDecision::Verify => {}
-        }
-        return match verify(0, units, is_ascii)? {
-            Some(is_match) => out.set_scalar(if is_match { hit_val } else { miss_val }),
-            None => {
-                out.set_scalar(0u8)?;
-                let failures = &mut *cx.failures;
-                cx.sel
-                    .try_for_each(|row| failures.fail(row, on_out_of_steps()))
+        let state = eval_row_state(0, physical, &mut active_cache)?;
+        if let Some(cache) = active_cache {
+            if cache.resolved == dict.dict_len && !cache.has_failure {
+                cache
+                    .bits
+                    .populate_from_bytes(dict, miss_val != 0, &cache.entries)?;
             }
+        }
+        return if state == REGEX_OUT_OF_STEPS {
+            out.set_scalar(0u8)?;
+            let failures = &mut *cx.failures;
+            cx.sel
+                .try_for_each(|row| failures.fail(row, on_out_of_steps()))
+        } else {
+            out.set_scalar(state)
         };
     }
 
     let values = out.dense::<u8>(cx.rows)?;
     let failures = &mut *cx.failures;
     cx.sel.try_for_each(|row| {
-        let Some((bytes, is_ascii)) = read_text(dict.mapping.physical(row))? else {
-            values[row] = miss_val;
-            return Ok(());
-        };
-        let units = crate::kernel::expr::view::units_of::<E>(bytes);
-        match test_regex_prefilter_utf8(prefilter, tier, bytes, units, is_ascii) {
-            PrefilterDecision::Miss => {
-                values[row] = miss_val;
-                return Ok(());
-            }
-            PrefilterDecision::ExactHit => {
-                values[row] = hit_val;
-                return Ok(());
-            }
-            PrefilterDecision::Verify => {}
-        }
-        match verify(row, units, is_ascii)? {
-            Some(is_match) => values[row] = if is_match { hit_val } else { miss_val },
-            None => {
-                values[row] = 0;
-                failures.fail(row, on_out_of_steps())?;
-            }
+        let state = eval_row_state(row, dict.mapping.physical(row), &mut active_cache)?;
+        if state == REGEX_OUT_OF_STEPS {
+            values[row] = 0;
+            failures.fail(row, on_out_of_steps())?;
+        } else {
+            values[row] = state;
         }
         Ok(())
-    })
+    })?;
+    if let Some(cache) = active_cache {
+        if cache.resolved == dict.dict_len && !cache.has_failure {
+            cache
+                .bits
+                .populate_from_bytes(dict, miss_val != 0, &cache.entries)?;
+        }
+    }
+    Ok(())
 }
 
 /// Places rows of a `VARCHAR` [`layout::DICT`] column into `out`, see [`load_placed`].

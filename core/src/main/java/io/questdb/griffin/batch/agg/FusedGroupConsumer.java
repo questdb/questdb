@@ -275,6 +275,7 @@ abstract sealed class FusedGroupConsumer implements QuietCloseable permits Fused
             Unsafe.putLong(base + NativeOrderBy.DESC_DRIVERS_OFFSET, Math.max(driverCount, 1));
             Unsafe.putLong(base + NativeOrderBy.DESC_EXPECTED_ROWS_OFFSET, Math.max(expectedRows, 0L));
             Unsafe.putLong(base + NativeOrderBy.DESC_TIE_MASK_OFFSET, 0L);
+            Unsafe.putLong(base + NativeOrderBy.DESC_SORTED_ORDERS_OFFSET, 0L);
         }
 
         void read(long groupingAddress, long from, int count, BatchView output, GroupOutput innerOutput) {

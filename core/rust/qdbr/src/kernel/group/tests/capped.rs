@@ -258,20 +258,22 @@ fn capped_q17_composite_long_varchar_exact_and_bloom_caps() {
     }
     let case = Case::new(&types, keys, &CAPPED_CALLS, &mut rng);
 
-    for &(cap, drivers, chunk) in &[
-        (1, 1, 512),
-        (1, 4, 2_048),
-        (4, 4, 1_024),
-        (8, 4, 3_000),
-        (10, 1, 4_096),
-        (10, 4, 4_096),
-        (16, 4, 2_048),
-        (17, 4, 2_048),
-        (64, 4, 2_048),
-        (512, 4, 2_048),
-        (4_096, 4, 4_096),
+    for &(cap, drivers, chunk, expected_frozen) in &[
+        (1, 1, 512, Some(true)),
+        (1, 4, 2_048, Some(true)),
+        (4, 4, 1_024, Some(true)),
+        (8, 4, 3_000, Some(true)),
+        (10, 1, 4_096, Some(true)),
+        (10, 4, 4_096, Some(true)),
+        (16, 4, 2_048, Some(true)),
+        (17, 4, 2_048, Some(true)),
+        (64, 4, 2_048, Some(true)),
+        (512, 4, 2_048, Some(true)),
+        // 4,096 / 5,000 (~82% match on a small table) auto-disables so high-match LIMIT runs
+        // uncapped at full speed (P1-27).
+        (4_096, 4, 4_096, Some(false)),
     ] {
-        run_capped_and_verify(&case, cap, drivers, chunk, Some(true), &mut rng);
+        run_capped_and_verify(&case, cap, drivers, chunk, expected_frozen, &mut rng);
     }
 }
 
@@ -325,7 +327,10 @@ fn capped_single_fixed_width_keys_and_all_widths() {
         }
         let case = Case::new(&[ty], keys, &CAPPED_CALLS[..6], &mut rng);
         for cap in caps {
-            run_capped_and_verify(&case, cap, 4, 1_500, Some(true), &mut rng);
+            // Caps covering >= 25% of a small distinct set auto-disable to avoid paying cap
+            // overhead on high-match queries (P1-27); small caps freeze.
+            let expect_frozen = Some(cap * 4 < distinct_count);
+            run_capped_and_verify(&case, cap, 4, 1_500, expect_frozen, &mut rng);
         }
     }
 }
@@ -353,7 +358,8 @@ fn capped_all_variable_keys_use_hash_filter() {
     }
     let case = Case::new(&types, keys, &CAPPED_CALLS[..8], &mut rng);
     for cap in [1, 10, 16, 17, 64] {
-        run_capped_and_verify(&case, cap, 4, 1_024, Some(true), &mut rng);
+        let expect_frozen = Some(cap * 4 < 100);
+        run_capped_and_verify(&case, cap, 4, 1_024, expect_frozen, &mut rng);
     }
 }
 
@@ -1048,7 +1054,8 @@ fn capped_symbol_composite_key_exact_and_bloom() {
         &mut rng,
     );
     for cap in [1usize, 10, 16, 17, 64] {
-        run_capped_and_verify(&case, cap, 4, 1_500, Some(true), &mut rng);
+        let expect_frozen = Some(cap * 4 < 120);
+        run_capped_and_verify(&case, cap, 4, 1_500, expect_frozen, &mut rng);
     }
 }
 
@@ -1799,4 +1806,481 @@ fn scan_frozen_prefilter_exact_bloom_bitset_absent_and_mismatch() {
                 .is_err());
         }
     }
+}
+
+#[test]
+fn capped_high_match_limit_900_of_1000_auto_disables_and_low_match_4096_freezes() {
+    let mut rng = StdRng::seed_from_u64(0x5E_0027);
+    // P1-27: `GROUP BY k1000 LIMIT 900` (90% match ratio on 1,000 groups) MUST auto-disable to
+    // `STATE_DISABLED` so uncapped `HashGroups` runs at full speed with exact results.
+    let keys_1k: Vec<Vec<Cell>> = (0..12_000usize)
+        .map(|i| vec![Some(((i % 1_000) as i32).to_le_bytes().to_vec())])
+        .collect();
+    let case_1k = Case::new(
+        &[SqlType::INT],
+        keys_1k,
+        &[(Aggregated::Rows, false), (Aggregated::Sum, false)],
+        &mut rng,
+    );
+    run_capped_and_verify(&case_1k, 900, 4, 2_048, Some(false), &mut rng);
+
+    // High-cardinality low-match table (`cap = 4_096` of `25_000` groups -> ~16% match) MUST
+    // still freeze and cap memory/work to `4_096` groups.
+    let keys_25k: Vec<Vec<Cell>> = (0..32_000usize)
+        .map(|i| vec![long((i % 25_000) as i64)])
+        .collect();
+    let case_25k = Case::new(
+        &[SqlType::LONG],
+        keys_25k,
+        &[(Aggregated::Rows, false), (Aggregated::Sum, false)],
+        &mut rng,
+    );
+    run_capped_and_verify(&case_25k, 4_096, 4, 8_192, Some(true), &mut rng);
+}
+
+#[test]
+fn capped_rejects_decimal_sum_and_avg_but_allows_decimal_min_max() {
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+    let dec_ty = SqlType::decimal(9, 2);
+    for (func, arg_ty, res_ty) in [
+        (Function::Sum, dec_ty, SqlType::decimal(38, 2)),
+        (Function::Avg, dec_ty, dec_ty),
+        (
+            Function::Sum,
+            SqlType::decimal(76, 2),
+            SqlType::decimal(76, 2),
+        ),
+        (
+            Function::Avg,
+            SqlType::decimal(76, 2),
+            SqlType::decimal(76, 2),
+        ),
+    ] {
+        let spec = shared(
+            GroupSpec::new(
+                &[(0, SqlType::LONG)],
+                &[AggregateCall {
+                    function: func,
+                    args: &[(1, arg_ty)],
+                    result: res_ty,
+                    params: &[],
+                    condition: None,
+                    position: 0,
+                }],
+                &allocator,
+            )
+            .unwrap(),
+            &allocator,
+        )
+        .unwrap();
+        let mut grouping = Grouping::new(spec, 2, 0, 0, &allocator).unwrap();
+        grouping.set_admission_cap(5).unwrap();
+        assert!(grouping.is_admission_decided());
+        assert_eq!(grouping.capped_state_for_test(), STATE_DISABLED);
+    }
+    for func in [Function::Min, Function::Max] {
+        let spec = shared(
+            GroupSpec::new(
+                &[(0, SqlType::LONG)],
+                &[AggregateCall {
+                    function: func,
+                    args: &[(1, dec_ty)],
+                    result: dec_ty,
+                    params: &[],
+                    condition: None,
+                    position: 0,
+                }],
+                &allocator,
+            )
+            .unwrap(),
+            &allocator,
+        )
+        .unwrap();
+        let mut grouping = Grouping::new(spec, 2, 0, 0, &allocator).unwrap();
+        grouping.set_admission_cap(5).unwrap();
+        assert!(!grouping.is_admission_decided());
+        assert_eq!(grouping.capped_state_for_test(), STATE_ADMITTING);
+    }
+}
+
+#[test]
+fn capped_freeze_driver_map_cas_rollback_when_end_admission_wins() {
+    // Deterministically exercises the `freeze_driver_map` CAS failure path when `end_admission()`
+    // transitions `STATE_ADMITTING -> STATE_DISABLED` while Driver 0 is inside `push_admitting`,
+    // covering all three branch shapes around `MIN_MATCH_PROBE_ROWS` (64):
+    // - `(16, 2_000)`: `tail_rows = 1_984 >= 64` (match-probe CAS rollback with uncapped tail)
+    // - `(1_970, 2_000)`: `tail_rows = 30 < 64` (direct-freeze CAS rollback with non-empty tail)
+    // - `(32, 32)`: `tail_rows = 0 < 64` (direct-freeze CAS rollback with empty tail)
+    for (cap, d0_rows) in [
+        (16usize, 2_000usize),
+        (1_970usize, 2_000usize),
+        (32usize, 32usize),
+    ] {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let spec = shared(
+            GroupSpec::new(
+                &[(0, SqlType::LONG)],
+                &[
+                    AggregateCall {
+                        function: Function::CountStar,
+                        args: &[],
+                        result: SqlType::LONG,
+                        params: &[],
+                        condition: None,
+                        position: 0,
+                    },
+                    AggregateCall {
+                        function: Function::Sum,
+                        args: &[(1, SqlType::LONG)],
+                        result: SqlType::LONG,
+                        params: &[],
+                        condition: None,
+                        position: 1,
+                    },
+                ],
+                &allocator,
+            )
+            .unwrap(),
+            &allocator,
+        )
+        .unwrap();
+
+        let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, &allocator).unwrap();
+        grouping.set_admission_cap(cap).unwrap();
+        let mut d0 = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
+        let mut d1 = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
+
+        // Simulate `end_admission()` completing just after Driver 0 entered `push_admitting`.
+        grouping.end_admission();
+        assert_eq!(grouping.capped_state_for_test(), STATE_DISABLED);
+
+        let k0: Vec<i64> = (0..d0_rows as i64).collect();
+        let v0: Vec<i64> = (0..d0_rows as i64).map(|k| k * 3 + 1).collect();
+        let cols0 = [
+            ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::LONG.code(),
+                data: k0.as_ptr() as u64,
+                data_size: (d0_rows * 8) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            },
+            ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::LONG.code(),
+                data: v0.as_ptr() as u64,
+                data_size: (d0_rows * 8) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            },
+        ];
+        let capped = grouping.capped_for_test().unwrap();
+        let progress = unsafe {
+            crate::kernel::group::capped::push_admitting(
+                &mut d0,
+                &grouping,
+                capped,
+                &GroupInput {
+                    columns: &cols0,
+                    rows: d0_rows,
+                    tokens: Tokens::From(0),
+                    lasting: &[],
+                },
+            )
+        }
+        .unwrap();
+        assert_eq!(progress, Progress::NeedsInput);
+        // Must stay STATE_DISABLED (never overwritten with STATE_FROZEN) and roll back cleanly.
+        assert_eq!(grouping.capped_state_for_test(), STATE_DISABLED);
+        assert!(capped.frozen().is_none());
+
+        // Peer driver pushes overlapping keys (0..cap) plus fresh keys (2000..2500) uncapped.
+        let mut k1 = Vec::new();
+        let mut v1 = Vec::new();
+        for k in 0..cap as i64 {
+            k1.push(k);
+            v1.push(100);
+        }
+        for k in (d0_rows as i64)..(d0_rows as i64 + 500) {
+            k1.push(k);
+            v1.push(k * 3 + 1);
+        }
+        let cols1 = [
+            ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::LONG.code(),
+                data: k1.as_ptr() as u64,
+                data_size: (k1.len() * 8) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            },
+            ColumnDesc {
+                layout: layout::FIXED,
+                ty: SqlType::LONG.code(),
+                data: v1.as_ptr() as u64,
+                data_size: (v1.len() * 8) as u64,
+                identity_step: 1,
+                ..ColumnDesc::default()
+            },
+        ];
+        assert_eq!(
+            unsafe {
+                d1.push(
+                    &grouping,
+                    &GroupInput {
+                        columns: &cols1,
+                        rows: k1.len(),
+                        tokens: Tokens::From(d0_rows as u64),
+                        lasting: &[],
+                    },
+                )
+            }
+            .unwrap(),
+            Progress::NeedsInput
+        );
+
+        grouping.finish(&mut d0).unwrap();
+        grouping.finish(&mut d1).unwrap();
+        let parts = grouping.next_round().unwrap();
+        if parts > 0 {
+            for p in 0..parts {
+                grouping.merge(&mut d0, p).unwrap();
+            }
+            assert_eq!(grouping.next_round().unwrap(), 0);
+        }
+        assert_eq!(grouping.count().unwrap(), d0_rows + 500);
+
+        let mut reader = GroupReader::new(Arc::clone(&spec), None, &allocator).unwrap();
+        let mut outputs = Outputs::new(&allocator);
+        let mut results: HashMap<i64, (i64, i64)> = HashMap::new();
+        for part in 0..grouping.parts().unwrap() {
+            reader.begin(part);
+            loop {
+                let p = unsafe { reader.next(&grouping, outputs.batch()) }.unwrap();
+                for r in outputs.take() {
+                    let k = i64::from_le_bytes(r[0].as_ref().unwrap()[..].try_into().unwrap());
+                    let c = i64::from_le_bytes(r[1].as_ref().unwrap()[..].try_into().unwrap());
+                    let s = i64::from_le_bytes(r[2].as_ref().unwrap()[..].try_into().unwrap());
+                    assert!(results.insert(k, (c, s)).is_none(), "duplicate key {k}");
+                }
+                if p == Progress::NeedsInput {
+                    break;
+                }
+            }
+        }
+        assert_eq!(results.len(), d0_rows + 500);
+        for k in 0..(d0_rows as i64 + 500) {
+            let expected = if k < cap as i64 {
+                (2, k * 3 + 1 + 100)
+            } else {
+                (1, k * 3 + 1)
+            };
+            assert_eq!(
+                results.get(&k),
+                Some(&expected),
+                "mismatch for key {k} (cap={cap}, d0_rows={d0_rows})"
+            );
+        }
+
+        drop((reader, outputs, d0, d1, grouping, spec, allocator));
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+}
+
+#[test]
+fn capped_concurrent_freeze_vs_end_admission_race() {
+    use std::sync::Barrier;
+
+    let tas = TestAllocatorState::new();
+    let allocator = tas.allocator();
+
+    for (cap, is_growing) in [(32usize, false), (32usize, true), (1_500usize, false)] {
+        let mut calls = vec![
+            AggregateCall {
+                function: Function::CountStar,
+                args: &[],
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 0,
+            },
+            AggregateCall {
+                function: Function::Sum,
+                args: &[(1, SqlType::LONG)],
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 1,
+            },
+        ];
+        if is_growing {
+            calls.push(AggregateCall {
+                function: Function::CountDistinct,
+                args: &[(1, SqlType::LONG)],
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 2,
+            });
+        }
+        let spec = shared(
+            GroupSpec::new(&[(0, SqlType::LONG)], &calls, &allocator).unwrap(),
+            &allocator,
+        )
+        .unwrap();
+
+        let n0 = cap + 512;
+        let k0: Vec<i64> = (0..n0 as i64).collect();
+        let v0: Vec<i64> = (0..n0 as i64).map(|k| k * 5 + 7).collect();
+        let k1: Vec<i64> = (0..(cap as i64 + 64)).collect();
+        let v1: Vec<i64> = (0..(cap as i64 + 64)).map(|k| k * 2 + 1).collect();
+
+        for iter in 0..24usize {
+            let mut grouping = Grouping::new(Arc::clone(&spec), 2, 0, 0, &allocator).unwrap();
+            grouping.set_admission_cap(cap).unwrap();
+            let mut d0 = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
+            let mut d1 = GroupDriver::new(Arc::clone(&spec), &allocator).unwrap();
+
+            let barrier = Barrier::new(2);
+            let grouping_ref = &grouping;
+            std::thread::scope(|s| {
+                let b = &barrier;
+                s.spawn(move || {
+                    b.wait();
+                    // Stagger slightly across iterations to hit both sides of the freeze CAS.
+                    for _ in 0..(iter % 8) {
+                        std::hint::spin_loop();
+                    }
+                    grouping_ref.end_admission();
+                });
+
+                let cols0 = [
+                    ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::LONG.code(),
+                        data: k0.as_ptr() as u64,
+                        data_size: (k0.len() * 8) as u64,
+                        identity_step: 1,
+                        ..ColumnDesc::default()
+                    },
+                    ColumnDesc {
+                        layout: layout::FIXED,
+                        ty: SqlType::LONG.code(),
+                        data: v0.as_ptr() as u64,
+                        data_size: (v0.len() * 8) as u64,
+                        identity_step: 1,
+                        ..ColumnDesc::default()
+                    },
+                ];
+                barrier.wait();
+                assert_eq!(
+                    unsafe {
+                        d0.push(
+                            grouping_ref,
+                            &GroupInput {
+                                columns: &cols0,
+                                rows: k0.len(),
+                                tokens: Tokens::From(0),
+                                lasting: &[],
+                            },
+                        )
+                    }
+                    .unwrap(),
+                    Progress::NeedsInput
+                );
+            });
+
+            let state = grouping.capped_state_for_test();
+            assert!(
+                state == STATE_FROZEN || state == STATE_DISABLED,
+                "unexpected state {state}"
+            );
+
+            let cols1 = [
+                ColumnDesc {
+                    layout: layout::FIXED,
+                    ty: SqlType::LONG.code(),
+                    data: k1.as_ptr() as u64,
+                    data_size: (k1.len() * 8) as u64,
+                    identity_step: 1,
+                    ..ColumnDesc::default()
+                },
+                ColumnDesc {
+                    layout: layout::FIXED,
+                    ty: SqlType::LONG.code(),
+                    data: v1.as_ptr() as u64,
+                    data_size: (v1.len() * 8) as u64,
+                    identity_step: 1,
+                    ..ColumnDesc::default()
+                },
+            ];
+            assert_eq!(
+                unsafe {
+                    d1.push(
+                        &grouping,
+                        &GroupInput {
+                            columns: &cols1,
+                            rows: k1.len(),
+                            tokens: Tokens::From(k0.len() as u64),
+                            lasting: &[],
+                        },
+                    )
+                }
+                .unwrap(),
+                Progress::NeedsInput
+            );
+
+            grouping.finish(&mut d0).unwrap();
+            grouping.finish(&mut d1).unwrap();
+            let parts = grouping.next_round().unwrap();
+            if parts > 0 {
+                for p in 0..parts {
+                    grouping.merge(&mut d0, p).unwrap();
+                }
+                assert_eq!(grouping.next_round().unwrap(), 0);
+            }
+
+            let expected_groups = if state == STATE_FROZEN { cap } else { n0 };
+            assert_eq!(grouping.count().unwrap(), expected_groups);
+
+            let mut reader = GroupReader::new(Arc::clone(&spec), None, &allocator).unwrap();
+            let mut outputs = Outputs::new(&allocator);
+            let mut seen = 0usize;
+            for part in 0..grouping.parts().unwrap() {
+                reader.begin(part);
+                loop {
+                    let p = unsafe { reader.next(&grouping, outputs.batch()) }.unwrap();
+                    for r in outputs.take() {
+                        let k = i64::from_le_bytes(r[0].as_ref().unwrap()[..].try_into().unwrap());
+                        let c = i64::from_le_bytes(r[1].as_ref().unwrap()[..].try_into().unwrap());
+                        let s = i64::from_le_bytes(r[2].as_ref().unwrap()[..].try_into().unwrap());
+                        let in_d1 = k < k1.len() as i64;
+                        let exp_c = if in_d1 { 2 } else { 1 };
+                        let exp_s = (k * 5 + 7) + if in_d1 { k * 2 + 1 } else { 0 };
+                        assert_eq!((c, s), (exp_c, exp_s), "key {k} state={state} iter={iter}");
+                        if is_growing {
+                            let cd =
+                                i64::from_le_bytes(r[3].as_ref().unwrap()[..].try_into().unwrap());
+                            let exp_cd = if in_d1 && (k * 5 + 7) != (k * 2 + 1) {
+                                2
+                            } else {
+                                1
+                            };
+                            assert_eq!(cd, exp_cd);
+                        }
+                        seen += 1;
+                    }
+                    if p == Progress::NeedsInput {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(seen, expected_groups);
+        }
+    }
+
+    drop(allocator);
+    assert_eq!(tas.rss_mem_used(), 0);
 }

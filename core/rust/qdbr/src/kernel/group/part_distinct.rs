@@ -78,7 +78,7 @@ const RESPLIT_MIN_ROWS: usize = 48_000;
 /// Probe sample rows used to detect high-cardinality partitions before sub-partitioning.
 const RESPLIT_PROBE_ROWS: usize = 2_048;
 /// Minimum unique pairs found in [`RESPLIT_PROBE_ROWS`] to trigger L2-hot sub-partitioning.
-const RESPLIT_PROBE_MIN_UNIQUE: usize = 512;
+const RESPLIT_PROBE_MIN_UNIQUE: usize = 1_900;
 /// Bounded cooperative row quantum per merge step for sub-10ms cancellation responsiveness.
 pub(super) const MERGE_DISTINCT_STEP_ROWS: usize = 65_536;
 
@@ -97,17 +97,31 @@ pub(super) fn min_switch_room(part: Partitioning) -> usize {
     part.count().saturating_mul(4_096).saturating_add(64 << 10)
 }
 
-/// Scalar definition of the combined 64-bit pair hash for `(group_key, distinct_val)`.
-#[inline(always)]
-pub(super) const fn hash_pair_scalar(key: u64, val: u64) -> u64 {
-    finish_columns(fold_word(fold_word(COLUMNS_SEED, key), val))
+/// Generates a non-deterministic per-execution 64-bit hash seed so crafted colliding `(key, val)`
+/// inputs cannot concentrate pairs into one partition or dedup bucket chain (P1-55).
+pub(super) fn next_execution_seed() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static EXEC_COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = EXEC_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u64, |d| d.as_nanos() as u64);
+    let addr = (&raw const seq) as u64;
+    finish_columns(fold_word(fold_word(COLUMNS_SEED ^ nanos, seq), addr))
 }
 
-/// NEON 4-wide pair hash matching [`hash_pair_scalar`] bit-for-bit using `vmull_n_u32`.
+/// Scalar definition of the seeded 64-bit pair hash for `(group_key, distinct_val)`.
+#[inline(always)]
+pub(super) const fn hash_pair_scalar(seed: u64, key: u64, val: u64) -> u64 {
+    finish_columns(fold_word(fold_word(seed, key), val))
+}
+
+/// NEON 4-wide seeded pair hash matching [`hash_pair_scalar`] bit-for-bit using `vmull_n_u32`.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn hash_pairs_four_neon(keys: &[u64; 4], vals: &[u64; 4], out: &mut [u64; 4]) {
-    use crate::kernel::hash::{WORD_M0, WORD_M1, WORD_M2, WORD_M3, WORD_S0, WORD_S1};
+fn hash_pairs_four_neon(seed: u64, keys: &[u64; 4], vals: &[u64; 4], out: &mut [u64; 4]) {
+    use crate::kernel::hash::{WORD_M0, WORD_M1, WORD_M2, WORD_M3};
     use std::arch::aarch64::*;
 
     #[inline(always)]
@@ -122,12 +136,14 @@ fn hash_pairs_four_neon(keys: &[u64; 4], vals: &[u64; 4], out: &mut [u64; 4]) {
         unsafe { vreinterpretq_u64_u32(vrev64q_u32(vreinterpretq_u32_u64(v))) }
     }
 
+    let s0 = seed as u32;
+    let s1 = (seed >> 32) as u32;
     // SAFETY: `keys`, `vals`, and `out` hold 4 u64 words each.
     unsafe {
-        // Round 1: fold `keys` into `COLUMNS_SEED`.
+        // Round 1: fold `keys` into `seed`.
         let k = vld2q_u32(keys.as_ptr() as *const u32);
-        let lo0 = veorq_u32(k.0, vdupq_n_u32(WORD_S0));
-        let hi0 = veorq_u32(k.1, vdupq_n_u32(WORD_S1));
+        let lo0 = veorq_u32(k.0, vdupq_n_u32(s0));
+        let hi0 = veorq_u32(k.1, vdupq_n_u32(s1));
         let (a01, a23) = mul_halves(lo0, WORD_M0);
         let (b01, b23) = mul_halves(hi0, WORD_M1);
         let h01 = vreinterpretq_u32_u64(veorq_u64(a01, swap_halves(b01)));
@@ -157,35 +173,37 @@ fn hash_pairs_four_neon(keys: &[u64; 4], vals: &[u64; 4], out: &mut [u64; 4]) {
     }
 }
 
-/// 8-wide SIMD pair hash matching [`hash_pair_scalar`] bit-for-bit.
+/// 8-wide SIMD seeded pair hash matching [`hash_pair_scalar`] bit-for-bit.
 /// Must be called from inside a `#[target_feature]` [`SimdTask`] so x86-64 AVX2/AVX-512
 /// lowers `fold_words::<8>` and `finish_hashes::<8>` to pure VEX/EVEX `vpmuludq` instructions.
 #[inline(always)]
-fn hash_pairs_8(keys: &[u64; 8], vals: &[u64; 8]) -> [u64; 8] {
+fn hash_pairs_8(seed: u64, keys: &[u64; 8], vals: &[u64; 8]) -> [u64; 8] {
     #[cfg(target_arch = "aarch64")]
     {
         let mut out = [0u64; 8];
         let (k4, _) = keys.as_chunks::<4>();
         let (v4, _) = vals.as_chunks::<4>();
         let (o4, _) = out.as_chunks_mut::<4>();
-        hash_pairs_four_neon(&k4[0], &v4[0], &mut o4[0]);
-        hash_pairs_four_neon(&k4[1], &v4[1], &mut o4[1]);
+        hash_pairs_four_neon(seed, &k4[0], &v4[0], &mut o4[0]);
+        hash_pairs_four_neon(seed, &k4[1], &v4[1], &mut o4[1]);
         out
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let h = fold_words(Simd::splat(COLUMNS_SEED), Simd::from_array(*keys));
+        let h = fold_words(Simd::splat(seed), Simd::from_array(*keys));
         let h = fold_words(h, Simd::from_array(*vals));
         finish_hashes(h).to_array()
     }
 }
 
-/// Hashes `len` (`<= CHUNK`) `(keys[i], vals[i])` pairs in 8-wide SIMD batches into `hashes`.
+/// Hashes `len` (`<= N`, where `N` is a multiple of 8) `(keys[i], vals[i])` pairs in 8-wide SIMD
+/// batches into `hashes`.
 #[inline(always)]
-fn hash_pairs_chunk(
-    keys: &[u64; CHUNK],
-    vals: &[u64; CHUNK],
-    hashes: &mut [u64; CHUNK],
+fn hash_pairs<const N: usize>(
+    seed: u64,
+    keys: &[u64; N],
+    vals: &[u64; N],
+    hashes: &mut [u64; N],
     len: usize,
 ) {
     let batches = len.div_ceil(8);
@@ -193,24 +211,7 @@ fn hash_pairs_chunk(
     let (v8, _) = vals.as_chunks::<8>();
     let (h8, _) = hashes.as_chunks_mut::<8>();
     for i in 0..batches {
-        h8[i] = hash_pairs_8(&k8[i], &v8[i]);
-    }
-}
-
-/// Hashes `len` (`<= AHEAD`) `(keys[i], vals[i])` pairs in 8-wide SIMD batches into `hashes`.
-#[inline(always)]
-fn hash_pairs_ahead(
-    keys: &[u64; AHEAD],
-    vals: &[u64; AHEAD],
-    hashes: &mut [u64; AHEAD],
-    len: usize,
-) {
-    let batches = len.div_ceil(8);
-    let (k8, _) = keys.as_chunks::<8>();
-    let (v8, _) = vals.as_chunks::<8>();
-    let (h8, _) = hashes.as_chunks_mut::<8>();
-    for i in 0..batches {
-        h8[i] = hash_pairs_8(&k8[i], &v8[i]);
+        h8[i] = hash_pairs_8(seed, &k8[i], &v8[i]);
     }
 }
 
@@ -344,13 +345,19 @@ impl L1PairFilter {
 /// transferred into [`Merge`](super::hash::Merge) on [`Grouping::finish`].
 pub(super) struct PartDistinctSource {
     pub partitioning: Partitioning,
+    pub hash_seed: u64,
     pub spread: Spread,
 }
 
 impl PartDistinctSource {
-    pub fn new(partitioning: Partitioning, allocator: &QdbAllocator) -> KernelResult<Self> {
+    pub fn new(
+        partitioning: Partitioning,
+        hash_seed: u64,
+        allocator: &QdbAllocator,
+    ) -> KernelResult<Self> {
         Ok(Self {
             partitioning,
+            hash_seed,
             spread: Spread::of_partitions(partitioning, allocator)?,
         })
     }
@@ -469,260 +476,64 @@ pub(super) fn push_batch(
     if rows == 0 || sel.is_empty() {
         return Ok(());
     }
+    let val_slice = if values.is_scalar() {
+        let Some(scalar_val) = read_scalar_nonnull(pd.value_kind, values)? else {
+            return Ok(());
+        };
+        ValueSlice::Scalar(scalar_val)
+    } else {
+        match pd.value_kind {
+            DistinctValueKind::I64 => ValueSlice::I64(values.values::<i64>()?),
+            DistinctValueKind::I32 | DistinctValueKind::Ipv4 => {
+                ValueSlice::U32(values.values::<u32>()?, pd.value_kind.free_val() as u32)
+            }
+            DistinctValueKind::Short => ValueSlice::Short(values.values::<i16>()?),
+        }
+    };
     let pair_kind = PairKind::of(pd);
+    let seed = source.hash_seed;
     let mut miss_keys = [0u64; CHUNK];
     let mut miss_vals = [0u64; CHUNK];
     let mut miss_hashes = [0u64; CHUNK];
     let mut targets = [0u64; CHUNK];
 
-    if values.is_scalar() {
-        let Some(scalar_val) = read_scalar_nonnull(pd.value_kind, values)? else {
-            return Ok(());
-        };
-        match sel {
-            Sel::All(_) => {
-                for first in (0..rows).step_by(CHUNK) {
-                    let count = CHUNK.min(rows - first);
-                    let misses = dispatch(
-                        tier,
-                        FilterScalarChunkTask {
-                            keys,
-                            scalar_val,
-                            sel: ScalarChunkSel::All { first, count },
-                            filter,
-                            miss_keys: &mut miss_keys,
-                            miss_vals: &mut miss_vals,
-                            miss_hashes: &mut miss_hashes,
-                        },
-                    );
-                    if misses > 0 {
-                        scatter_misses(
-                            pair_kind,
-                            &miss_keys,
-                            &miss_vals,
-                            &miss_hashes,
-                            misses,
-                            &mut targets,
-                            source,
-                        )?;
-                    }
-                }
-            }
-            Sel::Rows(selected) => {
-                for chunk in selected.chunks(CHUNK) {
-                    let misses = dispatch(
-                        tier,
-                        FilterScalarChunkTask {
-                            keys,
-                            scalar_val,
-                            sel: ScalarChunkSel::Rows(chunk),
-                            filter,
-                            miss_keys: &mut miss_keys,
-                            miss_vals: &mut miss_vals,
-                            miss_hashes: &mut miss_hashes,
-                        },
-                    );
-                    if misses > 0 {
-                        scatter_misses(
-                            pair_kind,
-                            &miss_keys,
-                            &miss_vals,
-                            &miss_hashes,
-                            misses,
-                            &mut targets,
-                            source,
-                        )?;
-                    }
-                }
-            }
+    let mut run_chunk = |chunk_sel: ChunkSel<'_>| -> KernelResult<()> {
+        let misses = dispatch(
+            tier,
+            FilterChunkTask {
+                seed,
+                keys,
+                values: val_slice,
+                sel: chunk_sel,
+                filter,
+                miss_keys: &mut miss_keys,
+                miss_vals: &mut miss_vals,
+                miss_hashes: &mut miss_hashes,
+            },
+        );
+        if misses > 0 {
+            scatter_misses(
+                pair_kind,
+                &miss_keys,
+                &miss_vals,
+                &miss_hashes,
+                misses,
+                &mut targets,
+                source,
+            )?;
         }
-        return Ok(());
-    }
+        Ok(())
+    };
 
-    match pd.value_kind {
-        DistinctValueKind::I64 => {
-            let slice = values.values::<i64>()?;
-            match sel {
-                Sel::All(_) => {
-                    for first in (0..rows).step_by(CHUNK) {
-                        let count = CHUNK.min(rows - first);
-                        let misses = dispatch(
-                            tier,
-                            FilterDenseChunkTask {
-                                keys,
-                                input: DenseChunkInput::I64All {
-                                    slice: &slice[first..first + count],
-                                    first,
-                                },
-                                filter,
-                                miss_keys: &mut miss_keys,
-                                miss_vals: &mut miss_vals,
-                                miss_hashes: &mut miss_hashes,
-                            },
-                        );
-                        if misses > 0 {
-                            scatter_misses(
-                                pair_kind,
-                                &miss_keys,
-                                &miss_vals,
-                                &miss_hashes,
-                                misses,
-                                &mut targets,
-                                source,
-                            )?;
-                        }
-                    }
-                }
-                Sel::Rows(selected) => {
-                    for chunk in selected.chunks(CHUNK) {
-                        let misses = dispatch(
-                            tier,
-                            FilterDenseChunkTask {
-                                keys,
-                                input: DenseChunkInput::I64Rows { slice, rows: chunk },
-                                filter,
-                                miss_keys: &mut miss_keys,
-                                miss_vals: &mut miss_vals,
-                                miss_hashes: &mut miss_hashes,
-                            },
-                        );
-                        if misses > 0 {
-                            scatter_misses(
-                                pair_kind,
-                                &miss_keys,
-                                &miss_vals,
-                                &miss_hashes,
-                                misses,
-                                &mut targets,
-                                source,
-                            )?;
-                        }
-                    }
-                }
+    match sel {
+        Sel::All(_) => {
+            for first in (0..rows).step_by(CHUNK) {
+                run_chunk(ChunkSel::All { first, count: CHUNK.min(rows - first) })?;
             }
         }
-        DistinctValueKind::I32 | DistinctValueKind::Ipv4 => {
-            let slice = values.values::<u32>()?;
-            let null_val = pd.value_kind.free_val() as u32;
-            match sel {
-                Sel::All(_) => {
-                    for first in (0..rows).step_by(CHUNK) {
-                        let count = CHUNK.min(rows - first);
-                        let misses = dispatch(
-                            tier,
-                            FilterDenseChunkTask {
-                                keys,
-                                input: DenseChunkInput::U32All {
-                                    slice: &slice[first..first + count],
-                                    first,
-                                    null_val,
-                                },
-                                filter,
-                                miss_keys: &mut miss_keys,
-                                miss_vals: &mut miss_vals,
-                                miss_hashes: &mut miss_hashes,
-                            },
-                        );
-                        if misses > 0 {
-                            scatter_misses(
-                                pair_kind,
-                                &miss_keys,
-                                &miss_vals,
-                                &miss_hashes,
-                                misses,
-                                &mut targets,
-                                source,
-                            )?;
-                        }
-                    }
-                }
-                Sel::Rows(selected) => {
-                    for chunk in selected.chunks(CHUNK) {
-                        let misses = dispatch(
-                            tier,
-                            FilterDenseChunkTask {
-                                keys,
-                                input: DenseChunkInput::U32Rows { slice, rows: chunk, null_val },
-                                filter,
-                                miss_keys: &mut miss_keys,
-                                miss_vals: &mut miss_vals,
-                                miss_hashes: &mut miss_hashes,
-                            },
-                        );
-                        if misses > 0 {
-                            scatter_misses(
-                                pair_kind,
-                                &miss_keys,
-                                &miss_vals,
-                                &miss_hashes,
-                                misses,
-                                &mut targets,
-                                source,
-                            )?;
-                        }
-                    }
-                }
-            }
-        }
-        DistinctValueKind::Short => {
-            let slice = values.values::<i16>()?;
-            match sel {
-                Sel::All(_) => {
-                    for first in (0..rows).step_by(CHUNK) {
-                        let count = CHUNK.min(rows - first);
-                        let misses = dispatch(
-                            tier,
-                            FilterDenseChunkTask {
-                                keys,
-                                input: DenseChunkInput::ShortAll {
-                                    slice: &slice[first..first + count],
-                                    first,
-                                },
-                                filter,
-                                miss_keys: &mut miss_keys,
-                                miss_vals: &mut miss_vals,
-                                miss_hashes: &mut miss_hashes,
-                            },
-                        );
-                        if misses > 0 {
-                            scatter_misses(
-                                pair_kind,
-                                &miss_keys,
-                                &miss_vals,
-                                &miss_hashes,
-                                misses,
-                                &mut targets,
-                                source,
-                            )?;
-                        }
-                    }
-                }
-                Sel::Rows(selected) => {
-                    for chunk in selected.chunks(CHUNK) {
-                        let misses = dispatch(
-                            tier,
-                            FilterDenseChunkTask {
-                                keys,
-                                input: DenseChunkInput::ShortRows { slice, rows: chunk },
-                                filter,
-                                miss_keys: &mut miss_keys,
-                                miss_vals: &mut miss_vals,
-                                miss_hashes: &mut miss_hashes,
-                            },
-                        );
-                        if misses > 0 {
-                            scatter_misses(
-                                pair_kind,
-                                &miss_keys,
-                                &miss_vals,
-                                &miss_hashes,
-                                misses,
-                                &mut targets,
-                                source,
-                            )?;
-                        }
-                    }
-                }
+        Sel::Rows(selected) => {
+            for chunk in selected.chunks(CHUNK) {
+                run_chunk(ChunkSel::Rows(chunk))?;
             }
         }
     }
@@ -745,8 +556,7 @@ fn read_scalar_nonnull(kind: DistinctValueKind, values: &Vector) -> KernelResult
         }
         DistinctValueKind::Short => {
             let v = *values.values::<i16>()?.first().unwrap_or(&0) as i32;
-            let slot = (v << 1) ^ (v >> 31);
-            Some(slot as u32 as u64)
+            Some(((v << 1) ^ (v >> 31)) as u32 as u64)
         }
     })
 }
@@ -755,7 +565,9 @@ fn read_scalar_nonnull(kind: DistinctValueKind, values: &Vector) -> KernelResult
 /// collecting surviving misses into `miss_keys`/`miss_vals`/`miss_hashes` and returning
 /// the miss count. Allocation-free and safe inside `#[target_feature]` functions.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn filter_chunk(
+    seed: u64,
     keys: &[u64; CHUNK],
     vals: &[u64; CHUNK],
     count: usize,
@@ -768,7 +580,7 @@ fn filter_chunk(
         return 0;
     }
     let mut hashes = [0u64; CHUNK];
-    hash_pairs_chunk(keys, vals, &mut hashes, count);
+    hash_pairs(seed, keys, vals, &mut hashes, count);
 
     let mut misses = 0usize;
     for i in 0..count {
@@ -811,164 +623,89 @@ fn scatter_misses(
     Ok(())
 }
 
-/// Extracts non-NULL `i64` values from `slice` (`len <= CHUNK`) with SIMD NULL detection.
-/// Returns `(packed_count, all_non_null)`. When `all_non_null` is true, `out_vals[..len]` is
-/// populated directly without moving `keys`; otherwise both `out_keys` and `out_vals` are compacted.
+/// Compactly drops NULL sentinel entries from `val_buf[..len]` (and matching `key_buf[..len]`)
+/// in place using 8-wide SIMD comparison, returning the surviving non-NULL count.
 #[inline(always)]
-fn pack_i64_nonnull(
-    slice: &[i64],
-    in_keys: &[u64; CHUNK],
-    out_keys: &mut [u64; CHUNK],
-    out_vals: &mut [u64; CHUNK],
-) -> (usize, bool) {
-    let len = slice.len();
-    let null = Simd::<i64, 8>::splat(i64::MIN);
-    let (eights, tail) = slice.as_chunks::<8>();
-    let mut non_null_masks = [0u8; CHUNK / 8];
+fn drop_nulls_in_place(
+    keys: &mut [u64; CHUNK],
+    vals: &mut [u64; CHUNK],
+    len: usize,
+    null_val: u64,
+) -> usize {
+    let null_v = Simd::<u64, 8>::splat(null_val);
+    let mut masks = [0u8; CHUNK / 8];
+    let full_eights = len / 8;
     let mut all_valid = true;
-    for (idx, chunk) in eights.iter().enumerate() {
-        let v = Simd::from_array(*chunk);
-        let mask = v.simd_ne(null).to_bitmask() as u8;
-        non_null_masks[idx] = mask;
+    let (v8, _) = vals.as_chunks::<8>();
+    for idx in 0..full_eights {
+        let mask = Simd::from_array(v8[idx]).simd_ne(null_v).to_bitmask() as u8;
+        masks[idx] = mask;
         all_valid &= mask == 0xFF;
     }
-    let tail_base = eights.len() * 8;
-    for &v in tail {
-        all_valid &= v != i64::MIN;
-    }
-    if all_valid {
-        let (dst8, _) = out_vals.as_chunks_mut::<8>();
-        for (src, dst) in eights.iter().zip(dst8.iter_mut()) {
-            *dst = Simd::from_array(*src).cast::<u64>().to_array();
-        }
-        for (i, &v) in tail.iter().enumerate() {
-            out_vals[tail_base + i] = v as u64;
-        }
-        return (len, true);
-    }
-    let mut out = 0usize;
-    for (idx, chunk) in eights.iter().enumerate() {
-        let mut mask = non_null_masks[idx];
-        let base = idx * 8;
-        while mask != 0 {
-            let lane = mask.trailing_zeros() as usize;
-            out_keys[out] = in_keys[base + lane];
-            out_vals[out] = chunk[lane] as u64;
-            out += 1;
-            mask &= mask - 1;
-        }
-    }
-    for (i, &v) in tail.iter().enumerate() {
-        if v != i64::MIN {
-            out_keys[out] = in_keys[tail_base + i];
-            out_vals[out] = v as u64;
-            out += 1;
-        }
-    }
-    (out, false)
-}
-
-/// Extracts non-NULL `u32` values (`I32` with `null_val = i32::MIN as u32`, or `Ipv4` with `0`).
-#[inline(always)]
-fn pack_u32_nonnull(
-    slice: &[u32],
-    null_val: u32,
-    in_keys: &[u64; CHUNK],
-    out_keys: &mut [u64; CHUNK],
-    out_vals: &mut [u64; CHUNK],
-) -> (usize, bool) {
-    let len = slice.len();
-    let null = Simd::<u32, 16>::splat(null_val);
-    let (sixteens, tail) = slice.as_chunks::<16>();
-    let mut non_null_masks = [0u16; CHUNK / 16];
-    let mut all_valid = true;
-    for (idx, chunk) in sixteens.iter().enumerate() {
-        let v = Simd::from_array(*chunk);
-        let mask = v.simd_ne(null).to_bitmask() as u16;
-        non_null_masks[idx] = mask;
-        all_valid &= mask == 0xFFFF;
-    }
-    let tail_base = sixteens.len() * 16;
-    for &v in tail {
+    let tail_base = full_eights * 8;
+    for &v in &vals[tail_base..len] {
         all_valid &= v != null_val;
     }
     if all_valid {
-        let (dst8, _) = out_vals.as_chunks_mut::<8>();
-        for (idx, chunk) in sixteens.iter().enumerate() {
-            let (halves, _) = chunk.as_chunks::<8>();
-            dst8[idx * 2] = Simd::from_array(halves[0]).cast::<u64>().to_array();
-            dst8[idx * 2 + 1] = Simd::from_array(halves[1]).cast::<u64>().to_array();
-        }
-        for (i, &v) in tail.iter().enumerate() {
-            out_vals[tail_base + i] = v as u64;
-        }
-        return (len, true);
+        return len;
     }
     let mut out = 0usize;
-    for (idx, chunk) in sixteens.iter().enumerate() {
-        let mut mask = non_null_masks[idx];
-        let base = idx * 16;
+    for (idx, &m) in masks.iter().enumerate().take(full_eights) {
+        let mut mask = m;
+        let base = idx * 8;
         while mask != 0 {
             let lane = mask.trailing_zeros() as usize;
-            out_keys[out] = in_keys[base + lane];
-            out_vals[out] = chunk[lane] as u64;
+            keys[out] = keys[base + lane];
+            vals[out] = vals[base + lane];
             out += 1;
             mask &= mask - 1;
         }
     }
-    for (i, &v) in tail.iter().enumerate() {
+    for i in tail_base..len {
+        let v = vals[i];
         if v != null_val {
-            out_keys[out] = in_keys[tail_base + i];
-            out_vals[out] = v as u64;
+            keys[out] = keys[i];
+            vals[out] = v;
             out += 1;
         }
     }
-    (out, false)
+    out
 }
 
-/// Encodes `i16` (`SHORT`, no NULL) values via zigzag `(v << 1) ^ (v >> 31)` in 16-wide SIMD.
-#[inline(always)]
-fn encode_short_chunk(slice: &[i16], out_vals: &mut [u64; CHUNK]) {
-    let (sixteens, tail) = slice.as_chunks::<16>();
-    let (dst8, _) = out_vals.as_chunks_mut::<8>();
-    for (idx, chunk) in sixteens.iter().enumerate() {
-        let v = Simd::from_array(*chunk).cast::<i32>();
-        let zz = ((v << Simd::splat(1)) ^ (v >> Simd::splat(31))).cast::<u32>();
-        let arr = zz.to_array();
-        let (halves, _) = arr.as_chunks::<8>();
-        dst8[idx * 2] = Simd::from_array(halves[0]).cast::<u64>().to_array();
-        dst8[idx * 2 + 1] = Simd::from_array(halves[1]).cast::<u64>().to_array();
-    }
-    let base = sixteens.len() * 16;
-    for (i, &v) in tail.iter().enumerate() {
-        let v = v as i32;
-        out_vals[base + i] = ((v << 1) ^ (v >> 31)) as u32 as u64;
-    }
+#[derive(Copy, Clone)]
+enum ValueSlice<'a> {
+    Scalar(u64),
+    I64(&'a [i64]),
+    U32(&'a [u32], u32),
+    Short(&'a [i16]),
 }
 
-enum ScalarChunkSel<'a> {
+#[derive(Copy, Clone)]
+enum ChunkSel<'a> {
     All { first: usize, count: usize },
     Rows(&'a [u32]),
 }
 
-struct FilterScalarChunkTask<'a> {
+struct FilterChunkTask<'a> {
+    seed: u64,
     keys: KeySource<'a>,
-    scalar_val: u64,
-    sel: ScalarChunkSel<'a>,
+    values: ValueSlice<'a>,
+    sel: ChunkSel<'a>,
     filter: &'a mut L1PairFilter,
     miss_keys: &'a mut [u64; CHUNK],
     miss_vals: &'a mut [u64; CHUNK],
     miss_hashes: &'a mut [u64; CHUNK],
 }
 
-impl SimdTask for FilterScalarChunkTask<'_> {
+impl SimdTask for FilterChunkTask<'_> {
     type Output = usize;
 
     #[inline(always)]
     fn run<S: IsaSimd>(self, _simd: S) -> usize {
         let Self {
+            seed,
             keys,
-            scalar_val,
+            values,
             sel,
             filter,
             miss_keys,
@@ -976,20 +713,110 @@ impl SimdTask for FilterScalarChunkTask<'_> {
             miss_hashes,
         } = self;
         let mut key_buf = [0u64; CHUNK];
-        let val_buf = [scalar_val; CHUNK];
+        let mut val_buf = [0u64; CHUNK];
+
         let count = match sel {
-            ScalarChunkSel::All { first, count } => {
+            ChunkSel::All { first, count } => {
                 keys.load_chunk(first, count, &mut key_buf);
-                count
-            }
-            ScalarChunkSel::Rows(chunk) => {
-                for (i, &row) in chunk.iter().enumerate() {
-                    key_buf[i] = keys.key_at(row as usize);
+                match values {
+                    ValueSlice::Scalar(v) => {
+                        val_buf[..count].fill(v);
+                        count
+                    }
+                    ValueSlice::I64(slice) => {
+                        let chunk = &slice[first..first + count];
+                        let (eights, tail) = chunk.as_chunks::<8>();
+                        let (dst8, _) = val_buf.as_chunks_mut::<8>();
+                        for (src, dst) in eights.iter().zip(dst8.iter_mut()) {
+                            *dst = Simd::from_array(*src).cast::<u64>().to_array();
+                        }
+                        let base = eights.len() * 8;
+                        for (i, &v) in tail.iter().enumerate() {
+                            val_buf[base + i] = v as u64;
+                        }
+                        drop_nulls_in_place(&mut key_buf, &mut val_buf, count, i64::MIN as u64)
+                    }
+                    ValueSlice::U32(slice, null_val) => {
+                        let chunk = &slice[first..first + count];
+                        let (eights, tail) = chunk.as_chunks::<8>();
+                        let (dst8, _) = val_buf.as_chunks_mut::<8>();
+                        for (src, dst) in eights.iter().zip(dst8.iter_mut()) {
+                            *dst = Simd::from_array(*src).cast::<u64>().to_array();
+                        }
+                        let base = eights.len() * 8;
+                        for (i, &v) in tail.iter().enumerate() {
+                            val_buf[base + i] = v as u64;
+                        }
+                        drop_nulls_in_place(&mut key_buf, &mut val_buf, count, null_val as u64)
+                    }
+                    ValueSlice::Short(slice) => {
+                        let chunk = &slice[first..first + count];
+                        let (sixteens, tail) = chunk.as_chunks::<16>();
+                        let (dst8, _) = val_buf.as_chunks_mut::<8>();
+                        for (idx, s16) in sixteens.iter().enumerate() {
+                            let v = Simd::from_array(*s16).cast::<i32>();
+                            let zz = ((v << Simd::splat(1)) ^ (v >> Simd::splat(31)))
+                                .cast::<u32>()
+                                .to_array();
+                            let (halves, _) = zz.as_chunks::<8>();
+                            dst8[idx * 2] = Simd::from_array(halves[0]).cast::<u64>().to_array();
+                            dst8[idx * 2 + 1] =
+                                Simd::from_array(halves[1]).cast::<u64>().to_array();
+                        }
+                        let base = sixteens.len() * 16;
+                        for (i, &v) in tail.iter().enumerate() {
+                            let v = v as i32;
+                            val_buf[base + i] = ((v << 1) ^ (v >> 31)) as u32 as u64;
+                        }
+                        count
+                    }
                 }
-                chunk.len()
+            }
+            ChunkSel::Rows(rows) => {
+                let mut n = 0usize;
+                match values {
+                    ValueSlice::Scalar(v) => {
+                        for &row in rows {
+                            key_buf[n] = keys.key_at(row as usize);
+                            val_buf[n] = v;
+                            n += 1;
+                        }
+                    }
+                    ValueSlice::I64(slice) => {
+                        for &row in rows {
+                            let v = slice[row as usize];
+                            if v != i64::MIN {
+                                key_buf[n] = keys.key_at(row as usize);
+                                val_buf[n] = v as u64;
+                                n += 1;
+                            }
+                        }
+                    }
+                    ValueSlice::U32(slice, null_val) => {
+                        for &row in rows {
+                            let v = slice[row as usize];
+                            if v != null_val {
+                                key_buf[n] = keys.key_at(row as usize);
+                                val_buf[n] = v as u64;
+                                n += 1;
+                            }
+                        }
+                    }
+                    ValueSlice::Short(slice) => {
+                        for &row in rows {
+                            let v = slice[row as usize] as i32;
+                            key_buf[n] = keys.key_at(row as usize);
+                            val_buf[n] = ((v << 1) ^ (v >> 31)) as u32 as u64;
+                            n += 1;
+                        }
+                    }
+                }
+                n
             }
         };
+
         filter_chunk(
+            seed,
             &key_buf,
             &val_buf,
             count,
@@ -998,149 +825,6 @@ impl SimdTask for FilterScalarChunkTask<'_> {
             miss_vals,
             miss_hashes,
         )
-    }
-}
-
-enum DenseChunkInput<'a> {
-    I64All {
-        slice: &'a [i64],
-        first: usize,
-    },
-    I64Rows {
-        slice: &'a [i64],
-        rows: &'a [u32],
-    },
-    U32All {
-        slice: &'a [u32],
-        first: usize,
-        null_val: u32,
-    },
-    U32Rows {
-        slice: &'a [u32],
-        rows: &'a [u32],
-        null_val: u32,
-    },
-    ShortAll {
-        slice: &'a [i16],
-        first: usize,
-    },
-    ShortRows {
-        slice: &'a [i16],
-        rows: &'a [u32],
-    },
-}
-
-struct FilterDenseChunkTask<'a> {
-    keys: KeySource<'a>,
-    input: DenseChunkInput<'a>,
-    filter: &'a mut L1PairFilter,
-    miss_keys: &'a mut [u64; CHUNK],
-    miss_vals: &'a mut [u64; CHUNK],
-    miss_hashes: &'a mut [u64; CHUNK],
-}
-
-impl SimdTask for FilterDenseChunkTask<'_> {
-    type Output = usize;
-
-    #[inline(always)]
-    fn run<S: IsaSimd>(self, _simd: S) -> usize {
-        let Self {
-            keys,
-            input,
-            filter,
-            miss_keys,
-            miss_vals,
-            miss_hashes,
-        } = self;
-        let mut raw_keys = [0u64; CHUNK];
-        let mut compact_keys = [0u64; CHUNK];
-        let mut val_buf = [0u64; CHUNK];
-
-        match input {
-            DenseChunkInput::I64All { slice, first } => {
-                keys.load_chunk(first, slice.len(), &mut raw_keys);
-                let (n, all_valid) =
-                    pack_i64_nonnull(slice, &raw_keys, &mut compact_keys, &mut val_buf);
-                let k = if all_valid { &raw_keys } else { &compact_keys };
-                filter_chunk(k, &val_buf, n, filter, miss_keys, miss_vals, miss_hashes)
-            }
-            DenseChunkInput::I64Rows { slice, rows } => {
-                let mut n = 0usize;
-                for &row in rows {
-                    let v = slice[row as usize];
-                    if v != i64::MIN {
-                        compact_keys[n] = keys.key_at(row as usize);
-                        val_buf[n] = v as u64;
-                        n += 1;
-                    }
-                }
-                filter_chunk(
-                    &compact_keys,
-                    &val_buf,
-                    n,
-                    filter,
-                    miss_keys,
-                    miss_vals,
-                    miss_hashes,
-                )
-            }
-            DenseChunkInput::U32All { slice, first, null_val } => {
-                keys.load_chunk(first, slice.len(), &mut raw_keys);
-                let (n, all_valid) =
-                    pack_u32_nonnull(slice, null_val, &raw_keys, &mut compact_keys, &mut val_buf);
-                let k = if all_valid { &raw_keys } else { &compact_keys };
-                filter_chunk(k, &val_buf, n, filter, miss_keys, miss_vals, miss_hashes)
-            }
-            DenseChunkInput::U32Rows { slice, rows, null_val } => {
-                let mut n = 0usize;
-                for &row in rows {
-                    let v = slice[row as usize];
-                    if v != null_val {
-                        compact_keys[n] = keys.key_at(row as usize);
-                        val_buf[n] = v as u64;
-                        n += 1;
-                    }
-                }
-                filter_chunk(
-                    &compact_keys,
-                    &val_buf,
-                    n,
-                    filter,
-                    miss_keys,
-                    miss_vals,
-                    miss_hashes,
-                )
-            }
-            DenseChunkInput::ShortAll { slice, first } => {
-                keys.load_chunk(first, slice.len(), &mut raw_keys);
-                encode_short_chunk(slice, &mut val_buf);
-                filter_chunk(
-                    &raw_keys,
-                    &val_buf,
-                    slice.len(),
-                    filter,
-                    miss_keys,
-                    miss_vals,
-                    miss_hashes,
-                )
-            }
-            DenseChunkInput::ShortRows { slice, rows } => {
-                for (i, &row) in rows.iter().enumerate() {
-                    let v = slice[row as usize] as i32;
-                    compact_keys[i] = keys.key_at(row as usize);
-                    val_buf[i] = ((v << 1) ^ (v >> 31)) as u32 as u64;
-                }
-                filter_chunk(
-                    &compact_keys,
-                    &val_buf,
-                    rows.len(),
-                    filter,
-                    miss_keys,
-                    miss_vals,
-                    miss_hashes,
-                )
-            }
-        }
     }
 }
 
@@ -1178,7 +862,7 @@ pub(super) unsafe fn drain_run_sets(
             return Ok(());
         }
         for i in 0..count {
-            hashes_buf[i] = hash_pair_scalar(keys_buf[i], vals_buf[i]);
+            hashes_buf[i] = hash_pair_scalar(target.hash_seed, keys_buf[i], vals_buf[i]);
         }
         let targets = &mut targets_buf[..count];
         target
@@ -1392,14 +1076,146 @@ impl Claim for BucketKV64 {}
 
 const INITIAL_BUCKETS: usize = 256;
 
-/// Reusable L2-hot SIMD open-addressing hash set for `(key: u64, val: u64)` pairs.
-struct DedupSet64 {
-    buckets: AcVec<Bucket64>,
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum BucketInsert {
+    Found,
+    Inserted,
+    Full,
+}
+
+/// 64-byte cache-line bucket abstraction unifying 16-byte pair sets (`Bucket64`) and 8-byte
+/// packed sets (`BucketPacked64`) inside a single generic [`DedupTable`].
+trait DedupBucket: Copy + Claim + Send + Sync + 'static {
+    const SLOTS: usize;
+    const LOAD_NUM: usize;
+    const MIN_BUCKETS: usize;
+    const SHRINK_CAP: usize;
+
+    fn empty(free_val: u64) -> Self;
+    fn insert(&mut self, key: u64, val: u64, free_val: u64) -> BucketInsert;
+    fn insert_free(&mut self, key: u64, val: u64, free_val: u64) -> bool;
+    fn extract_live(&self, free_val: u64, keys: &mut [u64], vals: &mut [u64]) -> usize;
+}
+
+impl DedupBucket for Bucket64 {
+    const SLOTS: usize = 4;
+    const LOAD_NUM: usize = 3;
+    const MIN_BUCKETS: usize = INITIAL_BUCKETS;
+    const SHRINK_CAP: usize = 8_192;
+
+    #[inline(always)]
+    fn empty(free_val: u64) -> Self {
+        Self { vals: [free_val; 4], keys: [0; 4] }
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, key: u64, val: u64, free_val: u64) -> BucketInsert {
+        let vals = Simd::from_array(self.vals);
+        let keys = Simd::from_array(self.keys);
+        if (vals.simd_eq(Simd::splat(val)) & keys.simd_eq(Simd::splat(key))).any() {
+            return BucketInsert::Found;
+        }
+        if let Some(slot) = vals.simd_eq(Simd::splat(free_val)).first_set() {
+            self.vals[slot] = val;
+            self.keys[slot] = key;
+            return BucketInsert::Inserted;
+        }
+        BucketInsert::Full
+    }
+
+    #[inline(always)]
+    fn insert_free(&mut self, key: u64, val: u64, free_val: u64) -> bool {
+        if let Some(slot) = Simd::from_array(self.vals)
+            .simd_eq(Simd::splat(free_val))
+            .first_set()
+        {
+            self.vals[slot] = val;
+            self.keys[slot] = key;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn extract_live(&self, free_val: u64, keys: &mut [u64], vals: &mut [u64]) -> usize {
+        let mut n = 0usize;
+        for s in 0..4 {
+            let v = self.vals[s];
+            if v != free_val {
+                keys[n] = self.keys[s];
+                vals[n] = v;
+                n += 1;
+            }
+        }
+        n
+    }
+}
+
+impl DedupBucket for BucketPacked64 {
+    const SLOTS: usize = 8;
+    const LOAD_NUM: usize = 6;
+    const MIN_BUCKETS: usize = INITIAL_BUCKETS / 2;
+    const SHRINK_CAP: usize = 4_096;
+
+    #[inline(always)]
+    fn empty(free_val: u64) -> Self {
+        Self { entries: [free_val << 32; 8] }
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, key: u64, val: u64, free_val: u64) -> BucketInsert {
+        let packed = (key as u32 as u64) | ((val as u32 as u64) << 32);
+        let entries = Simd::from_array(self.entries);
+        if entries.simd_eq(Simd::splat(packed)).any() {
+            return BucketInsert::Found;
+        }
+        if let Some(slot) = entries.simd_eq(Simd::splat(free_val << 32)).first_set() {
+            self.entries[slot] = packed;
+            return BucketInsert::Inserted;
+        }
+        BucketInsert::Full
+    }
+
+    #[inline(always)]
+    fn insert_free(&mut self, key: u64, val: u64, free_val: u64) -> bool {
+        if let Some(slot) = Simd::from_array(self.entries)
+            .simd_eq(Simd::splat(free_val << 32))
+            .first_set()
+        {
+            self.entries[slot] = (key as u32 as u64) | ((val as u32 as u64) << 32);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn extract_live(&self, free_val: u64, keys: &mut [u64], vals: &mut [u64]) -> usize {
+        let free_entry = free_val << 32;
+        let mut n = 0usize;
+        for &packed in &self.entries {
+            if packed != free_entry {
+                keys[n] = (packed as u32 as i32 as i64) as u64;
+                vals[n] = packed >> 32;
+                n += 1;
+            }
+        }
+        n
+    }
+}
+
+/// Reusable L2-hot SIMD open-addressing hash set generic over [`DedupBucket`].
+struct DedupTable<B: DedupBucket> {
+    buckets: AcVec<B>,
     len: usize,
     free_val: u64,
 }
 
-impl DedupSet64 {
+type DedupSet64 = DedupTable<Bucket64>;
+type DedupSetPacked64 = DedupTable<BucketPacked64>;
+
+impl<B: DedupBucket> DedupTable<B> {
     #[inline(always)]
     fn new(free_val: u64, allocator: &QdbAllocator) -> Self {
         Self {
@@ -1409,214 +1225,26 @@ impl DedupSet64 {
         }
     }
 
-    #[inline(always)]
-    fn reset(&mut self, expected_entries: usize) -> KernelResult<()> {
-        let min_buckets = ((expected_entries * 4 / 3).div_ceil(4))
-            .next_power_of_two()
-            .max(INITIAL_BUCKETS);
-        let empty = Bucket64 { vals: [self.free_val; 4], keys: [0; 4] };
+    fn renew(&mut self, excess: &mut Excess) {
         self.len = 0;
-        if self.buckets.len() < min_buckets {
-            self.buckets.clear();
-            self.buckets.resize(min_buckets, empty)?;
-        } else {
-            // Keep capacity bounded to L2 when reusing after an unusually large partition.
-            if self.buckets.len() > min_buckets.saturating_mul(4) && self.buckets.len() > 8_192 {
-                self.buckets = AcVec::new_in(self.buckets.allocator().clone());
-                self.buckets.resize(min_buckets, empty)?;
-            } else {
-                self.buckets.fill(empty);
-            }
-        }
-        Ok(())
-    }
-
-    #[inline(always)]
-    fn is_full(&self, added: usize) -> bool {
-        // 75% load factor (3 of 4 slots per cache line).
-        self.len.saturating_add(added) >= self.buckets.len().saturating_mul(3)
-    }
-
-    #[inline(always)]
-    fn bucket_ptr(&self, hash: u64) -> *const Bucket64 {
-        let mask = self.buckets.len() - 1;
-        // SAFETY: `hash as usize & mask < self.buckets.len()`.
-        unsafe { self.buckets.as_ptr().add(hash as usize & mask) }
-    }
-
-    /// Probes and inserts `(key, val)` with hash `hash`. Returns `true` iff newly inserted.
-    #[inline(always)]
-    fn insert(&mut self, key: u64, val: u64, hash: u64) -> bool {
-        let mask = self.buckets.len() - 1;
-        let free_vec = Simd::<u64, 4>::splat(self.free_val);
-        let val_vec = Simd::<u64, 4>::splat(val);
-        let key_vec = Simd::<u64, 4>::splat(key);
-        let mut idx = hash as usize & mask;
-        loop {
-            // SAFETY: `idx <= mask < self.buckets.len()`.
-            let bucket = unsafe { self.buckets.get_unchecked_mut(idx) };
-            let vals = Simd::from_array(bucket.vals);
-            let keys = Simd::from_array(bucket.keys);
-            if (vals.simd_eq(val_vec) & keys.simd_eq(key_vec)).any() {
-                return false;
-            }
-            if let Some(slot) = vals.simd_eq(free_vec).first_set() {
-                bucket.vals[slot] = val;
-                bucket.keys[slot] = key;
-                self.len += 1;
-                return true;
-            }
-            idx = (idx + 1) & mask;
-        }
-    }
-
-    /// Doubles capacity and rehashes existing entries using SIMD batch hashing.
-    /// Allocates the new bucket array outside `#[target_feature]` so AVX2/AVX-512
-    /// functions never call baseline-SSE `AcVec::resize` helpers.
-    fn grow(&mut self, tier: Tier, added: usize) -> KernelResult<()> {
-        #[inline(always)]
-        fn flush_rehash_64(
-            k_batch: &[u64; AHEAD],
-            v_batch: &[u64; AHEAD],
-            h_batch: &mut [u64; AHEAD],
-            n: &mut usize,
-            free_val: u64,
-            mask: usize,
-            next: &mut [Bucket64],
-        ) {
-            let count = *n;
-            if count == 0 {
-                return;
-            }
-            hash_pairs_ahead(k_batch, v_batch, h_batch, count);
-            for &h in &h_batch[..count] {
-                // SAFETY: `h as usize & mask < next.len()`.
-                prefetch_read(unsafe { next.as_ptr().add(h as usize & mask) });
-            }
-            let free_vec = Simd::<u64, 4>::splat(free_val);
-            for i in 0..count {
-                let mut idx = h_batch[i] as usize & mask;
-                loop {
-                    // SAFETY: `idx <= mask < next.len()`.
-                    let b = unsafe { next.get_unchecked_mut(idx) };
-                    if let Some(slot) = Simd::from_array(b.vals).simd_eq(free_vec).first_set() {
-                        b.vals[slot] = v_batch[i];
-                        b.keys[slot] = k_batch[i];
-                        break;
-                    }
-                    idx = (idx + 1) & mask;
-                }
-            }
-            *n = 0;
-        }
-
-        let target = self
-            .len
-            .checked_add(added)
-            .ok_or_else(KernelError::out_of_memory)?;
-        let mut cap = self
-            .buckets
-            .len()
-            .checked_mul(2)
-            .ok_or_else(KernelError::out_of_memory)?
-            .max(INITIAL_BUCKETS);
-        while target >= cap.checked_mul(3).ok_or_else(KernelError::out_of_memory)? {
-            cap = cap.checked_mul(2).ok_or_else(KernelError::out_of_memory)?;
-        }
-        let empty = Bucket64 { vals: [self.free_val; 4], keys: [0; 4] };
-        let mut next = AcVec::new_in(self.buckets.allocator().clone());
-        next.resize(cap, empty)?;
-
-        struct Rehash64Task<'a> {
-            old: &'a [Bucket64],
-            next: &'a mut [Bucket64],
-            free_val: u64,
-        }
-        impl SimdTask for Rehash64Task<'_> {
-            type Output = ();
-
-            #[inline(always)]
-            fn run<I: IsaSimd>(self, _simd: I) {
-                let mask = self.next.len() - 1;
-                let free_val = self.free_val;
-                let mut k_batch = [0u64; AHEAD];
-                let mut v_batch = [0u64; AHEAD];
-                let mut h_batch = [0u64; AHEAD];
-                let mut n = 0usize;
-
-                for bucket in self.old.iter() {
-                    for s in 0..4 {
-                        let v = bucket.vals[s];
-                        if v != free_val {
-                            k_batch[n] = bucket.keys[s];
-                            v_batch[n] = v;
-                            n += 1;
-                            if n == AHEAD {
-                                flush_rehash_64(
-                                    &k_batch,
-                                    &v_batch,
-                                    &mut h_batch,
-                                    &mut n,
-                                    free_val,
-                                    mask,
-                                    self.next,
-                                );
-                            }
-                        }
-                    }
-                }
-                flush_rehash_64(
-                    &k_batch,
-                    &v_batch,
-                    &mut h_batch,
-                    &mut n,
-                    free_val,
-                    mask,
-                    self.next,
-                );
-            }
-        }
-        dispatch(
-            tier,
-            Rehash64Task {
-                old: &self.buckets[..],
-                next: &mut next[..],
-                free_val: self.free_val,
-            },
-        );
-        self.buckets = next;
-        Ok(())
-    }
-}
-
-/// Reusable L2-hot SIMD open-addressing hash set for packed 8-byte `(u32 key, u32 val)` pairs.
-struct DedupSetPacked64 {
-    buckets: AcVec<BucketPacked64>,
-    len: usize,
-    free_entry: u64,
-}
-
-impl DedupSetPacked64 {
-    #[inline(always)]
-    fn new(free_val: u64, allocator: &QdbAllocator) -> Self {
-        Self {
-            buckets: AcVec::new_in(allocator.clone()),
-            len: 0,
-            free_entry: free_val << 32,
+        if excess.takes(self.buckets.capacity() * size_of::<B>()) {
+            self.buckets = AcVec::new_in(self.buckets.allocator().clone());
         }
     }
 
     #[inline(always)]
     fn reset(&mut self, expected_entries: usize) -> KernelResult<()> {
-        let min_buckets = ((expected_entries * 4 / 3).div_ceil(8))
+        let min_buckets = ((expected_entries * 4 / 3).div_ceil(B::SLOTS))
             .next_power_of_two()
-            .max(INITIAL_BUCKETS / 2);
-        let empty = BucketPacked64 { entries: [self.free_entry; 8] };
+            .max(B::MIN_BUCKETS);
+        let empty = B::empty(self.free_val);
         self.len = 0;
         if self.buckets.len() < min_buckets {
             self.buckets.clear();
             self.buckets.resize(min_buckets, empty)?;
-        } else if self.buckets.len() > min_buckets.saturating_mul(4) && self.buckets.len() > 4_096 {
+        } else if self.buckets.len() > min_buckets.saturating_mul(4)
+            && self.buckets.len() > B::SHRINK_CAP
+        {
             self.buckets = AcVec::new_in(self.buckets.allocator().clone());
             self.buckets.resize(min_buckets, empty)?;
         } else {
@@ -1627,12 +1255,11 @@ impl DedupSetPacked64 {
 
     #[inline(always)]
     fn is_full(&self, added: usize) -> bool {
-        // 75% load factor (6 of 8 slots per cache line).
-        self.len.saturating_add(added) >= self.buckets.len().saturating_mul(6)
+        self.len.saturating_add(added) >= self.buckets.len().saturating_mul(B::LOAD_NUM)
     }
 
     #[inline(always)]
-    fn bucket_ptr(&self, hash: u64) -> *const BucketPacked64 {
+    fn bucket_ptr(&self, hash: u64) -> *const B {
         let mask = self.buckets.len() - 1;
         // SAFETY: `hash as usize & mask < self.buckets.len()`.
         unsafe { self.buckets.as_ptr().add(hash as usize & mask) }
@@ -1640,57 +1267,77 @@ impl DedupSetPacked64 {
 
     #[inline(always)]
     fn insert(&mut self, key: u64, val: u64, hash: u64) -> bool {
-        let packed = (key as u32 as u64) | ((val as u32 as u64) << 32);
         let mask = self.buckets.len() - 1;
-        let free_vec = Simd::<u64, 8>::splat(self.free_entry);
-        let wanted = Simd::<u64, 8>::splat(packed);
         let mut idx = hash as usize & mask;
         loop {
             // SAFETY: `idx <= mask < self.buckets.len()`.
             let bucket = unsafe { self.buckets.get_unchecked_mut(idx) };
-            let entries = Simd::from_array(bucket.entries);
-            if entries.simd_eq(wanted).any() {
-                return false;
+            match bucket.insert(key, val, self.free_val) {
+                BucketInsert::Found => return false,
+                BucketInsert::Inserted => {
+                    self.len += 1;
+                    return true;
+                }
+                BucketInsert::Full => idx = (idx + 1) & mask,
             }
-            if let Some(slot) = entries.simd_eq(free_vec).first_set() {
-                bucket.entries[slot] = packed;
-                self.len += 1;
-                return true;
-            }
-            idx = (idx + 1) & mask;
         }
     }
 
-    fn grow(&mut self, tier: Tier, added: usize) -> KernelResult<()> {
+    #[inline(always)]
+    fn insert_batch_unchecked(
+        &mut self,
+        keys: &[u64; AHEAD],
+        vals: &[u64; AHEAD],
+        hashes: &[u64; AHEAD],
+        count: usize,
+        out_keys: &mut [u64],
+        mut out_vals: Option<&mut [u64]>,
+    ) -> usize {
+        debug_assert!(!self.is_full(count));
+        for &h in &hashes[..count] {
+            prefetch_read(self.bucket_ptr(h));
+        }
+        let mut added = 0usize;
+        for i in 0..count {
+            if self.insert(keys[i], vals[i], hashes[i]) {
+                out_keys[added] = keys[i];
+                if let Some(ov) = out_vals.as_deref_mut() {
+                    ov[added] = vals[i];
+                }
+                added += 1;
+            }
+        }
+        added
+    }
+
+    fn grow(&mut self, tier: Tier, seed: u64, added: usize) -> KernelResult<()> {
         #[inline(always)]
         #[allow(clippy::too_many_arguments)]
-        fn flush_rehash_packed64(
+        fn flush_rehash<B: DedupBucket>(
+            seed: u64,
             k_batch: &[u64; AHEAD],
             v_batch: &[u64; AHEAD],
-            p_batch: &[u64; AHEAD],
             h_batch: &mut [u64; AHEAD],
             n: &mut usize,
-            free_entry: u64,
+            free_val: u64,
             mask: usize,
-            next: &mut [BucketPacked64],
+            next: &mut [B],
         ) {
             let count = *n;
             if count == 0 {
                 return;
             }
-            hash_pairs_ahead(k_batch, v_batch, h_batch, count);
+            hash_pairs(seed, k_batch, v_batch, h_batch, count);
             for &h in &h_batch[..count] {
                 // SAFETY: `h as usize & mask < next.len()`.
                 prefetch_read(unsafe { next.as_ptr().add(h as usize & mask) });
             }
-            let free_vec = Simd::<u64, 8>::splat(free_entry);
             for i in 0..count {
                 let mut idx = h_batch[i] as usize & mask;
                 loop {
                     // SAFETY: `idx <= mask < next.len()`.
                     let b = unsafe { next.get_unchecked_mut(idx) };
-                    if let Some(slot) = Simd::from_array(b.entries).simd_eq(free_vec).first_set() {
-                        b.entries[slot] = p_batch[i];
+                    if b.insert_free(k_batch[i], v_batch[i], free_val) {
                         break;
                     }
                     idx = (idx + 1) & mask;
@@ -1708,61 +1355,56 @@ impl DedupSetPacked64 {
             .len()
             .checked_mul(2)
             .ok_or_else(KernelError::out_of_memory)?
-            .max(INITIAL_BUCKETS / 2);
-        while target >= cap.checked_mul(6).ok_or_else(KernelError::out_of_memory)? {
+            .max(B::MIN_BUCKETS);
+        while target
+            >= cap
+                .checked_mul(B::LOAD_NUM)
+                .ok_or_else(KernelError::out_of_memory)?
+        {
             cap = cap.checked_mul(2).ok_or_else(KernelError::out_of_memory)?;
         }
-        let empty = BucketPacked64 { entries: [self.free_entry; 8] };
+        let empty = B::empty(self.free_val);
         let mut next = AcVec::new_in(self.buckets.allocator().clone());
         next.resize(cap, empty)?;
 
-        struct RehashPacked64Task<'a> {
-            old: &'a [BucketPacked64],
-            next: &'a mut [BucketPacked64],
-            free_entry: u64,
+        struct RehashTask<'a, B: DedupBucket> {
+            seed: u64,
+            old: &'a [B],
+            next: &'a mut [B],
+            free_val: u64,
         }
-        impl SimdTask for RehashPacked64Task<'_> {
+        impl<B: DedupBucket> SimdTask for RehashTask<'_, B> {
             type Output = ();
 
             #[inline(always)]
             fn run<I: IsaSimd>(self, _simd: I) {
                 let mask = self.next.len() - 1;
-                let free_entry = self.free_entry;
                 let mut k_batch = [0u64; AHEAD];
                 let mut v_batch = [0u64; AHEAD];
-                let mut p_batch = [0u64; AHEAD];
                 let mut h_batch = [0u64; AHEAD];
                 let mut n = 0usize;
-
                 for bucket in self.old.iter() {
-                    for &packed in bucket.entries.iter() {
-                        if packed != free_entry {
-                            k_batch[n] = (packed as u32 as i32 as i64) as u64;
-                            v_batch[n] = packed >> 32;
-                            p_batch[n] = packed;
-                            n += 1;
-                            if n == AHEAD {
-                                flush_rehash_packed64(
-                                    &k_batch,
-                                    &v_batch,
-                                    &p_batch,
-                                    &mut h_batch,
-                                    &mut n,
-                                    free_entry,
-                                    mask,
-                                    self.next,
-                                );
-                            }
-                        }
+                    if n + B::SLOTS > AHEAD {
+                        flush_rehash(
+                            self.seed,
+                            &k_batch,
+                            &v_batch,
+                            &mut h_batch,
+                            &mut n,
+                            self.free_val,
+                            mask,
+                            self.next,
+                        );
                     }
+                    n += bucket.extract_live(self.free_val, &mut k_batch[n..], &mut v_batch[n..]);
                 }
-                flush_rehash_packed64(
+                flush_rehash(
+                    self.seed,
                     &k_batch,
                     &v_batch,
-                    &p_batch,
                     &mut h_batch,
                     &mut n,
-                    free_entry,
+                    self.free_val,
                     mask,
                     self.next,
                 );
@@ -1770,10 +1412,11 @@ impl DedupSetPacked64 {
         }
         dispatch(
             tier,
-            RehashPacked64Task {
+            RehashTask {
+                seed,
                 old: &self.buckets[..],
                 next: &mut next[..],
-                free_entry: self.free_entry,
+                free_val: self.free_val,
             },
         );
         self.buckets = next;
@@ -1797,6 +1440,13 @@ impl DedupSet {
         }
     }
 
+    fn renew(&mut self, excess: &mut Excess) {
+        match self {
+            Self::Packed64(s) => s.renew(excess),
+            Self::Pair64(s) => s.renew(excess),
+        }
+    }
+
     #[inline(always)]
     fn reset(&mut self, expected_entries: usize) -> KernelResult<()> {
         match self {
@@ -1813,10 +1463,10 @@ impl DedupSet {
         }
     }
 
-    fn grow(&mut self, tier: Tier, added: usize) -> KernelResult<()> {
+    fn grow(&mut self, tier: Tier, seed: u64, added: usize) -> KernelResult<()> {
         match self {
-            Self::Packed64(s) => s.grow(tier, added),
-            Self::Pair64(s) => s.grow(tier, added),
+            Self::Packed64(s) => s.grow(tier, seed, added),
+            Self::Pair64(s) => s.grow(tier, seed, added),
         }
     }
 
@@ -1828,10 +1478,6 @@ impl DedupSet {
         }
     }
 
-    /// Probes and inserts `count` (`<= AHEAD`) pre-hashed pairs without resizing, collecting both
-    /// keys and values of newly inserted pairs and returning how many were new.
-    ///
-    /// Caller must ensure `!self.is_full(count)` before calling.
     #[inline(always)]
     fn insert_pairs_unchecked(
         &mut self,
@@ -1842,42 +1488,16 @@ impl DedupSet {
         out_keys: &mut [u64],
         out_vals: &mut [u64],
     ) -> usize {
-        debug_assert!(!self.is_full(count));
-        debug_assert!(out_keys.len() >= count && out_vals.len() >= count);
-        let mut added = 0usize;
         match self {
-            Self::Packed64(set) => {
-                for &h in &hashes[..count] {
-                    prefetch_read(set.bucket_ptr(h));
-                }
-                for i in 0..count {
-                    if set.insert(keys[i], vals[i], hashes[i]) {
-                        out_keys[added] = keys[i];
-                        out_vals[added] = vals[i];
-                        added += 1;
-                    }
-                }
+            Self::Packed64(s) => {
+                s.insert_batch_unchecked(keys, vals, hashes, count, out_keys, Some(out_vals))
             }
-            Self::Pair64(set) => {
-                for &h in &hashes[..count] {
-                    prefetch_read(set.bucket_ptr(h));
-                }
-                for i in 0..count {
-                    if set.insert(keys[i], vals[i], hashes[i]) {
-                        out_keys[added] = keys[i];
-                        out_vals[added] = vals[i];
-                        added += 1;
-                    }
-                }
+            Self::Pair64(s) => {
+                s.insert_batch_unchecked(keys, vals, hashes, count, out_keys, Some(out_vals))
             }
         }
-        added
     }
 
-    /// Probes and inserts `count` (`<= AHEAD`) pre-hashed pairs without resizing, collecting keys
-    /// of newly inserted pairs into `new_keys` and returning how many were new.
-    ///
-    /// Caller must ensure `!self.is_full(count)` before calling.
     #[inline(always)]
     fn insert_batch_unchecked(
         &mut self,
@@ -1887,33 +1507,12 @@ impl DedupSet {
         count: usize,
         new_keys: &mut [u64; AHEAD],
     ) -> usize {
-        debug_assert!(!self.is_full(count));
-        let mut added = 0usize;
         match self {
-            Self::Packed64(set) => {
-                for &h in &hashes[..count] {
-                    prefetch_read(set.bucket_ptr(h));
-                }
-                for i in 0..count {
-                    if set.insert(keys[i], vals[i], hashes[i]) {
-                        new_keys[added] = keys[i];
-                        added += 1;
-                    }
-                }
+            Self::Packed64(s) => {
+                s.insert_batch_unchecked(keys, vals, hashes, count, new_keys, None)
             }
-            Self::Pair64(set) => {
-                for &h in &hashes[..count] {
-                    prefetch_read(set.bucket_ptr(h));
-                }
-                for i in 0..count {
-                    if set.insert(keys[i], vals[i], hashes[i]) {
-                        new_keys[added] = keys[i];
-                        added += 1;
-                    }
-                }
-            }
+            Self::Pair64(s) => s.insert_batch_unchecked(keys, vals, hashes, count, new_keys, None),
         }
-        added
     }
 }
 
@@ -1964,7 +1563,9 @@ impl KeyToGroup {
                 max_k = max_k.max(k);
             }
         }
-        let max_array_len = (n.saturating_mul(8)).clamp(4_096, 1 << 20) as u64;
+        // Remove the 1M index cap (M6): dense arrays stay preferred up to `8 * n` entries
+        // whenever `allocator.has_room` allows, avoiding 64-byte hash bucket overhead on 2M+ groups.
+        let max_array_len = n.saturating_mul(8).clamp(4_096, usize::MAX / 8) as u64;
         let span = if min_k <= max_k {
             max_k.wrapping_sub(min_k) as u64
         } else {
@@ -2022,6 +1623,26 @@ impl KeyToGroup {
             }
         }
         Ok(Self::Hash { buckets, mask })
+    }
+
+    #[inline(always)]
+    fn prefetch(&self, key: u64) {
+        match self {
+            Self::Array { base, sentinel, slots, .. } => {
+                let k = key as i64;
+                if k != *sentinel {
+                    let off = k.wrapping_sub(*base) as u64 as usize;
+                    if off < slots.len() {
+                        // SAFETY: `off < slots.len()`.
+                        prefetch_read(unsafe { slots.as_ptr().add(off) });
+                    }
+                }
+            }
+            Self::Hash { buckets, mask } => {
+                // SAFETY: `hash_word(key) as usize & *mask < buckets.len()`.
+                prefetch_read(unsafe { buckets.as_ptr().add(hash_word(key) as usize & *mask) });
+            }
+        }
     }
 
     #[inline(always)]
@@ -2272,20 +1893,7 @@ pub(super) struct PartDistinctScratch {
 
 impl Renew for PartDistinctScratch {
     fn renew(&mut self, excess: &mut Excess) {
-        match &mut self.dedup {
-            DedupSet::Packed64(s) => {
-                s.len = 0;
-                if excess.takes(s.buckets.capacity() * size_of::<BucketPacked64>()) {
-                    s.buckets = AcVec::new_in(s.buckets.allocator().clone());
-                }
-            }
-            DedupSet::Pair64(s) => {
-                s.len = 0;
-                if excess.takes(s.buckets.capacity() * size_of::<Bucket64>()) {
-                    s.buckets = AcVec::new_in(s.buckets.allocator().clone());
-                }
-            }
-        }
+        self.dedup.renew(excess);
         self.key_counts.len = 0;
         if excess.takes(self.key_counts.buckets.capacity() * size_of::<BucketKV64>()) {
             self.key_counts.buckets = AcVec::new_in(self.key_counts.buckets.allocator().clone());
@@ -2349,6 +1957,10 @@ impl DirectDistinctMerge {
                 for (dst, &src) in totals.iter_mut().zip(counts.iter()) {
                     *dst += src;
                 }
+            } else if !counts.is_empty() {
+                return Err(KernelError::invalid(
+                    "distinct worker counts length mismatch",
+                ));
             }
         }
         for (g, &total) in totals.iter().enumerate() {
@@ -2378,46 +1990,73 @@ impl CountSink<'_> {
         }
     }
 
+    /// Records `keys`, returning `false` if a direct lookup encounters an unknown group key (L6).
     #[inline(always)]
-    fn add_keys_unchecked(&mut self, keys: &[u64]) {
+    fn add_keys_unchecked(&mut self, keys: &[u64]) -> bool {
         match self {
             Self::Direct { lookup, counts } => {
                 for &k in keys {
-                    if let Some(gid) = lookup.lookup(k) {
-                        // SAFETY: `gid < counts.len()` by `KeyToGroup::build` construction.
-                        unsafe { *counts.get_unchecked_mut(gid) += 1 };
-                    }
+                    lookup.prefetch(k);
                 }
+                for &k in keys {
+                    let Some(gid) = lookup.lookup(k) else {
+                        return false;
+                    };
+                    // SAFETY: `gid < counts.len()` by `KeyToGroup::build` construction.
+                    unsafe { *counts.get_unchecked_mut(gid) += 1 };
+                }
+                true
             }
             Self::Map(map) => {
+                let mask = map.buckets.len() - 1;
+                for &k in keys {
+                    // SAFETY: `hash_word(k) as usize & mask < map.buckets.len()`.
+                    prefetch_read(unsafe {
+                        map.buckets.as_ptr().add(hash_word(k) as usize & mask)
+                    });
+                }
                 for &k in keys {
                     map.increment_unchecked(k);
                 }
+                true
             }
         }
     }
 }
 
 enum DedupRunProgress {
-    Done,
+    Done { next_offset: usize },
     GrowDedup { next_offset: usize, needed: usize },
     GrowKeyCounts { next_offset: usize, needed: usize },
+    MissingGroupKey,
 }
 
-/// Deduplicates all `(key, val)` pairs in `run` using 8-wide SIMD hashing, 32-ahead bucket
-/// prefetching, and SIMD bucket probing. Resizing happens outside `#[target_feature]` so the
-/// AVX2/AVX-512 loop stays allocation-free and never calls baseline-SSE `AcVec::resize` helpers.
+/// Deduplicates up to `max_rows` `(key, val)` pairs in `run` starting at `start_offset` using
+/// 8-wide SIMD hashing, 32-ahead bucket prefetching, and SIMD bucket probing. Returns the next
+/// offset reached (`== run.rows` when the run finished, `< run.rows` when `max_rows` paused it
+/// cooperatively for cancellation checks).
+#[allow(clippy::too_many_arguments)]
 fn dedup_run_simd(
     tier: Tier,
+    seed: u64,
     pair_kind: PairKind,
     run: RowRun,
+    start_offset: usize,
+    max_rows: usize,
     dedup: &mut DedupSet,
     sink: &mut CountSink<'_>,
-) -> KernelResult<()> {
+) -> KernelResult<usize> {
+    let end = run.rows.min(start_offset.saturating_add(max_rows));
+    if start_offset >= end {
+        return Ok(start_offset);
+    }
+
     struct DedupRunTask<'a, 'b> {
+        seed: u64,
         pair_kind: PairKind,
         run: RowRun,
         offset: usize,
+        end: usize,
         dedup: &'a mut DedupSet,
         sink: &'a mut CountSink<'b>,
     }
@@ -2427,14 +2066,14 @@ fn dedup_run_simd(
 
         #[inline(always)]
         fn run<S: IsaSimd>(self, _simd: S) -> DedupRunProgress {
-            let Self { pair_kind, run, mut offset, dedup, sink } = self;
+            let Self { seed, pair_kind, run, mut offset, end, dedup, sink } = self;
             let stride = pair_kind.stride();
             let mut keys = [0u64; AHEAD];
             let mut vals = [0u64; AHEAD];
             let mut hashes = [0u64; AHEAD];
             let mut new_keys = [0u64; AHEAD];
-            while offset < run.rows {
-                let count = AHEAD.min(run.rows - offset);
+            while offset < end {
+                let count = AHEAD.min(end - offset);
                 if dedup.is_full(count) {
                     return DedupRunProgress::GrowDedup { next_offset: offset, needed: count };
                 }
@@ -2448,24 +2087,27 @@ fn dedup_run_simd(
                     keys[i] = k;
                     vals[i] = v;
                 }
-                hash_pairs_ahead(&keys, &vals, &mut hashes, count);
+                hash_pairs(seed, &keys, &vals, &mut hashes, count);
                 let added =
                     dedup.insert_batch_unchecked(&keys, &vals, &hashes, count, &mut new_keys);
-                if added > 0 {
-                    sink.add_keys_unchecked(&new_keys[..added]);
+                if added > 0 && !sink.add_keys_unchecked(&new_keys[..added]) {
+                    return DedupRunProgress::MissingGroupKey;
                 }
                 offset += count;
             }
-            DedupRunProgress::Done
+            DedupRunProgress::Done { next_offset: offset }
         }
     }
 
-    let mut offset = 0usize;
+    let mut offset = start_offset;
     loop {
-        match dispatch(tier, DedupRunTask { pair_kind, run, offset, dedup, sink }) {
-            DedupRunProgress::Done => return Ok(()),
+        match dispatch(
+            tier,
+            DedupRunTask { seed, pair_kind, run, offset, end, dedup, sink },
+        ) {
+            DedupRunProgress::Done { next_offset } => return Ok(next_offset),
             DedupRunProgress::GrowDedup { next_offset, needed } => {
-                dedup.grow(tier, needed)?;
+                dedup.grow(tier, seed, needed)?;
                 offset = next_offset;
             }
             DedupRunProgress::GrowKeyCounts { next_offset, needed } => {
@@ -2473,6 +2115,11 @@ fn dedup_run_simd(
                     map.grow(tier, needed)?;
                 }
                 offset = next_offset;
+            }
+            DedupRunProgress::MissingGroupKey => {
+                return Err(KernelError::invalid(
+                    "distinct merge encountered unknown group key",
+                ));
             }
         }
     }
@@ -2508,6 +2155,7 @@ pub(super) fn compact_partition(
     }
 
     struct CompactRunTask<'a> {
+        seed: u64,
         pair_kind: PairKind,
         run: RowRun,
         offset: usize,
@@ -2522,6 +2170,7 @@ pub(super) fn compact_partition(
         #[inline(always)]
         fn run<S: IsaSimd>(self, _simd: S) -> CompactRunProgress {
             let Self {
+                seed,
                 pair_kind,
                 run,
                 mut offset,
@@ -2553,7 +2202,7 @@ pub(super) fn compact_partition(
                     keys[i] = k;
                     vals[i] = v;
                 }
-                hash_pairs_ahead(&keys, &vals, &mut hashes, count);
+                hash_pairs(seed, &keys, &vals, &mut hashes, count);
                 let added = dedup.insert_pairs_unchecked(
                     &keys,
                     &vals,
@@ -2569,6 +2218,7 @@ pub(super) fn compact_partition(
         }
     }
 
+    let seed = source.hash_seed;
     let pair_kind = PairKind::of(pd);
     let stride = pair_kind.stride();
     let mut buffers = AcVec::new_in(allocator.clone());
@@ -2601,6 +2251,7 @@ pub(super) fn compact_partition(
             match dispatch(
                 tier,
                 CompactRunTask {
+                    seed,
                     pair_kind,
                     run,
                     offset,
@@ -2625,7 +2276,7 @@ pub(super) fn compact_partition(
                     if emitted > 0 {
                         emit_pairs(&mut out, &out_keys, &out_vals, emitted)?;
                     }
-                    dedup.grow(tier, needed)?;
+                    dedup.grow(tier, seed, needed)?;
                     offset = next_offset;
                 }
             }
@@ -2646,12 +2297,14 @@ pub(super) fn compact_partition(
 /// partition before choosing direct dedup vs L2-hot sub-partitioning.
 fn probe_partition_unique(
     tier: Tier,
+    seed: u64,
     pair_kind: PairKind,
     buffers: &mut [RowBuffer],
     dedup: &mut DedupSet,
     runs: &mut AcVec<RowRun>,
 ) -> KernelResult<usize> {
     struct ProbeRunTask<'a> {
+        seed: u64,
         pair_kind: PairKind,
         run: RowRun,
         limit: usize,
@@ -2663,7 +2316,7 @@ fn probe_partition_unique(
 
         #[inline(always)]
         fn run<S: IsaSimd>(self, _simd: S) -> usize {
-            let Self { pair_kind, run, limit, dedup } = self;
+            let Self { seed, pair_kind, run, limit, dedup } = self;
             let stride = pair_kind.stride();
             let mut keys = [0u64; AHEAD];
             let mut vals = [0u64; AHEAD];
@@ -2679,7 +2332,7 @@ fn probe_partition_unique(
                     keys[i] = k;
                     vals[i] = v;
                 }
-                hash_pairs_ahead(&keys, &vals, &mut hashes, count);
+                hash_pairs(seed, &keys, &vals, &mut hashes, count);
                 let _ = dedup.insert_batch_unchecked(&keys, &vals, &hashes, count, &mut new_keys);
                 offset += count;
             }
@@ -2702,7 +2355,10 @@ fn probe_partition_unique(
                 break;
             }
             let limit = RESPLIT_PROBE_ROWS - seen;
-            seen += dispatch(tier, ProbeRunTask { pair_kind, run: *run, limit, dedup });
+            seen += dispatch(
+                tier,
+                ProbeRunTask { seed, pair_kind, run: *run, limit, dedup },
+            );
         }
     }
     Ok(dedup.len())
@@ -2710,8 +2366,10 @@ fn probe_partition_unique(
 
 /// Sub-partitions `buffers` by the next `sub.bits` hash bits into L2-hot sub-buffers using
 /// 8-wide SIMD hashing, freeing each input `RowBuffer` as it is consumed.
+#[allow(clippy::too_many_arguments)]
 fn resplit_buffers_simd(
     tier: Tier,
+    seed: u64,
     pair_kind: PairKind,
     sub: Partitioning,
     buffers: &mut AcVec<RowBuffer>,
@@ -2719,6 +2377,7 @@ fn resplit_buffers_simd(
     runs: &mut AcVec<RowRun>,
 ) -> KernelResult<()> {
     struct HashChunkTask<'a> {
+        seed: u64,
         pair_kind: PairKind,
         base: u64,
         count: usize,
@@ -2732,7 +2391,7 @@ fn resplit_buffers_simd(
 
         #[inline(always)]
         fn run<S: IsaSimd>(self, _simd: S) {
-            let Self { pair_kind, base, count, keys, vals, hashes } = self;
+            let Self { seed, pair_kind, base, count, keys, vals, hashes } = self;
             let stride = pair_kind.stride();
             for i in 0..count {
                 // SAFETY: `base + i * stride` lies inside the caller's validated `RowRun`.
@@ -2740,7 +2399,7 @@ fn resplit_buffers_simd(
                 keys[i] = k;
                 vals[i] = v;
             }
-            hash_pairs_chunk(keys, vals, hashes, count);
+            hash_pairs(seed, keys, vals, hashes, count);
         }
     }
 
@@ -2760,6 +2419,7 @@ fn resplit_buffers_simd(
                 dispatch(
                     tier,
                     HashChunkTask {
+                        seed,
                         pair_kind,
                         base,
                         count,
@@ -2823,11 +2483,20 @@ pub(super) enum DistinctMergeTarget {
     Spread(Box<SpreadDistinctMerge, QdbAllocator>),
 }
 
+/// Mid-buffer resume cursor so [`step_distinct_task`] pauses cooperatively inside a single
+/// [`RowRun`] without holding raw pointers across yields (P1-55).
+struct ActiveRunCursor {
+    buf: RowBuffer,
+    run_idx: usize,
+    run_offset: usize,
+}
+
 /// Resumable state for one parallel distinct-partition merge task (`Direct` or `ToSpread`).
 pub(super) struct ActiveDistinctTask {
     buffers: AcVec<RowBuffer>,
     sub: Option<(Partitioning, Spread, usize)>,
     sub_buffers: AcVec<RowBuffer>,
+    active_buf: Option<ActiveRunCursor>,
     runs: AcVec<RowRun>,
     initialized: bool,
     dedup: Option<DedupSet>,
@@ -2844,6 +2513,7 @@ impl ActiveDistinctTask {
             buffers,
             sub: None,
             sub_buffers: AcVec::new_in(allocator.clone()),
+            active_buf: None,
             runs: AcVec::new_in(allocator.clone()),
             initialized: false,
             dedup: None,
@@ -2858,6 +2528,71 @@ pub(super) enum DistinctStepOutcome {
     Done,
 }
 
+/// Advances `active_buf` and `buffers` through `dedup` and `sink` by up to `budget` rows,
+/// returning `(rows_processed, finished_all_buffers)`. Saves an exact `(buf, run_idx, run_offset)`
+/// cursor when pausing mid-run so cancellation responds in milliseconds (P1-55).
+#[allow(clippy::too_many_arguments)]
+fn drain_buffers_step(
+    tier: Tier,
+    seed: u64,
+    pair_kind: PairKind,
+    buffers: &mut AcVec<RowBuffer>,
+    active_buf: &mut Option<ActiveRunCursor>,
+    runs: &mut AcVec<RowRun>,
+    dedup: &mut DedupSet,
+    sink: &mut CountSink<'_>,
+    budget: usize,
+) -> KernelResult<(usize, bool)> {
+    let stride = pair_kind.stride();
+    let mut processed = 0usize;
+    while processed < budget {
+        let mut cursor = match active_buf.take() {
+            Some(c) => c,
+            None => match pop(buffers) {
+                Some(buf) => ActiveRunCursor { buf, run_idx: 0, run_offset: 0 },
+                None => return Ok((processed, true)),
+            },
+        };
+        runs.clear();
+        cursor.buf.runs(stride, runs)?;
+        let mut paused = false;
+        while cursor.run_idx < runs.len() {
+            let run = runs[cursor.run_idx];
+            if cursor.run_offset < run.rows {
+                let rem = budget.saturating_sub(processed);
+                if rem == 0 {
+                    paused = true;
+                    break;
+                }
+                let next_offset = dedup_run_simd(
+                    tier,
+                    seed,
+                    pair_kind,
+                    run,
+                    cursor.run_offset,
+                    rem,
+                    dedup,
+                    sink,
+                )?;
+                processed += next_offset - cursor.run_offset;
+                if next_offset < run.rows {
+                    cursor.run_offset = next_offset;
+                    paused = true;
+                    break;
+                }
+            }
+            cursor.run_idx += 1;
+            cursor.run_offset = 0;
+        }
+        runs.clear();
+        if paused {
+            *active_buf = Some(cursor);
+            return Ok((processed, false));
+        }
+    }
+    Ok((processed, active_buf.is_none() && buffers.is_empty()))
+}
+
 /// Advances one distinct-partition merge task by up to [`MERGE_DISTINCT_STEP_ROWS`] rows,
 /// dispatching chunk hashing, dedup probing, and rehashing via `dispatch(tier, ...)` while
 /// keeping allocations, spread placement, and locking outside `#[target_feature]`.
@@ -2867,6 +2602,7 @@ pub(super) fn step_distinct_task(
     spec: &GroupSpec,
     pd: PartDistinctSpec,
     distinct_part: Partitioning,
+    seed: u64,
     target: &DistinctMergeTarget,
     scratch: &mut Option<Box<PartDistinctScratch, QdbAllocator>>,
     worker_id: usize,
@@ -2904,14 +2640,17 @@ pub(super) fn step_distinct_task(
 
         let next_prior = distinct_part.prior_bits + distinct_part.bits;
         let mut chosen_sub: Option<(Partitioning, Spread)> = None;
+        let mut probed_unique: Option<usize> = None;
         if total_rows > RESPLIT_MIN_ROWS && next_prior + 3 <= 60 {
             let probe_unique = probe_partition_unique(
                 tier,
+                seed,
                 pair_kind,
                 &mut task.buffers,
                 &mut dedup,
                 &mut task.runs,
             )?;
+            probed_unique = Some(probe_unique);
             if probe_unique > RESPLIT_PROBE_MIN_UNIQUE {
                 let sub_bits = (total_rows / 16_384)
                     .next_power_of_two()
@@ -2926,6 +2665,7 @@ pub(super) fn step_distinct_task(
                     let mut sub_spread = Spread::of_partitions(sub, allocator)?;
                     resplit_buffers_simd(
                         tier,
+                        seed,
                         pair_kind,
                         sub,
                         &mut task.buffers,
@@ -2939,111 +2679,96 @@ pub(super) fn step_distinct_task(
         if let Some((sub, sub_spread)) = chosen_sub {
             task.sub = Some((sub, sub_spread, 0));
         } else {
-            dedup.reset(total_rows.min(65_536))?;
+            // M4: when probe skipped resplit, size the initial table to 4x probed unique count.
+            let initial_cap = match probed_unique {
+                Some(u) => u.saturating_mul(4).clamp(2_048, 65_536),
+                None => total_rows.min(65_536),
+            };
+            dedup.reset(initial_cap)?;
         }
         task.dedup = Some(dedup);
         task.key_counts = key_counts.take();
         task.initialized = true;
     }
 
+    let mut direct_guard = match direct {
+        Some(d) => {
+            let slot = worker_id % d.worker_counts.len();
+            let mut guard = d.worker_counts[slot]
+                .lock()
+                .map_err(|_| KernelError::invalid("distinct worker counts poisoned"))?;
+            if guard.len() != d.num_groups {
+                guard.resize(d.num_groups, 0u64)?;
+            }
+            Some(guard)
+        }
+        None => None,
+    };
+    let mut sink = match (direct, direct_guard.as_mut()) {
+        (Some(d), Some(guard)) => CountSink::Direct { lookup: &d.lookup, counts: &mut guard[..] },
+        _ => {
+            let kc = task
+                .key_counts
+                .as_mut()
+                .ok_or_else(|| KernelError::invalid("missing key count map"))?;
+            CountSink::Map(kc)
+        }
+    };
+    let dedup = task
+        .dedup
+        .as_mut()
+        .ok_or_else(|| KernelError::invalid("missing distinct dedup set"))?;
+
     let mut step_rows = 0usize;
     if let Some((sub, sub_spread, sub_idx)) = task.sub.as_mut() {
         let sub = *sub;
-        let dedup = task
-            .dedup
-            .as_mut()
-            .ok_or_else(|| KernelError::invalid("missing distinct dedup set"))?;
-        while *sub_idx < sub.count() {
-            task.sub_buffers.clear();
-            let sub_rows = sub_spread.take(sub, *sub_idx, stride, &mut task.sub_buffers)?;
-            *sub_idx += 1;
-            if sub_rows == 0 {
-                continue;
+        loop {
+            if task.active_buf.is_none() && task.sub_buffers.is_empty() {
+                if *sub_idx >= sub.count() {
+                    break;
+                }
+                let sub_rows = sub_spread.take(sub, *sub_idx, stride, &mut task.sub_buffers)?;
+                *sub_idx += 1;
+                if sub_rows == 0 {
+                    continue;
+                }
+                dedup.reset(sub_rows.min(65_536))?;
             }
-            dedup.reset(sub_rows.min(65_536))?;
-            if let Some(direct) = direct {
-                let slot = worker_id % direct.worker_counts.len();
-                let mut guard = direct.worker_counts[slot]
-                    .lock()
-                    .map_err(|_| KernelError::invalid("distinct worker counts poisoned"))?;
-                if guard.len() != direct.num_groups {
-                    guard.resize(direct.num_groups, 0u64)?;
-                }
-                let mut sink = CountSink::Direct { lookup: &direct.lookup, counts: &mut guard[..] };
-                while let Some(mut buf) = pop(&mut task.sub_buffers) {
-                    task.runs.clear();
-                    buf.runs(stride, &mut task.runs)?;
-                    for run in task.runs.iter() {
-                        dedup_run_simd(tier, pair_kind, *run, dedup, &mut sink)?;
-                    }
-                }
-            } else {
-                let kc = task
-                    .key_counts
-                    .as_mut()
-                    .ok_or_else(|| KernelError::invalid("missing key count map"))?;
-                let mut sink = CountSink::Map(kc);
-                while let Some(mut buf) = pop(&mut task.sub_buffers) {
-                    task.runs.clear();
-                    buf.runs(stride, &mut task.runs)?;
-                    for run in task.runs.iter() {
-                        dedup_run_simd(tier, pair_kind, *run, dedup, &mut sink)?;
-                    }
-                }
-            }
-            step_rows += sub_rows;
-            if *sub_idx < sub.count() && step_rows >= MERGE_DISTINCT_STEP_ROWS {
-                task.runs.clear();
+            let budget = MERGE_DISTINCT_STEP_ROWS.saturating_sub(step_rows);
+            let (done_rows, finished_sub) = drain_buffers_step(
+                tier,
+                seed,
+                pair_kind,
+                &mut task.sub_buffers,
+                &mut task.active_buf,
+                &mut task.runs,
+                dedup,
+                &mut sink,
+                budget,
+            )?;
+            step_rows += done_rows;
+            if !finished_sub || (*sub_idx < sub.count() && step_rows >= MERGE_DISTINCT_STEP_ROWS) {
                 return Ok(DistinctStepOutcome::NotDone);
             }
         }
         task.sub = None;
     } else {
-        let dedup = task
-            .dedup
-            .as_mut()
-            .ok_or_else(|| KernelError::invalid("missing distinct dedup set"))?;
-        if let Some(direct) = direct {
-            let slot = worker_id % direct.worker_counts.len();
-            let mut guard = direct.worker_counts[slot]
-                .lock()
-                .map_err(|_| KernelError::invalid("distinct worker counts poisoned"))?;
-            if guard.len() != direct.num_groups {
-                guard.resize(direct.num_groups, 0u64)?;
-            }
-            let mut sink = CountSink::Direct { lookup: &direct.lookup, counts: &mut guard[..] };
-            while let Some(mut buf) = pop(&mut task.buffers) {
-                task.runs.clear();
-                buf.runs(stride, &mut task.runs)?;
-                for run in task.runs.iter() {
-                    dedup_run_simd(tier, pair_kind, *run, dedup, &mut sink)?;
-                    step_rows += run.rows;
-                }
-                if !task.buffers.is_empty() && step_rows >= MERGE_DISTINCT_STEP_ROWS {
-                    task.runs.clear();
-                    return Ok(DistinctStepOutcome::NotDone);
-                }
-            }
-        } else {
-            let kc = task
-                .key_counts
-                .as_mut()
-                .ok_or_else(|| KernelError::invalid("missing key count map"))?;
-            let mut sink = CountSink::Map(kc);
-            while let Some(mut buf) = pop(&mut task.buffers) {
-                task.runs.clear();
-                buf.runs(stride, &mut task.runs)?;
-                for run in task.runs.iter() {
-                    dedup_run_simd(tier, pair_kind, *run, dedup, &mut sink)?;
-                    step_rows += run.rows;
-                }
-                if !task.buffers.is_empty() && step_rows >= MERGE_DISTINCT_STEP_ROWS {
-                    task.runs.clear();
-                    return Ok(DistinctStepOutcome::NotDone);
-                }
-            }
+        let (_, finished) = drain_buffers_step(
+            tier,
+            seed,
+            pair_kind,
+            &mut task.buffers,
+            &mut task.active_buf,
+            &mut task.runs,
+            dedup,
+            &mut sink,
+            MERGE_DISTINCT_STEP_ROWS,
+        )?;
+        if !finished {
+            return Ok(DistinctStepOutcome::NotDone);
         }
     }
+    drop(direct_guard);
 
     task.runs.clear();
     if let DistinctMergeTarget::Spread(spread_merge) = target {
@@ -3090,6 +2815,7 @@ mod tests {
             vals[i] = ((i as i64) - 128) as u64 ^ 0xDEAD_BEEF_CAFE_BABE;
         }
         struct CheckHash<'a> {
+            seed: u64,
             keys: &'a [u64; CHUNK],
             vals: &'a [u64; CHUNK],
         }
@@ -3099,15 +2825,26 @@ mod tests {
             #[inline(always)]
             fn run<S: IsaSimd>(self, _simd: S) -> [u64; CHUNK] {
                 let mut hashes = [0u64; CHUNK];
-                hash_pairs_chunk(self.keys, self.vals, &mut hashes, CHUNK);
+                hash_pairs(self.seed, self.keys, self.vals, &mut hashes, CHUNK);
                 hashes
             }
         }
-        let expected: [u64; CHUNK] = std::array::from_fn(|i| hash_pair_scalar(keys[i], vals[i]));
-        for &isa in Isa::ALL {
-            if let Ok(tier) = Tier::new(isa) {
-                let got = dispatch(tier, CheckHash { keys: &keys, vals: &vals });
-                assert_eq!(got, expected, "pair hash mismatch on tier {tier:?}");
+        for seed in [
+            COLUMNS_SEED,
+            0x0123_4567_89AB_CDEF,
+            0xFEDC_BA98_7654_3210,
+            next_execution_seed(),
+        ] {
+            let expected: [u64; CHUNK] =
+                std::array::from_fn(|i| hash_pair_scalar(seed, keys[i], vals[i]));
+            for &isa in Isa::ALL {
+                if let Ok(tier) = Tier::new(isa) {
+                    let got = dispatch(tier, CheckHash { seed, keys: &keys, vals: &vals });
+                    assert_eq!(
+                        got, expected,
+                        "pair hash mismatch on tier {tier:?} seed={seed:#x}"
+                    );
+                }
             }
         }
     }
@@ -3117,6 +2854,7 @@ mod tests {
         let tas = TestAllocatorState::new();
         let alloc = tas.allocator();
         let tier = Tier::detect();
+        let seed = 0xCAFE_BABE_1234_5678u64;
         {
             let mut set64 = DedupSet64::new(i64::MIN as u64, &alloc);
             set64.reset(16).unwrap();
@@ -3124,9 +2862,9 @@ mod tests {
             for g in [0u64, 229, i32::MIN as i64 as u64, i64::MIN as u64, u64::MAX] {
                 for v in 0..400i64 {
                     if set64.is_full(1) {
-                        set64.grow(tier, 1).unwrap();
+                        set64.grow(tier, seed, 1).unwrap();
                     }
-                    let h = hash_pair_scalar(g, v as u64);
+                    let h = hash_pair_scalar(seed, g, v as u64);
                     assert!(set64.insert(g, v as u64, h));
                     assert!(!set64.insert(g, v as u64, h));
                     inserted += 1;
@@ -3140,10 +2878,10 @@ mod tests {
             for g in [0u64, 229, i32::MIN as i64 as u64] {
                 for v in -200..200i32 {
                     if set32.is_full(1) {
-                        set32.grow(tier, 1).unwrap();
+                        set32.grow(tier, seed, 1).unwrap();
                     }
                     let val = v as u32 as u64;
-                    let h = hash_pair_scalar(g, val);
+                    let h = hash_pair_scalar(seed, g, val);
                     assert!(set32.insert(g, val, h));
                     assert!(!set32.insert(g, val, h));
                     inserted32 += 1;
@@ -3229,7 +2967,11 @@ mod tests {
                 let mut map = KeyCountMap::new(&alloc);
                 map.reset(8).unwrap();
                 let mut sink = CountSink::Map(&mut map);
-                dedup_run_simd(tier, pair_kind, run, &mut dedup, &mut sink).unwrap();
+                let next = dedup_run_simd(
+                    tier, seed, pair_kind, run, 0, total_rows, &mut dedup, &mut sink,
+                )
+                .unwrap();
+                assert_eq!(next, total_rows);
                 assert_eq!(dedup.len(), num_keys * vals_per_key);
                 assert_eq!(map.len, num_keys);
                 let mut total_counted = 0u64;
@@ -3329,10 +3071,17 @@ mod tests {
 
                     // Map sink starting from buckets.len() == 0 (triggers both GrowDedup and
                     // GrowKeyCounts at offset 0 AND again together at offset 768).
+                    let seed = 0x1122_3344_5566_7788u64;
                     let mut dedup = DedupSet::new(pd, &alloc);
                     let mut map = KeyCountMap::new(&alloc);
                     let mut sink = CountSink::Map(&mut map);
-                    dedup_run_simd(tier, pair_kind, run, &mut dedup, &mut sink).unwrap();
+                    assert_eq!(
+                        dedup_run_simd(
+                            tier, seed, pair_kind, run, 0, total_rows, &mut dedup, &mut sink
+                        )
+                        .unwrap(),
+                        total_rows
+                    );
                     assert_eq!(dedup.len(), unique_rows);
                     assert_eq!(map.len, unique_rows);
                     let mut total_count = 0u64;
@@ -3378,8 +3127,20 @@ mod tests {
                     let mut dedup_direct = DedupSet::new(pd, &alloc);
                     let mut direct_sink =
                         CountSink::Direct { lookup: &lookup, counts: &mut counts };
-                    dedup_run_simd(tier, pair_kind, run, &mut dedup_direct, &mut direct_sink)
-                        .unwrap();
+                    assert_eq!(
+                        dedup_run_simd(
+                            tier,
+                            seed,
+                            pair_kind,
+                            run,
+                            0,
+                            total_rows,
+                            &mut dedup_direct,
+                            &mut direct_sink,
+                        )
+                        .unwrap(),
+                        total_rows
+                    );
                     assert_eq!(dedup_direct.len(), unique_rows);
                     assert!(counts.iter().all(|&c| c == 1));
                 }
@@ -3411,7 +3172,16 @@ mod tests {
                     let mut dedup = DedupSet::new(pd64, &alloc);
                     let mut map = KeyCountMap::new(&alloc);
                     let mut sink = CountSink::Map(&mut map);
-                    let res = dedup_run_simd(tier, PairKind::K64V64, run, &mut dedup, &mut sink);
+                    let res = dedup_run_simd(
+                        tier,
+                        COLUMNS_SEED,
+                        PairKind::K64V64,
+                        run,
+                        0,
+                        rows,
+                        &mut dedup,
+                        &mut sink,
+                    );
                     if let Err(err) = res {
                         assert!(err.is_out_of_memory(), "expected OOM, got {err:?}");
                         saw_oom = true;
@@ -3428,14 +3198,14 @@ mod tests {
             {
                 let mut set64 = DedupSet64::new(i64::MIN as u64, &alloc);
                 set64.reset(16).unwrap();
-                assert!(set64.insert(1, 2, hash_pair_scalar(1, 2)));
+                assert!(set64.insert(1, 2, hash_pair_scalar(COLUMNS_SEED, 1, 2)));
                 assert_eq!(set64.len, 1);
                 assert!(set64.reset(100_000).unwrap_err().is_out_of_memory());
                 assert_eq!(set64.len, 0);
 
                 let mut set32 = DedupSetPacked64::new(i32::MIN as u32 as u64, &alloc);
                 set32.reset(16).unwrap();
-                assert!(set32.insert(1, 2, hash_pair_scalar(1, 2)));
+                assert!(set32.insert(1, 2, hash_pair_scalar(COLUMNS_SEED, 1, 2)));
                 assert_eq!(set32.len, 1);
                 assert!(set32.reset(100_000).unwrap_err().is_out_of_memory());
                 assert_eq!(set32.len, 0);
@@ -3448,8 +3218,14 @@ mod tests {
                 assert_eq!(kv.len, 0);
 
                 // Verify overflow guard in grow() returns OOM cleanly.
-                assert!(set64.grow(tier, usize::MAX).unwrap_err().is_out_of_memory());
-                assert!(set32.grow(tier, usize::MAX).unwrap_err().is_out_of_memory());
+                assert!(set64
+                    .grow(tier, COLUMNS_SEED, usize::MAX)
+                    .unwrap_err()
+                    .is_out_of_memory());
+                assert!(set32
+                    .grow(tier, COLUMNS_SEED, usize::MAX)
+                    .unwrap_err()
+                    .is_out_of_memory());
                 assert!(kv.grow(tier, usize::MAX).unwrap_err().is_out_of_memory());
             }
             assert_eq!(tas.rss_mem_used(), 0);
@@ -3500,9 +3276,16 @@ mod tests {
                 let mut buffers = write_pairs_into_buffers(pair_kind, &pairs, 1_111, &alloc);
                 let mut dedup = DedupSet::new(pd, &alloc);
                 let mut runs = AcVec::new_in(alloc.clone());
-                let unique =
-                    probe_partition_unique(tier, pair_kind, &mut buffers, &mut dedup, &mut runs)
-                        .unwrap();
+                let seed = 0xAABB_CCDD_EEFF_0011u64;
+                let unique = probe_partition_unique(
+                    tier,
+                    seed,
+                    pair_kind,
+                    &mut buffers,
+                    &mut dedup,
+                    &mut runs,
+                )
+                .unwrap();
                 assert_eq!(unique, RESPLIT_PROBE_ROWS);
             }
         }
@@ -3536,8 +3319,10 @@ mod tests {
             let mut buffers = write_pairs_into_buffers(pair_kind, &pairs, CHUNK + 19, &alloc);
             let mut sub_spread = Spread::of_partitions(sub, &alloc).unwrap();
             let mut runs = AcVec::new_in(alloc.clone());
+            let seed = 0xAABB_CCDD_EEFF_0011u64;
             resplit_buffers_simd(
                 tier,
+                seed,
                 pair_kind,
                 sub,
                 &mut buffers,
@@ -3561,7 +3346,7 @@ mod tests {
                             let addr = run.start as u64 + (row * stride) as u64;
                             // SAFETY: `addr` lies inside `run`.
                             let (k, v) = unsafe { pair_kind.read(addr) };
-                            assert_eq!(sub.of(hash_pair_scalar(k, v)), p);
+                            assert_eq!(sub.of(hash_pair_scalar(seed, k, v)), p);
                             seen.push((k, v));
                         }
                     }
@@ -3629,6 +3414,7 @@ mod tests {
             let buffers = write_pairs_into_buffers(pair_kind, &pairs, total_rows / 2, &alloc);
             let mut task = ActiveDistinctTask::new(buffers, &alloc);
             let mut scratch = None;
+            let seed = next_execution_seed();
             let mut steps = 0usize;
             loop {
                 steps += 1;
@@ -3637,6 +3423,7 @@ mod tests {
                     &spec,
                     pd,
                     distinct_part,
+                    seed,
                     &target,
                     &mut scratch,
                     0,
@@ -3679,6 +3466,7 @@ mod tests {
                 &spec,
                 pd,
                 distinct_part,
+                seed,
                 &spread_target,
                 &mut scratch,
                 0,
@@ -4770,6 +4558,187 @@ mod tests {
                     "same-row tie-break mismatch for distinct_first={distinct_first}"
                 );
             }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn p1_55_execution_seed_breaks_adversarial_collisions_and_mid_run_pause_yields() {
+        use crate::kernel::agg::create::Function;
+        use crate::kernel::expr::types::SqlType;
+        use crate::kernel::group::AggregateCall;
+
+        // 1. Per-execution seed is non-constant and disperses crafted colliding pairs from
+        //    `new-live.md` H4 across all 256 partitions instead of concentrating in 1 partition.
+        let s1 = next_execution_seed();
+        let s2 = next_execution_seed();
+        assert_ne!(s1, s2, "consecutive executions must receive distinct seeds");
+        let part = Partitioning { prior_bits: 0, bits: 8 };
+        let mut unseeded_counts = [0usize; 256];
+        let mut seeded_counts = [0usize; 256];
+        for x in 60_000i64..64_096 {
+            let k = x as u64;
+            let v = ((x ^ 608_135_816i64).wrapping_mul(2_654_435_761i64)
+                ^ 8_966_834_075_229_276_655i64) as u64;
+            unseeded_counts[part.of(hash_pair_scalar(COLUMNS_SEED, k, v))] += 1;
+            seeded_counts[part.of(hash_pair_scalar(s1, k, v))] += 1;
+        }
+        let max_unseeded = *unseeded_counts.iter().max().unwrap();
+        let max_seeded = *seeded_counts.iter().max().unwrap();
+        assert!(
+            max_unseeded >= 3_500,
+            "sanity: crafted values should collide heavily under unseeded hash, got {max_unseeded}"
+        );
+        assert!(
+            max_seeded <= 100,
+            "seeded hash must disperse crafted pairs across partitions, got max={max_seeded}"
+        );
+
+        // 2. Cooperative mid-run pause inside a single giant RowBuffer + M4 resplit threshold
+        //    (`RESPLIT_PROBE_MIN_UNIQUE == 1_900` skips resplit on 1,000 repeating pairs).
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let tier = Tier::detect();
+        {
+            let calls = [AggregateCall {
+                function: Function::CountDistinct,
+                args: &[(1, SqlType::LONG)],
+                result: SqlType::LONG,
+                params: &[],
+                condition: None,
+                position: 0,
+            }];
+            let spec = GroupSpec::new(&[(0, SqlType::INT)], &calls, &alloc).unwrap();
+            let pd = spec.part_distinct.unwrap();
+            let pair_kind = PairKind::of(pd);
+            let num_groups = 10usize;
+            let vals_per_group = 100usize; // 1,000 unique pairs (< RESPLIT_PROBE_MIN_UNIQUE=1,900)
+            let total_rows = MERGE_DISTINCT_STEP_ROWS * 3 + 123;
+            let pairs: Vec<(u64, u64)> = (0..total_rows)
+                .map(|i| {
+                    let g = (i % num_groups) as u64;
+                    let v = ((i / num_groups) % vals_per_group + 1) as u64;
+                    (g, v)
+                })
+                .collect();
+            let buffers = write_pairs_into_buffers(pair_kind, &pairs, 0, &alloc);
+            assert_eq!(
+                buffers.len(),
+                1,
+                "expected single buffer for mid-run pause test"
+            );
+
+            let mut key_words: Vec<u32> = (0..num_groups as u32).collect();
+            let mut state_buf = vec![0u8; num_groups * spec.state_size];
+            let whole = GroupRun {
+                rows: num_groups,
+                keys: key_words.as_mut_ptr() as u64,
+                key_stride: size_of::<u32>(),
+                states: state_buf.as_mut_ptr() as u64,
+                state_stride: spec.state_size,
+            };
+            let direct = unsafe { DirectDistinctMerge::new(whole, pd, 1, &alloc).unwrap() };
+            let mut target =
+                DistinctMergeTarget::Direct(Box::try_new_in(direct, alloc.clone()).unwrap());
+            let mut task = ActiveDistinctTask::new(buffers, &alloc);
+            let mut scratch = None;
+            let mut yields = 0usize;
+            loop {
+                match step_distinct_task(
+                    &mut task,
+                    &spec,
+                    pd,
+                    part,
+                    s1,
+                    &target,
+                    &mut scratch,
+                    0,
+                    tier,
+                    &alloc,
+                )
+                .unwrap()
+                {
+                    DistinctStepOutcome::NotDone => {
+                        // M4: 1,000 unique pairs <= 1,900 must NOT resplit.
+                        assert!(task.sub.is_none(), "low-unique partition must not resplit");
+                        yields += 1;
+                    }
+                    DistinctStepOutcome::Done => break,
+                }
+            }
+            assert!(
+                yields >= 3,
+                "single-buffer run of 3x step quantum must yield >= 3 times, got {yields}"
+            );
+            if let DistinctMergeTarget::Direct(ref mut d) = target {
+                unsafe { d.fold_into_whole(whole, pd).unwrap() };
+            }
+            for g in 0..num_groups {
+                let set = unsafe {
+                    ((whole.state(g) + pd.state_offset) as *const Set<i64>).read_unaligned()
+                };
+                assert_eq!(set.counted_value(), vals_per_group);
+            }
+        }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn m6_key_to_group_array_exceeds_1m_cap_and_l6_rejects_unknown_key() {
+        let tas = TestAllocatorState::new();
+        let alloc = tas.allocator();
+        let tier = Tier::detect();
+        {
+            // M6: 200,000 dense groups spanning > 1,048,576 (`1 << 20`) must stay `KeyToGroup::Array`.
+            let n = 200_000usize;
+            let keys: Vec<i32> = (0..n).map(|i| (i as i32) * 6).collect(); // span = 1,199,994 > 1M
+            let whole = GroupRun {
+                rows: n,
+                keys: keys.as_ptr() as u64,
+                key_stride: size_of::<i32>(),
+                states: 0,
+                state_stride: 0,
+            };
+            let lookup = unsafe { KeyToGroup::build(whole, KeyForm::Word32, &alloc).unwrap() };
+            assert!(
+                matches!(lookup, KeyToGroup::Array { .. }),
+                "expected uncapped KeyToGroup::Array above 1M span"
+            );
+            assert_eq!(lookup.lookup(0), Some(0));
+            assert_eq!(lookup.lookup((199_999 * 6) as u64), Some(199_999));
+            assert_eq!(lookup.lookup(1), None);
+
+            // L6: unknown group key during CountSink::Direct must return Err instead of silently dropping.
+            let pd = PartDistinctSpec {
+                agg_index: 0,
+                input_index: 1,
+                condition_index: None,
+                state_offset: 0,
+                value_kind: DistinctValueKind::I32,
+                key_form: KeyForm::Word32,
+                pair_stride: 8,
+            };
+            let mut raw = vec![0u8; 8];
+            unsafe { PairKind::K32V32.write(raw.as_mut_ptr() as u64, 1, 99) };
+            let run = RowRun { start: raw.as_ptr(), rows: 1 };
+            let mut dedup = DedupSet::new(pd, &alloc);
+            dedup.reset(16).unwrap();
+            let mut counts = vec![0u64; n];
+            let mut sink = CountSink::Direct { lookup: &lookup, counts: &mut counts };
+            assert!(
+                dedup_run_simd(
+                    tier,
+                    next_execution_seed(),
+                    PairKind::K32V32,
+                    run,
+                    0,
+                    1,
+                    &mut dedup,
+                    &mut sink,
+                )
+                .is_err(),
+                "unknown group key must return Err"
+            );
         }
         assert_eq!(tas.rss_mem_used(), 0);
     }

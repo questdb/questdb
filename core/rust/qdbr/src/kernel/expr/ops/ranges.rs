@@ -709,233 +709,33 @@ fn run_doubles_bound<const COL: usize, const TEST: u8>(
     run_doubles(cx, args, out, COL, Test::from_u8(TEST))
 }
 
-macro_rules! bound_pair {
-    ($fn_path:ident, $stored:ident, $compared:ident) => {
+macro_rules! bound_entries {
+    ($fn_path:ident $(<$($ty:ty),*>)?, $stored:ident, $compared:ident) => {
         [
-            (
-                $fn_path::<0, 0> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 0,
-                    test: Test::Equal,
-                },
-            ),
-            (
-                $fn_path::<0, 1> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 0,
-                    test: Test::NotEqual,
-                },
-            ),
-            (
-                $fn_path::<0, 2> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 0,
-                    test: Test::Less,
-                },
-            ),
-            (
-                $fn_path::<0, 3> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 0,
-                    test: Test::AtMost,
-                },
-            ),
-            (
-                $fn_path::<0, 4> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 0,
-                    test: Test::Greater,
-                },
-            ),
-            (
-                $fn_path::<0, 5> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 0,
-                    test: Test::AtLeast,
-                },
-            ),
-            (
-                $fn_path::<1, 0> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 1,
-                    test: Test::Equal,
-                },
-            ),
-            (
-                $fn_path::<1, 1> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 1,
-                    test: Test::NotEqual,
-                },
-            ),
-            (
-                $fn_path::<1, 2> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 1,
-                    test: Test::Less,
-                },
-            ),
-            (
-                $fn_path::<1, 3> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 1,
-                    test: Test::AtMost,
-                },
-            ),
-            (
-                $fn_path::<1, 4> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 1,
-                    test: Test::Greater,
-                },
-            ),
-            (
-                $fn_path::<1, 5> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 1,
-                    test: Test::AtLeast,
-                },
-            ),
+            bound_entries!(@one $fn_path $(<$($ty),*>)?, $stored, $compared, 0, 0, Equal),
+            bound_entries!(@one $fn_path $(<$($ty),*>)?, $stored, $compared, 0, 1, NotEqual),
+            bound_entries!(@one $fn_path $(<$($ty),*>)?, $stored, $compared, 0, 2, Less),
+            bound_entries!(@one $fn_path $(<$($ty),*>)?, $stored, $compared, 0, 3, AtMost),
+            bound_entries!(@one $fn_path $(<$($ty),*>)?, $stored, $compared, 0, 4, Greater),
+            bound_entries!(@one $fn_path $(<$($ty),*>)?, $stored, $compared, 0, 5, AtLeast),
+            bound_entries!(@one $fn_path $(<$($ty),*>)?, $stored, $compared, 1, 0, Equal),
+            bound_entries!(@one $fn_path $(<$($ty),*>)?, $stored, $compared, 1, 1, NotEqual),
+            bound_entries!(@one $fn_path $(<$($ty),*>)?, $stored, $compared, 1, 2, Less),
+            bound_entries!(@one $fn_path $(<$($ty),*>)?, $stored, $compared, 1, 3, AtMost),
+            bound_entries!(@one $fn_path $(<$($ty),*>)?, $stored, $compared, 1, 4, Greater),
+            bound_entries!(@one $fn_path $(<$($ty),*>)?, $stored, $compared, 1, 5, AtLeast),
         ]
     };
-}
-
-macro_rules! bound_typed {
-    ($t:ty, $c:ty, $stored:ident, $compared:ident) => {
-        [
-            (
-                run_bound::<$t, $c, 0, 0> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 0,
-                    test: Test::Equal,
-                },
-            ),
-            (
-                run_bound::<$t, $c, 0, 1> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 0,
-                    test: Test::NotEqual,
-                },
-            ),
-            (
-                run_bound::<$t, $c, 0, 2> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 0,
-                    test: Test::Less,
-                },
-            ),
-            (
-                run_bound::<$t, $c, 0, 3> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 0,
-                    test: Test::AtMost,
-                },
-            ),
-            (
-                run_bound::<$t, $c, 0, 4> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 0,
-                    test: Test::Greater,
-                },
-            ),
-            (
-                run_bound::<$t, $c, 0, 5> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 0,
-                    test: Test::AtLeast,
-                },
-            ),
-            (
-                run_bound::<$t, $c, 1, 0> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 1,
-                    test: Test::Equal,
-                },
-            ),
-            (
-                run_bound::<$t, $c, 1, 1> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 1,
-                    test: Test::NotEqual,
-                },
-            ),
-            (
-                run_bound::<$t, $c, 1, 2> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 1,
-                    test: Test::Less,
-                },
-            ),
-            (
-                run_bound::<$t, $c, 1, 3> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 1,
-                    test: Test::AtMost,
-                },
-            ),
-            (
-                run_bound::<$t, $c, 1, 4> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 1,
-                    test: Test::Greater,
-                },
-            ),
-            (
-                run_bound::<$t, $c, 1, 5> as KernelFn,
-                BoundSpec {
-                    stored: StoredKind::$stored,
-                    compared: ComparedKind::$compared,
-                    column: 1,
-                    test: Test::AtLeast,
-                },
-            ),
-        ]
+    (@one $fn_path:ident $(<$($ty:ty),*>)?, $stored:ident, $compared:ident, $col:literal, $t:literal, $test:ident) => {
+        (
+            $fn_path::<$($($ty,)*)? $col, $t> as KernelFn,
+            BoundSpec {
+                stored: StoredKind::$stored,
+                compared: ComparedKind::$compared,
+                column: $col,
+                test: Test::$test,
+            },
+        )
     };
 }
 
@@ -943,20 +743,20 @@ macro_rules! bound_typed {
 /// [`bound_spec`] read from this single static table so function-pointer lookup is exact across
 /// codegen units.
 static KERNELS: [[(KernelFn, BoundSpec); 12]; 14] = [
-    bound_typed!(i8, i32, Byte, Int),
-    bound_typed!(i16, i32, Short, Int),
-    bound_typed!(i32, i32, Int, Int),
-    bound_typed!(i8, i64, Byte, Long),
-    bound_typed!(i16, i64, Short, Long),
-    bound_typed!(i32, i64, Int, Long),
-    bound_typed!(i64, i64, Long, Long),
-    bound_typed!(u32, u32, Ipv4, Ipv4),
-    bound_typed!(i8, f64, Byte, Double),
-    bound_typed!(i16, f64, Short, Double),
-    bound_typed!(i32, f64, Int, Double),
-    bound_typed!(i64, f64, Long, Double),
-    bound_typed!(f32, f64, Float, Double),
-    bound_pair!(run_doubles_bound, Double, Double),
+    bound_entries!(run_bound<i8, i32>, Byte, Int),
+    bound_entries!(run_bound<i16, i32>, Short, Int),
+    bound_entries!(run_bound<i32, i32>, Int, Int),
+    bound_entries!(run_bound<i8, i64>, Byte, Long),
+    bound_entries!(run_bound<i16, i64>, Short, Long),
+    bound_entries!(run_bound<i32, i64>, Int, Long),
+    bound_entries!(run_bound<i64, i64>, Long, Long),
+    bound_entries!(run_bound<u32, u32>, Ipv4, Ipv4),
+    bound_entries!(run_bound<i8, f64>, Byte, Double),
+    bound_entries!(run_bound<i16, f64>, Short, Double),
+    bound_entries!(run_bound<i32, f64>, Int, Double),
+    bound_entries!(run_bound<i64, f64>, Long, Double),
+    bound_entries!(run_bound<f32, f64>, Float, Double),
+    bound_entries!(run_doubles_bound, Double, Double),
 ];
 
 /// A resolved single-column integer comparison test ready for direct SIMD bitmask or in-place

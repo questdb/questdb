@@ -129,6 +129,33 @@ impl Apart {
         starts.rows().len() * 2 < count
     }
 
+    /// Iterates `0..rows` in [`CHUNK`]-row batches, updates `self.sample`, places target row
+    /// addresses in `partitions`, and invokes `emit` to write each chunk's scattered rows.
+    #[inline(always)]
+    fn scatter_chunks(
+        &mut self,
+        hash_chunks: &[crate::kernel::simd::Words],
+        rows: usize,
+        row_size: usize,
+        partitioning: Partitioning,
+        partitions: &mut Spread,
+        mut emit: impl FnMut(Tier, usize, usize, usize, &[u64; CHUNK], &[u64]) -> KernelResult<()>,
+    ) -> KernelResult<()> {
+        let mut targets = [0u64; CHUNK];
+        for first in (0..rows).step_by(CHUNK) {
+            let count = CHUNK.min(rows - first);
+            let chunk_idx = first / CHUNK;
+            let hashes = hash_chunks
+                .get(chunk_idx)
+                .ok_or_else(|| KernelError::invalid("rows without their hashes"))?;
+            self.sample.add_dedup_runs(self.tier, &hashes.0, count);
+            let dsts = targets.get_mut(..count).unwrap_or_default();
+            partitions.place(partitioning, &hashes.0, row_size, dsts)?;
+            emit(self.tier, first, count, chunk_idx, &hashes.0, dsts)?;
+        }
+        Ok(())
+    }
+
     /// Fast direct key-only scatter for 0-aggregate `Pass::Skip` batches (such as ClickBench Q05
     /// `COUNT(DISTINCT UserID)`), bypassing per-chunk run detection, range vectors, and `fill_rows`.
     ///
@@ -154,89 +181,72 @@ impl Apart {
         let layout = &spec.key()?.layout;
 
         if keys.form() == KeyForm::Word64 && row_size == 8 {
-            let hash_chunks = keys.hash_chunks();
             let word_chunks = keys.chunks();
-            let mut targets = [0u64; CHUNK];
-            for first in (0..rows).step_by(CHUNK) {
-                let count = CHUNK.min(rows - first);
-                let chunk_idx = first / CHUNK;
-                let hashes = hash_chunks
-                    .get(chunk_idx)
-                    .ok_or_else(|| KernelError::invalid("rows without their hashes"))?;
-                let words = word_chunks
-                    .get(chunk_idx)
-                    .ok_or_else(|| KernelError::invalid("rows without their keys"))?;
-                self.sample.add_dedup_runs(self.tier, &hashes.0, count);
-                let targets = targets.get_mut(..count).unwrap_or_default();
-                partitions.place(partitioning, &hashes.0, row_size, targets)?;
-                // SAFETY: `targets` holds `count` writable 8-byte rows.
-                unsafe { scatter_word64_0(self.tier, &words.0[..count], targets) };
-            }
-            return Ok(());
+            return self.scatter_chunks(
+                keys.hash_chunks(),
+                rows,
+                row_size,
+                partitioning,
+                partitions,
+                |tier, _, count, chunk_idx, _, dsts| {
+                    let words = word_chunks
+                        .get(chunk_idx)
+                        .ok_or_else(|| KernelError::invalid("rows without their keys"))?;
+                    // SAFETY: `dsts` holds `count` writable 8-byte rows.
+                    unsafe { scatter_word64_0(tier, &words.0[..count], dsts) };
+                    Ok(())
+                },
+            );
         }
         if keys.form() == KeyForm::Word32 && row_size >= 8 {
-            let hash_chunks = keys.hash_chunks();
             let word_chunks = keys.chunks();
-            let mut targets = [0u64; CHUNK];
-            for first in (0..rows).step_by(CHUNK) {
-                let count = CHUNK.min(rows - first);
-                let chunk_idx = first / CHUNK;
-                let hashes = hash_chunks
-                    .get(chunk_idx)
-                    .ok_or_else(|| KernelError::invalid("rows without their hashes"))?;
-                let words = word_chunks
-                    .get(chunk_idx)
-                    .ok_or_else(|| KernelError::invalid("rows without their keys"))?;
-                self.sample.add_dedup_runs(self.tier, &hashes.0, count);
-                let targets = targets.get_mut(..count).unwrap_or_default();
-                partitions.place(partitioning, &hashes.0, row_size, targets)?;
-                // SAFETY: `targets` holds `count` writable rows of at least 8 bytes.
-                unsafe { scatter_word32_0(self.tier, &words.0[..count], targets) };
-            }
-            return Ok(());
+            return self.scatter_chunks(
+                keys.hash_chunks(),
+                rows,
+                row_size,
+                partitioning,
+                partitions,
+                |tier, _, count, chunk_idx, _, dsts| {
+                    let words = word_chunks
+                        .get(chunk_idx)
+                        .ok_or_else(|| KernelError::invalid("rows without their keys"))?;
+                    // SAFETY: `dsts` holds `count` writable rows of at least 8 bytes.
+                    unsafe { scatter_word32_0(tier, &words.0[..count], dsts) };
+                    Ok(())
+                },
+            );
         }
         if keys.form() == KeyForm::Hash && is_pair(layout) && row_size >= 32 {
             keys.read_pairs(layout, self.tier)?;
-            let hash_chunks = keys.hash_chunks();
             let pairs = keys.pairs();
-            let mut targets = [0u64; CHUNK];
-            for first in (0..rows).step_by(CHUNK) {
-                let count = CHUNK.min(rows - first);
-                let hashes = hash_chunks
-                    .get(first / CHUNK)
-                    .ok_or_else(|| KernelError::invalid("rows without their hashes"))?;
-                self.sample.add_dedup_runs(self.tier, &hashes.0, count);
-                let targets = targets.get_mut(..count).unwrap_or_default();
-                partitions.place(partitioning, &hashes.0, row_size, targets)?;
-                // SAFETY: `targets` holds `count` writable rows of at least 32 bytes.
-                unsafe {
-                    scatter_pair_0(
-                        self.tier,
-                        &hashes.0[..count],
-                        &pairs[first..first + count],
-                        targets,
-                    );
-                }
-            }
-            return Ok(());
+            return self.scatter_chunks(
+                keys.hash_chunks(),
+                rows,
+                row_size,
+                partitioning,
+                partitions,
+                |tier, first, count, _, hashes, dsts| {
+                    // SAFETY: `dsts` holds `count` writable rows of at least 32 bytes.
+                    unsafe {
+                        scatter_pair_0(tier, &hashes[..count], &pairs[first..first + count], dsts);
+                    }
+                    Ok(())
+                },
+            );
         }
 
-        let hash_chunks = keys.hash_chunks();
-        let mut targets = [0u64; CHUNK];
-        for first in (0..rows).step_by(CHUNK) {
-            let count = CHUNK.min(rows - first);
-            let hashes = hash_chunks
-                .get(first / CHUNK)
-                .ok_or_else(|| KernelError::invalid("rows without their hashes"))?;
-            self.sample.add_dedup_runs(self.tier, &hashes.0, count);
-            let targets = targets.get_mut(..count).unwrap_or_default();
-            partitions.place(partitioning, &hashes.0, row_size, targets)?;
-            let at: [u32; CHUNK] = std::array::from_fn(|i| (first + i) as u32);
-            let at = at.get(..count).unwrap_or_default();
-            // SAFETY: `targets` holds `count` newly placed rows with room for keys.
-            unsafe { keys.store(layout, at, targets, Some(texts)) }?;
-        }
-        Ok(())
+        self.scatter_chunks(
+            keys.hash_chunks(),
+            rows,
+            row_size,
+            partitioning,
+            partitions,
+            |_, first, count, _, _, dsts| {
+                let at: [u32; CHUNK] = std::array::from_fn(|i| (first + i) as u32);
+                // SAFETY: `dsts` holds `count` newly placed rows with room for keys.
+                unsafe { keys.store(layout, &at[..count], dsts, Some(texts)) }
+            },
+        )
     }
 
     /// Places `rows` compact argument rows into `arg_partitions`, writes keys (preserving inline
@@ -266,84 +276,78 @@ impl Apart {
         keys.hash(self.tier)?;
         // SAFETY: forwarded to the caller.
         unsafe { inputs.load_all_inputs(spec, input) }?;
-        let hash_chunks = keys.hash_chunks();
-        let word_chunks = keys.chunks();
         let fields = &arg_row.fields[..];
         let row_size = arg_row.row_size;
         let layout = &spec.key()?.layout;
 
         // Fast fused Word32 + 0 arg columns path (e.g. ClickBench Q36 `ClientIP, COUNT(*)`).
         if keys.form() == KeyForm::Word32 && fields.is_empty() && row_size >= 8 {
-            let mut targets = [0u64; CHUNK];
-            for first in (0..rows).step_by(CHUNK) {
-                let count = CHUNK.min(rows - first);
-                let chunk_idx = first / CHUNK;
-                let hashes = hash_chunks
-                    .get(chunk_idx)
-                    .ok_or_else(|| KernelError::invalid("rows without their hashes"))?;
-                let words = word_chunks
-                    .get(chunk_idx)
-                    .ok_or_else(|| KernelError::invalid("rows without their keys"))?;
-                self.sample.add_dedup_runs(self.tier, &hashes.0, count);
-                let targets = targets.get_mut(..count).unwrap_or_default();
-                arg_partitions.place(partitioning, &hashes.0, row_size, targets)?;
-                // SAFETY: `targets` holds `count` writable rows of at least 8 bytes.
-                unsafe { scatter_word32_0(self.tier, &words.0[..count], targets) };
-            }
-            return Ok(());
+            let word_chunks = keys.chunks();
+            return self.scatter_chunks(
+                keys.hash_chunks(),
+                rows,
+                row_size,
+                partitioning,
+                arg_partitions,
+                |tier, _, count, chunk_idx, _, dsts| {
+                    let words = word_chunks
+                        .get(chunk_idx)
+                        .ok_or_else(|| KernelError::invalid("rows without their keys"))?;
+                    // SAFETY: `dsts` holds `count` writable rows of at least 8 bytes.
+                    unsafe { scatter_word32_0(tier, &words.0[..count], dsts) };
+                    Ok(())
+                },
+            );
         }
 
         // Fast fused Word64 paths: write key + 0, 1, 2, or packed 8-byte arg columns in one store
         // per row without reloading the target address buffer.
         if keys.form() == KeyForm::Word64 && spec.key_size() == 8 {
+            let word_chunks = keys.chunks();
             if fields.is_empty() {
-                let mut targets = [0u64; CHUNK];
-                for first in (0..rows).step_by(CHUNK) {
-                    let count = CHUNK.min(rows - first);
-                    let chunk_idx = first / CHUNK;
-                    let hashes = hash_chunks
-                        .get(chunk_idx)
-                        .ok_or_else(|| KernelError::invalid("rows without their hashes"))?;
-                    let words = word_chunks
-                        .get(chunk_idx)
-                        .ok_or_else(|| KernelError::invalid("rows without their keys"))?;
-                    self.sample.add_dedup_runs(self.tier, &hashes.0, count);
-                    let targets = targets.get_mut(..count).unwrap_or_default();
-                    arg_partitions.place(partitioning, &hashes.0, row_size, targets)?;
-                    // SAFETY: `targets` holds `count` writable 8-byte rows.
-                    unsafe { scatter_word64_0(self.tier, &words.0[..count], targets) };
-                }
-                return Ok(());
+                return self.scatter_chunks(
+                    keys.hash_chunks(),
+                    rows,
+                    row_size,
+                    partitioning,
+                    arg_partitions,
+                    |tier, _, count, chunk_idx, _, dsts| {
+                        let words = word_chunks
+                            .get(chunk_idx)
+                            .ok_or_else(|| KernelError::invalid("rows without their keys"))?;
+                        // SAFETY: `dsts` holds `count` writable 8-byte rows.
+                        unsafe { scatter_word64_0(tier, &words.0[..count], dsts) };
+                        Ok(())
+                    },
+                );
             }
             if fields.len() == 1 && fields[0].offset == 8 && fields[0].width == 8 {
                 if let Some(v0) = inputs.arg_vector(spec, 0) {
                     if !v0.is_scalar() && !v0.is_compact() {
                         let vals0: &[u64] = v0.values()?;
                         if vals0.len() >= rows {
-                            let mut targets = [0u64; CHUNK];
-                            for first in (0..rows).step_by(CHUNK) {
-                                let count = CHUNK.min(rows - first);
-                                let chunk_idx = first / CHUNK;
-                                let hashes = hash_chunks.get(chunk_idx).ok_or_else(|| {
-                                    KernelError::invalid("rows without their hashes")
-                                })?;
-                                let words = word_chunks.get(chunk_idx).ok_or_else(|| {
-                                    KernelError::invalid("rows without their keys")
-                                })?;
-                                self.sample.add_dedup_runs(self.tier, &hashes.0, count);
-                                let targets = targets.get_mut(..count).unwrap_or_default();
-                                arg_partitions.place(partitioning, &hashes.0, row_size, targets)?;
-                                // SAFETY: `targets` holds `count` writable 16-byte rows.
-                                unsafe {
-                                    scatter_word64_1x8(
-                                        self.tier,
-                                        &words.0[..count],
-                                        &vals0[first..first + count],
-                                        targets,
-                                    );
-                                }
-                            }
-                            return Ok(());
+                            return self.scatter_chunks(
+                                keys.hash_chunks(),
+                                rows,
+                                row_size,
+                                partitioning,
+                                arg_partitions,
+                                |tier, first, count, chunk_idx, _, dsts| {
+                                    let words = word_chunks.get(chunk_idx).ok_or_else(|| {
+                                        KernelError::invalid("rows without their keys")
+                                    })?;
+                                    // SAFETY: `dsts` holds `count` writable 16-byte rows.
+                                    unsafe {
+                                        scatter_word64_1x8(
+                                            tier,
+                                            &words.0[..count],
+                                            &vals0[first..first + count],
+                                            dsts,
+                                        );
+                                    }
+                                    Ok(())
+                                },
+                            );
                         }
                     }
                 }
@@ -352,35 +356,33 @@ impl Apart {
                 if let Some((packed, n_packed)) =
                     collect_packed8_args(spec, inputs, fields, 8, rows)?
                 {
-                    let mut targets = [0u64; CHUNK];
-                    for first in (0..rows).step_by(CHUNK) {
-                        let count = CHUNK.min(rows - first);
-                        let chunk_idx = first / CHUNK;
-                        let hashes = hash_chunks
-                            .get(chunk_idx)
-                            .ok_or_else(|| KernelError::invalid("rows without their hashes"))?;
-                        let words = word_chunks
-                            .get(chunk_idx)
-                            .ok_or_else(|| KernelError::invalid("rows without their keys"))?;
-                        self.sample.add_dedup_runs(self.tier, &hashes.0, count);
-                        let targets = targets.get_mut(..count).unwrap_or_default();
-                        arg_partitions.place(partitioning, &hashes.0, row_size, targets)?;
-                        let mut chunk_args = packed;
-                        for arg in chunk_args[..n_packed].iter_mut() {
-                            // SAFETY: `collect_packed8_args` validated `rows * arg.width` bytes.
-                            arg.ptr = unsafe { arg.ptr.add(first * arg.width as usize) };
-                        }
-                        // SAFETY: `targets` holds `count` writable 16-byte rows.
-                        unsafe {
-                            scatter_word64_packed8(
-                                self.tier,
-                                &words.0[..count],
-                                &chunk_args[..n_packed],
-                                targets,
-                            );
-                        }
-                    }
-                    return Ok(());
+                    return self.scatter_chunks(
+                        keys.hash_chunks(),
+                        rows,
+                        row_size,
+                        partitioning,
+                        arg_partitions,
+                        |tier, first, count, chunk_idx, _, dsts| {
+                            let words = word_chunks
+                                .get(chunk_idx)
+                                .ok_or_else(|| KernelError::invalid("rows without their keys"))?;
+                            let mut chunk_args = packed;
+                            for arg in chunk_args[..n_packed].iter_mut() {
+                                // SAFETY: `collect_packed8_args` validated `rows * arg.width` bytes.
+                                arg.ptr = unsafe { arg.ptr.add(first * arg.width as usize) };
+                            }
+                            // SAFETY: `dsts` holds `count` writable 16-byte rows.
+                            unsafe {
+                                scatter_word64_packed8(
+                                    tier,
+                                    &words.0[..count],
+                                    &chunk_args[..n_packed],
+                                    dsts,
+                                );
+                            }
+                            Ok(())
+                        },
+                    );
                 }
             }
             if fields.len() == 2
@@ -396,31 +398,29 @@ impl Apart {
                         let vals0: &[u64] = v0.values()?;
                         let vals1: &[u64] = v1.values()?;
                         if vals0.len() >= rows && vals1.len() >= rows {
-                            let mut targets = [0u64; CHUNK];
-                            for first in (0..rows).step_by(CHUNK) {
-                                let count = CHUNK.min(rows - first);
-                                let chunk_idx = first / CHUNK;
-                                let hashes = hash_chunks.get(chunk_idx).ok_or_else(|| {
-                                    KernelError::invalid("rows without their hashes")
-                                })?;
-                                let words = word_chunks.get(chunk_idx).ok_or_else(|| {
-                                    KernelError::invalid("rows without their keys")
-                                })?;
-                                self.sample.add_dedup_runs(self.tier, &hashes.0, count);
-                                let targets = targets.get_mut(..count).unwrap_or_default();
-                                arg_partitions.place(partitioning, &hashes.0, row_size, targets)?;
-                                // SAFETY: `targets` holds `count` writable 24-byte rows.
-                                unsafe {
-                                    scatter_word64_2x8(
-                                        self.tier,
-                                        &words.0[..count],
-                                        &vals0[first..first + count],
-                                        &vals1[first..first + count],
-                                        targets,
-                                    );
-                                }
-                            }
-                            return Ok(());
+                            return self.scatter_chunks(
+                                keys.hash_chunks(),
+                                rows,
+                                row_size,
+                                partitioning,
+                                arg_partitions,
+                                |tier, first, count, chunk_idx, _, dsts| {
+                                    let words = word_chunks.get(chunk_idx).ok_or_else(|| {
+                                        KernelError::invalid("rows without their keys")
+                                    })?;
+                                    // SAFETY: `dsts` holds `count` writable 24-byte rows.
+                                    unsafe {
+                                        scatter_word64_2x8(
+                                            tier,
+                                            &words.0[..count],
+                                            &vals0[first..first + count],
+                                            &vals1[first..first + count],
+                                            dsts,
+                                        );
+                                    }
+                                    Ok(())
+                                },
+                            );
                         }
                     }
                 }
@@ -433,103 +433,96 @@ impl Apart {
         if keys.form() == KeyForm::Hash && is_pair(layout) && row_size >= 32 {
             if fields.is_empty() {
                 keys.read_pairs(layout, self.tier)?;
-                let hash_chunks = keys.hash_chunks();
                 let pairs = keys.pairs();
-                let mut targets = [0u64; CHUNK];
-                for first in (0..rows).step_by(CHUNK) {
-                    let count = CHUNK.min(rows - first);
-                    let hashes = hash_chunks
-                        .get(first / CHUNK)
-                        .ok_or_else(|| KernelError::invalid("rows without their hashes"))?;
-                    self.sample.add_dedup_runs(self.tier, &hashes.0, count);
-                    let targets = targets.get_mut(..count).unwrap_or_default();
-                    arg_partitions.place(partitioning, &hashes.0, row_size, targets)?;
-                    // SAFETY: `targets` holds `count` writable rows of at least 32 bytes.
-                    unsafe {
-                        scatter_pair_0(
-                            self.tier,
-                            &hashes.0[..count],
-                            &pairs[first..first + count],
-                            targets,
-                        );
-                    }
-                }
-                return Ok(());
+                return self.scatter_chunks(
+                    keys.hash_chunks(),
+                    rows,
+                    row_size,
+                    partitioning,
+                    arg_partitions,
+                    |tier, first, count, _, hashes, dsts| {
+                        // SAFETY: `dsts` holds `count` writable rows of at least 32 bytes.
+                        unsafe {
+                            scatter_pair_0(
+                                tier,
+                                &hashes[..count],
+                                &pairs[first..first + count],
+                                dsts,
+                            );
+                        }
+                        Ok(())
+                    },
+                );
             }
             if row_size == 32 && (1..=4).contains(&fields.len()) {
                 if let Some((packed, n_packed)) =
                     collect_packed8_args(spec, inputs, fields, 24, rows)?
                 {
                     keys.read_pairs(layout, self.tier)?;
-                    let hash_chunks = keys.hash_chunks();
                     let pairs = keys.pairs();
-                    let mut targets = [0u64; CHUNK];
-                    for first in (0..rows).step_by(CHUNK) {
-                        let count = CHUNK.min(rows - first);
-                        let hashes = hash_chunks
-                            .get(first / CHUNK)
-                            .ok_or_else(|| KernelError::invalid("rows without their hashes"))?;
-                        self.sample.add_dedup_runs(self.tier, &hashes.0, count);
-                        let targets = targets.get_mut(..count).unwrap_or_default();
-                        arg_partitions.place(partitioning, &hashes.0, row_size, targets)?;
-                        let mut chunk_args = packed;
-                        for arg in chunk_args[..n_packed].iter_mut() {
-                            // SAFETY: `collect_packed8_args` validated `rows * arg.width` bytes.
-                            arg.ptr = unsafe { arg.ptr.add(first * arg.width as usize) };
-                        }
-                        // SAFETY: `targets` holds `count` writable 32-byte rows.
-                        unsafe {
-                            scatter_pair_packed8(
-                                self.tier,
-                                &hashes.0[..count],
-                                &pairs[first..first + count],
-                                &chunk_args[..n_packed],
-                                targets,
-                            );
-                        }
-                    }
-                    return Ok(());
+                    return self.scatter_chunks(
+                        keys.hash_chunks(),
+                        rows,
+                        row_size,
+                        partitioning,
+                        arg_partitions,
+                        |tier, first, count, _, hashes, dsts| {
+                            let mut chunk_args = packed;
+                            for arg in chunk_args[..n_packed].iter_mut() {
+                                // SAFETY: `collect_packed8_args` validated `rows * arg.width` bytes.
+                                arg.ptr = unsafe { arg.ptr.add(first * arg.width as usize) };
+                            }
+                            // SAFETY: `dsts` holds `count` writable 32-byte rows.
+                            unsafe {
+                                scatter_pair_packed8(
+                                    tier,
+                                    &hashes[..count],
+                                    &pairs[first..first + count],
+                                    &chunk_args[..n_packed],
+                                    dsts,
+                                );
+                            }
+                            Ok(())
+                        },
+                    );
                 }
             }
         }
 
-        let hash_chunks = keys.hash_chunks();
-        let mut targets = [0u64; CHUNK];
-        for first in (0..rows).step_by(CHUNK) {
-            let count = CHUNK.min(rows - first);
-            let hashes = hash_chunks
-                .get(first / CHUNK)
-                .ok_or_else(|| KernelError::invalid("rows without their hashes"))?;
-            self.sample.add_dedup_runs(self.tier, &hashes.0, count);
-            let targets = targets.get_mut(..count).unwrap_or_default();
-            arg_partitions.place(partitioning, &hashes.0, row_size, targets)?;
-            let at: [u32; CHUNK] = std::array::from_fn(|i| (first + i) as u32);
-            let at = at.get(..count).unwrap_or_default();
-            // SAFETY: `targets` holds `count` newly placed rows with room for keys and args.
-            unsafe { keys.store(layout, at, targets, Some(texts)) }?;
-            for start in (0..fields.len()).step_by(MAX_STACK_COLUMNS) {
-                let end = (start + MAX_STACK_COLUMNS).min(fields.len());
-                let f_slice = &fields[start..end];
-                let mut vecs =
-                    [std::mem::MaybeUninit::<&crate::kernel::expr::vector::Vector>::uninit();
-                        MAX_STACK_COLUMNS];
-                for (i, slot) in (start..end).enumerate() {
-                    let vector = inputs
-                        .arg_vector(spec, slot)
-                        .ok_or_else(|| KernelError::invalid("missing arg vector for scatter"))?;
-                    vecs[i].write(vector);
+        self.scatter_chunks(
+            keys.hash_chunks(),
+            rows,
+            row_size,
+            partitioning,
+            arg_partitions,
+            |tier, first, count, _, _, dsts| {
+                let at: [u32; CHUNK] = std::array::from_fn(|i| (first + i) as u32);
+                // SAFETY: `dsts` holds `count` newly placed rows with room for keys and args.
+                unsafe { keys.store(layout, &at[..count], dsts, Some(texts)) }?;
+                for start in (0..fields.len()).step_by(MAX_STACK_COLUMNS) {
+                    let end = (start + MAX_STACK_COLUMNS).min(fields.len());
+                    let f_slice = &fields[start..end];
+                    let mut vecs =
+                        [std::mem::MaybeUninit::<&crate::kernel::expr::vector::Vector>::uninit();
+                            MAX_STACK_COLUMNS];
+                    for (i, slot) in (start..end).enumerate() {
+                        let vector = inputs.arg_vector(spec, slot).ok_or_else(|| {
+                            KernelError::invalid("missing arg vector for scatter")
+                        })?;
+                        vecs[i].write(vector);
+                    }
+                    // SAFETY: `0..f_slice.len()` were initialized above and `dsts` has room for `fields`.
+                    unsafe {
+                        let vecs_init = std::slice::from_raw_parts(
+                            vecs.as_ptr().cast::<&crate::kernel::expr::vector::Vector>(),
+                            f_slice.len(),
+                        );
+                        scatter_arg_columns(tier, f_slice, vecs_init, first, row_size, dsts)?;
+                    }
                 }
-                // SAFETY: `0..f_slice.len()` were initialized above and `targets` has room for `fields`.
-                unsafe {
-                    let vecs_init = std::slice::from_raw_parts(
-                        vecs.as_ptr().cast::<&crate::kernel::expr::vector::Vector>(),
-                        f_slice.len(),
-                    );
-                    scatter_arg_columns(self.tier, f_slice, vecs_init, first, row_size, targets)?;
-                }
-            }
-        }
-        Ok(())
+                Ok(())
+            },
+        )
     }
 
     /// As [`Apart::add`], when [`KeyReader::fill_words`] already ran for `rows`.

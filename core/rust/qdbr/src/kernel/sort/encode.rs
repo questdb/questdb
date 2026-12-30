@@ -920,16 +920,28 @@ impl<T: Value, F: Fn(T) -> [u64; M] + Copy, const M: usize> SimdTask for Put<'_,
             let word = offset / 64 + at;
             if end <= 64 {
                 let is_first = offset.is_multiple_of(64);
-                target.put(word, is_first, &values, |value| {
-                    encode(value)[at] << (64 - end)
-                });
+                target.put(
+                    word,
+                    is_first,
+                    &values,
+                    #[inline(always)]
+                    |value| encode(value)[at] << (64 - end),
+                );
             } else {
-                target.put(word, false, &values, |value| {
-                    encode(value)[at] >> (end - 64)
-                });
-                target.put(word + 1, true, &values, |value| {
-                    encode(value)[at] << (128 - end)
-                });
+                target.put(
+                    word,
+                    false,
+                    &values,
+                    #[inline(always)]
+                    |value| encode(value)[at] >> (end - 64),
+                );
+                target.put(
+                    word + 1,
+                    true,
+                    &values,
+                    #[inline(always)]
+                    |value| encode(value)[at] << (128 - end),
+                );
             }
         }
     }

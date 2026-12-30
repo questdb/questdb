@@ -35,573 +35,169 @@ use std::simd::{Mask, MaskElement, Select, Simd};
 
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::ops::blocks::{equal, padded, Cell, Words};
-use crate::kernel::expr::ops::kernels::{is_true, splat, Lane, LANES, V};
+use crate::kernel::expr::ops::kernels::{splat, Lane, LANES, V};
 use crate::kernel::expr::registry::{Args, Cx};
 use crate::kernel::expr::rows::{
     is_compact_decimal_source, null_value, nullify_infinite, try_compact_decimal_scalar,
     widen_compact_128, widen_compact_256,
 };
 use crate::kernel::expr::types::{nulls, tag, SqlType};
-use crate::kernel::expr::vector::{PerRow, Sel, Vector};
+use crate::kernel::expr::vector::{PerRow, Sel, Value, Vector};
 #[cfg(target_arch = "x86_64")]
 use crate::kernel::simd::Isa;
 use crate::kernel::simd::{dispatch, Simd as SimdIsa, SimdTask};
+
+/// Dispatches `1..=4` arms in a single register-resident SIMD pass.
+macro_rules! dispatch_arm_chunk {
+    ($take:expr, $body:ident) => {
+        match $take {
+            1 => $body!(1),
+            2 => $body!(2),
+            3 => $body!(3),
+            _ => $body!(4),
+        }
+    };
+}
+
+/// Evaluates whether a wide decimal blend stays compact (`Compact`), runs purely wide (`Wide`),
+/// or widens compact arms on the fly (`Mixed`).
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum DecimalMode {
+    Compact,
+    Wide,
+    Mixed,
+}
+
+fn decimal_mode(
+    cx: &Cx,
+    args: &Args,
+    out: &Vector,
+    indices: impl Iterator<Item = usize>,
+) -> KernelResult<DecimalMode> {
+    let mut is_all_compact = out.is_compactable();
+    let mut has_compact = false;
+    for idx in indices {
+        let v = args.get(idx)?;
+        has_compact |= v.is_compact();
+        if is_all_compact {
+            is_all_compact &= is_compact_decimal_source(v, cx.ty)?;
+        }
+    }
+    Ok(if is_all_compact {
+        DecimalMode::Compact
+    } else if has_compact {
+        DecimalMode::Mixed
+    } else {
+        DecimalMode::Wide
+    })
+}
 
 /// The value of the first arm whose condition holds, else the last argument
 /// when `has_else`, else NULL.
 pub fn case(cx: &mut Cx, args: &Args, out: &mut Vector, has_else: bool) -> KernelResult<()> {
     if matches!(cx.ty.tag(), tag::DECIMAL128 | tag::DECIMAL256) {
-        return case_decimal(cx, args, out, has_else);
+        let arms = (args.len() - has_else as usize) / 2;
+        let mode = decimal_mode(
+            cx,
+            args,
+            out,
+            (0..arms)
+                .map(|arm| 2 * arm + 1)
+                .chain(has_else.then_some(2 * arms)),
+        )?;
+        return match (mode, out.width()) {
+            (DecimalMode::Compact, _) => {
+                out.force_compact();
+                run_case::<_, LANES>(CompactDecimalSource(cx.ty), cx, args, out, has_else)
+            }
+            (DecimalMode::Wide, 16) => {
+                run_case::<_, LANES>(WideSource::<2>, cx, args, out, has_else)
+            }
+            (DecimalMode::Wide, 32) => {
+                run_case::<_, LANES>(WideSource::<4>, cx, args, out, has_else)
+            }
+            (DecimalMode::Mixed, 16) => {
+                run_case::<_, LANES>(DecimalSource::<2>, cx, args, out, has_else)
+            }
+            (DecimalMode::Mixed, 32) => {
+                run_case::<_, LANES>(DecimalSource::<4>, cx, args, out, has_else)
+            }
+            (_, width) => Err(KernelError::invalid(format!(
+                "no wide decimal is {width} bytes wide"
+            ))),
+        };
     }
     // Match each ISA's SIMD width while keeping at least 8 lanes for u32/u64 and filling full
     // registers (AVX-512 64B: 64/32/16/8, AVX2 32B: 32/16/8/8, NEON: 16/16/8/8).
     match (out.width(), cx.tier.isa()) {
         #[cfg(target_arch = "x86_64")]
-        (1, Isa::Avx512) => case_lanes::<u8, 64>(cx, args, out, has_else),
+        (1, Isa::Avx512) => run_case::<_, 64>(LaneSource::<u8, 64>::NEW, cx, args, out, has_else),
         #[cfg(target_arch = "x86_64")]
-        (1, Isa::Avx2) => case_lanes::<u8, 32>(cx, args, out, has_else),
-        (1, _) => case_lanes::<u8, 16>(cx, args, out, has_else),
+        (1, Isa::Avx2) => run_case::<_, 32>(LaneSource::<u8, 32>::NEW, cx, args, out, has_else),
+        (1, _) => run_case::<_, 16>(LaneSource::<u8, 16>::NEW, cx, args, out, has_else),
         #[cfg(target_arch = "x86_64")]
-        (2, Isa::Avx512) => case_lanes::<u16, 32>(cx, args, out, has_else),
-        (2, _) => case_lanes::<u16, 16>(cx, args, out, has_else),
+        (2, Isa::Avx512) => run_case::<_, 32>(LaneSource::<u16, 32>::NEW, cx, args, out, has_else),
+        (2, _) => run_case::<_, 16>(LaneSource::<u16, 16>::NEW, cx, args, out, has_else),
         #[cfg(target_arch = "x86_64")]
-        (4, Isa::Avx512) => case_lanes::<u32, 16>(cx, args, out, has_else),
-        (4, _) => case_lanes::<u32, 8>(cx, args, out, has_else),
-        (8, _) => case_lanes::<u64, 8>(cx, args, out, has_else),
-        (16, _) => case_of::<[u64; 2]>(cx, args, out, has_else),
-        (32, _) => case_of::<[u64; 4]>(cx, args, out, has_else),
+        (4, Isa::Avx512) => run_case::<_, 16>(LaneSource::<u32, 16>::NEW, cx, args, out, has_else),
+        (4, _) => run_case::<_, 8>(LaneSource::<u32, 8>::NEW, cx, args, out, has_else),
+        (8, _) => run_case::<_, 8>(LaneSource::<u64, 8>::NEW, cx, args, out, has_else),
+        (16, _) => run_case::<_, LANES>(WideSource::<2>, cx, args, out, has_else),
+        (32, _) => run_case::<_, LANES>(WideSource::<4>, cx, args, out, has_else),
         (width, _) => Err(KernelError::invalid(format!(
             "no value is {width} bytes wide"
         ))),
     }
-}
-
-/// Full-width SIMD `CASE` for primitive lane types (`u8` x64, `u16` x32, `u32` x16, `u64` x8).
-fn case_lanes<A: Lane, const W: usize>(
-    cx: &mut Cx,
-    args: &Args,
-    out: &mut Vector,
-    has_else: bool,
-) -> KernelResult<()> {
-    let arms = (args.len() - has_else as usize) / 2;
-    let mut same_rest = [A::default(); W];
-    let mut rest = Some(if has_else {
-        LaneBlocks::<A, W>::of(args.get(2 * arms)?, cx.rows, &mut same_rest)?
-    } else {
-        LaneBlocks::shared(null_value::<A>(cx.ty)?, &mut same_rest)
-    });
-    let values = out.dense::<A>(cx.rows)?;
-    let mut remaining = arms;
-    while remaining > 0 {
-        let take = remaining.min(4);
-        let start = remaining - take;
-        let rest = rest.take();
-        macro_rules! run_chunk {
-            ($n:literal) => {{
-                let mut same_keys = [[0u8; W]; $n];
-                let mut same_vals = [[A::default(); W]; $n];
-                let mut keys = [LaneBlocks::at(std::ptr::null(), 0); $n];
-                let mut vals = [LaneBlocks::at(std::ptr::null(), 0); $n];
-                for (i, ((k_slot, same_k), (v_slot, same_v))) in keys
-                    .iter_mut()
-                    .zip(same_keys.iter_mut())
-                    .zip(vals.iter_mut().zip(same_vals.iter_mut()))
-                    .enumerate()
-                {
-                    let arm = start + ($n - 1 - i);
-                    *k_slot = LaneBlocks::<u8, W>::of(args.get(2 * arm)?, cx.rows, same_k)?;
-                    *v_slot = LaneBlocks::<A, W>::of(args.get(2 * arm + 1)?, cx.rows, same_v)?;
-                }
-                dispatch(
-                    cx.tier,
-                    ReplaceManyLanes::<A, $n, W> { values, rest, keys, values_in: vals },
-                );
-            }};
-        }
-        match take {
-            1 => run_chunk!(1),
-            2 => run_chunk!(2),
-            3 => run_chunk!(3),
-            _ => run_chunk!(4),
-        }
-        remaining = start;
-    }
-    Ok(())
-}
-
-/// Compact/mixed-width decimal `CASE`: stays in 8-byte compact `i64` lanes when `out` is
-/// compactable and every arm is compact or a compact-fitting scalar (such as `ELSE 0`);
-/// otherwise refuses compact and widens any compact arm on the fly into 16/32-byte wide output.
-fn case_decimal(cx: &mut Cx, args: &Args, out: &mut Vector, has_else: bool) -> KernelResult<()> {
-    let arms = (args.len() - has_else as usize) / 2;
-    let mut is_all_compact = out.is_compactable();
-    let mut has_compact = false;
-    for arm in 0..arms {
-        let v = args.get(2 * arm + 1)?;
-        has_compact |= v.is_compact();
-        if is_all_compact {
-            is_all_compact &= is_compact_decimal_source(v, cx.ty)?;
-        }
-    }
-    if has_else {
-        let v = args.get(2 * arms)?;
-        has_compact |= v.is_compact();
-        if is_all_compact {
-            is_all_compact &= is_compact_decimal_source(v, cx.ty)?;
-        }
-    }
-    if is_all_compact {
-        out.force_compact();
-        return case_compact_decimal(cx, args, out, has_else);
-    }
-    if !has_compact {
-        return match out.width() {
-            16 => case_of::<[u64; 2]>(cx, args, out, has_else),
-            32 => case_of::<[u64; 4]>(cx, args, out, has_else),
-            width => Err(KernelError::invalid(format!(
-                "no wide decimal is {width} bytes wide"
-            ))),
-        };
-    }
-    match out.width() {
-        16 => case_wide_decimal::<2>(cx, args, out, has_else),
-        32 => case_wide_decimal::<4>(cx, args, out, has_else),
-        width => Err(KernelError::invalid(format!(
-            "no wide decimal is {width} bytes wide"
-        ))),
-    }
-}
-
-fn case_compact_decimal(
-    cx: &mut Cx,
-    args: &Args,
-    out: &mut Vector,
-    has_else: bool,
-) -> KernelResult<()> {
-    let arms = (args.len() - has_else as usize) / 2;
-    let mut same_rest = [0u64; LANES];
-    let mut rest = Some(if has_else {
-        compact_decimal_blocks(args.get(2 * arms)?, cx.ty, cx.rows, &mut same_rest)?
-    } else {
-        LaneBlocks::shared(i64::MIN as u64, &mut same_rest)
-    });
-    let values = out.dense::<u64>(cx.rows)?;
-    let mut remaining = arms;
-    while remaining > 0 {
-        let take = remaining.min(4);
-        let start = remaining - take;
-        let rest = rest.take();
-        macro_rules! run_chunk {
-            ($n:literal) => {{
-                let mut same_keys = [[0u8; LANES]; $n];
-                let mut same_vals = [[0u64; LANES]; $n];
-                let mut keys = [LaneBlocks::at(std::ptr::null(), 0); $n];
-                let mut vals = [LaneBlocks::at(std::ptr::null(), 0); $n];
-                for (i, ((k_slot, same_k), (v_slot, same_v))) in keys
-                    .iter_mut()
-                    .zip(same_keys.iter_mut())
-                    .zip(vals.iter_mut().zip(same_vals.iter_mut()))
-                    .enumerate()
-                {
-                    let arm = start + ($n - 1 - i);
-                    *k_slot = LaneBlocks::<u8, LANES>::of(args.get(2 * arm)?, cx.rows, same_k)?;
-                    *v_slot =
-                        compact_decimal_blocks(args.get(2 * arm + 1)?, cx.ty, cx.rows, same_v)?;
-                }
-                dispatch(
-                    cx.tier,
-                    ReplaceManyLanes::<u64, $n, LANES> { values, rest, keys, values_in: vals },
-                );
-            }};
-        }
-        match take {
-            1 => run_chunk!(1),
-            2 => run_chunk!(2),
-            3 => run_chunk!(3),
-            _ => run_chunk!(4),
-        }
-        remaining = start;
-    }
-    Ok(())
-}
-
-fn case_wide_decimal<const WORDS: usize>(
-    cx: &mut Cx,
-    args: &Args,
-    out: &mut Vector,
-    has_else: bool,
-) -> KernelResult<()>
-where
-    [u64; WORDS]: WideDecimalCell<WORDS>,
-{
-    let arms = (args.len() - has_else as usize) / 2;
-    let mut same_rest = [[0u64; WORDS]; LANES];
-    let mut rest = Some(if has_else {
-        DecimalBlocks::<WORDS>::of(args.get(2 * arms)?, cx.rows, &mut same_rest)?
-    } else {
-        DecimalBlocks::shared(null_value::<[u64; WORDS]>(cx.ty)?, &mut same_rest)
-    });
-    let values = out.dense::<[u64; WORDS]>(cx.rows)?;
-    let mut remaining = arms;
-    while remaining > 0 {
-        let take = remaining.min(4);
-        let start = remaining - take;
-        let rest = rest.take();
-        macro_rules! run_chunk {
-            ($n:literal) => {{
-                let mut same_keys = [[0u8; LANES]; $n];
-                let mut same_vals = [[[0u64; WORDS]; LANES]; $n];
-                let mut keys = [Blocks::at(std::ptr::null(), 0); $n];
-                let mut vals = [DecimalBlocks::<WORDS>::empty(); $n];
-                for (i, ((k_slot, same_k), (v_slot, same_v))) in keys
-                    .iter_mut()
-                    .zip(same_keys.iter_mut())
-                    .zip(vals.iter_mut().zip(same_vals.iter_mut()))
-                    .enumerate()
-                {
-                    let arm = start + ($n - 1 - i);
-                    *k_slot = Blocks::<u8>::of(args.get(2 * arm)?, cx.rows, same_k)?;
-                    *v_slot = DecimalBlocks::<WORDS>::of(args.get(2 * arm + 1)?, cx.rows, same_v)?;
-                }
-                dispatch(
-                    cx.tier,
-                    ReplaceManyDecimal::<WORDS, $n> { values, rest, keys, values_in: vals },
-                );
-            }};
-        }
-        match take {
-            1 => run_chunk!(1),
-            2 => run_chunk!(2),
-            3 => run_chunk!(3),
-            _ => run_chunk!(4),
-        }
-        remaining = start;
-    }
-    Ok(())
-}
-
-fn case_of<A: Cell>(
-    cx: &mut Cx,
-    args: &Args,
-    out: &mut Vector,
-    has_else: bool,
-) -> KernelResult<()> {
-    let arms = (args.len() - has_else as usize) / 2;
-    let mut same_rest = Default::default();
-    let mut rest = Some(if has_else {
-        Blocks::of(args.get(2 * arms)?, cx.rows, &mut same_rest)?
-    } else {
-        Blocks::shared(null_value::<A>(cx.ty)?, &mut same_rest)
-    });
-    let values = out.dense::<A>(cx.rows)?;
-    // Process arms from last (lowest priority) to first (highest priority) in fused register-
-    // resident chunks of up to 4 arms per pass over `values`.
-    let mut remaining = arms;
-    while remaining > 0 {
-        let take = remaining.min(4);
-        let start = remaining - take;
-        let rest = rest.take();
-        macro_rules! run_chunk {
-            ($n:literal) => {{
-                let mut same_keys = [[0u8; LANES]; $n];
-                let mut same_vals = [[A::default(); LANES]; $n];
-                let mut keys = [Blocks::at(std::ptr::null(), 0); $n];
-                let mut vals = [Blocks::at(std::ptr::null(), 0); $n];
-                for (i, ((k_slot, same_k), (v_slot, same_v))) in keys
-                    .iter_mut()
-                    .zip(same_keys.iter_mut())
-                    .zip(vals.iter_mut().zip(same_vals.iter_mut()))
-                    .enumerate()
-                {
-                    // Index 0 is lowest priority in this chunk (largest arm index), index $n-1
-                    // is highest priority, so iterating 0..$n overwrites in first-match-wins order.
-                    let arm = start + ($n - 1 - i);
-                    *k_slot = Blocks::<u8>::of(args.get(2 * arm)?, cx.rows, same_k)?;
-                    *v_slot = Blocks::of(args.get(2 * arm + 1)?, cx.rows, same_v)?;
-                }
-                dispatch(
-                    cx.tier,
-                    ReplaceMany::<u8, A, _, $n> {
-                        values,
-                        rest,
-                        keys,
-                        is_taken: is_true,
-                        values_in: vals,
-                    },
-                );
-            }};
-        }
-        match take {
-            1 => run_chunk!(1),
-            2 => run_chunk!(2),
-            3 => run_chunk!(3),
-            _ => run_chunk!(4),
-        }
-        remaining = start;
-    }
-    Ok(())
 }
 
 /// The arm whose number the first argument holds, else the last argument when
 /// `has_else`, else NULL.
 pub fn choose(cx: &mut Cx, args: &Args, out: &mut Vector, has_else: bool) -> KernelResult<()> {
     if matches!(cx.ty.tag(), tag::DECIMAL128 | tag::DECIMAL256) {
-        return choose_decimal(cx, args, out, has_else);
-    }
-    // `CHOOSE` compares `i32` keys: 16 lanes fill AVX-512 ZMM (and a 16B NEON register for `u8`),
-    // while 8 lanes fill AVX2 YMM (32B) and 2x NEON registers for `u16`/`u32`.
-    match (out.width(), cx.tier.isa()) {
-        (1, _) => choose_lanes::<u8, 16>(cx, args, out, has_else),
-        #[cfg(target_arch = "x86_64")]
-        (2, Isa::Avx512) => choose_lanes::<u16, 16>(cx, args, out, has_else),
-        (2, _) => choose_lanes::<u16, 8>(cx, args, out, has_else),
-        #[cfg(target_arch = "x86_64")]
-        (4, Isa::Avx512) => choose_lanes::<u32, 16>(cx, args, out, has_else),
-        (4, _) => choose_lanes::<u32, 8>(cx, args, out, has_else),
-        (8, _) => choose_lanes::<u64, 8>(cx, args, out, has_else),
-        (16, _) => choose_of::<[u64; 2]>(cx, args, out, has_else),
-        (32, _) => choose_of::<[u64; 4]>(cx, args, out, has_else),
-        (width, _) => Err(KernelError::invalid(format!(
-            "no value is {width} bytes wide"
-        ))),
-    }
-}
-
-fn choose_lanes<A: Lane, const W: usize>(
-    cx: &mut Cx,
-    args: &Args,
-    out: &mut Vector,
-    has_else: bool,
-) -> KernelResult<()> {
-    let arms = args.len() - 1 - has_else as usize;
-    let (mut same_key, mut same_rest) = ([0i32; W], [A::default(); W]);
-    let key = LaneBlocks::<i32, W>::of(args.get(0)?, cx.rows, &mut same_key)?;
-    let mut rest = Some(if has_else {
-        LaneBlocks::<A, W>::of(args.get(arms + 1)?, cx.rows, &mut same_rest)?
-    } else {
-        LaneBlocks::shared(null_value::<A>(cx.ty)?, &mut same_rest)
-    });
-    let values = out.dense::<A>(cx.rows)?;
-    let mut start = 0;
-    while start < arms {
-        let take = (arms - start).min(4);
-        let rest = rest.take();
-        macro_rules! run_chunk {
-            ($n:literal) => {{
-                let mut same_vals = [[A::default(); W]; $n];
-                let mut vals = [LaneBlocks::at(std::ptr::null(), 0); $n];
-                for (i, (v_slot, same_v)) in vals.iter_mut().zip(same_vals.iter_mut()).enumerate() {
-                    *v_slot = LaneBlocks::<A, W>::of(args.get(start + i + 1)?, cx.rows, same_v)?;
-                }
-                dispatch(
-                    cx.tier,
-                    ChooseManyLanes::<A, $n, W> {
-                        values,
-                        rest,
-                        key,
-                        first_arm: start as i32,
-                        values_in: vals,
-                    },
-                );
-            }};
-        }
-        match take {
-            1 => run_chunk!(1),
-            2 => run_chunk!(2),
-            3 => run_chunk!(3),
-            _ => run_chunk!(4),
-        }
-        start += take;
-    }
-    Ok(())
-}
-
-fn choose_decimal(cx: &mut Cx, args: &Args, out: &mut Vector, has_else: bool) -> KernelResult<()> {
-    let arms = args.len() - 1 - has_else as usize;
-    let mut is_all_compact = out.is_compactable();
-    let mut has_compact = false;
-    for arm in 0..arms {
-        let v = args.get(arm + 1)?;
-        has_compact |= v.is_compact();
-        if is_all_compact {
-            is_all_compact &= is_compact_decimal_source(v, cx.ty)?;
-        }
-    }
-    if has_else {
-        let v = args.get(arms + 1)?;
-        has_compact |= v.is_compact();
-        if is_all_compact {
-            is_all_compact &= is_compact_decimal_source(v, cx.ty)?;
-        }
-    }
-    if is_all_compact {
-        out.force_compact();
-        let (mut same_key, mut same_rest) = ([0i32; LANES], [0u64; LANES]);
-        let key = LaneBlocks::<i32, LANES>::of(args.get(0)?, cx.rows, &mut same_key)?;
-        let mut rest = Some(if has_else {
-            compact_decimal_blocks(args.get(arms + 1)?, cx.ty, cx.rows, &mut same_rest)?
-        } else {
-            LaneBlocks::shared(i64::MIN as u64, &mut same_rest)
-        });
-        let values = out.dense::<u64>(cx.rows)?;
-        let mut start = 0;
-        while start < arms {
-            let take = (arms - start).min(4);
-            let rest = rest.take();
-            macro_rules! run_chunk {
-                ($n:literal) => {{
-                    let mut same_vals = [[0u64; LANES]; $n];
-                    let mut vals = [LaneBlocks::at(std::ptr::null(), 0); $n];
-                    for (i, (v_slot, same_v)) in
-                        vals.iter_mut().zip(same_vals.iter_mut()).enumerate()
-                    {
-                        *v_slot = compact_decimal_blocks(
-                            args.get(start + i + 1)?,
-                            cx.ty,
-                            cx.rows,
-                            same_v,
-                        )?;
-                    }
-                    dispatch(
-                        cx.tier,
-                        ChooseManyLanes::<u64, $n, LANES> {
-                            values,
-                            rest,
-                            key,
-                            first_arm: start as i32,
-                            values_in: vals,
-                        },
-                    );
-                }};
+        let mode = decimal_mode(cx, args, out, 1..args.len())?;
+        return match (mode, out.width()) {
+            (DecimalMode::Compact, _) => {
+                out.force_compact();
+                run_choose::<_, LANES>(CompactDecimalSource(cx.ty), cx, args, out, has_else)
             }
-            match take {
-                1 => run_chunk!(1),
-                2 => run_chunk!(2),
-                3 => run_chunk!(3),
-                _ => run_chunk!(4),
+            (DecimalMode::Wide, 16) => {
+                run_choose::<_, LANES>(WideSource::<2>, cx, args, out, has_else)
             }
-            start += take;
-        }
-        return Ok(());
-    }
-    if !has_compact {
-        return match out.width() {
-            16 => choose_of::<[u64; 2]>(cx, args, out, has_else),
-            32 => choose_of::<[u64; 4]>(cx, args, out, has_else),
-            width => Err(KernelError::invalid(format!(
+            (DecimalMode::Wide, 32) => {
+                run_choose::<_, LANES>(WideSource::<4>, cx, args, out, has_else)
+            }
+            (DecimalMode::Mixed, 16) => {
+                run_choose::<_, LANES>(DecimalSource::<2>, cx, args, out, has_else)
+            }
+            (DecimalMode::Mixed, 32) => {
+                run_choose::<_, LANES>(DecimalSource::<4>, cx, args, out, has_else)
+            }
+            (_, width) => Err(KernelError::invalid(format!(
                 "no wide decimal is {width} bytes wide"
             ))),
         };
     }
-    match out.width() {
-        16 => choose_wide_decimal::<2>(cx, args, out, has_else),
-        32 => choose_wide_decimal::<4>(cx, args, out, has_else),
-        width => Err(KernelError::invalid(format!(
-            "no wide decimal is {width} bytes wide"
+    // `CHOOSE` compares `i32` keys: 16 lanes fill AVX-512 ZMM (and a 16B NEON register for `u8`),
+    // while 8 lanes fill AVX2 YMM (32B) and 2x NEON registers for `u16`/`u32`.
+    match (out.width(), cx.tier.isa()) {
+        (1, _) => run_choose::<_, 16>(LaneSource::<u8, 16>::NEW, cx, args, out, has_else),
+        #[cfg(target_arch = "x86_64")]
+        (2, Isa::Avx512) => {
+            run_choose::<_, 16>(LaneSource::<u16, 16>::NEW, cx, args, out, has_else)
+        }
+        (2, _) => run_choose::<_, 8>(LaneSource::<u16, 8>::NEW, cx, args, out, has_else),
+        #[cfg(target_arch = "x86_64")]
+        (4, Isa::Avx512) => {
+            run_choose::<_, 16>(LaneSource::<u32, 16>::NEW, cx, args, out, has_else)
+        }
+        (4, _) => run_choose::<_, 8>(LaneSource::<u32, 8>::NEW, cx, args, out, has_else),
+        (8, _) => run_choose::<_, 8>(LaneSource::<u64, 8>::NEW, cx, args, out, has_else),
+        (16, _) => run_choose::<_, LANES>(WideSource::<2>, cx, args, out, has_else),
+        (32, _) => run_choose::<_, LANES>(WideSource::<4>, cx, args, out, has_else),
+        (width, _) => Err(KernelError::invalid(format!(
+            "no value is {width} bytes wide"
         ))),
     }
-}
-
-fn choose_wide_decimal<const WORDS: usize>(
-    cx: &mut Cx,
-    args: &Args,
-    out: &mut Vector,
-    has_else: bool,
-) -> KernelResult<()>
-where
-    [u64; WORDS]: WideDecimalCell<WORDS>,
-{
-    let arms = args.len() - 1 - has_else as usize;
-    let (mut same_key, mut same_rest) = ([0i32; LANES], [[0u64; WORDS]; LANES]);
-    let key = Blocks::<i32>::of(args.get(0)?, cx.rows, &mut same_key)?;
-    let mut rest = Some(if has_else {
-        DecimalBlocks::<WORDS>::of(args.get(arms + 1)?, cx.rows, &mut same_rest)?
-    } else {
-        DecimalBlocks::shared(null_value::<[u64; WORDS]>(cx.ty)?, &mut same_rest)
-    });
-    let values = out.dense::<[u64; WORDS]>(cx.rows)?;
-    let mut start = 0;
-    while start < arms {
-        let take = (arms - start).min(4);
-        let rest = rest.take();
-        macro_rules! run_chunk {
-            ($n:literal) => {{
-                let mut same_vals = [[[0u64; WORDS]; LANES]; $n];
-                let mut vals = [DecimalBlocks::<WORDS>::empty(); $n];
-                for (i, (v_slot, same_v)) in vals.iter_mut().zip(same_vals.iter_mut()).enumerate() {
-                    *v_slot =
-                        DecimalBlocks::<WORDS>::of(args.get(start + i + 1)?, cx.rows, same_v)?;
-                }
-                dispatch(
-                    cx.tier,
-                    ChooseManyDecimal::<WORDS, $n> {
-                        values,
-                        rest,
-                        key,
-                        first_arm: start as i32,
-                        values_in: vals,
-                    },
-                );
-            }};
-        }
-        match take {
-            1 => run_chunk!(1),
-            2 => run_chunk!(2),
-            3 => run_chunk!(3),
-            _ => run_chunk!(4),
-        }
-        start += take;
-    }
-    Ok(())
-}
-
-fn choose_of<A: Cell>(
-    cx: &mut Cx,
-    args: &Args,
-    out: &mut Vector,
-    has_else: bool,
-) -> KernelResult<()> {
-    let arms = args.len() - 1 - has_else as usize;
-    let (mut same_key, mut same_rest) = Default::default();
-    let key = Blocks::<i32>::of(args.get(0)?, cx.rows, &mut same_key)?;
-    let mut rest = Some(if has_else {
-        Blocks::of(args.get(arms + 1)?, cx.rows, &mut same_rest)?
-    } else {
-        Blocks::shared(null_value::<A>(cx.ty)?, &mut same_rest)
-    });
-    let values = out.dense::<A>(cx.rows)?;
-    let mut start = 0;
-    while start < arms {
-        let take = (arms - start).min(4);
-        let rest = rest.take();
-        macro_rules! run_chunk {
-            ($n:literal) => {{
-                let mut same_vals = [[A::default(); LANES]; $n];
-                let mut vals = [Blocks::at(std::ptr::null(), 0); $n];
-                for (i, (v_slot, same_v)) in vals.iter_mut().zip(same_vals.iter_mut()).enumerate() {
-                    *v_slot = Blocks::of(args.get(start + i + 1)?, cx.rows, same_v)?;
-                }
-                dispatch(
-                    cx.tier,
-                    ChooseMany::<A, $n> {
-                        values,
-                        rest,
-                        key,
-                        first_arm: start as i32,
-                        values_in: vals,
-                    },
-                );
-            }};
-        }
-        match take {
-            1 => run_chunk!(1),
-            2 => run_chunk!(2),
-            3 => run_chunk!(3),
-            _ => run_chunk!(4),
-        }
-        start += take;
-    }
-    Ok(())
 }
 
 /// The first value that is present, as
@@ -610,12 +206,73 @@ fn choose_of<A: Cell>(
 /// NULL in the last too.
 pub fn coalesce(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     if matches!(cx.ty.tag(), tag::DECIMAL128 | tag::DECIMAL256) {
-        return coalesce_decimal(cx, args, out);
+        let mode = decimal_mode(cx, args, out, 0..args.len())?;
+        return match (mode, out.width()) {
+            (DecimalMode::Compact, _) => {
+                out.force_compact();
+                run_coalesce::<_, _, LANES>(
+                    CompactDecimalSource(cx.ty),
+                    cx,
+                    args,
+                    out,
+                    #[inline(always)]
+                    |x: Simd<u64, LANES>| x.simd_ne(Simd::splat(i64::MIN as u64)),
+                )
+            }
+            (DecimalMode::Wide, 16) => {
+                let null = null_value::<[u64; 2]>(cx.ty)?.map(splat);
+                run_coalesce::<_, _, LANES>(
+                    WideSource::<2>,
+                    cx,
+                    args,
+                    out,
+                    #[inline(always)]
+                    move |words| !equal(words, null),
+                )
+            }
+            (DecimalMode::Wide, 32) => {
+                let null = null_value::<[u64; 4]>(cx.ty)?.map(splat);
+                run_coalesce::<_, _, LANES>(
+                    WideSource::<4>,
+                    cx,
+                    args,
+                    out,
+                    #[inline(always)]
+                    move |words| !equal(words, null),
+                )
+            }
+            (DecimalMode::Mixed, 16) => {
+                let null = null_value::<[u64; 2]>(cx.ty)?.map(splat);
+                run_coalesce::<_, _, LANES>(
+                    DecimalSource::<2>,
+                    cx,
+                    args,
+                    out,
+                    #[inline(always)]
+                    move |words| !equal(words, null),
+                )
+            }
+            (DecimalMode::Mixed, 32) => {
+                let null = null_value::<[u64; 4]>(cx.ty)?.map(splat);
+                run_coalesce::<_, _, LANES>(
+                    DecimalSource::<4>,
+                    cx,
+                    args,
+                    out,
+                    #[inline(always)]
+                    move |words| !equal(words, null),
+                )
+            }
+            (_, width) => Err(KernelError::invalid(format!(
+                "no wide decimal is {width} bytes wide"
+            ))),
+        };
     }
     macro_rules! by_null_lanes {
         ($t:ty, $w:literal) => {{
             let null = Simd::<$t, $w>::splat(null_value::<$t>(cx.ty)?);
-            coalesce_lanes::<$t, _, $w>(
+            run_coalesce::<_, _, $w>(
+                LaneSource::<$t, $w>::NEW,
                 cx,
                 args,
                 out,
@@ -628,14 +285,16 @@ pub fn coalesce(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> 
         tag::FLOAT => {
             match cx.tier.isa() {
                 #[cfg(target_arch = "x86_64")]
-                Isa::Avx512 => coalesce_lanes::<f32, _, 16>(
+                Isa::Avx512 => run_coalesce::<_, _, 16>(
+                    LaneSource::<f32, 16>::NEW,
                     cx,
                     args,
                     out,
                     #[inline(always)]
                     |x: Simd<f32, 16>| x.is_finite(),
                 )?,
-                _ => coalesce_lanes::<f32, _, 8>(
+                _ => run_coalesce::<_, _, 8>(
+                    LaneSource::<f32, 8>::NEW,
                     cx,
                     args,
                     out,
@@ -649,7 +308,8 @@ pub fn coalesce(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> 
             Ok(())
         }
         tag::DOUBLE => {
-            coalesce_lanes::<f64, _, 8>(
+            run_coalesce::<_, _, 8>(
+                LaneSource::<f64, 8>::NEW,
                 cx,
                 args,
                 out,
@@ -661,7 +321,8 @@ pub fn coalesce(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> 
             }
             Ok(())
         }
-        tag::INTERVAL => coalesce_of::<[u64; 2], _>(
+        tag::INTERVAL => run_coalesce::<_, _, LANES>(
+            WideSource::<2>,
             cx,
             args,
             out,
@@ -683,7 +344,8 @@ pub fn coalesce(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> 
             (8, _) => by_null_lanes!(u64, 8),
             (16, _) => {
                 let null = null_value::<[u64; 2]>(cx.ty)?.map(splat);
-                coalesce_of::<[u64; 2], _>(
+                run_coalesce::<_, _, LANES>(
+                    WideSource::<2>,
                     cx,
                     args,
                     out,
@@ -693,7 +355,8 @@ pub fn coalesce(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> 
             }
             (32, _) => {
                 let null = null_value::<[u64; 4]>(cx.ty)?.map(splat);
-                coalesce_of::<[u64; 4], _>(
+                run_coalesce::<_, _, LANES>(
+                    WideSource::<4>,
                     cx,
                     args,
                     out,
@@ -708,20 +371,120 @@ pub fn coalesce(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> 
     }
 }
 
-fn coalesce_lanes<A: Lane, M: MaskElement, const W: usize>(
+/// Processes `CASE` arms from last (lowest priority) to first (highest priority) in fused
+/// register-resident chunks of up to 4 arms per pass over `values`.
+fn run_case<Src: ValueSource<W>, const W: usize>(
+    src: Src,
     cx: &mut Cx,
     args: &Args,
     out: &mut Vector,
-    is_present: impl Fn(Simd<A, W>) -> Mask<M, W> + Copy,
+    has_else: bool,
+) -> KernelResult<()> {
+    let arms = (args.len() - has_else as usize) / 2;
+    let mut same_rest = Src::empty_same();
+    let mut rest = Some(if has_else {
+        src.read(args.get(2 * arms)?, cx.rows, &mut same_rest)?
+    } else {
+        src.null(cx.ty, &mut same_rest)?
+    });
+    let values = out.dense::<Src::Cell>(cx.rows)?;
+    let mut remaining = arms;
+    while remaining > 0 {
+        let take = remaining.min(4);
+        let start = remaining - take;
+        let rest = rest.take();
+        macro_rules! run_chunk {
+            ($n:literal) => {{
+                let mut same_keys = [[0u8; W]; $n];
+                let mut same_vals = [Src::empty_same(); $n];
+                let mut keys = [LaneBlocks::at(std::ptr::null(), 0); $n];
+                let mut vals = [Src::empty_reader(); $n];
+                for (i, ((k_slot, same_k), (v_slot, same_v))) in keys
+                    .iter_mut()
+                    .zip(same_keys.iter_mut())
+                    .zip(vals.iter_mut().zip(same_vals.iter_mut()))
+                    .enumerate()
+                {
+                    let arm = start + ($n - 1 - i);
+                    *k_slot = LaneBlocks::<u8, W>::of(args.get(2 * arm)?, cx.rows, same_k)?;
+                    *v_slot = src.read(args.get(2 * arm + 1)?, cx.rows, same_v)?;
+                }
+                dispatch(
+                    cx.tier,
+                    ReplaceMany::<Src::Cell, Src::Reader<'_>, Src::Reader<'_>, $n, W> {
+                        values,
+                        rest,
+                        keys,
+                        values_in: vals,
+                    },
+                );
+            }};
+        }
+        dispatch_arm_chunk!(take, run_chunk);
+        remaining = start;
+    }
+    Ok(())
+}
+
+/// Processes `CHOOSE` arms in fused register-resident chunks of up to 4 arms per pass.
+fn run_choose<Src: ValueSource<W>, const W: usize>(
+    src: Src,
+    cx: &mut Cx,
+    args: &Args,
+    out: &mut Vector,
+    has_else: bool,
+) -> KernelResult<()> {
+    let arms = args.len() - 1 - has_else as usize;
+    let mut same_key = [0i32; W];
+    let mut same_rest = Src::empty_same();
+    let key = LaneBlocks::<i32, W>::of(args.get(0)?, cx.rows, &mut same_key)?;
+    let mut rest = Some(if has_else {
+        src.read(args.get(arms + 1)?, cx.rows, &mut same_rest)?
+    } else {
+        src.null(cx.ty, &mut same_rest)?
+    });
+    let values = out.dense::<Src::Cell>(cx.rows)?;
+    let mut start = 0;
+    while start < arms {
+        let take = (arms - start).min(4);
+        let rest = rest.take();
+        macro_rules! run_chunk {
+            ($n:literal) => {{
+                let mut same_vals = [Src::empty_same(); $n];
+                let mut vals = [Src::empty_reader(); $n];
+                for (i, (v_slot, same_v)) in vals.iter_mut().zip(same_vals.iter_mut()).enumerate() {
+                    *v_slot = src.read(args.get(start + i + 1)?, cx.rows, same_v)?;
+                }
+                dispatch(
+                    cx.tier,
+                    ChooseMany::<Src::Cell, Src::Reader<'_>, Src::Reader<'_>, $n, W> {
+                        values,
+                        rest,
+                        key,
+                        first_arm: start as i32,
+                        values_in: vals,
+                    },
+                );
+            }};
+        }
+        dispatch_arm_chunk!(take, run_chunk);
+        start += take;
+    }
+    Ok(())
+}
+
+/// Processes `COALESCE` arms from right to left in fused register-resident chunks of up to 4 arms.
+fn run_coalesce<Src: ValueSource<W>, M: MaskElement, const W: usize>(
+    src: Src,
+    cx: &mut Cx,
+    args: &Args,
+    out: &mut Vector,
+    is_present: impl Fn(<Src::Cell as BlendCell<W>>::Lanes) -> Mask<M, W> + Copy,
 ) -> KernelResult<()> {
     let last = args.len() - 1;
-    let mut same_rest = [A::default(); W];
-    let mut rest = Some(LaneBlocks::<A, W>::of(
-        args.get(last)?,
-        cx.rows,
-        &mut same_rest,
-    )?);
-    let values = out.dense::<A>(cx.rows)?;
+    let mut same_rest = Src::empty_same();
+    let mut rest = Some(src.read(args.get(last)?, cx.rows, &mut same_rest)?);
+    let values = out.dense::<Src::Cell>(cx.rows)?;
     let mut remaining = last;
     while remaining > 0 {
         let take = remaining.min(4);
@@ -729,445 +492,105 @@ fn coalesce_lanes<A: Lane, M: MaskElement, const W: usize>(
         let rest = rest.take();
         macro_rules! run_chunk {
             ($n:literal) => {{
-                let mut same_vals = [[A::default(); W]; $n];
-                let mut vals = [LaneBlocks::at(std::ptr::null(), 0); $n];
+                let mut same_vals = [Src::empty_same(); $n];
+                let mut vals = [Src::empty_reader(); $n];
                 for (i, (v_slot, same_v)) in vals.iter_mut().zip(same_vals.iter_mut()).enumerate() {
                     let arg = start + ($n - 1 - i);
-                    *v_slot = LaneBlocks::<A, W>::of(args.get(arg)?, cx.rows, same_v)?;
+                    *v_slot = src.read(args.get(arg)?, cx.rows, same_v)?;
                 }
                 dispatch(
                     cx.tier,
-                    CoalesceManyLanes::<A, _, $n, W> { values, rest, values_in: vals, is_present },
+                    CoalesceMany::<Src::Cell, Src::Reader<'_>, Src::Reader<'_>, _, $n, W> {
+                        values,
+                        rest,
+                        values_in: vals,
+                        is_present,
+                    },
                 );
             }};
         }
-        match take {
-            1 => run_chunk!(1),
-            2 => run_chunk!(2),
-            3 => run_chunk!(3),
-            _ => run_chunk!(4),
-        }
+        dispatch_arm_chunk!(take, run_chunk);
         remaining = start;
     }
     Ok(())
 }
 
-fn coalesce_decimal(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
-    let mut is_all_compact = out.is_compactable();
-    let mut has_compact = false;
-    for i in 0..args.len() {
-        let v = args.get(i)?;
-        has_compact |= v.is_compact();
-        if is_all_compact {
-            is_all_compact &= is_compact_decimal_source(v, cx.ty)?;
-        }
-    }
-    if is_all_compact {
-        out.force_compact();
-        #[inline(always)]
-        fn is_compact_decimal_present(x: Simd<u64, LANES>) -> Mask<i64, LANES> {
-            x.simd_ne(Simd::splat(i64::MIN as u64))
-        }
+/// Output cell supporting register-wide masked selection and contiguous block stores over `W` lanes.
+trait BlendCell<const W: usize>: Copy + Default + Value {
+    type Lanes: Copy;
 
-        let last = args.len() - 1;
-        let mut same_rest = [0u64; LANES];
-        let mut rest = Some(compact_decimal_blocks(
-            args.get(last)?,
-            cx.ty,
-            cx.rows,
-            &mut same_rest,
-        )?);
-        let values = out.dense::<u64>(cx.rows)?;
-        let mut remaining = last;
-        while remaining > 0 {
-            let take = remaining.min(4);
-            let start = remaining - take;
-            let rest = rest.take();
-            macro_rules! run_chunk {
-                ($n:literal) => {{
-                    let mut same_vals = [[0u64; LANES]; $n];
-                    let mut vals = [LaneBlocks::at(std::ptr::null(), 0); $n];
-                    for (i, (v_slot, same_v)) in
-                        vals.iter_mut().zip(same_vals.iter_mut()).enumerate()
-                    {
-                        let arg = start + ($n - 1 - i);
-                        *v_slot = compact_decimal_blocks(args.get(arg)?, cx.ty, cx.rows, same_v)?;
-                    }
-                    dispatch(
-                        cx.tier,
-                        CoalesceManyLanes::<u64, _, $n, LANES> {
-                            values,
-                            rest,
-                            values_in: vals,
-                            is_present: is_compact_decimal_present,
-                        },
-                    );
-                }};
-            }
-            match take {
-                1 => run_chunk!(1),
-                2 => run_chunk!(2),
-                3 => run_chunk!(3),
-                _ => run_chunk!(4),
-            }
-            remaining = start;
-        }
-        return Ok(());
-    }
-    if !has_compact {
-        return match out.width() {
-            16 => {
-                let null = null_value::<[u64; 2]>(cx.ty)?.map(splat);
-                coalesce_of::<[u64; 2], _>(
-                    cx,
-                    args,
-                    out,
-                    #[inline(always)]
-                    move |words| !equal(words, null),
-                )
-            }
-            32 => {
-                let null = null_value::<[u64; 4]>(cx.ty)?.map(splat);
-                coalesce_of::<[u64; 4], _>(
-                    cx,
-                    args,
-                    out,
-                    #[inline(always)]
-                    move |words| !equal(words, null),
-                )
-            }
-            width => Err(KernelError::invalid(format!(
-                "no wide decimal is {width} bytes wide"
-            ))),
-        };
-    }
-    match out.width() {
-        16 => coalesce_wide_decimal::<2>(cx, args, out),
-        32 => coalesce_wide_decimal::<4>(cx, args, out),
-        width => Err(KernelError::invalid(format!(
-            "no wide decimal is {width} bytes wide"
-        ))),
-    }
+    fn select<M: MaskElement>(mask: Mask<M, W>, a: Self::Lanes, b: Self::Lanes) -> Self::Lanes;
+    fn store(lanes: Self::Lanes) -> [Self; W];
 }
 
-fn coalesce_wide_decimal<const WORDS: usize>(
-    cx: &mut Cx,
-    args: &Args,
-    out: &mut Vector,
-) -> KernelResult<()>
-where
-    [u64; WORDS]: WideDecimalCell<WORDS>,
-{
-    let last = args.len() - 1;
-    let mut same_rest = [[0u64; WORDS]; LANES];
-    let mut rest = Some(DecimalBlocks::<WORDS>::of(
-        args.get(last)?,
-        cx.rows,
-        &mut same_rest,
-    )?);
-    let values = out.dense::<[u64; WORDS]>(cx.rows)?;
-    let null = null_value::<[u64; WORDS]>(cx.ty)?.map(splat);
-    let mut remaining = last;
-    while remaining > 0 {
-        let take = remaining.min(4);
-        let start = remaining - take;
-        let rest = rest.take();
-        macro_rules! run_chunk {
-            ($n:literal) => {{
-                let mut same_vals = [[[0u64; WORDS]; LANES]; $n];
-                let mut vals = [DecimalBlocks::<WORDS>::empty(); $n];
-                for (i, (v_slot, same_v)) in vals.iter_mut().zip(same_vals.iter_mut()).enumerate() {
-                    let arg = start + ($n - 1 - i);
-                    *v_slot = DecimalBlocks::<WORDS>::of(args.get(arg)?, cx.rows, same_v)?;
-                }
-                dispatch(
-                    cx.tier,
-                    CoalesceManyDecimal::<WORDS, $n> { values, rest, values_in: vals, null },
-                );
-            }};
-        }
-        match take {
-            1 => run_chunk!(1),
-            2 => run_chunk!(2),
-            3 => run_chunk!(3),
-            _ => run_chunk!(4),
-        }
-        remaining = start;
-    }
-    Ok(())
-}
+impl<A: Lane, const W: usize> BlendCell<W> for A {
+    type Lanes = Simd<A, W>;
 
-fn coalesce_of<A: Cell, M: MaskElement>(
-    cx: &mut Cx,
-    args: &Args,
-    out: &mut Vector,
-    is_present: impl Fn(A::Lanes) -> Mask<M, LANES> + Copy,
-) -> KernelResult<()> {
-    let last = args.len() - 1;
-    let mut same_rest = Default::default();
-    let mut rest = Some(Blocks::of(args.get(last)?, cx.rows, &mut same_rest)?);
-    let values = out.dense::<A>(cx.rows)?;
-    let mut remaining = last;
-    while remaining > 0 {
-        let take = remaining.min(4);
-        let start = remaining - take;
-        let rest = rest.take();
-        macro_rules! run_chunk {
-            ($n:literal) => {{
-                let mut same_vals = [[A::default(); LANES]; $n];
-                let mut vals = [Blocks::at(std::ptr::null(), 0); $n];
-                for (i, (v_slot, same_v)) in vals.iter_mut().zip(same_vals.iter_mut()).enumerate() {
-                    let arg = start + ($n - 1 - i);
-                    *v_slot = Blocks::<A>::of(args.get(arg)?, cx.rows, same_v)?;
-                }
-                dispatch(
-                    cx.tier,
-                    CoalesceMany::<A, _, $n> { values, rest, values_in: vals, is_present },
-                );
-            }};
-        }
-        match take {
-            1 => run_chunk!(1),
-            2 => run_chunk!(2),
-            3 => run_chunk!(3),
-            _ => run_chunk!(4),
-        }
-        remaining = start;
-    }
-    Ok(())
-}
-
-/// Reads the values of an operand block by block. A value that all rows share has one
-/// block, which the loop reads again and again: a test of what an operand is would take
-/// a branch for each of them and each block.
-#[derive(Copy, Clone)]
-struct Blocks<'a, A> {
-    next: *const A,
-    /// The rows from a block to the next one: 0 for a shared value.
-    step: usize,
-    values: PhantomData<&'a [A]>,
-}
-
-impl<'a, A: Cell> Blocks<'a, A> {
-    /// The operand `vector` of a batch of `rows` rows; `same` holds the block of a
-    /// shared value.
-    fn of(vector: &'a Vector, rows: usize, same: &'a mut [A; LANES]) -> KernelResult<Self> {
-        Ok(match vector.per_row::<A>(rows)? {
-            PerRow::Shared(value) => Self::shared(value, same),
-            PerRow::Each(values) => Self::at(values.as_ptr(), LANES),
-        })
-    }
-
-    /// The operand that holds `value` at every row.
-    fn shared(value: A, same: &'a mut [A; LANES]) -> Self {
-        *same = [value; LANES];
-        Self::at(same.as_ptr(), 0)
+    #[inline(always)]
+    fn select<M: MaskElement>(mask: Mask<M, W>, a: Simd<A, W>, b: Simd<A, W>) -> Simd<A, W> {
+        mask.cast::<A::Mask>().select(a, b)
     }
 
     #[inline(always)]
-    fn at(next: *const A, step: usize) -> Self {
-        Self { next, step, values: PhantomData }
-    }
-
-    /// The next [`LANES`] values.
-    ///
-    /// # Safety
-    /// The operand has a value for each of these rows, and its memory still lives.
-    #[inline(always)]
-    unsafe fn load(&mut self) -> A::Lanes {
-        // SAFETY: the values start at the pointer, and the next address is at most
-        // their end.
-        unsafe {
-            let block = self.next.cast::<[A; LANES]>().read();
-            self.next = self.next.add(self.step);
-            A::load(&block)
-        }
-    }
-
-    /// The next `rows` values, fewer than [`LANES`], and zeros.
-    ///
-    /// # Safety
-    /// As for [`Self::load`].
-    #[inline(always)]
-    unsafe fn load_tail(&self, rows: usize) -> A::Lanes {
-        // SAFETY: the values start at the pointer.
-        A::load(&padded(unsafe {
-            std::slice::from_raw_parts(self.next, rows)
-        }))
+    fn store(lanes: Simd<A, W>) -> [Self; W] {
+        lanes.to_array()
     }
 }
 
-/// Fused multi-arm blend for `CASE`: evaluates `N` (1..=4) condition/value pairs in registers per
-/// vector block with a single write to `values`.
-struct ReplaceMany<'a, K, A, F, const N: usize> {
-    values: &'a mut [A],
-    rest: Option<Blocks<'a, A>>,
-    keys: [Blocks<'a, K>; N],
-    is_taken: F,
-    values_in: [Blocks<'a, A>; N],
-}
+macro_rules! impl_wide_blend_cell {
+    ($words:literal) => {
+        impl BlendCell<LANES> for [u64; $words] {
+            type Lanes = Words<$words>;
 
-impl<K, A, M, F, const N: usize> SimdTask for ReplaceMany<'_, K, A, F, N>
-where
-    K: Cell,
-    A: Cell,
-    M: MaskElement,
-    F: Fn(K::Lanes) -> Mask<M, LANES>,
-{
-    type Output = ();
+            #[inline(always)]
+            fn select<M: MaskElement>(
+                mask: Mask<M, LANES>,
+                a: Words<$words>,
+                b: Words<$words>,
+            ) -> Words<$words> {
+                <[u64; $words] as Cell>::select(mask, a, b)
+            }
 
-    #[inline(always)]
-    fn run<S: SimdIsa>(self, _: S) {
-        let Self { values, rest, mut keys, is_taken, mut values_in } = self;
-        let (blocks, tail) = (values.len() / LANES, values.len() % LANES);
-        let mut slot = values.as_mut_ptr();
-        let mut rest = rest.unwrap_or(Blocks::at(slot, LANES));
-        for _ in 0..blocks {
-            // SAFETY: the operands have the rows of `values`, whose blocks `slot`
-            // visits while no reference to them is in use.
-            unsafe {
-                let mut acc = rest.load();
-                for i in 0..N {
-                    let key = keys[i].load();
-                    let val = values_in[i].load();
-                    acc = A::select(is_taken(key), val, acc);
-                }
-                slot.cast::<[A; LANES]>().write(A::store(acc));
-                slot = slot.add(LANES);
+            #[inline(always)]
+            fn store(lanes: Words<$words>) -> [[u64; $words]; LANES] {
+                <[u64; $words] as Cell>::store(lanes)
             }
         }
-        if tail > 0 {
-            // SAFETY: as above, for the rows after the last block.
-            unsafe {
-                let mut acc = rest.load_tail(tail);
-                for i in 0..N {
-                    let key = keys[i].load_tail(tail);
-                    let val = values_in[i].load_tail(tail);
-                    acc = A::select(is_taken(key), val, acc);
-                }
-                let last = A::store(acc);
-                slot.copy_from_nonoverlapping(last.as_ptr(), tail);
-            }
-        }
-    }
-}
-
-/// Fused multi-arm blend for `CHOOSE`: loads `key` once per block and blends `N` arms in registers.
-struct ChooseMany<'a, A, const N: usize> {
-    values: &'a mut [A],
-    rest: Option<Blocks<'a, A>>,
-    key: Blocks<'a, i32>,
-    first_arm: i32,
-    values_in: [Blocks<'a, A>; N],
-}
-
-impl<A: Cell, const N: usize> SimdTask for ChooseMany<'_, A, N> {
-    type Output = ();
-
-    #[inline(always)]
-    fn run<S: SimdIsa>(self, _: S) {
-        let Self { values, rest, mut key, first_arm, mut values_in } = self;
-        let (blocks, tail) = (values.len() / LANES, values.len() % LANES);
-        let mut slot = values.as_mut_ptr();
-        let mut rest = rest.unwrap_or(Blocks::at(slot, LANES));
-        for _ in 0..blocks {
-            // SAFETY: the operands have the rows of `values`, whose blocks `slot`
-            // visits while no reference to them is in use.
-            unsafe {
-                let mut acc = rest.load();
-                let k = key.load();
-                for (i, values_in) in values_in.iter_mut().enumerate() {
-                    let val = values_in.load();
-                    acc = A::select(k.simd_eq(splat(first_arm + i as i32)), val, acc);
-                }
-                slot.cast::<[A; LANES]>().write(A::store(acc));
-                slot = slot.add(LANES);
-            }
-        }
-        if tail > 0 {
-            // SAFETY: as above, for the rows after the last block.
-            unsafe {
-                let mut acc = rest.load_tail(tail);
-                let k = key.load_tail(tail);
-                for (i, values_in) in values_in.iter().enumerate() {
-                    let val = values_in.load_tail(tail);
-                    acc = A::select(k.simd_eq(splat(first_arm + i as i32)), val, acc);
-                }
-                let last = A::store(acc);
-                slot.copy_from_nonoverlapping(last.as_ptr(), tail);
-            }
-        }
-    }
-}
-
-/// Fused multi-arm blend for `COALESCE`: loads each arm once per block and blends `N` arms in
-/// registers with a single write to `values`.
-struct CoalesceMany<'a, A, F, const N: usize> {
-    values: &'a mut [A],
-    rest: Option<Blocks<'a, A>>,
-    values_in: [Blocks<'a, A>; N],
-    is_present: F,
-}
-
-impl<A, M, F, const N: usize> SimdTask for CoalesceMany<'_, A, F, N>
-where
-    A: Cell,
-    M: MaskElement,
-    F: Fn(A::Lanes) -> Mask<M, LANES>,
-{
-    type Output = ();
-
-    #[inline(always)]
-    fn run<S: SimdIsa>(self, _: S) {
-        let Self { values, rest, mut values_in, is_present } = self;
-        let (blocks, tail) = (values.len() / LANES, values.len() % LANES);
-        let mut slot = values.as_mut_ptr();
-        let mut rest = rest.unwrap_or(Blocks::at(slot, LANES));
-        for _ in 0..blocks {
-            // SAFETY: the operands have the rows of `values`, whose blocks `slot`
-            // visits while no reference to them is in use.
-            unsafe {
-                let mut acc = rest.load();
-                for values_in in &mut values_in {
-                    let val = values_in.load();
-                    acc = A::select(is_present(val), val, acc);
-                }
-                slot.cast::<[A; LANES]>().write(A::store(acc));
-                slot = slot.add(LANES);
-            }
-        }
-        if tail > 0 {
-            // SAFETY: as above, for the rows after the last block.
-            unsafe {
-                let mut acc = rest.load_tail(tail);
-                for values_in in &values_in {
-                    let val = values_in.load_tail(tail);
-                    acc = A::select(is_present(val), val, acc);
-                }
-                let last = A::store(acc);
-                slot.copy_from_nonoverlapping(last.as_ptr(), tail);
-            }
-        }
-    }
-}
-
-/// Builds compact `u64` blocks from either a compact decimal vector or a compact-fitting wide
-/// decimal scalar (such as `ELSE 0`).
-fn compact_decimal_blocks<'a>(
-    vector: &'a Vector,
-    ty: SqlType,
-    rows: usize,
-    same: &'a mut [u64; LANES],
-) -> KernelResult<LaneBlocks<'a, u64, LANES>> {
-    if vector.is_compact() {
-        return LaneBlocks::<u64, LANES>::of(vector, rows, same);
-    }
-    let Some(val) = try_compact_decimal_scalar(vector, ty)? else {
-        return Err(KernelError::invalid(
-            "expected compact or compact-fitting scalar decimal",
-        ));
     };
-    Ok(LaneBlocks::shared(val as u64, same))
+}
+
+impl_wide_blend_cell!(2);
+impl_wide_blend_cell!(4);
+
+/// Block-by-block SIMD reader yielding `W` lanes of `T::Lanes` at a time.
+trait ValueReader<T: BlendCell<W>, const W: usize>: Copy {
+    fn from_slice(ptr: *const T) -> Self;
+
+    /// # Safety
+    /// The underlying operand holds at least `W` readable elements at the current position.
+    unsafe fn load(&mut self) -> T::Lanes;
+
+    /// # Safety
+    /// The underlying operand holds at least `rows` (`< W`) readable elements at the current position.
+    unsafe fn load_tail(&self, rows: usize) -> T::Lanes;
+}
+
+/// Strategy constructing typed [`ValueReader`]s for primitive, compact-decimal, wide, and mixed
+/// wide/compact-decimal operands.
+trait ValueSource<const W: usize>: Copy {
+    type Cell: BlendCell<W>;
+    type Same: Copy;
+    type Reader<'a>: ValueReader<Self::Cell, W> + 'a;
+
+    fn empty_same() -> Self::Same;
+    fn empty_reader<'a>() -> Self::Reader<'a>;
+    fn read<'a>(
+        self,
+        vector: &'a Vector,
+        rows: usize,
+        same: &'a mut Self::Same,
+    ) -> KernelResult<Self::Reader<'a>>;
+    fn null<'a>(self, ty: SqlType, same: &'a mut Self::Same) -> KernelResult<Self::Reader<'a>>;
 }
 
 /// Full-width primitive lane block reader (`W` lanes per SIMD register).
@@ -1197,7 +620,7 @@ impl<'a, A: Lane, const W: usize> LaneBlocks<'a, A, W> {
     }
 
     #[inline(always)]
-    unsafe fn load(&mut self) -> Simd<A, W> {
+    unsafe fn load_vec(&mut self) -> Simd<A, W> {
         // SAFETY: the operand holds at least `W` values from `self.next`.
         unsafe {
             let block = self.next.cast::<[A; W]>().read();
@@ -1207,7 +630,7 @@ impl<'a, A: Lane, const W: usize> LaneBlocks<'a, A, W> {
     }
 
     #[inline(always)]
-    unsafe fn load_tail(&self, rows: usize) -> Simd<A, W> {
+    unsafe fn load_tail_vec(&self, rows: usize) -> Simd<A, W> {
         let mut block = [A::default(); W];
         // SAFETY: `self.next` holds at least `rows` readable values.
         let src = unsafe { std::slice::from_raw_parts(self.next, rows) };
@@ -1216,159 +639,210 @@ impl<'a, A: Lane, const W: usize> LaneBlocks<'a, A, W> {
     }
 }
 
-/// Fused multi-arm blend for primitive `CASE` at full SIMD width `W` (64x u8, 32x u16, 16x u32,
-/// 8x u64).
-struct ReplaceManyLanes<'a, A, const N: usize, const W: usize> {
-    values: &'a mut [A],
-    rest: Option<LaneBlocks<'a, A, W>>,
-    keys: [LaneBlocks<'a, u8, W>; N],
-    values_in: [LaneBlocks<'a, A, W>; N],
-}
-
-impl<A: Lane, const N: usize, const W: usize> SimdTask for ReplaceManyLanes<'_, A, N, W> {
-    type Output = ();
+impl<A: Lane, const W: usize> ValueReader<A, W> for LaneBlocks<'_, A, W> {
+    #[inline(always)]
+    fn from_slice(ptr: *const A) -> Self {
+        Self::at(ptr, W)
+    }
 
     #[inline(always)]
-    fn run<S: SimdIsa>(self, _: S) {
-        let Self { values, rest, mut keys, mut values_in } = self;
-        let (blocks, tail) = (values.len() / W, values.len() % W);
-        let mut slot = values.as_mut_ptr();
-        let mut rest = rest.unwrap_or(LaneBlocks::at(slot, W));
-        let one = Simd::<u8, W>::splat(1);
-        for _ in 0..blocks {
-            // SAFETY: operands cover `values`, and `slot` visits disjoint blocks.
-            unsafe {
-                let mut acc = rest.load();
-                for i in 0..N {
-                    let mask = keys[i].load().simd_eq(one).cast::<A::Mask>();
-                    let val = values_in[i].load();
-                    acc = mask.select(val, acc);
-                }
-                slot.cast::<[A; W]>().write(acc.to_array());
-                slot = slot.add(W);
-            }
-        }
-        if tail > 0 {
-            // SAFETY: trailing `tail < W` elements are readable and writable.
-            unsafe {
-                let mut acc = rest.load_tail(tail);
-                for i in 0..N {
-                    let mask = keys[i].load_tail(tail).simd_eq(one).cast::<A::Mask>();
-                    let val = values_in[i].load_tail(tail);
-                    acc = mask.select(val, acc);
-                }
-                let last = acc.to_array();
-                slot.copy_from_nonoverlapping(last.as_ptr(), tail);
-            }
-        }
+    unsafe fn load(&mut self) -> Simd<A, W> {
+        // SAFETY: forwarded to caller.
+        unsafe { self.load_vec() }
+    }
+
+    #[inline(always)]
+    unsafe fn load_tail(&self, rows: usize) -> Simd<A, W> {
+        // SAFETY: forwarded to caller.
+        unsafe { self.load_tail_vec(rows) }
     }
 }
 
-/// Fused multi-arm blend for primitive `CHOOSE` at width `W` (16x u8/u16/u32, 8x u64).
-struct ChooseManyLanes<'a, A, const N: usize, const W: usize> {
-    values: &'a mut [A],
-    rest: Option<LaneBlocks<'a, A, W>>,
-    key: LaneBlocks<'a, i32, W>,
-    first_arm: i32,
-    values_in: [LaneBlocks<'a, A, W>; N],
+struct LaneSource<A, const W: usize>(PhantomData<A>);
+impl<A, const W: usize> Copy for LaneSource<A, W> {}
+impl<A, const W: usize> Clone for LaneSource<A, W> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<A, const W: usize> LaneSource<A, W> {
+    const NEW: Self = Self(PhantomData);
 }
 
-impl<A: Lane, const N: usize, const W: usize> SimdTask for ChooseManyLanes<'_, A, N, W> {
-    type Output = ();
+impl<A: Lane, const W: usize> ValueSource<W> for LaneSource<A, W> {
+    type Cell = A;
+    type Same = [A; W];
+    type Reader<'a> = LaneBlocks<'a, A, W>;
 
-    #[inline(always)]
-    fn run<S: SimdIsa>(self, _: S) {
-        let Self { values, rest, mut key, first_arm, mut values_in } = self;
-        let (blocks, tail) = (values.len() / W, values.len() % W);
-        let mut slot = values.as_mut_ptr();
-        let mut rest = rest.unwrap_or(LaneBlocks::at(slot, W));
-        for _ in 0..blocks {
-            // SAFETY: operands cover `values`, and `slot` visits disjoint blocks.
-            unsafe {
-                let mut acc = rest.load();
-                let k = key.load();
-                for (i, values_in) in values_in.iter_mut().enumerate() {
-                    let mask = k
-                        .simd_eq(Simd::<i32, W>::splat(first_arm + i as i32))
-                        .cast::<A::Mask>();
-                    let val = values_in.load();
-                    acc = mask.select(val, acc);
-                }
-                slot.cast::<[A; W]>().write(acc.to_array());
-                slot = slot.add(W);
-            }
-        }
-        if tail > 0 {
-            // SAFETY: trailing `tail < W` elements are readable and writable.
-            unsafe {
-                let mut acc = rest.load_tail(tail);
-                let k = key.load_tail(tail);
-                for (i, values_in) in values_in.iter_mut().enumerate() {
-                    let mask = k
-                        .simd_eq(Simd::<i32, W>::splat(first_arm + i as i32))
-                        .cast::<A::Mask>();
-                    let val = values_in.load_tail(tail);
-                    acc = mask.select(val, acc);
-                }
-                let last = acc.to_array();
-                slot.copy_from_nonoverlapping(last.as_ptr(), tail);
-            }
-        }
+    fn empty_same() -> [A; W] {
+        [A::default(); W]
+    }
+
+    fn empty_reader<'a>() -> LaneBlocks<'a, A, W> {
+        LaneBlocks::at(std::ptr::null(), 0)
+    }
+
+    fn read<'a>(
+        self,
+        vector: &'a Vector,
+        rows: usize,
+        same: &'a mut [A; W],
+    ) -> KernelResult<LaneBlocks<'a, A, W>> {
+        LaneBlocks::of(vector, rows, same)
+    }
+
+    fn null<'a>(self, ty: SqlType, same: &'a mut [A; W]) -> KernelResult<LaneBlocks<'a, A, W>> {
+        Ok(LaneBlocks::shared(null_value::<A>(ty)?, same))
     }
 }
 
-/// Fused multi-arm blend for primitive `COALESCE` at full SIMD width `W`.
-struct CoalesceManyLanes<'a, A, F, const N: usize, const W: usize> {
-    values: &'a mut [A],
-    rest: Option<LaneBlocks<'a, A, W>>,
-    values_in: [LaneBlocks<'a, A, W>; N],
-    is_present: F,
+/// Source for compact 64-bit decimal vectors and compact-fitting wide decimal scalars.
+#[derive(Copy, Clone)]
+struct CompactDecimalSource(SqlType);
+
+impl ValueSource<LANES> for CompactDecimalSource {
+    type Cell = u64;
+    type Same = [u64; LANES];
+    type Reader<'a> = LaneBlocks<'a, u64, LANES>;
+
+    fn empty_same() -> [u64; LANES] {
+        [0u64; LANES]
+    }
+
+    fn empty_reader<'a>() -> LaneBlocks<'a, u64, LANES> {
+        LaneBlocks::at(std::ptr::null(), 0)
+    }
+
+    fn read<'a>(
+        self,
+        vector: &'a Vector,
+        rows: usize,
+        same: &'a mut [u64; LANES],
+    ) -> KernelResult<LaneBlocks<'a, u64, LANES>> {
+        if vector.is_compact() {
+            return LaneBlocks::<u64, LANES>::of(vector, rows, same);
+        }
+        let Some(val) = try_compact_decimal_scalar(vector, self.0)? else {
+            return Err(KernelError::invalid(
+                "expected compact or compact-fitting scalar decimal",
+            ));
+        };
+        Ok(LaneBlocks::shared(val as u64, same))
+    }
+
+    fn null<'a>(
+        self,
+        _: SqlType,
+        same: &'a mut [u64; LANES],
+    ) -> KernelResult<LaneBlocks<'a, u64, LANES>> {
+        Ok(LaneBlocks::shared(i64::MIN as u64, same))
+    }
 }
 
-impl<A, M, F, const N: usize, const W: usize> SimdTask for CoalesceManyLanes<'_, A, F, N, W>
+/// Block reader for 16-byte (`[u64; 2]`) and 32-byte (`[u64; 4]`) wide values.
+#[derive(Copy, Clone)]
+struct WideBlocks<'a, const WORDS: usize> {
+    next: *const [u64; WORDS],
+    step: usize,
+    values: PhantomData<&'a [[u64; WORDS]]>,
+}
+
+impl<'a, const WORDS: usize> WideBlocks<'a, WORDS>
 where
-    A: Lane,
-    M: MaskElement,
-    F: Fn(Simd<A, W>) -> Mask<M, W>,
+    [u64; WORDS]: Cell<Lanes = Words<WORDS>>,
 {
-    type Output = ();
+    fn of(
+        vector: &'a Vector,
+        rows: usize,
+        same: &'a mut [[u64; WORDS]; LANES],
+    ) -> KernelResult<Self> {
+        Ok(match vector.per_row::<[u64; WORDS]>(rows)? {
+            PerRow::Shared(value) => Self::shared(value, same),
+            PerRow::Each(values) => Self::at(values.as_ptr(), LANES),
+        })
+    }
+
+    fn shared(value: [u64; WORDS], same: &'a mut [[u64; WORDS]; LANES]) -> Self {
+        *same = [value; LANES];
+        Self::at(same.as_ptr(), 0)
+    }
 
     #[inline(always)]
-    fn run<S: SimdIsa>(self, _: S) {
-        let Self { values, rest, mut values_in, is_present } = self;
-        let (blocks, tail) = (values.len() / W, values.len() % W);
-        let mut slot = values.as_mut_ptr();
-        let mut rest = rest.unwrap_or(LaneBlocks::at(slot, W));
-        for _ in 0..blocks {
-            // SAFETY: operands cover `values`, and `slot` visits disjoint blocks.
-            unsafe {
-                let mut acc = rest.load();
-                for values_in in &mut values_in {
-                    let val = values_in.load();
-                    acc = is_present(val).cast::<A::Mask>().select(val, acc);
-                }
-                slot.cast::<[A; W]>().write(acc.to_array());
-                slot = slot.add(W);
-            }
+    fn at(next: *const [u64; WORDS], step: usize) -> Self {
+        Self { next, step, values: PhantomData }
+    }
+}
+
+impl<const WORDS: usize> ValueReader<[u64; WORDS], LANES> for WideBlocks<'_, WORDS>
+where
+    [u64; WORDS]: BlendCell<LANES, Lanes = Words<WORDS>> + Cell<Lanes = Words<WORDS>>,
+{
+    #[inline(always)]
+    fn from_slice(ptr: *const [u64; WORDS]) -> Self {
+        Self::at(ptr, LANES)
+    }
+
+    #[inline(always)]
+    unsafe fn load(&mut self) -> Words<WORDS> {
+        // SAFETY: forwarded to caller.
+        unsafe {
+            let block = self.next.cast::<[[u64; WORDS]; LANES]>().read();
+            self.next = self.next.add(self.step);
+            <[u64; WORDS] as Cell>::load(&block)
         }
-        if tail > 0 {
-            // SAFETY: trailing `tail < W` elements are readable and writable.
-            unsafe {
-                let mut acc = rest.load_tail(tail);
-                for values_in in &values_in {
-                    let val = values_in.load_tail(tail);
-                    acc = is_present(val).cast::<A::Mask>().select(val, acc);
-                }
-                let last = acc.to_array();
-                slot.copy_from_nonoverlapping(last.as_ptr(), tail);
-            }
-        }
+    }
+
+    #[inline(always)]
+    unsafe fn load_tail(&self, rows: usize) -> Words<WORDS> {
+        // SAFETY: forwarded to caller.
+        <[u64; WORDS] as Cell>::load(&padded(unsafe {
+            std::slice::from_raw_parts(self.next, rows)
+        }))
+    }
+}
+
+#[derive(Copy, Clone)]
+struct WideSource<const WORDS: usize>;
+
+impl<const WORDS: usize> ValueSource<LANES> for WideSource<WORDS>
+where
+    [u64; WORDS]: BlendCell<LANES, Lanes = Words<WORDS>> + Cell<Lanes = Words<WORDS>>,
+{
+    type Cell = [u64; WORDS];
+    type Same = [[u64; WORDS]; LANES];
+    type Reader<'a> = WideBlocks<'a, WORDS>;
+
+    fn empty_same() -> [[u64; WORDS]; LANES] {
+        [[0u64; WORDS]; LANES]
+    }
+
+    fn empty_reader<'a>() -> WideBlocks<'a, WORDS> {
+        WideBlocks::at(std::ptr::null(), 0)
+    }
+
+    fn read<'a>(
+        self,
+        vector: &'a Vector,
+        rows: usize,
+        same: &'a mut [[u64; WORDS]; LANES],
+    ) -> KernelResult<WideBlocks<'a, WORDS>> {
+        WideBlocks::of(vector, rows, same)
+    }
+
+    fn null<'a>(
+        self,
+        ty: SqlType,
+        same: &'a mut [[u64; WORDS]; LANES],
+    ) -> KernelResult<WideBlocks<'a, WORDS>> {
+        Ok(WideBlocks::shared(null_value::<[u64; WORDS]>(ty)?, same))
     }
 }
 
 /// Wide decimal cell (`[u64; 2]` for `DECIMAL128`, `[u64; 4]` for `DECIMAL256`) supporting
 /// on-the-fly widening from compact 64-bit decimal lanes without temporary buffers.
-trait WideDecimalCell<const WORDS: usize>: Cell<Lanes = Words<WORDS>> {
+trait WideDecimalCell<const WORDS: usize>:
+    BlendCell<LANES, Lanes = Words<WORDS>> + Cell<Lanes = Words<WORDS>>
+{
     fn widen_scalar(value: i64) -> Self;
     fn widen_lanes(compact: V<i64>) -> Words<WORDS>;
 }
@@ -1410,38 +884,17 @@ impl WideDecimalCell<4> for [u64; 4] {
 /// compact (`i64`, widened on the fly into `Words<WORDS>`).
 #[derive(Copy, Clone)]
 enum DecimalBlocks<'a, const WORDS: usize> {
-    Wide(Blocks<'a, [u64; WORDS]>),
-    Compact(Blocks<'a, i64>),
+    Wide(WideBlocks<'a, WORDS>),
+    Compact(LaneBlocks<'a, i64, LANES>),
 }
 
-impl<'a, const WORDS: usize> DecimalBlocks<'a, WORDS>
+impl<const WORDS: usize> ValueReader<[u64; WORDS], LANES> for DecimalBlocks<'_, WORDS>
 where
     [u64; WORDS]: WideDecimalCell<WORDS>,
 {
-    fn empty() -> Self {
-        Self::Wide(Blocks::at(std::ptr::null(), 0))
-    }
-
-    fn shared(value: [u64; WORDS], same: &'a mut [[u64; WORDS]; LANES]) -> Self {
-        Self::Wide(Blocks::shared(value, same))
-    }
-
-    fn of(
-        vector: &'a Vector,
-        rows: usize,
-        same: &'a mut [[u64; WORDS]; LANES],
-    ) -> KernelResult<Self> {
-        if vector.is_compact() {
-            match vector.per_row::<i64>(rows)? {
-                PerRow::Shared(v) => Ok(Self::Wide(Blocks::shared(
-                    <[u64; WORDS]>::widen_scalar(v),
-                    same,
-                ))),
-                PerRow::Each(values) => Ok(Self::Compact(Blocks::at(values.as_ptr(), LANES))),
-            }
-        } else {
-            Ok(Self::Wide(Blocks::of(vector, rows, same)?))
-        }
+    #[inline(always)]
+    fn from_slice(ptr: *const [u64; WORDS]) -> Self {
+        Self::Wide(WideBlocks::at(ptr, LANES))
     }
 
     #[inline(always)]
@@ -1450,7 +903,7 @@ where
             // SAFETY: forwarded to caller.
             Self::Wide(b) => unsafe { b.load() },
             // SAFETY: forwarded to caller.
-            Self::Compact(b) => <[u64; WORDS]>::widen_lanes(unsafe { b.load() }),
+            Self::Compact(b) => <[u64; WORDS]>::widen_lanes(unsafe { b.load_vec() }),
         }
     }
 
@@ -1460,151 +913,227 @@ where
             // SAFETY: forwarded to caller.
             Self::Wide(b) => unsafe { b.load_tail(rows) },
             // SAFETY: forwarded to caller.
-            Self::Compact(b) => <[u64; WORDS]>::widen_lanes(unsafe { b.load_tail(rows) }),
+            Self::Compact(b) => <[u64; WORDS]>::widen_lanes(unsafe { b.load_tail_vec(rows) }),
         }
     }
 }
 
-struct ReplaceManyDecimal<'a, const WORDS: usize, const N: usize> {
-    values: &'a mut [[u64; WORDS]],
-    rest: Option<DecimalBlocks<'a, WORDS>>,
-    keys: [Blocks<'a, u8>; N],
-    values_in: [DecimalBlocks<'a, WORDS>; N],
-}
+#[derive(Copy, Clone)]
+struct DecimalSource<const WORDS: usize>;
 
-impl<const WORDS: usize, const N: usize> SimdTask for ReplaceManyDecimal<'_, WORDS, N>
+impl<const WORDS: usize> ValueSource<LANES> for DecimalSource<WORDS>
 where
     [u64; WORDS]: WideDecimalCell<WORDS>,
+{
+    type Cell = [u64; WORDS];
+    type Same = [[u64; WORDS]; LANES];
+    type Reader<'a> = DecimalBlocks<'a, WORDS>;
+
+    fn empty_same() -> [[u64; WORDS]; LANES] {
+        [[0u64; WORDS]; LANES]
+    }
+
+    fn empty_reader<'a>() -> DecimalBlocks<'a, WORDS> {
+        DecimalBlocks::Wide(WideBlocks::at(std::ptr::null(), 0))
+    }
+
+    fn read<'a>(
+        self,
+        vector: &'a Vector,
+        rows: usize,
+        same: &'a mut [[u64; WORDS]; LANES],
+    ) -> KernelResult<DecimalBlocks<'a, WORDS>> {
+        if vector.is_compact() {
+            match vector.per_row::<i64>(rows)? {
+                PerRow::Shared(v) => Ok(DecimalBlocks::Wide(WideBlocks::shared(
+                    <[u64; WORDS]>::widen_scalar(v),
+                    same,
+                ))),
+                PerRow::Each(values) => Ok(DecimalBlocks::Compact(LaneBlocks::at(
+                    values.as_ptr(),
+                    LANES,
+                ))),
+            }
+        } else {
+            Ok(DecimalBlocks::Wide(WideBlocks::of(vector, rows, same)?))
+        }
+    }
+
+    fn null<'a>(
+        self,
+        ty: SqlType,
+        same: &'a mut [[u64; WORDS]; LANES],
+    ) -> KernelResult<DecimalBlocks<'a, WORDS>> {
+        Ok(DecimalBlocks::Wide(WideBlocks::shared(
+            null_value::<[u64; WORDS]>(ty)?,
+            same,
+        )))
+    }
+}
+
+/// Fused multi-arm blend for `CASE`: evaluates `N` (1..=4) condition/value pairs in registers per
+/// vector block with a single write to `values`.
+struct ReplaceMany<'a, T, Rest, Arm, const N: usize, const W: usize> {
+    values: &'a mut [T],
+    rest: Option<Rest>,
+    keys: [LaneBlocks<'a, u8, W>; N],
+    values_in: [Arm; N],
+}
+
+impl<T, Rest, Arm, const N: usize, const W: usize> SimdTask for ReplaceMany<'_, T, Rest, Arm, N, W>
+where
+    T: BlendCell<W>,
+    Rest: ValueReader<T, W>,
+    Arm: ValueReader<T, W>,
 {
     type Output = ();
 
     #[inline(always)]
     fn run<S: SimdIsa>(self, _: S) {
         let Self { values, rest, mut keys, mut values_in } = self;
-        let (blocks, tail) = (values.len() / LANES, values.len() % LANES);
+        let (blocks, tail) = (values.len() / W, values.len() % W);
         let mut slot = values.as_mut_ptr();
-        let mut rest = rest.unwrap_or(DecimalBlocks::Wide(Blocks::at(slot, LANES)));
+        let mut rest = match rest {
+            Some(r) => r,
+            None => Rest::from_slice(slot),
+        };
+        let one = Simd::<u8, W>::splat(1);
         for _ in 0..blocks {
             // SAFETY: operands cover `values`, and `slot` visits disjoint blocks.
             unsafe {
                 let mut acc = rest.load();
                 for i in 0..N {
-                    let key = keys[i].load();
+                    let mask = keys[i].load_vec().simd_eq(one);
                     let val = values_in[i].load();
-                    acc = <[u64; WORDS]>::select(is_true(key), val, acc);
+                    acc = T::select(mask, val, acc);
                 }
-                slot.cast::<[[u64; WORDS]; LANES]>()
-                    .write(<[u64; WORDS]>::store(acc));
-                slot = slot.add(LANES);
+                slot.cast::<[T; W]>().write(T::store(acc));
+                slot = slot.add(W);
             }
         }
         if tail > 0 {
-            // SAFETY: trailing `tail < LANES` elements are readable and writable.
+            // SAFETY: trailing `tail < W` elements are readable and writable.
             unsafe {
                 let mut acc = rest.load_tail(tail);
                 for i in 0..N {
-                    let key = keys[i].load_tail(tail);
+                    let mask = keys[i].load_tail_vec(tail).simd_eq(one);
                     let val = values_in[i].load_tail(tail);
-                    acc = <[u64; WORDS]>::select(is_true(key), val, acc);
+                    acc = T::select(mask, val, acc);
                 }
-                let last = <[u64; WORDS]>::store(acc);
+                let last = T::store(acc);
                 slot.copy_from_nonoverlapping(last.as_ptr(), tail);
             }
         }
     }
 }
 
-struct ChooseManyDecimal<'a, const WORDS: usize, const N: usize> {
-    values: &'a mut [[u64; WORDS]],
-    rest: Option<DecimalBlocks<'a, WORDS>>,
-    key: Blocks<'a, i32>,
+/// Fused multi-arm blend for `CHOOSE`: loads `key` once per block and blends `N` arms in registers.
+struct ChooseMany<'a, T, Rest, Arm, const N: usize, const W: usize> {
+    values: &'a mut [T],
+    rest: Option<Rest>,
+    key: LaneBlocks<'a, i32, W>,
     first_arm: i32,
-    values_in: [DecimalBlocks<'a, WORDS>; N],
+    values_in: [Arm; N],
 }
 
-impl<const WORDS: usize, const N: usize> SimdTask for ChooseManyDecimal<'_, WORDS, N>
+impl<T, Rest, Arm, const N: usize, const W: usize> SimdTask for ChooseMany<'_, T, Rest, Arm, N, W>
 where
-    [u64; WORDS]: WideDecimalCell<WORDS>,
+    T: BlendCell<W>,
+    Rest: ValueReader<T, W>,
+    Arm: ValueReader<T, W>,
 {
     type Output = ();
 
     #[inline(always)]
     fn run<S: SimdIsa>(self, _: S) {
         let Self { values, rest, mut key, first_arm, mut values_in } = self;
-        let (blocks, tail) = (values.len() / LANES, values.len() % LANES);
+        let (blocks, tail) = (values.len() / W, values.len() % W);
         let mut slot = values.as_mut_ptr();
-        let mut rest = rest.unwrap_or(DecimalBlocks::Wide(Blocks::at(slot, LANES)));
+        let mut rest = match rest {
+            Some(r) => r,
+            None => Rest::from_slice(slot),
+        };
         for _ in 0..blocks {
             // SAFETY: operands cover `values`, and `slot` visits disjoint blocks.
             unsafe {
                 let mut acc = rest.load();
-                let k = key.load();
+                let k = key.load_vec();
                 for (i, values_in) in values_in.iter_mut().enumerate() {
+                    let mask = k.simd_eq(Simd::<i32, W>::splat(first_arm + i as i32));
                     let val = values_in.load();
-                    acc = <[u64; WORDS]>::select(k.simd_eq(splat(first_arm + i as i32)), val, acc);
+                    acc = T::select(mask, val, acc);
                 }
-                slot.cast::<[[u64; WORDS]; LANES]>()
-                    .write(<[u64; WORDS]>::store(acc));
-                slot = slot.add(LANES);
+                slot.cast::<[T; W]>().write(T::store(acc));
+                slot = slot.add(W);
             }
         }
         if tail > 0 {
-            // SAFETY: trailing `tail < LANES` elements are readable and writable.
+            // SAFETY: trailing `tail < W` elements are readable and writable.
             unsafe {
                 let mut acc = rest.load_tail(tail);
-                let k = key.load_tail(tail);
+                let k = key.load_tail_vec(tail);
                 for (i, values_in) in values_in.iter_mut().enumerate() {
+                    let mask = k.simd_eq(Simd::<i32, W>::splat(first_arm + i as i32));
                     let val = values_in.load_tail(tail);
-                    acc = <[u64; WORDS]>::select(k.simd_eq(splat(first_arm + i as i32)), val, acc);
+                    acc = T::select(mask, val, acc);
                 }
-                let last = <[u64; WORDS]>::store(acc);
+                let last = T::store(acc);
                 slot.copy_from_nonoverlapping(last.as_ptr(), tail);
             }
         }
     }
 }
 
-struct CoalesceManyDecimal<'a, const WORDS: usize, const N: usize> {
-    values: &'a mut [[u64; WORDS]],
-    rest: Option<DecimalBlocks<'a, WORDS>>,
-    values_in: [DecimalBlocks<'a, WORDS>; N],
-    null: Words<WORDS>,
+/// Fused multi-arm blend for `COALESCE`: loads each arm once per block and blends `N` arms in
+/// registers with a single write to `values`.
+struct CoalesceMany<'a, T, Rest, Arm, F, const N: usize, const W: usize> {
+    values: &'a mut [T],
+    rest: Option<Rest>,
+    values_in: [Arm; N],
+    is_present: F,
 }
 
-impl<const WORDS: usize, const N: usize> SimdTask for CoalesceManyDecimal<'_, WORDS, N>
+impl<T, Rest, Arm, M, F, const N: usize, const W: usize> SimdTask
+    for CoalesceMany<'_, T, Rest, Arm, F, N, W>
 where
-    [u64; WORDS]: WideDecimalCell<WORDS>,
+    T: BlendCell<W>,
+    Rest: ValueReader<T, W>,
+    Arm: ValueReader<T, W>,
+    M: MaskElement,
+    F: Fn(T::Lanes) -> Mask<M, W>,
 {
     type Output = ();
 
     #[inline(always)]
     fn run<S: SimdIsa>(self, _: S) {
-        let Self { values, rest, mut values_in, null } = self;
-        let (blocks, tail) = (values.len() / LANES, values.len() % LANES);
+        let Self { values, rest, mut values_in, is_present } = self;
+        let (blocks, tail) = (values.len() / W, values.len() % W);
         let mut slot = values.as_mut_ptr();
-        let mut rest = rest.unwrap_or(DecimalBlocks::Wide(Blocks::at(slot, LANES)));
+        let mut rest = match rest {
+            Some(r) => r,
+            None => Rest::from_slice(slot),
+        };
         for _ in 0..blocks {
             // SAFETY: operands cover `values`, and `slot` visits disjoint blocks.
             unsafe {
                 let mut acc = rest.load();
                 for values_in in &mut values_in {
                     let val = values_in.load();
-                    acc = <[u64; WORDS]>::select(!equal(val, null), val, acc);
+                    acc = T::select(is_present(val), val, acc);
                 }
-                slot.cast::<[[u64; WORDS]; LANES]>()
-                    .write(<[u64; WORDS]>::store(acc));
-                slot = slot.add(LANES);
+                slot.cast::<[T; W]>().write(T::store(acc));
+                slot = slot.add(W);
             }
         }
         if tail > 0 {
-            // SAFETY: trailing `tail < LANES` elements are readable and writable.
+            // SAFETY: trailing `tail < W` elements are readable and writable.
             unsafe {
                 let mut acc = rest.load_tail(tail);
                 for values_in in &values_in {
                     let val = values_in.load_tail(tail);
-                    acc = <[u64; WORDS]>::select(!equal(val, null), val, acc);
+                    acc = T::select(is_present(val), val, acc);
                 }
-                let last = <[u64; WORDS]>::store(acc);
+                let last = T::store(acc);
                 slot.copy_from_nonoverlapping(last.as_ptr(), tail);
             }
         }

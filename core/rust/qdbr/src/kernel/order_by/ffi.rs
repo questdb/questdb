@@ -46,7 +46,7 @@ use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::CellError;
 use crate::kernel::expr::input::ColumnDesc;
 use crate::kernel::held::{make, size, values_at, Held, TypedColumn};
-use crate::kernel::order_by::{Batch, OrderBy, Spec};
+use crate::kernel::order_by::{Batch, OrderBy, SortedOrderDesc, Spec};
 #[cfg(doc)]
 use crate::kernel::progress::Progress;
 use crate::kernel::row_store::RowBatch;
@@ -93,12 +93,14 @@ pub(crate) struct OrderByDesc {
     expected_rows: i64,
     /// See [`Spec::tie_mask`].
     tie_mask: u64,
+    /// Optional per-key cached sorted symbol orders, or null.
+    sorted_orders: *const SortedOrderDesc,
 }
 
 // NativeOrderBy.java writes or reads it at these places.
 assert_layout!(
     OrderByDesc,
-    104,
+    112,
     keys = 0,
     dictionaries = 8,
     key_count = 16,
@@ -111,8 +113,11 @@ assert_layout!(
     skip_last = 72,
     drivers = 80,
     expected_rows = 88,
-    tie_mask = 96
+    tie_mask = 96,
+    sorted_orders = 104
 );
+
+assert_layout!(SortedOrderDesc, 16, keys = 0, count = 8);
 
 type Operator = Held<OrderBy>;
 
@@ -122,37 +127,52 @@ type Operator = Held<OrderBy>;
 /// `desc` is null or live as long as the result, as are its addresses, which hold what their
 /// counts say.
 pub(crate) unsafe fn spec_of<'a>(desc: *const OrderByDesc) -> KernelResult<Spec<'a>> {
+    // SAFETY: forwarded to the caller.
+    Ok(unsafe { spec_and_orders_of(desc) }?.0)
+}
+
+unsafe fn spec_and_orders_of<'a>(
+    desc: *const OrderByDesc,
+) -> KernelResult<(Spec<'a>, &'a [SortedOrderDesc])> {
     // SAFETY: forwarded to the caller, here and below.
     let desc = unsafe { live(desc, "description") }?;
     if desc.flags & !flags::ALL != 0 {
         return Err(KernelError::invalid(format!("flags {:#x}", desc.flags)));
     }
     let has = |flag: i64| desc.flags & flag != 0;
-    let (columns, keys, dictionaries) = unsafe {
+    let (columns, keys, dictionaries, sorted_orders) = unsafe {
         (
             values_at(desc.columns, desc.column_count, "columns")?,
             values_at(desc.keys, desc.key_count, "keys")?,
             values_at(desc.dictionaries, desc.key_count, "dictionaries")?,
+            if desc.sorted_orders.is_null() {
+                &[]
+            } else {
+                values_at(desc.sorted_orders, desc.key_count, "sorted orders")?
+            },
         )
     };
-    Ok(Spec {
-        keys,
-        dictionaries,
-        columns,
-        locator: has(flags::HAS_LOCATOR).then_some(desc.locator_offset),
-        has_ids: has(flags::HAS_IDS),
-        tie_mask: desc.tie_mask,
-        is_reversed: has(flags::IS_REVERSED),
-        limit: Limit {
-            rows: u64::try_from(desc.limit).unwrap_or(u64::MAX),
-            is_first: !has(flags::KEEPS_LAST),
-            is_presorted: has(flags::IS_PRESORTED),
+    Ok((
+        Spec {
+            keys,
+            dictionaries,
+            columns,
+            locator: has(flags::HAS_LOCATOR).then_some(desc.locator_offset),
+            has_ids: has(flags::HAS_IDS),
+            tie_mask: desc.tie_mask,
+            is_reversed: has(flags::IS_REVERSED),
+            limit: Limit {
+                rows: u64::try_from(desc.limit).unwrap_or(u64::MAX),
+                is_first: !has(flags::KEEPS_LAST),
+                is_presorted: has(flags::IS_PRESORTED),
+            },
+            skip_first: size(desc.skip_first, "rows to skip")?,
+            skip_last: size(desc.skip_last, "rows to skip")?,
+            drivers: size(desc.drivers, "drivers")?,
+            expected_rows: size(desc.expected_rows, "expected rows")? as u64,
         },
-        skip_first: size(desc.skip_first, "rows to skip")?,
-        skip_last: size(desc.skip_last, "rows to skip")?,
-        drivers: size(desc.drivers, "drivers")?,
-        expected_rows: size(desc.expected_rows, "expected rows")? as u64,
-    })
+        sorted_orders,
+    ))
 }
 
 /// # Safety
@@ -167,7 +187,8 @@ extern "C" fn qdb_order_by_create(allocator: *const QdbAllocator, desc: *const O
     // SAFETY: Java passes an allocator that outlives the operator, and a description.
     call(CONTEXT, || unsafe {
         make(allocator, allocator, |_, allocator| {
-            OrderBy::new(&spec_of(desc)?, allocator)
+            let (spec, sorted_orders) = spec_and_orders_of(desc)?;
+            OrderBy::new_with_sorted_orders(&spec, sorted_orders, allocator)
         })
     })
 }
@@ -187,7 +208,10 @@ extern "C" fn qdb_order_by_renew(order_by: *mut Operator, desc: *const OrderByDe
     // SAFETY: Java passes a live operator no other call uses, whose last execution did not fail,
     // and a description.
     call(CONTEXT, || unsafe {
-        live_mut(order_by, "ORDER BY")?.value.renew(&spec_of(desc)?)
+        let (spec, sorted_orders) = spec_and_orders_of(desc)?;
+        live_mut(order_by, "ORDER BY")?
+            .value
+            .renew_with_sorted_orders(&spec, sorted_orders)
     })
 }
 
@@ -406,6 +430,7 @@ mod tests {
             drivers: 2,
             expected_rows: 0,
             flags: 0,
+            sorted_orders: null(),
         };
         let handle = qdb_order_by_create(&allocator, &desc);
         assert!(handle > 0);
@@ -444,6 +469,7 @@ mod tests {
             drivers: 1,
             expected_rows: 0,
             flags: 0,
+            sorted_orders: null(),
         };
         let handle = qdb_order_by_create(&allocator, &desc);
         assert!(handle > 0);
@@ -547,6 +573,7 @@ mod tests {
                 drivers: 1,
                 expected_rows: 0,
                 flags: 0,
+                sorted_orders: null(),
             };
             let order_by = qdb_order_by_create(&allocator, &desc) as *mut Operator;
             assert!(!order_by.is_null());
@@ -592,6 +619,7 @@ mod tests {
                 drivers: 1,
                 expected_rows: 0,
                 flags: flags::HAS_LOCATOR | flags::HAS_IDS,
+                sorted_orders: null(),
             };
             let order_by = qdb_order_by_create(&allocator, &desc) as *mut Operator;
             assert!(!order_by.is_null());
@@ -708,6 +736,7 @@ mod tests {
                 drivers: 1,
                 expected_rows: 0,
                 flags: flags::HAS_LOCATOR | flags::HAS_IDS,
+                sorted_orders: null(),
             };
             let order_by = qdb_order_by_create(&allocator, &desc) as *mut Operator;
             assert!(!order_by.is_null());

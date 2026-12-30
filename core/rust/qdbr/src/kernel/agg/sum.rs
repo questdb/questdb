@@ -443,7 +443,7 @@ macro_rules! sum_float {
                     |a, b| a + b,
                 )
                 .reduce_sum();
-                if all.is_finite() && (sum + all).is_finite() {
+                if all.is_finite() && (!sum.is_finite() || (sum + all).is_finite()) {
                     sum += all;
                     count += block.len() as i64;
                     continue;
@@ -477,7 +477,8 @@ macro_rules! sum_float {
                     join,
                 );
                 let present_sum = present.reduce_sum();
-                if present_sum.is_finite() && (sum + present_sum).is_finite() {
+                if present_sum.is_finite() && (!sum.is_finite() || (sum + present_sum).is_finite())
+                {
                     sum += present_sum;
                     count += present_count.cast::<i64>().reduce_sum();
                 } else {
@@ -1742,6 +1743,80 @@ mod tests {
                         tier.isa().name(),
                         values.len()
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sum_float_non_finite_running_sum_matches_scalar_across_blocks() {
+        struct SumFromF64<'a>(f64, &'a [f64]);
+        impl SimdTask for SumFromF64<'_> {
+            type Output = (f64, i64);
+
+            #[inline(always)]
+            fn run<S: IsaSimd>(self, simd: S) -> (f64, i64) {
+                sum_doubles(simd, self.0, self.1)
+            }
+        }
+        struct SumFromF32<'a>(f32, &'a [f32]);
+        impl SimdTask for SumFromF32<'_> {
+            type Output = (f32, i64);
+
+            #[inline(always)]
+            fn run<S: IsaSimd>(self, simd: S) -> (f32, i64) {
+                sum_floats(simd, self.0, self.1)
+            }
+        }
+
+        let finite_block: Vec<f64> = (0..1050).map(|i| (i % 13) as f64 - 6.0).collect();
+        let mut with_nan_and_finite = finite_block.clone();
+        with_nan_and_finite[7] = f64::NAN;
+        let mut with_neg_inf = finite_block.clone();
+        with_neg_inf[512] = f64::NEG_INFINITY;
+        let mut with_pos_inf = finite_block.clone();
+        with_pos_inf[512] = f64::INFINITY;
+        let scalar = Tier::new(Isa::Scalar).unwrap();
+
+        for tier in Isa::ALL.iter().filter_map(|&isa| Tier::new(isa).ok()) {
+            for init in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -0.0] {
+                for values in [
+                    &finite_block,
+                    &with_nan_and_finite,
+                    &with_neg_inf,
+                    &with_pos_inf,
+                ] {
+                    let (s, c) = dispatch(tier, SumFromF64(init, values));
+                    let (es, ec) = dispatch(scalar, SumFromF64(init, values));
+                    assert_eq!(c, ec, "f64 count mismatch init={init:?} tier={tier:?}");
+                    if es.is_nan() {
+                        assert!(s.is_nan(), "f64 expected NaN init={init:?} tier={tier:?}");
+                    } else {
+                        assert_eq!(
+                            s.to_bits(),
+                            es.to_bits(),
+                            "f64 sum mismatch init={init:?} tier={tier:?}"
+                        );
+                    }
+                }
+            }
+            let finite_f32: Vec<f32> = (0..1050).map(|i| (i % 7) as f32 * 0.5).collect();
+            let mut neg_inf_f32 = finite_f32.clone();
+            neg_inf_f32[600] = f32::NEG_INFINITY;
+            for init in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -0.0] {
+                for values in [&finite_f32, &neg_inf_f32] {
+                    let (s, c) = dispatch(tier, SumFromF32(init, values));
+                    let (es, ec) = dispatch(scalar, SumFromF32(init, values));
+                    assert_eq!(c, ec, "f32 count mismatch init={init:?} tier={tier:?}");
+                    if es.is_nan() {
+                        assert!(s.is_nan(), "f32 expected NaN init={init:?} tier={tier:?}");
+                    } else {
+                        assert_eq!(
+                            s.to_bits(),
+                            es.to_bits(),
+                            "f32 sum mismatch init={init:?} tier={tier:?}"
+                        );
+                    }
                 }
             }
         }

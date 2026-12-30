@@ -31,6 +31,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.Function;
@@ -45,6 +46,7 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.batch.sort.BatchMerge;
 import io.questdb.griffin.batch.BatchOpen;
@@ -3567,5 +3569,105 @@ public class BatchEngineSortAndLimitTest extends AbstractBatchEngineTest {
                 sqlExecutionContext.setQueryEngine(previousEngine);
             }
         });
+    }
+
+    @Test
+    public void testOrderBySymbolUsesCachedReaderOrderAndSkipsFullDictSortWhenFiltered() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 2_048);
+        runParallel(4, (engine, compiler, context) -> {
+            final QueryEngine previousEngine = context.getQueryEngine();
+            try {
+                // Reverse-ordered 1,000-symbol dictionaries across multiple page frames.
+                engine.execute(
+                        "CREATE TABLE sym_filtered (s SYMBOL, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY",
+                        context
+                );
+                engine.execute(
+                        "INSERT INTO sym_filtered "
+                                + "SELECT CASE WHEN x % 250 = 0 THEN NULL ELSE 's' || (2000 - (x % 1000)) END, "
+                                + "x, timestamp_sequence(0, 1_000) "
+                                + "FROM long_sequence(20_000)",
+                        context
+                );
+                engine.execute(
+                        "CREATE TABLE sym_cached (s SYMBOL, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY",
+                        context
+                );
+                engine.execute(
+                        "INSERT INTO sym_cached "
+                                + "SELECT CASE WHEN x % 250 = 0 THEN NULL ELSE 's' || (2000 - (x % 1000)) END, "
+                                + "x, timestamp_sequence(0, 1_000) "
+                                + "FROM long_sequence(20_000)",
+                        context
+                );
+
+                // 1) Filtered ORDER BY symbol (both full and LIMIT) must never sort the full dictionary via reader.
+                final String filteredFullSql = "SELECT s, x FROM sym_filtered WHERE x <= 20 ORDER BY s ASC, x ASC";
+                final String filteredLimitSql = "SELECT s, x FROM sym_filtered WHERE x <= 20 ORDER BY s ASC, x ASC LIMIT 10";
+                final String batchFilteredFull;
+                final String batchFilteredLimit;
+                SymbolMapReaderImpl.testKeySorts.set(0);
+                SymbolMapReaderImpl.isKeySortCounterEnabled = true;
+                try {
+                    batchFilteredFull = printRows(compiler, context, filteredFullSql, QueryEngine.BATCH);
+                    batchFilteredLimit = printRows(compiler, context, filteredLimitSql, QueryEngine.BATCH);
+                    Assert.assertEquals(
+                            "filtered ORDER BY symbol must not trigger full-dictionary sort",
+                            0L,
+                            SymbolMapReaderImpl.testKeySorts.get()
+                    );
+                } finally {
+                    SymbolMapReaderImpl.isKeySortCounterEnabled = false;
+                }
+                Assert.assertEquals(printRows(compiler, context, filteredFullSql, QueryEngine.LEGACY), batchFilteredFull);
+                Assert.assertEquals(printRows(compiler, context, filteredLimitSql, QueryEngine.LEGACY), batchFilteredLimit);
+
+                // 2) Unfiltered ORDER BY symbol LIMIT N uses SymbolMapReader's cached order: sorts once on first run,
+                //    zero sorts on repeated executions (both cached factory and freshly compiled).
+                final String limitAscSql = "SELECT s, x FROM sym_cached ORDER BY s ASC, x ASC LIMIT 10";
+                final String limitDescSql = "SELECT s, x FROM sym_cached ORDER BY s DESC, x ASC LIMIT 10";
+                final String run1;
+                final String run2;
+                final String run3;
+                final String runDesc;
+                SymbolMapReaderImpl.testKeySorts.set(0);
+                SymbolMapReaderImpl.isKeySortCounterEnabled = true;
+                try {
+                    context.setQueryEngine(QueryEngine.BATCH);
+                    try (RecordCursorFactory factory = select(compiler, limitAscSql, context)) {
+                        Assert.assertEquals(ColumnType.SYMBOL, factory.getMetadata().getColumnType(0));
+                        Assert.assertTrue(factory.getMetadata().isSymbolTableStatic(0));
+                        run1 = printFactory(factory, context);
+                        Assert.assertEquals("first run should populate reader cache once", 1L, SymbolMapReaderImpl.testKeySorts.get());
+                        run2 = printFactory(factory, context);
+                        Assert.assertEquals("re-execution must reuse cached symbol order", 1L, SymbolMapReaderImpl.testKeySorts.get());
+                    }
+                    run3 = printRows(compiler, context, limitAscSql, QueryEngine.BATCH);
+                    runDesc = printRows(compiler, context, limitDescSql, QueryEngine.BATCH);
+                    Assert.assertEquals("fresh compile and DESC order must reuse cached symbol order", 1L, SymbolMapReaderImpl.testKeySorts.get());
+                } finally {
+                    SymbolMapReaderImpl.isKeySortCounterEnabled = false;
+                }
+                Assert.assertEquals(printRows(compiler, context, limitAscSql, QueryEngine.LEGACY), run1);
+                Assert.assertEquals(run1, run2);
+                Assert.assertEquals(run1, run3);
+                Assert.assertEquals(printRows(compiler, context, limitDescSql, QueryEngine.LEGACY), runDesc);
+            } finally {
+                context.setQueryEngine(previousEngine);
+            }
+        });
+    }
+
+    private static String printFactory(RecordCursorFactory factory, SqlExecutionContext context) throws SqlException {
+        final StringSink out = new StringSink();
+        try (RecordCursor cursor = factory.getCursor(context)) {
+            final RecordMetadata md = factory.getMetadata();
+            final Record record = cursor.getRecord();
+            CursorPrinter.println(md, out);
+            while (cursor.hasNext()) {
+                TestUtils.println(record, md, out);
+            }
+        }
+        return out.toString();
     }
 }

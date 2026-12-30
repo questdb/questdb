@@ -647,18 +647,9 @@ pub extern "C" fn qdb_group_finish(
     call(CONTEXT, run)
 }
 
-/// Plans the next round of the merge, once every driver finished and every task of the last
-/// round ended, and returns its number of tasks, or 0 when the result is ready.
-#[no_mangle]
-pub extern "C" fn qdb_group_next_round(grouping: *const Held<Grouping>) -> i64 {
-    // SAFETY: Java passes a live grouping.
-    let run = || unsafe { live(grouping, "grouping") }.and_then(|it| it.value.next_round());
-    call(CONTEXT, run)
-}
-
-/// Bounded cooperative step of [`qdb_group_next_round`]: returns `-1` when a single-threaded
-/// merge step yielded for cancellation checks, `-2` when a fused consumer recorded a [`CellError`]
-/// (see [`qdb_group_fused_failure`]), `0` when the result is ready, or `tasks > 0`.
+/// Plans the next round cooperatively: returns `-1` when a single-threaded merge step yielded
+/// for cancellation checks, `-2` when a fused consumer recorded a [`CellError`] (see
+/// [`qdb_group_fused_failure`]), `0` when the result is ready, or `tasks > 0`.
 #[no_mangle]
 pub extern "C" fn qdb_group_next_round_step(grouping: *const Held<Grouping>) -> i64 {
     // SAFETY: Java passes a live grouping.
@@ -685,24 +676,6 @@ pub extern "C" fn qdb_group_fused_failure(grouping: *const Held<Grouping>) -> i6
             .fused_failure()?;
         Ok(ptr.unwrap_or(std::ptr::null()))
     })
-}
-
-/// Runs a task of the round to its end, with the memory of a driver that no other thread uses.
-/// The tasks of a round run in any order, each once.
-#[no_mangle]
-pub extern "C" fn qdb_group_merge(
-    grouping: *const Held<Grouping>,
-    driver: *mut Held<GroupDriver>,
-    task: i64,
-) -> i64 {
-    // SAFETY: the thread owns the driver.
-    let run = || unsafe {
-        let driver = &mut live_mut(driver, "driver")?.value;
-        live(grouping, "grouping")?
-            .value
-            .merge(driver, size(task, "task")?)
-    };
-    call(CONTEXT, run)
 }
 
 /// Runs one cooperative step of a task of the round on worker slot `worker_id`, with the memory

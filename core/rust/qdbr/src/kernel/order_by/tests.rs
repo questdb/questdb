@@ -1883,7 +1883,7 @@ fn keys_and_shape_allocate_their_lists_alone() {
         expected_rows: 0,
     };
     // SAFETY: no key has a dictionary.
-    let keys = unsafe { super::keys_of(&spec, super::Naming::Driver, &allocator) }.unwrap();
+    let keys = unsafe { super::keys_of(&spec, &[], super::Naming::Driver, &allocator) }.unwrap();
     assert_eq!((tas.malloc_count(), tas.realloc_count()), (1, 0));
     let shape = super::rows::Shape::new(&columns, spec.locator, Some(&keys), &allocator).unwrap();
     assert_eq!((tas.malloc_count(), tas.realloc_count()), (4, 0));
@@ -2734,5 +2734,120 @@ fn bar_bound_covers_types_orders_nulls_limits_and_multi_key() {
     }
 
     drop(alloc);
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn p1_18_cached_symbol_order_avoids_text_sort_and_filter_limit_skip_full_prerank() {
+    use crate::kernel::expr::symbols::{SymbolsDesc, FLAG_UNIQUE};
+    let tas = TestAllocatorState::new();
+    let alloc = tas.allocator();
+
+    // Build a unique 2,000-symbol dictionary whose keys are in reverse text order (`k=0` -> `"s01999"`,
+    // `k=1999` -> `"s00000"`).
+    let sym_count = 2_000usize;
+    let mut offsets = Vec::with_capacity(sym_count);
+    let mut values = Vec::new();
+    for k in 0..sym_count {
+        offsets.push(values.len() as u64);
+        let text = format!("s{:05}", sym_count - 1 - k);
+        let units: Vec<u16> = text.encode_utf16().collect();
+        values.extend_from_slice(&(units.len() as i32).to_le_bytes());
+        for u in units {
+            values.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+    let real_desc = SymbolsDesc {
+        offsets: offsets.as_ptr() as u64,
+        values: values.as_ptr() as u64,
+        values_size: values.len() as u64,
+        count: sym_count as i32,
+        flags: FLAG_UNIQUE,
+        ..SymbolsDesc::default()
+    };
+    let sorted_keys: Vec<i32> = (0..sym_count as i32).rev().collect();
+    let key_desc = [KeyDesc {
+        column: 0,
+        ty: SqlType::SYMBOL.code(),
+        flags: 0,
+        symbol_count: 0,
+    }];
+    let dicts = [&raw const real_desc as u64];
+
+    // 1) Filtered query (`expected_rows == 0`) without cached order defers ranking to `Step::Rank`
+    //    so only occurring symbols get ranked (no single-threaded full-dictionary pre-sort).
+    let filtered_spec = Spec {
+        keys: &key_desc,
+        dictionaries: &dicts,
+        columns: &[],
+        locator: None,
+        has_ids: false,
+        tie_mask: 0,
+        is_reversed: false,
+        limit: Limit::NONE,
+        skip_first: 0,
+        skip_last: 0,
+        drivers: 4,
+        expected_rows: 0,
+    };
+    let filtered_keys =
+        unsafe { super::keys_of(&filtered_spec, &[], super::Naming::Morsel, &alloc) }.unwrap();
+    assert!(
+        filtered_keys.keys()[0].is_pending(),
+        "filtered SYMBOL ORDER BY must defer ranking to occurring symbols"
+    );
+
+    // 2) Small LIMIT (`limit = 10`) on 100k rows without cached order must NOT pre-rank all 2,000
+    //    symbols upfront (falls back to unranked parallel Top-K bar pruning).
+    let limit_spec = Spec {
+        limit: Limit { rows: 10, is_first: true, is_presorted: false },
+        expected_rows: 100_000,
+        ..filtered_spec
+    };
+    let limit_keys =
+        unsafe { super::keys_of(&limit_spec, &[], super::Naming::Driver, &alloc) }.unwrap();
+    assert!(
+        limit_keys.keys()[0].ranks().is_empty(),
+        "LIMIT 10 without cached reader order must not pre-rank the whole dictionary"
+    );
+
+    // 3) With cached `sorted_orders` (as from `SymbolMapReader.copySortedKeysTo`), even LIMIT 10
+    //    builds exact ranks in O(N) WITHOUT reading dictionary text bytes at all (verified by
+    //    passing out-of-range offsets in `unreadable_text_desc` that would fail any text read!).
+    let bogus_offsets = vec![u64::MAX; sym_count];
+    let dummy_value = [0u8; 4];
+    let unreadable_text_desc = SymbolsDesc {
+        offsets: bogus_offsets.as_ptr() as u64,
+        values: dummy_value.as_ptr() as u64,
+        values_size: dummy_value.len() as u64,
+        count: sym_count as i32,
+        flags: FLAG_UNIQUE,
+        ..SymbolsDesc::default()
+    };
+    let no_text_dicts = [&raw const unreadable_text_desc as u64];
+    let sorted_order = [super::SortedOrderDesc {
+        keys: sorted_keys.as_ptr(),
+        count: sorted_keys.len() as i64,
+    }];
+    let cached_spec = Spec {
+        dictionaries: &no_text_dicts,
+        limit: Limit { rows: 10, is_first: true, is_presorted: false },
+        expected_rows: 100_000,
+        ..filtered_spec
+    };
+    let cached_keys =
+        unsafe { super::keys_of(&cached_spec, &sorted_order, super::Naming::Driver, &alloc) }
+            .unwrap();
+    let full_spec = Spec {
+        limit: Limit::NONE,
+        expected_rows: 100_000,
+        ..filtered_spec
+    };
+    let full_keys =
+        unsafe { super::keys_of(&full_spec, &[], super::Naming::Morsel, &alloc) }.unwrap();
+    assert_eq!(cached_keys.keys()[0].ranks(), full_keys.keys()[0].ranks());
+    assert_eq!(cached_keys.keys()[0].ranks().len(), sym_count);
+
+    drop((filtered_keys, limit_keys, cached_keys, full_keys, alloc));
     assert_eq!(tas.rss_mem_used(), 0);
 }

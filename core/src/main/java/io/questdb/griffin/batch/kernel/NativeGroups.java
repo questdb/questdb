@@ -119,10 +119,8 @@ public final class NativeGroups {
     private static final MethodHandle FUSED_FAILURE = NativeCalls.bindGetter("qdb_group_fused_failure", JAVA_LONG);
     private static final MethodHandle IS_ADMISSION_DECIDED = NativeCalls.bindGetter("qdb_group_is_admission_decided", JAVA_LONG);
     private static final MethodHandle KEEP_TEXTS = NativeCalls.bind("qdb_group_reader_keep_texts", JAVA_LONG, JAVA_LONG, JAVA_INT);
-    private static final MethodHandle MERGE = NativeCalls.bind("qdb_group_merge", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle MERGE_WORKER = NativeCalls.bind("qdb_group_merge_worker", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
     private static final MethodHandle NEXT = NativeCalls.bind("qdb_group_reader_next", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
-    private static final MethodHandle NEXT_ROUND = NativeCalls.bind("qdb_group_next_round", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle NEXT_ROUND_STEP = NativeCalls.bind("qdb_group_next_round_step", JAVA_LONG, JAVA_LONG);
     private static final MethodHandle OUTER_READ = NativeCalls.bind("qdb_group_outer_read", JAVA_LONG, JAVA_LONG, JAVA_LONG);
     private static final MethodHandle PARTS = NativeCalls.bindGetter("qdb_group_parts", JAVA_LONG);
@@ -404,15 +402,6 @@ public final class NativeGroups {
         }
     }
 
-    /** Runs a task of the round to its end, on any thread, with a driver that no other thread uses. */
-    public static void merge(long grouping, long driver, long task) {
-        try {
-            NativeCalls.check((long) MERGE.invokeExact(grouping, driver, task));
-        } catch (Throwable th) {
-            throw NativeCalls.rethrow(th);
-        }
-    }
-
     /**
      * Runs one cooperative step of a task of the round on worker slot {@code workerId}, with a driver that no other
      * thread uses. Returns 0 when done, {@link #MERGE_FAILED_CELL} when a fused consumer recorded a cell error, or
@@ -448,20 +437,9 @@ public final class NativeGroups {
     }
 
     /**
-     * Plans the next round, once every driver finished and every task of the last round ended, and returns its number
-     * of tasks, or 0 once the groups are complete.
-     */
-    public static int nextRound(long grouping) {
-        try {
-            return (int) NativeCalls.check((long) NEXT_ROUND.invokeExact(grouping));
-        } catch (Throwable th) {
-            throw NativeCalls.rethrow(th);
-        }
-    }
-
-    /**
-     * Bounded cooperative step of {@link #nextRound}: returns {@link #ROUND_NOT_DONE} when a single-threaded merge
-     * quantum yielded for cancellation checks, 0 when groups are complete, or a positive task count for the next round.
+     * Plans the next round cooperatively: returns {@link #ROUND_NOT_DONE} when a single-threaded merge quantum
+     * yielded for cancellation checks, {@link #ROUND_FAILED_CELL} when a fused consumer recorded a cell error, 0 when
+     * groups are complete, or a positive task count for the next round.
      */
     public static int nextRoundStep(long grouping) {
         try {

@@ -31,6 +31,7 @@ use crate::kernel::expr::errors::CellError;
 use crate::kernel::expr::tests::fixed;
 use crate::kernel::fixtures::calls::*;
 use crate::kernel::group::ffi::*;
+use crate::kernel::group::{GroupDriver, Grouping};
 use crate::kernel::held::{qdb_batch_create, qdb_batch_destroy, Held, TypedColumn};
 use crate::kernel::row_store::RowBatch;
 use crate::kernel::sample_by::ffi::*;
@@ -40,6 +41,31 @@ use std::ptr::{null, null_mut};
 use std::slice;
 
 const HAS_OUTPUT: i64 = 1;
+const ROUND_NOT_DONE: i64 = -1;
+const MERGE_NOT_DONE: i64 = 2;
+
+fn next_round_to_completion(grouping: *const Held<Grouping>) -> i64 {
+    loop {
+        let step = qdb_group_next_round_step(grouping);
+        if step != ROUND_NOT_DONE {
+            return step;
+        }
+    }
+}
+
+fn merge_task_to_completion(
+    grouping: *const Held<Grouping>,
+    driver: *mut Held<GroupDriver>,
+    task: i64,
+    worker_id: i32,
+) -> i64 {
+    loop {
+        let step = qdb_group_merge_worker(grouping, driver, task, worker_id);
+        if step != MERGE_NOT_DONE {
+            return step;
+        }
+    }
+}
 static COLUMNS: [TypedColumn; 3] = [
     TypedColumn { column: 0, ty: SqlType::INT.code() },
     TypedColumn { column: 1, ty: SqlType::LONG.code() },
@@ -165,7 +191,7 @@ fn group(input: &Input, desc: &InputDesc, expected: &[Row]) {
     assert_eq!(qdb_group_failure(driver), 0);
     assert_eq!(qdb_group_finish(grouping, driver), expected.len() as i64);
     // the table of a single driver is the result
-    assert_eq!(qdb_group_next_round(grouping), 0);
+    assert_eq!(next_round_to_completion(grouping), 0);
     qdb_group_destroy_driver(driver);
     assert_eq!(qdb_group_parts(grouping), 1);
     let texts = expected.iter().filter_map(|row| row[3].as_ref());
@@ -207,7 +233,7 @@ fn a_group_by_without_a_key_runs_by_morsels() {
     }
     assert_eq!(qdb_group_begin(driver, -1), FAILED_CALL);
     assert_eq!(qdb_group_finish(grouping, driver), 1);
-    assert_eq!(qdb_group_next_round(grouping), 0);
+    assert_eq!(next_round_to_completion(grouping), 0);
     let reader = address(qdb_group_create_reader(spec, null(), 0, allocator));
     assert_eq!(qdb_group_reader_begin(reader, 0), 0);
     let batch: *mut Held<RowBatch> = address(qdb_batch_create(allocator));
@@ -463,7 +489,7 @@ fn arguments_that_make_no_sense_are_errors() {
         "native GROUP BY: 2 ordered keys of 1"
     );
     assert_eq!(
-        failure(qdb_group_next_round(null())),
+        failure(qdb_group_next_round_step(null())),
         "native GROUP BY: grouping pointer is null"
     );
     assert_eq!(
@@ -546,7 +572,7 @@ fn part_bytes_and_free_part_run_through_the_entry_points() {
         assert_eq!(qdb_group_finish(grouping, driver), expected.len() as i64);
         assert_eq!(qdb_group_part_bytes(grouping), FAILED_CALL);
         assert_eq!(qdb_group_free_part(grouping, 0), FAILED_CALL);
-        assert_eq!(qdb_group_next_round(grouping), 0);
+        assert_eq!(next_round_to_completion(grouping), 0);
         qdb_group_destroy_driver(driver);
 
         assert_eq!(qdb_group_parts(grouping), 1);
@@ -617,7 +643,7 @@ fn part_bytes_and_free_part_run_through_the_entry_points() {
         // Run merge rounds and assert part_bytes/free_part fail while rounds remain.
         let mut saw_round = false;
         loop {
-            let tasks = qdb_group_next_round(grouping);
+            let tasks = next_round_to_completion(grouping);
             assert!(tasks >= 0, "{}", failure_message());
             if tasks == 0 {
                 break;
@@ -626,8 +652,9 @@ fn part_bytes_and_free_part_run_through_the_entry_points() {
             assert_eq!(qdb_group_part_bytes(grouping), FAILED_CALL);
             assert_eq!(qdb_group_free_part(grouping, 0), FAILED_CALL);
             for task in 0..tasks {
+                let worker = (task as usize) % drivers.len();
                 assert_eq!(
-                    qdb_group_merge(grouping, drivers[(task as usize) % drivers.len()], task),
+                    merge_task_to_completion(grouping, drivers[worker], task, worker as i32),
                     0,
                     "{}",
                     failure_message()
@@ -745,7 +772,7 @@ fn count_only_runs_through_the_entry_points() {
     for &driver in &drivers {
         assert_eq!(qdb_group_finish(grouping, driver), 0);
     }
-    assert_eq!(qdb_group_next_round(grouping), 0);
+    assert_eq!(next_round_to_completion(grouping), 0);
     assert_eq!(qdb_group_count(grouping), 0);
     assert_eq!(qdb_group_parts(grouping), 0);
     assert_eq!(qdb_group_part_bytes(grouping), 0);
@@ -774,7 +801,7 @@ fn count_only_runs_through_the_entry_points() {
     }
     let mut saw_round = false;
     loop {
-        let tasks = qdb_group_next_round(grouping);
+        let tasks = next_round_to_completion(grouping);
         assert!(tasks >= 0, "{}", failure_message());
         if tasks == 0 {
             break;
@@ -782,8 +809,9 @@ fn count_only_runs_through_the_entry_points() {
         saw_round = true;
         assert_eq!(qdb_group_count(grouping), FAILED_CALL);
         for task in 0..tasks {
+            let worker = (task as usize) % drivers.len();
             assert_eq!(
-                qdb_group_merge(grouping, drivers[(task as usize) % drivers.len()], task),
+                merge_task_to_completion(grouping, drivers[worker], task, worker as i32),
                 0,
                 "{}",
                 failure_message()

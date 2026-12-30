@@ -55,12 +55,24 @@ pub(super) struct Sample {
     most: usize,
     /// The rows with one of the keys, but for the first ones of each.
     repeats: usize,
+    /// Sliding window checkpoints (rotated every `MIN_ROWS` sampled rows) for Lincoln-Petersen
+    /// mark-recapture cardinality estimation on both uniform and cyclic key streams.
+    prev_keys: usize,
+    prev_repeats: usize,
+    win_keys: usize,
+    win_repeats: usize,
 }
 
 impl Renew for Sample {
     fn renew(&mut self, excess: &mut Excess) {
         self.hashes.renew(excess);
         (self.zeros, self.keys, self.most, self.repeats) = (0, 0, 0, 0);
+        (
+            self.prev_keys,
+            self.prev_repeats,
+            self.win_keys,
+            self.win_repeats,
+        ) = (0, 0, 0, 0);
     }
 }
 
@@ -72,6 +84,10 @@ impl Sample {
             keys: 0,
             most: 0,
             repeats: 0,
+            prev_keys: 0,
+            prev_repeats: 0,
+            win_keys: 0,
+            win_repeats: 0,
         }
     }
 
@@ -85,6 +101,12 @@ impl Sample {
         };
         self.most = (most >> self.zeros).min(KEYS);
         (self.keys, self.repeats) = (0, 0);
+        (
+            self.prev_keys,
+            self.prev_repeats,
+            self.win_keys,
+            self.win_repeats,
+        ) = (0, 0, 0, 0);
         self.hashes.clear();
         // a batch does not end at the last key: the table never fills up
         self.hashes.resize(2 * KEYS, 0)?;
@@ -144,6 +166,7 @@ impl Sample {
         while let Some(place) = self.hashes.get_mut(at & (2 * KEYS - 1)) {
             if *place == hash {
                 self.repeats += 1;
+                self.maybe_rotate_window();
                 return;
             }
             if *place == 0 {
@@ -151,10 +174,24 @@ impl Sample {
                 self.keys += 1;
                 if self.keys > self.most {
                     self.end();
+                    return;
                 }
+                self.maybe_rotate_window();
                 return;
             }
             at += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn maybe_rotate_window(&mut self) {
+        let rows = self.keys + self.repeats;
+        let win_rows = self.win_keys + self.win_repeats;
+        if rows.saturating_sub(win_rows) >= MIN_ROWS {
+            self.prev_keys = self.win_keys;
+            self.prev_repeats = self.win_repeats;
+            self.win_keys = self.keys;
+            self.win_repeats = self.repeats;
         }
     }
 
@@ -163,6 +200,30 @@ impl Sample {
     pub fn finds_repeats(&self) -> bool {
         let rows = self.keys + self.repeats;
         !self.hashes.is_empty() && rows >= MIN_ROWS && self.repeats * 4 > rows
+    }
+
+    /// Estimates the total distinct keys represented by this active sample from recent-window
+    /// Lincoln-Petersen mark-recapture (`k_mid * delta_rows / delta_repeats`), scaled by
+    /// `1 << zeros`. Accurately estimates both uniform random streams (where `finds_repeats`
+    /// fires with only ~half the keys seen) and cyclic streams (where late rows are ~100% hits).
+    ///
+    /// Returns `None` when the sample is inactive or has seen no repeats in the window yet.
+    pub fn estimated_keys(&self) -> Option<usize> {
+        if self.hashes.is_empty() || self.keys == 0 || self.repeats == 0 {
+            return None;
+        }
+        let delta_keys = self.keys.saturating_sub(self.prev_keys);
+        let delta_repeats = self.repeats.saturating_sub(self.prev_repeats);
+        let delta_rows = delta_keys + delta_repeats;
+        if delta_repeats == 0 || delta_rows == 0 {
+            return None;
+        }
+        let k_mid = (self.prev_keys + self.keys) / 2;
+        let sampled_est = ((k_mid as u128 * delta_rows as u128) / delta_repeats as u128)
+            .min(usize::MAX as u128) as usize;
+        let sampled_est = sampled_est.max(self.keys);
+        let scale = 1usize.checked_shl(self.zeros).unwrap_or(usize::MAX);
+        Some(sampled_est.saturating_mul(scale))
     }
 }
 
@@ -468,6 +529,62 @@ mod tests {
             assert!(sample.finds_repeats());
             sample.renew(&mut Excess::new(usize::MAX));
         }
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn estimated_keys_recovers_uniform_cardinality_at_first_repeats() {
+        let tas = TestAllocatorState::new();
+        let mut sample = Sample::new(&tas.allocator());
+        // Simulate uniform random keys from `true_keys = 80_000` with `most = 50_000`:
+        // `finds_repeats()` fires early when only ~half the keys have appeared, yet
+        // `estimated_keys()` must already report ~80,000 (> `most = 50_000`).
+        let true_keys = 80_000u64;
+        sample.begin(50_000).unwrap();
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut est_at_trigger = None;
+        for _ in 0..4_000 {
+            let hashes: [u64; CHUNK] = std::array::from_fn(|_| hash_word(next_u64() % true_keys));
+            sample.add(Tier::detect(), &hashes, CHUNK);
+            if sample.finds_repeats() {
+                est_at_trigger = sample.estimated_keys();
+                break;
+            }
+        }
+        let est = est_at_trigger.expect("expected repeats to trigger");
+        assert!(
+            est > 55_000 && est < 120_000,
+            "expected uniform estimate near {true_keys}, got {est}"
+        );
+
+        // Cyclic 20,000 keys with `most = 24_000` must NOT overestimate above `most`.
+        sample.begin(24_000).unwrap();
+        let mut cyclic_est = None;
+        let mut row = 0u64;
+        for _ in 0..1_000 {
+            let hashes: [u64; CHUNK] = std::array::from_fn(|_| {
+                let h = hash_word(row % 20_000);
+                row += 1;
+                h
+            });
+            sample.add(Tier::detect(), &hashes, CHUNK);
+            if sample.finds_repeats() {
+                cyclic_est = sample.estimated_keys();
+                break;
+            }
+        }
+        let cyclic = cyclic_est.expect("expected cyclic repeats to trigger");
+        assert!(
+            (15_000..=24_000).contains(&cyclic),
+            "expected cyclic estimate near 20_000, got {cyclic}"
+        );
+        sample.renew(&mut Excess::new(usize::MAX));
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }

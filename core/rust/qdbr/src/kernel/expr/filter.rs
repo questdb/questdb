@@ -2007,292 +2007,174 @@ struct DirectDenseTask<'a> {
     mask_words: &'a mut [u64; MAX_MASK_WORDS],
 }
 
-#[inline(always)]
-fn eval_i8_word<S: Simd>(simd: S, chunk: &[i8; 64], test: DirectIntTest<i8>) -> u64 {
-    // SAFETY: `[i8; 64]` and `[u8; 64]` have identical layout.
-    let uchunk = unsafe { &*(chunk as *const [i8; 64] as *const [u8; 64]) };
-    match test {
-        DirectIntTest::Always(v) => {
-            if v {
-                u64::MAX
-            } else {
-                0
-            }
-        }
-        DirectIntTest::Eq(v) => !simd.ne_mask_u8_64(uchunk, v as u8),
-        DirectIntTest::Ne(v) => simd.ne_mask_u8_64(uchunk, v as u8),
-        DirectIntTest::Gt { below, is_inside } => {
-            let a = StdSimd::<i8, 32>::from_slice(&chunk[0..32]).simd_gt(StdSimd::splat(below));
-            let b = StdSimd::<i8, 32>::from_slice(&chunk[32..64]).simd_gt(StdSimd::splat(below));
-            let m = a.to_bitmask() | (b.to_bitmask() << 32);
-            if is_inside {
-                m
-            } else {
-                !m
-            }
-        }
-        DirectIntTest::Range { start, end, is_inside } => {
-            let s = StdSimd::<i8, 32>::splat(start);
-            let e = StdSimd::<i8, 32>::splat(end);
-            let a = (StdSimd::<i8, 32>::from_slice(&chunk[0..32]) - s).simd_lt(e);
-            let b = (StdSimd::<i8, 32>::from_slice(&chunk[32..64]) - s).simd_lt(e);
-            let m = a.to_bitmask() | (b.to_bitmask() << 32);
-            if is_inside {
-                m
-            } else {
-                !m
-            }
-        }
-    }
+/// Direct fixed-width integer predicate evaluation shared across `i8`/`i16`/`i32`/`i64`.
+trait DirectInt: Copy {
+    const PREFETCH: bool = false;
+    fn ne_mask_64<S: Simd>(simd: S, chunk: &[Self; 64], val: Self) -> u64;
+    fn gt_mask_64(chunk: &[Self; 64], below: Self) -> u64;
+    fn range_mask_64(chunk: &[Self; 64], start: Self, end: Self) -> u64;
+    fn test_scalar(self, test: DirectIntTest<Self>) -> bool;
 }
 
-#[inline(always)]
-fn eval_i16_word<S: Simd>(simd: S, chunk: &[i16; 64], test: DirectIntTest<i16>) -> u64 {
-    // SAFETY: `[i16; 64]` and `[u16; 64]` have identical layout.
-    let uchunk = unsafe { &*(chunk as *const [i16; 64] as *const [u16; 64]) };
-    match test {
-        DirectIntTest::Always(v) => {
-            if v {
-                u64::MAX
-            } else {
-                0
-            }
-        }
-        DirectIntTest::Eq(v) => !simd.ne_mask_u16_64(uchunk, v as u16),
-        DirectIntTest::Ne(v) => simd.ne_mask_u16_64(uchunk, v as u16),
-        DirectIntTest::Gt { below, is_inside } => {
-            let mut m = 0u64;
-            for i in 0..4 {
-                let v = StdSimd::<i16, 16>::from_slice(&chunk[i * 16..(i + 1) * 16]);
-                m |= v.simd_gt(StdSimd::splat(below)).to_bitmask() << (i * 16);
-            }
-            if is_inside {
-                m
-            } else {
-                !m
-            }
-        }
-        DirectIntTest::Range { start, end, is_inside } => {
-            let s = StdSimd::<i16, 16>::splat(start);
-            let e = StdSimd::<i16, 16>::splat(end);
-            let mut m = 0u64;
-            for i in 0..4 {
-                let v = StdSimd::<i16, 16>::from_slice(&chunk[i * 16..(i + 1) * 16]);
-                m |= (v - s).simd_lt(e).to_bitmask() << (i * 16);
-            }
-            if is_inside {
-                m
-            } else {
-                !m
-            }
-        }
-    }
-}
+macro_rules! impl_direct_int {
+    ($signed:ty, $unsigned:ty, $lanes:literal, $ne_mask:ident, $prefetch:expr) => {
+        impl DirectInt for $signed {
+            const PREFETCH: bool = $prefetch;
 
-#[inline(always)]
-fn eval_i32_word<S: Simd>(simd: S, chunk: &[i32; 64], test: DirectIntTest<i32>) -> u64 {
-    // SAFETY: `[i32; 64]` and `[u32; 64]` have identical layout.
-    let uchunk = unsafe { &*(chunk as *const [i32; 64] as *const [u32; 64]) };
-    match test {
-        DirectIntTest::Always(v) => {
-            if v {
-                u64::MAX
-            } else {
-                0
+            #[inline(always)]
+            fn ne_mask_64<S: Simd>(simd: S, chunk: &[Self; 64], val: Self) -> u64 {
+                // SAFETY: `[$signed; 64]` and `[$unsigned; 64]` have identical layout.
+                let uchunk = unsafe { &*(chunk as *const [Self; 64] as *const [$unsigned; 64]) };
+                simd.$ne_mask(uchunk, val as $unsigned)
             }
-        }
-        DirectIntTest::Eq(v) => !simd.ne_mask_u32_64(uchunk, v as u32),
-        DirectIntTest::Ne(v) => simd.ne_mask_u32_64(uchunk, v as u32),
-        DirectIntTest::Gt { below, is_inside } => {
-            let mut m = 0u64;
-            for i in 0..8 {
-                let v = StdSimd::<i32, 8>::from_slice(&chunk[i * 8..(i + 1) * 8]);
-                m |= v.simd_gt(StdSimd::splat(below)).to_bitmask() << (i * 8);
-            }
-            if is_inside {
-                m
-            } else {
-                !m
-            }
-        }
-        DirectIntTest::Range { start, end, is_inside } => {
-            let s = StdSimd::<i32, 8>::splat(start);
-            let e = StdSimd::<i32, 8>::splat(end);
-            let mut m = 0u64;
-            for i in 0..8 {
-                let v = StdSimd::<i32, 8>::from_slice(&chunk[i * 8..(i + 1) * 8]);
-                m |= (v - s).simd_lt(e).to_bitmask() << (i * 8);
-            }
-            if is_inside {
-                m
-            } else {
-                !m
-            }
-        }
-    }
-}
 
-#[inline(always)]
-fn eval_i64_word<S: Simd>(simd: S, chunk: &[i64; 64], test: DirectIntTest<i64>) -> u64 {
-    // SAFETY: `[i64; 64]` and `[u64; 64]` have identical layout.
-    let uchunk = unsafe { &*(chunk as *const [i64; 64] as *const [u64; 64]) };
-    match test {
-        DirectIntTest::Always(v) => {
-            if v {
-                u64::MAX
-            } else {
-                0
-            }
-        }
-        DirectIntTest::Eq(v) => !simd.ne_mask_u64_64(uchunk, v as u64),
-        DirectIntTest::Ne(v) => simd.ne_mask_u64_64(uchunk, v as u64),
-        DirectIntTest::Gt { below, is_inside } => {
-            let mut m = 0u64;
-            for i in 0..16 {
-                let v = StdSimd::<i64, 4>::from_slice(&chunk[i * 4..(i + 1) * 4]);
-                m |= v.simd_gt(StdSimd::splat(below)).to_bitmask() << (i * 4);
-            }
-            if is_inside {
-                m
-            } else {
-                !m
-            }
-        }
-        DirectIntTest::Range { start, end, is_inside } => {
-            let s = StdSimd::<i64, 4>::splat(start);
-            let e = StdSimd::<i64, 4>::splat(end);
-            let mut m = 0u64;
-            for i in 0..16 {
-                let v = StdSimd::<i64, 4>::from_slice(&chunk[i * 4..(i + 1) * 4]);
-                m |= (v - s).simd_lt(e).to_bitmask() << (i * 4);
-            }
-            if is_inside {
-                m
-            } else {
-                !m
-            }
-        }
-    }
-}
-
-#[inline(always)]
-fn scalar_test_i8(x: i8, test: DirectIntTest<i8>) -> bool {
-    match test {
-        DirectIntTest::Always(v) => v,
-        DirectIntTest::Eq(v) => x == v,
-        DirectIntTest::Ne(v) => x != v,
-        DirectIntTest::Gt { below, is_inside } => (x > below) == is_inside,
-        DirectIntTest::Range { start, end, is_inside } => {
-            (x.wrapping_sub(start) < end) == is_inside
-        }
-    }
-}
-
-#[inline(always)]
-fn scalar_test_i16(x: i16, test: DirectIntTest<i16>) -> bool {
-    match test {
-        DirectIntTest::Always(v) => v,
-        DirectIntTest::Eq(v) => x == v,
-        DirectIntTest::Ne(v) => x != v,
-        DirectIntTest::Gt { below, is_inside } => (x > below) == is_inside,
-        DirectIntTest::Range { start, end, is_inside } => {
-            (x.wrapping_sub(start) < end) == is_inside
-        }
-    }
-}
-
-#[inline(always)]
-fn scalar_test_i32(x: i32, test: DirectIntTest<i32>) -> bool {
-    match test {
-        DirectIntTest::Always(v) => v,
-        DirectIntTest::Eq(v) => x == v,
-        DirectIntTest::Ne(v) => x != v,
-        DirectIntTest::Gt { below, is_inside } => (x > below) == is_inside,
-        DirectIntTest::Range { start, end, is_inside } => {
-            (x.wrapping_sub(start) < end) == is_inside
-        }
-    }
-}
-
-#[inline(always)]
-fn scalar_test_i64(x: i64, test: DirectIntTest<i64>) -> bool {
-    match test {
-        DirectIntTest::Always(v) => v,
-        DirectIntTest::Eq(v) => x == v,
-        DirectIntTest::Ne(v) => x != v,
-        DirectIntTest::Gt { below, is_inside } => (x > below) == is_inside,
-        DirectIntTest::Range { start, end, is_inside } => {
-            (x.wrapping_sub(start) < end) == is_inside
-        }
-    }
-}
-
-macro_rules! run_direct_dense_int {
-    ($ptr:expr, $rows:expr, $has_mask:expr, $need_own:expr, $mask_words:expr, $word_fn:expr, $scalar_fn:expr) => {{
-        // SAFETY: caller validated `$ptr` for `$rows` aligned elements.
-        let slice = unsafe { slice::from_raw_parts($ptr, $rows) };
-        let (chunks, tail) = slice.as_chunks::<64>();
-        let mut count = 0usize;
-        let mut own = 0usize;
-        if !$has_mask {
-            for (w, chunk) in chunks.iter().enumerate() {
-                let bits = ($word_fn)(chunk);
-                $mask_words[w] = bits;
-                count += bits.count_ones() as usize;
-            }
-            if !tail.is_empty() {
-                let mut bits = 0u64;
-                for (k, &v) in tail.iter().enumerate() {
-                    bits |= u64::from(($scalar_fn)(v)) << k;
+            #[inline(always)]
+            fn gt_mask_64(chunk: &[Self; 64], below: Self) -> u64 {
+                let bound = StdSimd::<$signed, $lanes>::splat(below);
+                let mut m = 0u64;
+                for i in 0..(64 / $lanes) {
+                    let v = StdSimd::<$signed, $lanes>::from_slice(&chunk[i * $lanes..]);
+                    m |= v.simd_gt(bound).to_bitmask() << (i * $lanes);
                 }
-                $mask_words[chunks.len()] = bits;
-                count += bits.count_ones() as usize;
+                m
             }
-            (count, count)
-        } else if !$need_own {
-            for (w, chunk) in chunks.iter().enumerate() {
-                let prev = $mask_words[w];
-                if prev == 0 {
-                    continue;
+
+            #[inline(always)]
+            fn range_mask_64(chunk: &[Self; 64], start: Self, end: Self) -> u64 {
+                let s = StdSimd::<$signed, $lanes>::splat(start);
+                let e = StdSimd::<$signed, $lanes>::splat(end);
+                let mut m = 0u64;
+                for i in 0..(64 / $lanes) {
+                    let v = StdSimd::<$signed, $lanes>::from_slice(&chunk[i * $lanes..]);
+                    m |= (v - s).simd_lt(e).to_bitmask() << (i * $lanes);
                 }
-                let bits = prev & ($word_fn)(chunk);
-                $mask_words[w] = bits;
-                count += bits.count_ones() as usize;
+                m
             }
-            if !tail.is_empty() {
-                let prev = $mask_words[chunks.len()] & first_rows(tail.len());
-                if prev != 0 {
-                    let mut bits = 0u64;
-                    for (k, &v) in tail.iter().enumerate() {
-                        bits |= u64::from(($scalar_fn)(v)) << k;
+
+            #[inline(always)]
+            fn test_scalar(self, test: DirectIntTest<Self>) -> bool {
+                match test {
+                    DirectIntTest::Always(v) => v,
+                    DirectIntTest::Eq(v) => self == v,
+                    DirectIntTest::Ne(v) => self != v,
+                    DirectIntTest::Gt { below, is_inside } => (self > below) == is_inside,
+                    DirectIntTest::Range { start, end, is_inside } => {
+                        (self.wrapping_sub(start) < end) == is_inside
                     }
-                    let merged = prev & bits;
-                    $mask_words[chunks.len()] = merged;
-                    count += merged.count_ones() as usize;
                 }
             }
-            (count, 0)
-        } else {
-            for (w, chunk) in chunks.iter().enumerate() {
-                let bits = ($word_fn)(chunk);
-                own += bits.count_ones() as usize;
-                let merged = $mask_words[w] & bits;
-                $mask_words[w] = merged;
-                count += merged.count_ones() as usize;
-            }
-            if !tail.is_empty() {
-                let mut bits = 0u64;
-                for (k, &v) in tail.iter().enumerate() {
-                    bits |= u64::from(($scalar_fn)(v)) << k;
-                }
-                own += bits.count_ones() as usize;
-                let merged = $mask_words[chunks.len()] & bits;
-                $mask_words[chunks.len()] = merged;
-                count += merged.count_ones() as usize;
-            }
-            (count, own)
         }
-    }};
+    };
+}
+
+impl_direct_int!(i8, u8, 32, ne_mask_u8_64, false);
+impl_direct_int!(i16, u16, 16, ne_mask_u16_64, false);
+impl_direct_int!(i32, u32, 8, ne_mask_u32_64, false);
+impl_direct_int!(i64, u64, 4, ne_mask_u64_64, true);
+
+#[inline(always)]
+fn eval_int_word<T: DirectInt, S: Simd>(simd: S, chunk: &[T; 64], test: DirectIntTest<T>) -> u64 {
+    match test {
+        DirectIntTest::Always(v) => {
+            if v {
+                u64::MAX
+            } else {
+                0
+            }
+        }
+        DirectIntTest::Eq(v) => !T::ne_mask_64(simd, chunk, v),
+        DirectIntTest::Ne(v) => T::ne_mask_64(simd, chunk, v),
+        DirectIntTest::Gt { below, is_inside } => {
+            let m = T::gt_mask_64(chunk, below);
+            if is_inside {
+                m
+            } else {
+                !m
+            }
+        }
+        DirectIntTest::Range { start, end, is_inside } => {
+            let m = T::range_mask_64(chunk, start, end);
+            if is_inside {
+                m
+            } else {
+                !m
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn eval_int_tail<T: DirectInt>(tail: &[T], test: DirectIntTest<T>) -> u64 {
+    let mut bits = 0u64;
+    for (k, &v) in tail.iter().enumerate() {
+        bits |= u64::from(v.test_scalar(test)) << k;
+    }
+    bits
+}
+
+#[inline(always)]
+unsafe fn run_direct_dense_int<T: DirectInt, S: Simd>(
+    simd: S,
+    ptr: *const T,
+    test: DirectIntTest<T>,
+    rows: usize,
+    has_mask: bool,
+    need_own: bool,
+    mask_words: &mut [u64; MAX_MASK_WORDS],
+) -> (usize, usize) {
+    // SAFETY: caller validated `ptr` for `rows` aligned elements.
+    let slice = unsafe { slice::from_raw_parts(ptr, rows) };
+    let (chunks, tail) = slice.as_chunks::<64>();
+    let mut count = 0usize;
+    let mut own = 0usize;
+    if !has_mask {
+        for (w, chunk) in chunks.iter().enumerate() {
+            let bits = eval_int_word(simd, chunk, test);
+            mask_words[w] = bits;
+            count += bits.count_ones() as usize;
+        }
+        if !tail.is_empty() {
+            let bits = eval_int_tail(tail, test);
+            mask_words[chunks.len()] = bits;
+            count += bits.count_ones() as usize;
+        }
+        (count, count)
+    } else if !need_own {
+        for (w, chunk) in chunks.iter().enumerate() {
+            let prev = mask_words[w];
+            if prev == 0 {
+                continue;
+            }
+            let bits = prev & eval_int_word(simd, chunk, test);
+            mask_words[w] = bits;
+            count += bits.count_ones() as usize;
+        }
+        if !tail.is_empty() {
+            let prev = mask_words[chunks.len()] & first_rows(tail.len());
+            if prev != 0 {
+                let merged = prev & eval_int_tail(tail, test);
+                mask_words[chunks.len()] = merged;
+                count += merged.count_ones() as usize;
+            }
+        }
+        (count, 0)
+    } else {
+        for (w, chunk) in chunks.iter().enumerate() {
+            let bits = eval_int_word(simd, chunk, test);
+            own += bits.count_ones() as usize;
+            let merged = mask_words[w] & bits;
+            mask_words[w] = merged;
+            count += merged.count_ones() as usize;
+        }
+        if !tail.is_empty() {
+            let bits = eval_int_tail(tail, test);
+            own += bits.count_ones() as usize;
+            let merged = mask_words[chunks.len()] & bits;
+            mask_words[chunks.len()] = merged;
+            count += merged.count_ones() as usize;
+        }
+        (count, own)
+    }
 }
 
 impl SimdTask for DirectDenseTask<'_> {
@@ -2301,103 +2183,144 @@ impl SimdTask for DirectDenseTask<'_> {
     #[inline(always)]
     fn run<S: Simd>(self, simd: S) -> (usize, usize) {
         let Self { op, rows, has_mask, need_own_count, mask_words } = self;
-        match op {
-            DirectOp::Always(_) => unreachable!(),
-            DirectOp::I8 { ptr, test } => run_direct_dense_int!(
-                ptr,
-                rows,
-                has_mask,
-                need_own_count,
-                mask_words,
-                |chunk| eval_i8_word(simd, chunk, test),
-                |v| scalar_test_i8(v, test)
-            ),
-            DirectOp::I16 { ptr, test } => run_direct_dense_int!(
-                ptr,
-                rows,
-                has_mask,
-                need_own_count,
-                mask_words,
-                |chunk| eval_i16_word(simd, chunk, test),
-                |v| scalar_test_i16(v, test)
-            ),
-            DirectOp::I32 { ptr, test } => run_direct_dense_int!(
-                ptr,
-                rows,
-                has_mask,
-                need_own_count,
-                mask_words,
-                |chunk| eval_i32_word(simd, chunk, test),
-                |v| scalar_test_i32(v, test)
-            ),
-            DirectOp::I64 { ptr, test } => run_direct_dense_int!(
-                ptr,
-                rows,
-                has_mask,
-                need_own_count,
-                mask_words,
-                |chunk| eval_i64_word(simd, chunk, test),
-                |v| scalar_test_i64(v, test)
-            ),
-            DirectOp::VarcharNull { aux, is_negated } => {
-                let full = rows / WORD;
-                let rem = rows % WORD;
-                let mut count = 0usize;
-                let mut own = 0usize;
-                for (w, slot) in mask_words.iter_mut().enumerate().take(full) {
-                    if has_mask && !need_own_count && *slot == 0 {
-                        continue;
-                    }
-                    // SAFETY: caller validated `aux` for `rows * 16` bytes, 4-byte aligned.
-                    let base = unsafe { aux.add(w * WORD * 16) };
-                    let mut bits = 0u64;
-                    for k in 0..WORD {
-                        // SAFETY: `w * 64 + k < rows`.
-                        let header = unsafe { *(base.add(k * 16) as *const u32) };
-                        bits |= u64::from((header & VARCHAR_NULL as u32) != 0) << k;
-                    }
-                    if is_negated {
-                        bits = !bits;
-                    }
-                    if has_mask {
-                        if need_own_count {
-                            own += bits.count_ones() as usize;
+        // SAFETY: `DirectOp` pointers were validated for `rows` aligned elements.
+        unsafe {
+            match op {
+                DirectOp::Always(_) => unreachable!(),
+                DirectOp::I8 { ptr, test } => run_direct_dense_int(
+                    simd,
+                    ptr,
+                    test,
+                    rows,
+                    has_mask,
+                    need_own_count,
+                    mask_words,
+                ),
+                DirectOp::I16 { ptr, test } => run_direct_dense_int(
+                    simd,
+                    ptr,
+                    test,
+                    rows,
+                    has_mask,
+                    need_own_count,
+                    mask_words,
+                ),
+                DirectOp::I32 { ptr, test } => run_direct_dense_int(
+                    simd,
+                    ptr,
+                    test,
+                    rows,
+                    has_mask,
+                    need_own_count,
+                    mask_words,
+                ),
+                DirectOp::I64 { ptr, test } => run_direct_dense_int(
+                    simd,
+                    ptr,
+                    test,
+                    rows,
+                    has_mask,
+                    need_own_count,
+                    mask_words,
+                ),
+                DirectOp::VarcharNull { aux, is_negated } => {
+                    let full = rows / WORD;
+                    let rem = rows % WORD;
+                    let mut count = 0usize;
+                    let mut own = 0usize;
+                    for (w, slot) in mask_words.iter_mut().enumerate().take(full) {
+                        if has_mask && !need_own_count && *slot == 0 {
+                            continue;
                         }
-                        let merged = *slot & bits;
-                        *slot = merged;
-                        count += merged.count_ones() as usize;
-                    } else {
-                        *slot = bits;
-                        count += bits.count_ones() as usize;
-                    }
-                }
-                if rem > 0 {
-                    let base = unsafe { aux.add(full * WORD * 16) };
-                    let mut bits = 0u64;
-                    for k in 0..rem {
-                        let header = unsafe { *(base.add(k * 16) as *const u32) };
-                        let is_null = (header & VARCHAR_NULL as u32) != 0;
-                        bits |= u64::from(is_null != is_negated) << k;
-                    }
-                    if has_mask {
-                        if need_own_count {
-                            own += bits.count_ones() as usize;
+                        let base = aux.add(w * WORD * 16);
+                        let mut bits = 0u64;
+                        for k in 0..WORD {
+                            let header = *(base.add(k * 16) as *const u32);
+                            bits |= u64::from((header & VARCHAR_NULL as u32) != 0) << k;
                         }
-                        let merged = mask_words[full] & bits;
-                        mask_words[full] = merged;
-                        count += merged.count_ones() as usize;
-                    } else {
-                        mask_words[full] = bits;
-                        count += bits.count_ones() as usize;
+                        if is_negated {
+                            bits = !bits;
+                        }
+                        if has_mask {
+                            if need_own_count {
+                                own += bits.count_ones() as usize;
+                            }
+                            let merged = *slot & bits;
+                            *slot = merged;
+                            count += merged.count_ones() as usize;
+                        } else {
+                            *slot = bits;
+                            count += bits.count_ones() as usize;
+                        }
                     }
+                    if rem > 0 {
+                        let base = aux.add(full * WORD * 16);
+                        let mut bits = 0u64;
+                        for k in 0..rem {
+                            let header = *(base.add(k * 16) as *const u32);
+                            let is_null = (header & VARCHAR_NULL as u32) != 0;
+                            bits |= u64::from(is_null != is_negated) << k;
+                        }
+                        if has_mask {
+                            if need_own_count {
+                                own += bits.count_ones() as usize;
+                            }
+                            let merged = mask_words[full] & bits;
+                            mask_words[full] = merged;
+                            count += merged.count_ones() as usize;
+                        } else {
+                            mask_words[full] = bits;
+                            count += bits.count_ones() as usize;
+                        }
+                    }
+                    if !has_mask {
+                        own = count;
+                    }
+                    (count, own)
                 }
-                if !has_mask {
-                    own = count;
-                }
-                (count, own)
             }
         }
     }
+}
+
+#[inline(always)]
+unsafe fn compact_sparse_int<T: DirectInt>(
+    col: *const T,
+    test: DirectIntTest<T>,
+    ptr: *mut u32,
+    len: usize,
+) -> usize {
+    const PREFETCH_DIST: usize = 8;
+    let mut out = 0usize;
+    for i in 0..len {
+        if T::PREFETCH && i + PREFETCH_DIST < len {
+            let pf_row = unsafe { *ptr.add(i + PREFETCH_DIST) };
+            prefetch_read(col.wrapping_add(pf_row as usize) as *const u8);
+        }
+        let row = unsafe { *ptr.add(i) };
+        if unsafe { *col.add(row as usize) }.test_scalar(test) {
+            unsafe { *ptr.add(out) = row };
+            out += 1;
+        }
+    }
+    out
+}
+
+#[inline(always)]
+unsafe fn copy_sparse_int<T: DirectInt>(
+    col: *const T,
+    test: DirectIntTest<T>,
+    src: &[u32],
+    out_ptr: *mut u32,
+) -> usize {
+    let mut out = 0usize;
+    for &row in src {
+        if unsafe { *col.add(row as usize) }.test_scalar(test) {
+            unsafe { *out_ptr.add(out) = row };
+            out += 1;
+        }
+    }
+    out
 }
 
 /// Compacts `sel` in place keeping only rows passing `op`, returning the new length.
@@ -2408,55 +2331,18 @@ unsafe fn eval_direct_sparse_in_place(op: DirectOp, sel: &mut AcVec<u32>) -> usi
     const PREFETCH_DIST: usize = 8;
     let len = sel.len();
     let ptr = sel.as_mut_ptr();
-    let mut out = 0usize;
-    match op {
+    let out = match op {
         DirectOp::Always(true) => return len,
         DirectOp::Always(false) => {
             sel.clear();
             return 0;
         }
-        DirectOp::I8 { ptr: col, test } => {
-            for i in 0..len {
-                // SAFETY: `i < len`, `row < rows`.
-                let row = unsafe { *ptr.add(i) };
-                if scalar_test_i8(unsafe { *col.add(row as usize) }, test) {
-                    unsafe { *ptr.add(out) = row };
-                    out += 1;
-                }
-            }
-        }
-        DirectOp::I16 { ptr: col, test } => {
-            for i in 0..len {
-                let row = unsafe { *ptr.add(i) };
-                if scalar_test_i16(unsafe { *col.add(row as usize) }, test) {
-                    unsafe { *ptr.add(out) = row };
-                    out += 1;
-                }
-            }
-        }
-        DirectOp::I32 { ptr: col, test } => {
-            for i in 0..len {
-                let row = unsafe { *ptr.add(i) };
-                if scalar_test_i32(unsafe { *col.add(row as usize) }, test) {
-                    unsafe { *ptr.add(out) = row };
-                    out += 1;
-                }
-            }
-        }
-        DirectOp::I64 { ptr: col, test } => {
-            for i in 0..len {
-                if i + PREFETCH_DIST < len {
-                    let pf_row = unsafe { *ptr.add(i + PREFETCH_DIST) };
-                    prefetch_read(col.wrapping_add(pf_row as usize) as *const u8);
-                }
-                let row = unsafe { *ptr.add(i) };
-                if scalar_test_i64(unsafe { *col.add(row as usize) }, test) {
-                    unsafe { *ptr.add(out) = row };
-                    out += 1;
-                }
-            }
-        }
+        DirectOp::I8 { ptr: col, test } => unsafe { compact_sparse_int(col, test, ptr, len) },
+        DirectOp::I16 { ptr: col, test } => unsafe { compact_sparse_int(col, test, ptr, len) },
+        DirectOp::I32 { ptr: col, test } => unsafe { compact_sparse_int(col, test, ptr, len) },
+        DirectOp::I64 { ptr: col, test } => unsafe { compact_sparse_int(col, test, ptr, len) },
         DirectOp::VarcharNull { aux, is_negated } => {
+            let mut out = 0usize;
             for i in 0..len {
                 if i + PREFETCH_DIST < len {
                     let pf_row = unsafe { *ptr.add(i + PREFETCH_DIST) };
@@ -2464,14 +2350,14 @@ unsafe fn eval_direct_sparse_in_place(op: DirectOp, sel: &mut AcVec<u32>) -> usi
                 }
                 let row = unsafe { *ptr.add(i) };
                 let header = unsafe { *(aux.add(row as usize * 16) as *const u32) };
-                let is_null = (header & VARCHAR_NULL as u32) != 0;
-                if is_null != is_negated {
+                if ((header & VARCHAR_NULL as u32) != 0) != is_negated {
                     unsafe { *ptr.add(out) = row };
                     out += 1;
                 }
             }
+            out
         }
-    }
+    };
     sel.truncate(out);
     out
 }
@@ -2482,8 +2368,7 @@ unsafe fn eval_direct_sparse_in_place(op: DirectOp, sel: &mut AcVec<u32>) -> usi
 /// Every index in `src` is `< rows` validated by `resolve_direct_*`, and `dst` has capacity >= `src.len()`.
 unsafe fn eval_direct_sparse_copy(op: DirectOp, src: &[u32], dst: &mut AcVec<u32>) -> usize {
     let out_ptr = dst.as_mut_ptr();
-    let mut out = 0usize;
-    match op {
+    let out = match op {
         DirectOp::Always(true) => {
             unsafe {
                 std::ptr::copy_nonoverlapping(src.as_ptr(), out_ptr, src.len());
@@ -2492,39 +2377,12 @@ unsafe fn eval_direct_sparse_copy(op: DirectOp, src: &[u32], dst: &mut AcVec<u32
             return src.len();
         }
         DirectOp::Always(false) => return 0,
-        DirectOp::I8 { ptr: col, test } => {
-            for &row in src {
-                if scalar_test_i8(unsafe { *col.add(row as usize) }, test) {
-                    unsafe { *out_ptr.add(out) = row };
-                    out += 1;
-                }
-            }
-        }
-        DirectOp::I16 { ptr: col, test } => {
-            for &row in src {
-                if scalar_test_i16(unsafe { *col.add(row as usize) }, test) {
-                    unsafe { *out_ptr.add(out) = row };
-                    out += 1;
-                }
-            }
-        }
-        DirectOp::I32 { ptr: col, test } => {
-            for &row in src {
-                if scalar_test_i32(unsafe { *col.add(row as usize) }, test) {
-                    unsafe { *out_ptr.add(out) = row };
-                    out += 1;
-                }
-            }
-        }
-        DirectOp::I64 { ptr: col, test } => {
-            for &row in src {
-                if scalar_test_i64(unsafe { *col.add(row as usize) }, test) {
-                    unsafe { *out_ptr.add(out) = row };
-                    out += 1;
-                }
-            }
-        }
+        DirectOp::I8 { ptr: col, test } => unsafe { copy_sparse_int(col, test, src, out_ptr) },
+        DirectOp::I16 { ptr: col, test } => unsafe { copy_sparse_int(col, test, src, out_ptr) },
+        DirectOp::I32 { ptr: col, test } => unsafe { copy_sparse_int(col, test, src, out_ptr) },
+        DirectOp::I64 { ptr: col, test } => unsafe { copy_sparse_int(col, test, src, out_ptr) },
         DirectOp::VarcharNull { aux, is_negated } => {
+            let mut out = 0usize;
             for &row in src {
                 let header = unsafe { *(aux.add(row as usize * 16) as *const u32) };
                 if ((header & VARCHAR_NULL as u32) != 0) != is_negated {
@@ -2532,8 +2390,9 @@ unsafe fn eval_direct_sparse_copy(op: DirectOp, src: &[u32], dst: &mut AcVec<u32
                     out += 1;
                 }
             }
+            out
         }
-    }
+    };
     // SAFETY: `dst` had capacity >= `src.len() >= out` and `0..out` were initialized.
     unsafe { dst.set_len(out) };
     out

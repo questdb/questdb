@@ -323,22 +323,74 @@ fn append(rows: Rows, cx: &Cx, args: &Args, index: usize) -> KernelResult<()> {
                 (BINARY.len(), true)
             },
         ),
-        tag::BOOLEAN => append_values(rows, cx, a, |value: u8| Some(boolean_text(value != 0))),
-        tag::BYTE => append_values(rows, cx, a, |value: i8| Some(integer(value as i64))),
-        tag::SHORT => append_values(rows, cx, a, |value: i16| Some(integer(value as i64))),
-        tag::INT => append_values(rows, cx, a, |value: i32| {
-            (value != nulls::INT).then(|| integer(value as i64))
-        }),
-        tag::LONG | tag::DATE => append_values(rows, cx, a, |value: i64| {
-            (value != nulls::LONG).then(|| integer(value))
-        }),
-        tag::FLOAT => append_values(rows, cx, a, |value: f32| {
-            Some(float(value, value.is_sign_negative()))
-        }),
-        tag::DOUBLE => append_values(rows, cx, a, |value: f64| {
-            Some(float(value, value.is_sign_negative()))
-        }),
-        tag::IPV4 => append_values(rows, cx, a, |value: i32| Some(ipv4(value as u32))),
+        tag::BOOLEAN => append_values(
+            rows,
+            cx,
+            a,
+            #[inline(always)]
+            |value: u8| Some(boolean_text(value != 0)),
+        ),
+        tag::BYTE => append_values(
+            rows,
+            cx,
+            a,
+            #[inline(always)]
+            |value: i8| Some(integer(value as i64)),
+        ),
+        tag::SHORT => append_values(
+            rows,
+            cx,
+            a,
+            #[inline(always)]
+            |value: i16| Some(integer(value as i64)),
+        ),
+        tag::INT => append_values(
+            rows,
+            cx,
+            a,
+            #[inline(always)]
+            |value: i32| {
+                if value != nulls::INT {
+                    Some(integer(value as i64))
+                } else {
+                    None
+                }
+            },
+        ),
+        tag::LONG | tag::DATE => append_values(
+            rows,
+            cx,
+            a,
+            #[inline(always)]
+            |value: i64| {
+                if value != nulls::LONG {
+                    Some(integer(value))
+                } else {
+                    None
+                }
+            },
+        ),
+        tag::FLOAT => append_values(
+            rows,
+            cx,
+            a,
+            #[inline(always)]
+            |value: f32| Some(float(value, value.is_sign_negative())),
+        ),
+        tag::DOUBLE => append_values(
+            rows,
+            cx,
+            a,
+            #[inline(always)]
+            |value: f64| Some(float(value, value.is_sign_negative())),
+        ),
+        tag::IPV4 => append_values(
+            rows,
+            cx,
+            a,
+            #[inline(always)]
+            |value: i32| Some(ipv4(value as u32)),
+        ),
         _ if ty.is_decimal() => {
             let texts = DecimalTexts::of(cx, args, index)?;
             let is_scalar = texts.is_scalar();

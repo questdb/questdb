@@ -520,13 +520,6 @@ pub extern "C" fn qdb_expr_filter(
 }
 
 #[no_mangle]
-pub extern "C" fn qdb_expr_to_top(state: *mut State) -> i64 {
-    // SAFETY: Java's driver owns the state.
-    let run = || unsafe { live_mut(state, "state") }.and_then(State::to_top);
-    call(CONTEXT, run)
-}
-
-#[no_mangle]
 pub extern "C" fn qdb_expr_random(state: *const State) -> i64 {
     // SAFETY: Java's driver owns the state, which never moves.
     let run = || unsafe { live(state, "state") }.map(State::random_ptr);

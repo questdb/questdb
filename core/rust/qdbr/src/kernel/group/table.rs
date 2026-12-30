@@ -815,7 +815,35 @@ impl Groups {
                     *state = None;
                     return Err(KernelError::invalid("an aggregate without a heap"));
                 };
-                if !aggregation.is_stepped_merge {
+                // Use stepped per-row merge when cumulative element count in this chunk exceeds
+                // `STEPPED_MERGE_CHUNK_BUDGET` (~32,768 hash slots at ~50% load, matching
+                // `mode.rs`'s `MERGE_STEP_SLOTS`; tagged `Set` headers `>= 1 << 61` trip
+                // immediately); small-set chunks (such as `mode()` across hundreds of thousands
+                // of groups) stay on bulk `merge`.
+                const STEPPED_MERGE_CHUNK_BUDGET: usize = 16_384;
+                let use_bulk = !aggregation.is_stepped_merge
+                    || (chunk.next_row == 0 && chunk.resume.is_none() && {
+                        let mut total = 0usize;
+                        let mut has_large = false;
+                        for (&dst, &src) in into.iter().zip(from.iter()) {
+                            // SAFETY: `is_stepped_merge` is set only for `Mode`, whose
+                            // `#[repr(C)] Tallies<S>` begins with `#[repr(C)] Set<S>` whose first
+                            // field is `count: usize`.
+                            let (dst_count, src_count) = unsafe {
+                                (
+                                    ((dst + aggregation.offset) as *const usize).read_unaligned(),
+                                    ((src + aggregation.offset) as *const usize).read_unaligned(),
+                                )
+                            };
+                            total = total.saturating_add(dst_count).saturating_add(src_count);
+                            if total > STEPPED_MERGE_CHUNK_BUDGET {
+                                has_large = true;
+                                break;
+                            }
+                        }
+                        !has_large
+                    });
+                if use_bulk {
                     // SAFETY: forwarded to the caller.
                     let merged = unsafe {
                         let into_states = States::new(into, aggregation.offset);
@@ -1319,6 +1347,19 @@ impl Groups {
     /// Mutable access to the states array for capped probe-only workers.
     pub(super) fn states_mut(&mut self) -> &mut RowArray {
         &mut self.states
+    }
+
+    /// Read-only access to the key map (used to build the optional 8-byte prefilter before freeze).
+    pub(super) fn map(&self) -> &KeyMap {
+        &self.map
+    }
+
+    /// Swaps the key map with `replacement` in O(1) (used to freeze Driver 0's `KeyMap`).
+    pub(super) fn swap_map(&mut self, replacement: &mut KeyMap) {
+        std::mem::swap(&mut self.map, replacement);
+        if let Some(cache) = &mut self.dict_cache {
+            cache.invalidate();
+        }
     }
 
     /// Probes existing keys in the map without inserting new ones, writing group numbers or

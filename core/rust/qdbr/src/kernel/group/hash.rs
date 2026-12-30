@@ -69,7 +69,7 @@ use crate::kernel::group::table::{
 use crate::kernel::key_columns::{hash_rows, KeyReader, SymbolKeys};
 use crate::kernel::key_map::NO_NUMBER;
 use crate::kernel::key_spec::KeySpec;
-use crate::kernel::lists::{pop, Excess, Renew};
+use crate::kernel::lists::{pop, room_for, Excess, Renew};
 use crate::kernel::order_by;
 use crate::kernel::partition::{Partitioning, Spread};
 use crate::kernel::progress::Progress;
@@ -360,8 +360,6 @@ pub(super) struct Source {
     groups: Option<Groups>,
     collected: Collected,
     morsels: Morsels,
-    /// Total rows pushed into this driver during the execution.
-    seen_rows: usize,
 }
 
 /// It goes from its driver to the merge, and from there to a driver of the next execution.
@@ -374,7 +372,6 @@ impl Renew for Source {
         }
         self.collected.renew(excess);
         self.morsels.renew(excess);
-        self.seen_rows = 0;
     }
 }
 
@@ -389,7 +386,6 @@ impl Source {
                 heaps: new_heaps(spec.aggregations.len(), allocator)?,
             },
             morsels: Morsels::new(spec, allocator)?,
-            seen_rows: 0,
         };
         Ok(Box::try_new_in(source, allocator.clone())?)
     }
@@ -447,10 +443,11 @@ impl Source {
         spec: &GroupSpec,
         pd: PartDistinctSpec,
         partitioning: Partitioning,
+        hash_seed: u64,
         allocator: &QdbAllocator,
     ) -> KernelResult<()> {
         debug_assert!(self.part_distinct().is_none());
-        let mut target = PartDistinctSource::new(partitioning, allocator)?;
+        let mut target = PartDistinctSource::new(partitioning, hash_seed, allocator)?;
         if let Some(groups) = self.groups.as_ref() {
             // SAFETY: this driver exclusively owns `groups` and all `Set<S>` states are valid.
             unsafe { part_distinct::drain_run_sets(pd, groups.run(), &mut target) }?;
@@ -1107,13 +1104,61 @@ impl GroupDriver {
         self.source.as_deref().map_or(0, Source::table_groups)
     }
 
-    pub(super) fn table_run(&self) -> KernelResult<GroupRun> {
+    pub(super) fn table_map_ref(&self) -> KernelResult<&crate::kernel::key_map::KeyMap> {
         let source = self.source.as_deref().ok_or_else(ended)?;
         let groups = source
             .groups
             .as_ref()
             .ok_or_else(|| KernelError::invalid("missing groups for capped admission"))?;
-        Ok(groups.run())
+        Ok(groups.map())
+    }
+
+    /// Swaps Driver 0's `KeyMap` with `target` in O(1) without mutating `states`.
+    pub(super) fn swap_table_map(
+        &mut self,
+        target: &mut crate::kernel::key_map::KeyMap,
+    ) -> KernelResult<()> {
+        let source = &mut **self.source.as_mut().ok_or_else(ended)?;
+        let groups = source
+            .groups
+            .as_mut()
+            .ok_or_else(|| KernelError::invalid("missing groups for capped admission"))?;
+        groups.swap_map(target);
+        Ok(())
+    }
+
+    /// Probes only key columns against Driver 0's `KeyMap` without reading or updating states,
+    /// writing group numbers (or `NO_NUMBER`) into `out`.
+    ///
+    /// # Safety
+    /// As for [`GroupDriver::add`].
+    pub(super) unsafe fn probe_keys_admitting(
+        &mut self,
+        key: &KeySpec,
+        input: &GroupInput,
+        out: &mut AcVec<u32>,
+    ) -> KernelResult<Option<CellError>> {
+        let source = &mut **self.source.as_mut().ok_or_else(ended)?;
+        let (Some(keys), Some(groups)) = (&mut self.keys, &source.groups) else {
+            return Err(KernelError::invalid("missing groups for capped admission"));
+        };
+        let failure = unsafe {
+            keys.read_columns(
+                &key.shape,
+                input.columns,
+                &key.columns,
+                input.rows,
+                self.tier,
+            )
+        }?;
+        if failure.is_some() {
+            return Ok(failure);
+        }
+        keys.fill_words(input.rows, SymbolKeys::Own, self.tier)?;
+        let numbers = room_for(input.rows, out)?;
+        // SAFETY: forwarded to the caller.
+        unsafe { groups.map().find(keys, numbers) }?;
+        Ok(None)
     }
 
     pub(super) fn keys_mut(&mut self) -> KernelResult<&mut KeyReader> {
@@ -1217,12 +1262,14 @@ impl GroupDriver {
     }
 
     /// Ensures this driver owns a `Source` whose `groups.states` has `cap` initialized empty rows
-    /// (without allocating a `KeyMap` index on peer workers).
+    /// (plus one unused dummy sink row at index `cap` when `!spec.has_growing_aggs`), without
+    /// allocating a `KeyMap` index on peer workers.
     pub(super) fn ensure_capped_states(
         &mut self,
         spec: &GroupSpec,
         cap: usize,
     ) -> KernelResult<()> {
+        let need = cap + usize::from(!spec.has_growing_aggs);
         let allocator = self.counted.allocator();
         let source = match &mut self.source {
             Some(source) => source,
@@ -1231,10 +1278,15 @@ impl GroupDriver {
         let Some(groups) = source.groups.as_mut() else {
             return Err(KernelError::invalid("missing groups for capped probe"));
         };
-        if groups.states().is_empty() {
-            add_empty(groups.states_mut(), spec, cap)?;
+        let have = groups.states().len();
+        if have == 0 {
+            add_empty(groups.states_mut(), spec, need)?;
+        } else if have == cap && !spec.has_growing_aggs {
+            // Driver 0 already holds `cap` admitted state rows from Phase 1; append the single
+            // unused dummy sink row at index `cap` now that `STATE_FROZEN` is committed.
+            add_empty(groups.states_mut(), spec, 1)?;
         }
-        debug_assert_eq!(groups.states().len(), cap);
+        debug_assert_eq!(groups.states().len(), need);
         Ok(())
     }
 
@@ -1267,27 +1319,6 @@ impl GroupDriver {
             return Err(KernelError::invalid("missing groups for capped probe"));
         };
         let target = Target::Numbered { numbers: slots, states: groups.states() };
-        unsafe { self.inputs.add(spec, input, target, &mut collected.heaps) }
-    }
-
-    /// # Safety
-    /// `slot < states.len()`, and `input` columns are readable.
-    pub(super) unsafe fn read_and_add_one_capped(
-        &mut self,
-        spec: &GroupSpec,
-        input: &GroupInput,
-        slot: usize,
-    ) -> KernelResult<Option<CellError>> {
-        // SAFETY: forwarded to the caller.
-        let failure = unsafe { self.inputs.read(spec, input) }?;
-        if failure.is_some() {
-            return Ok(failure);
-        }
-        let Source { groups, collected, .. } = &mut **self.source.as_mut().ok_or_else(ended)?;
-        let Some(groups) = groups.as_ref() else {
-            return Err(KernelError::invalid("missing groups for capped probe"));
-        };
-        let target = Target::One(groups.states().row(slot));
         unsafe { self.inputs.add(spec, input, target, &mut collected.heaps) }
     }
 
@@ -1568,7 +1599,7 @@ impl GroupDriver {
                 return Ok(());
             }
         }
-        source.activate_part_distinct(spec, pd, dist_part, &allocator)?;
+        source.activate_part_distinct(spec, pd, dist_part, grouping.distinct_seed, &allocator)?;
         self.part_distinct_compact_at = 0;
         let free_val = pd.value_kind.free_val();
         match &mut self.distinct_filter {
@@ -2032,9 +2063,27 @@ impl GroupDriver {
                     }
                 }
             }
-            Pass::Skip { limit, .. } if self.apart.sample.finds_repeats() => {
-                self.apart.sample.end();
-                Pass::Group { limit: limit.max(1) }
+            Pass::Skip { rows: left, limit } if self.apart.sample.finds_repeats() => {
+                // Estimate total distinct keys from sampled hits/misses so key sets up to 2x
+                // `sample_limit` do not bounce back to a local table prematurely (M1).
+                let est_keys = self.apart.sample.estimated_keys().unwrap_or(usize::MAX);
+                let (_, min_ratio, mem_max_groups) = budget_for(Some(est_keys));
+                let fits_budget = est_keys <= mem_max_groups && est_keys <= limit;
+                let pays_off = expected_rows == 0
+                    || driver_rows.saturating_sub(self.seen_rows)
+                        >= est_keys.saturating_mul(min_ratio.saturating_sub(1).max(1));
+                if fits_budget && pays_off {
+                    self.apart.sample.end();
+                    Pass::Group { limit: limit.max(1) }
+                } else if left > rows {
+                    Pass::Skip { rows: left - rows, limit }
+                } else if (is_shared || expected_rows > 0) && limit > 0 {
+                    self.apart.sample.begin(limit)?;
+                    Pass::Skip { rows: limits.skipped_rows, limit }
+                } else {
+                    self.apart.sample.end();
+                    Pass::Group { limit: LATER * limits.run_groups }
+                }
             }
             Pass::Skip { rows: left, limit } if left > rows => {
                 Pass::Skip { rows: left - rows, limit }
@@ -2288,8 +2337,7 @@ impl GroupDriver {
         let Some(mut source) = self.source.take_if(|source| source.groups() > 0) else {
             return Ok(None);
         };
-        source.seen_rows = self.seen_rows;
-        let Source { groups, collected, morsels, .. } = &mut *source;
+        let Source { groups, collected, morsels } = &mut *source;
         if let Some(groups) = groups.as_mut().filter(|groups| groups.len() == 0) {
             groups.free_table();
         }
@@ -2608,6 +2656,8 @@ struct Merge {
     spread: Partitioning,
     /// Distinct-pair partitioning when single-stage partitioned distinct activated on any driver.
     distinct_part: Option<Partitioning>,
+    /// Per-execution hash seed for single-stage partitioned distinct (P1-55).
+    distinct_seed: u64,
     /// Shared distinct merge target (`Direct` when `bits == 0`, `Spread` when `bits > 0`).
     distinct_target: Option<DistinctMergeTarget>,
     drivers: usize,
@@ -2635,7 +2685,11 @@ pub struct Grouping {
     key_cardinality_bound: AtomicU64,
     /// Total rows across finished drivers that bypassed local pre-aggregation in `Pass::Skip`.
     bypassed_rows: AtomicU64,
+    /// Total rows pushed across finished drivers during this execution.
+    seen_rows: AtomicU64,
     pub(super) limits: Limits,
+    /// Non-deterministic per-execution hash seed for `part_distinct` (P1-55).
+    pub(super) distinct_seed: u64,
     pub(super) consumer: RwLock<FusedConsumer>,
     /// First `CellError` recorded by a fused consumer worker (write-once per execution).
     fused_failure: Mutex<CellErrors>,
@@ -2830,7 +2884,9 @@ impl Grouping {
             is_expected_rows_filtered: AtomicBool::new(false),
             key_cardinality_bound: AtomicU64::new(0),
             bypassed_rows: AtomicU64::new(0),
+            seen_rows: AtomicU64::new(0),
             limits,
+            distinct_seed: part_distinct::next_execution_seed(),
             consumer: RwLock::new(consumer),
             fused_failure: Mutex::new(CellErrors::new(allocator.clone())),
             rounds: Rounds::new(allocator),
@@ -2842,13 +2898,32 @@ impl Grouping {
     /// Configures the Wave 5E admission cap (`0` disables; `1..=4_096` enables when the spec
     /// supports capped probing). Must be called before any driver pushes rows in this execution.
     pub fn set_admission_cap(&mut self, cap: usize) -> KernelResult<()> {
+        let has_decimal_overflow_agg = self.spec.results.iter().any(|res| {
+            if !res.ty.is_decimal() {
+                return false;
+            }
+            let Some(agg) = self.spec.aggregations.get(res.aggregation as usize) else {
+                return true;
+            };
+            if agg.reads_tokens {
+                return false;
+            }
+            let input_ty = agg
+                .args
+                .first()
+                .and_then(|&idx| self.spec.inputs.get(idx as usize))
+                .map(|in_col| in_col.ty);
+            input_ty != Some(res.ty)
+                || agg.aggregate.state_size() > res.ty.vector_width().unwrap_or(0)
+        });
         let is_eligible = (1..=capped::MAX_CAPPED_GROUPS).contains(&cap)
             && self.consumer_kind == ConsumerKind::None
             && self.spec.keys.is_some()
             && !self.spec.aggregations.is_empty()
             && !self.spec.merges_in_order
             && !self.spec.can_fail_update
-            && !self.spec.has_text_limits;
+            && !self.spec.has_text_limits
+            && !has_decimal_overflow_agg;
         if !is_eligible {
             if let Some(capped) = &mut self.capped {
                 capped.disable();
@@ -2860,7 +2935,7 @@ impl Grouping {
         let state = match &mut self.capped {
             Some(state) => state,
             none => none.insert(Box::try_new_in(
-                capped::CappedState::new(key, allocator)?,
+                capped::CappedState::new(key, Tier::detect(), allocator)?,
                 allocator.clone(),
             )?),
         };
@@ -2915,6 +2990,11 @@ impl Grouping {
         self.capped
             .as_deref()
             .map_or(capped::STATE_DISABLED, capped::CappedState::state)
+    }
+
+    #[cfg(test)]
+    pub(super) fn capped_for_test(&self) -> Option<&capped::CappedState> {
+        self.capped.as_deref()
     }
 
     /// Supplies the estimated total input rows across all drivers (0 when unknown) so drivers can
@@ -3028,6 +3108,8 @@ impl Grouping {
             .store(false, Ordering::Relaxed);
         self.key_cardinality_bound.store(0, Ordering::Relaxed);
         self.bypassed_rows.store(0, Ordering::Relaxed);
+        self.seen_rows.store(0, Ordering::Relaxed);
+        self.distinct_seed = part_distinct::next_execution_seed();
         let empty = AcVec::new_in(self.spare.allocator().clone());
         let mut sources = std::mem::replace(&mut self.spare, empty);
         sources.clear();
@@ -3078,11 +3160,15 @@ impl Grouping {
     /// key counts as often as the driver gave up its table. Drivers may finish at once.
     pub fn finish(&self, driver: &mut GroupDriver) -> KernelResult<usize> {
         let bypassed = driver.bypassed_rows as u64;
+        let seen = driver.seen_rows as u64;
         let Some(source) = driver.finish()? else {
             return Ok(0);
         };
         if bypassed > 0 {
             self.bypassed_rows.fetch_add(bypassed, Ordering::Relaxed);
+        }
+        if seen > 0 {
+            self.seen_rows.fetch_add(seen, Ordering::Relaxed);
         }
         let groups = source.groups();
         self.rounds.add(source)?;
@@ -3115,12 +3201,15 @@ impl Grouping {
             .capped
             .as_deref()
             .is_some_and(capped::CappedState::is_frozen);
+        let total_seen_rows = self.seen_rows.load(Ordering::Relaxed) as usize;
         let step = self.rounds.next_step(
             |sources| {
                 Merge::new(
                     &self.spec,
                     self.partitioning,
                     self.drivers,
+                    self.distinct_seed,
+                    total_seen_rows,
                     self.consumer_kind,
                     is_capped_frozen,
                     sources,
@@ -3318,10 +3407,13 @@ impl Grouping {
 }
 
 impl Merge {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         spec: &GroupSpec,
         partitioning: Partitioning,
         drivers: usize,
+        distinct_seed: u64,
+        total_seen_rows: usize,
         consumer_kind: ConsumerKind,
         is_capped_frozen: bool,
         mut sources: AcVec<Found>,
@@ -3333,6 +3425,7 @@ impl Merge {
                 round: StepRound::new(&allocator),
                 spread: Partitioning { bits: 0, ..partitioning },
                 distinct_part: None,
+                distinct_seed,
                 distinct_target: None,
                 drivers,
                 consumer_kind,
@@ -3361,7 +3454,13 @@ impl Merge {
             // 100% of distinct pairs reside in `part_distinct` and 0 `Set<S>` states remain.
             for source in sources.iter_mut() {
                 if source.part_distinct().is_none() {
-                    source.activate_part_distinct(spec, pd, dist_part, &allocator)?;
+                    source.activate_part_distinct(
+                        spec,
+                        pd,
+                        dist_part,
+                        distinct_seed,
+                        &allocator,
+                    )?;
                 }
             }
         }
@@ -3371,9 +3470,6 @@ impl Merge {
             .map(|source| source.table_groups())
             .max()
             .unwrap_or(0);
-        let total_seen_rows: usize = sources
-            .iter()
-            .fold(0usize, |acc, source| acc.saturating_add(source.seen_rows));
         let largest_is_array = sources
             .iter()
             .max_by_key(|source| source.table_groups())
@@ -3431,6 +3527,7 @@ impl Merge {
                 Partitioning { bits, ..partitioning }
             },
             distinct_part,
+            distinct_seed,
             distinct_target: None,
             drivers,
             consumer_kind,
@@ -3752,6 +3849,7 @@ impl Merge {
                     spec,
                     pd,
                     dist_part,
+                    self.distinct_seed,
                     target,
                     &mut driver.distinct_scratch,
                     worker_id,
