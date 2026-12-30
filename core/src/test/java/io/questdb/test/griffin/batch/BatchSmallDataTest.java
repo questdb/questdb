@@ -314,11 +314,13 @@ public class BatchSmallDataTest extends AbstractCairoTest {
     @Test
     public void testLimitOverBucketsEndsItsInput() throws Exception {
         assertOnWorkers((engine, compiler, context, runtime) -> {
-            // each of the 201 partitions is a morsel, as none spans two, and the last bucket goes out after them in one more
+            // In explicit I/O mode each of the 201 partitions is its own morsel (201 + 1 final bucket);
+            // in mapped mode TableScan coalesces >= 64 small native partitions (4 morsels of 3, 94 of 2, 1 of 1 -> 99 + 1).
             engine.execute("CREATE TABLE t AS (SELECT x v, (x * 864_000_000)::TIMESTAMP ts FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
+            final long fullMorsels = isExplicitRead() ? 201 + 1 : 99 + 1;
             for (String call : new String[]{"count(*)", "sum(v)"}) {
                 final String sql = "SELECT ts, " + call + " c FROM t SAMPLE BY 1d";
-                Assert.assertEquals(sql, 201 + 1, assertRows(sql, compiler, context).getMetric(Metric.MORSELS));
+                Assert.assertEquals(sql, fullMorsels, assertRows(sql, compiler, context).getMetric(Metric.MORSELS));
                 // the third bucket ends in the fourth partition, and 5 drivers run up to 20 morsels ahead of the one the query
                 // reads
                 final long morsels = assertRows(sql + " LIMIT 3", compiler, context).getMetric(Metric.MORSELS);
