@@ -51,6 +51,7 @@ public final class MmapCache {
 
     private static final int EFAULT_LINUX = 14;
     private static final Log LOG = LogFactory.getLog(MmapCache.class);
+    private static final long MAX_GROWTH = 32L << 30;
     private static final int MAX_RECORD_POOL_CAPACITY = 16 * 1024;
     private static final long MIN_GROWTH = 512L * 1024;
     private static final int MUNMAP_QUEUE_CAPACITY = 8 * 1024;
@@ -406,7 +407,7 @@ public final class MmapCache {
             return length;
         }
         final long rounded = Files.ceilPageSize(length);
-        final long capacity = rounded + Math.max(rounded, MIN_GROWTH);
+        final long capacity = rounded + Math.clamp(rounded, MIN_GROWTH, MAX_GROWTH);
         return linux.canReserve(fd, capacity) ? capacity : length;
     }
 

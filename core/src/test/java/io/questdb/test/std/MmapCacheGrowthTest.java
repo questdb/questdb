@@ -345,7 +345,8 @@ public class MmapCacheGrowthTest extends AbstractMmapCacheTest {
             for (long size : new long[]{
                     1, PAGE - 1, PAGE, PAGE + 1, 128 * 1024, MIN_EXTRA - 1, MIN_EXTRA, MIN_EXTRA + 1,
                     (8L << 20) - 1, 8L << 20, (8L << 20) + 1, 256L << 20, 1L << 30,
-                    5_120_000_000L, limit - 1, limit, limit + 1, Long.MAX_VALUE / 2, Long.MAX_VALUE
+                    5_120_000_000L, MAX_EXTRA - PAGE, MAX_EXTRA - 1, MAX_EXTRA, MAX_EXTRA + 1, MAX_EXTRA + PAGE,
+                    1L << 40, limit - 1, limit, limit + 1, Long.MAX_VALUE / 2, Long.MAX_VALUE
             }) {
                 final long capacity = size > PAGE && size <= limit ? growthCapacity(size) : size;
                 final class Probe extends ReservingLinuxCalls {

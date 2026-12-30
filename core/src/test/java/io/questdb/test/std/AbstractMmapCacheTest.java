@@ -47,6 +47,7 @@ public abstract class AbstractMmapCacheTest extends AbstractTest {
     protected static final long PAGE = Files.PAGE_SIZE;
     protected static final long SPAN = PAGE * PAGE / Long.BYTES;
     protected static final long LEN = 2 * SPAN;
+    protected static final long MAX_EXTRA = 32L << 30;
     protected static final long MIN_EXTRA = 512L * 1024;
     protected static final long GROWN = LEN + Math.max(LEN, 8L * 1024 * 1024) + SPAN;
     protected static final int CREATOR = MemoryTag.MMAP_TABLE_WRITER;
@@ -67,7 +68,8 @@ public abstract class AbstractMmapCacheTest extends AbstractTest {
 
     protected static long growthCapacity(long length) {
         final long pages = (length - 1) / PAGE + 1;
-        return Math.addExact(pages * PAGE, Math.max(pages * PAGE, MIN_EXTRA));
+        final long extra = length > MAX_EXTRA ? MAX_EXTRA : Math.max(pages * PAGE, MIN_EXTRA);
+        return Math.addExact(pages * PAGE, extra);
     }
 
     protected static MemoryCMRImpl growingView(FilesFacade ff, LPSZ name, long size, int tag) {
