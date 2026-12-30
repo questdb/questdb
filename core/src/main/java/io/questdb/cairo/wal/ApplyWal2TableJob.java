@@ -548,160 +548,163 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 boolean firstRun = true;
 
                 try {
+                    try {
+                        WHILE_TRANSACTION_CURSOR:
+                        while (!isTerminating && ((finishedAll = microClock.getTicks() <= timeLimit) || firstRun) && transactionLogCursor.hasNext()) {
+                            firstRun = false;
+                            final int walId = transactionLogCursor.getWalId();
+                            final int segmentId = transactionLogCursor.getSegmentId();
+                            final long segmentTxn = transactionLogCursor.getSegmentTxn();
+                            final long commitTimestamp = transactionLogCursor.getCommitTimestamp();
+                            final long seqTxn = transactionLogCursor.getTxn();
 
-                    WHILE_TRANSACTION_CURSOR:
-                    while (!isTerminating && ((finishedAll = microClock.getTicks() <= timeLimit) || firstRun) && transactionLogCursor.hasNext()) {
-                        firstRun = false;
-                        final int walId = transactionLogCursor.getWalId();
-                        final int segmentId = transactionLogCursor.getSegmentId();
-                        final long segmentTxn = transactionLogCursor.getSegmentTxn();
-                        final long commitTimestamp = transactionLogCursor.getCommitTimestamp();
-                        final long seqTxn = transactionLogCursor.getTxn();
+                            lastAttemptSeqTxn = seqTxn;
+                            pressureControl.onApplyStart();
+                            if (seqTxn != writer.getAppliedSeqTxn() + 1) {
+                                throw CairoException.critical(0)
+                                        .put("unexpected sequencer transaction, expected ").put(writer.getAppliedSeqTxn() + 1)
+                                        .put(" but was ").put(seqTxn);
+                            }
+                            WalUtils.checkWalId(walId, tableToken, seqTxn);
 
-                        lastAttemptSeqTxn = seqTxn;
-                        pressureControl.onApplyStart();
-                        if (seqTxn != writer.getAppliedSeqTxn() + 1) {
-                            throw CairoException.critical(0)
-                                    .put("unexpected sequencer transaction, expected ").put(writer.getAppliedSeqTxn() + 1)
-                                    .put(" but was ").put(seqTxn);
-                        }
-                        WalUtils.checkWalId(walId, tableToken, seqTxn);
-
-                        switch (walId) {
-                            case METADATA_WALID:
-                                // This is metadata change
-                                // to be taken from Sequencer directly
-                                final long newStructureVersion = transactionLogCursor.getStructureVersion();
-                                boolean hasNext;
-                                if (structuralChangeCursor == null || !(hasNext = structuralChangeCursor.hasNext())) {
-                                    Misc.free(structuralChangeCursor);
-                                    // Re-read the sequencer files to get the metadata change cursor.
-                                    structuralChangeCursor = tableSequencerAPI.getMetadataChangeLogSlow(tableToken, newStructureVersion - 1);
-                                    hasNext = structuralChangeCursor.hasNext();
-                                    if (!hasNext) {
-                                        // In very rare cases, when sequencer files are changed externally, we need to reload them here
-                                        // to re-read max structure version.
-                                        // We cannot do it in the previous call because we need to have sequencer writer lock to reload it.
+                            switch (walId) {
+                                case METADATA_WALID:
+                                    // This is metadata change
+                                    // to be taken from Sequencer directly
+                                    final long newStructureVersion = transactionLogCursor.getStructureVersion();
+                                    boolean hasNext;
+                                    if (structuralChangeCursor == null || !(hasNext = structuralChangeCursor.hasNext())) {
                                         Misc.free(structuralChangeCursor);
-                                        tableSequencerAPI.reload(tableToken);
+                                        // Re-read the sequencer files to get the metadata change cursor.
                                         structuralChangeCursor = tableSequencerAPI.getMetadataChangeLogSlow(tableToken, newStructureVersion - 1);
                                         hasNext = structuralChangeCursor.hasNext();
+                                        if (!hasNext) {
+                                            // In very rare cases, when sequencer files are changed externally, we need to reload them here
+                                            // to re-read max structure version.
+                                            // We cannot do it in the previous call because we need to have sequencer writer lock to reload it.
+                                            Misc.free(structuralChangeCursor);
+                                            tableSequencerAPI.reload(tableToken);
+                                            structuralChangeCursor = tableSequencerAPI.getMetadataChangeLogSlow(tableToken, newStructureVersion - 1);
+                                            hasNext = structuralChangeCursor.hasNext();
+                                        }
                                     }
-                                }
 
-                                if (hasNext) {
+                                    if (hasNext) {
+                                        final long start = microClock.getTicks();
+                                        walTelemetryFacade.store(WAL_TXN_APPLY_START, tableToken, walId, seqTxn, -1L, -1L, start - commitTimestamp, Numbers.LONG_NULL, Numbers.LONG_NULL);
+                                        final TableMetadataChange metadataChangeOp = structuralChangeCursor.next();
+                                        // A column change under the name of a zero-argument function can switch a
+                                        // dependent mat view's bare name between a column and a call. The guard
+                                        // publishes such a view's invalidation before the change applies, so no
+                                        // refresh whose base reader sees the change compiles the switched reading.
+                                        matViewBareNameGuard.beforeColumnChange(writer.getTableToken(), metadataChangeOp, seqTxn);
+                                        writer.applySequencedMetadataChange(seqTxn, newStructureVersion, metadataChangeOp);
+                                        // A view created, or given a new SQL, while the change applied missed the
+                                        // guard's check above, and its refreshes may have read the base without
+                                        // the change: the guard checks it now that the change is visible.
+                                        matViewBareNameGuard.afterColumnChange(writer.getTableToken(), seqTxn);
+                                        // No column change invalidates a mat view here: its next refresh that
+                                        // recomputes rows compiles its SQL and decides. Live views keep their
+                                        // invalidation on a column they read.
+                                        final String liveViewInvalidationReason = metadataChangeOp.liveViewInvalidationReason();
+                                        if (liveViewInvalidationReason != null) {
+                                            // Narrow live-view invalidation: only views that read a
+                                            // column missing from the post-change writer metadata
+                                            // need to be invalidated.
+                                            engine.invalidateLiveViewsForBaseSchemaChange(
+                                                    tableToken,
+                                                    writer.getMetadata(),
+                                                    liveViewInvalidationReason
+                                            );
+                                        }
+                                        if (metadataChangeOp.shouldCompileDependentViews()) {
+                                            engine.enqueueCompileView(tableToken);
+                                        }
+                                        walTelemetryFacade.store(WAL_TXN_STRUCTURE_CHANGE_APPLIED, tableToken, walId, seqTxn, -1L, -1L, microClock.getTicks() - start, Numbers.LONG_NULL, Numbers.LONG_NULL);
+                                    } else {
+                                        // Something messed up in sequencer.
+                                        // There is a transaction in WAL but no structure change record.
+                                        throw CairoException.critical(0)
+                                                .put("could not apply structure change from WAL to table. WAL metadata change does not exist [structureVersion=")
+                                                .put(newStructureVersion)
+                                                .put(']');
+                                    }
+                                    break;
+
+                                case DROP_TABLE_WAL_ID:
+                                    final TableToken dropToken = engine.getUpdatedTableTokenIfSameTable(tableToken);
+                                    final TableToken effectiveDropToken = dropToken != null ? dropToken : tableToken;
+                                    engine.notifyDropped(effectiveDropToken);
+                                    purgeTableFiles(effectiveDropToken, writer, engine, tempPath);
+                                    return;
+
+                                default:
+                                    // Always set full path when using thread static path
+                                    operationExecutor.setNowAndFixClock(commitTimestamp, writer.getTimestampType());
+                                    tempPath.of(engine.getConfiguration().getDbRoot()).concat(tableToken).slash().putAscii(WAL_NAME_BASE).put(walId).slash().put(segmentId);
                                     final long start = microClock.getTicks();
-                                    walTelemetryFacade.store(WAL_TXN_APPLY_START, tableToken, walId, seqTxn, -1L, -1L, start - commitTimestamp, Numbers.LONG_NULL, Numbers.LONG_NULL);
-                                    final TableMetadataChange metadataChangeOp = structuralChangeCursor.next();
-                                    // A column change under the name of a zero-argument function can switch a
-                                    // dependent mat view's bare name between a column and a call. The guard
-                                    // publishes such a view's invalidation before the change applies, so no
-                                    // refresh whose base reader sees the change compiles the switched reading.
-                                    matViewBareNameGuard.beforeColumnChange(writer.getTableToken(), metadataChangeOp, seqTxn);
-                                    writer.applySequencedMetadataChange(seqTxn, newStructureVersion, metadataChangeOp);
-                                    // A view created, or given a new SQL, while the change applied missed the
-                                    // guard's check above, and its refreshes may have read the base without
-                                    // the change: the guard checks it now that the change is visible.
-                                    matViewBareNameGuard.afterColumnChange(writer.getTableToken(), seqTxn);
-                                    // No column change invalidates a mat view here: its next refresh that
-                                    // recomputes rows compiles its SQL and decides. Live views keep their
-                                    // invalidation on a column they read.
-                                    final String liveViewInvalidationReason = metadataChangeOp.liveViewInvalidationReason();
-                                    if (liveViewInvalidationReason != null) {
-                                        // Narrow live-view invalidation: only views that read a
-                                        // column missing from the post-change writer metadata
-                                        // need to be invalidated.
-                                        engine.invalidateLiveViewsForBaseSchemaChange(
-                                                tableToken,
-                                                writer.getMetadata(),
-                                                liveViewInvalidationReason
-                                        );
+
+                                    long lastLoadedTxnDetails = writer.getWalTnxDetails().getLastSeqTxn();
+                                    if (seqTxn > lastLoadedTxnDetails || (lastLoadedTxnDetails < seqTxn + writer.getWalTnxDetails().getLookaheadTxnCount()
+                                            && (transactionLogCursor.getMaxTxn() > lastLoadedTxnDetails || transactionLogCursor.extend()))
+                                    ) {
+                                        // Last few transactions left to process from the list
+                                        // of observed transactions built upfront in the beginning of the loop.
+                                        // The look-ahead txn count is one block's worth of txns when
+                                        // cairo.wal.apply.block.size is positive, the configured count otherwise.
+                                        // Read more transactions from the sequencer into readWalTxnDetails to continue
+                                        writer.readWalTxnDetails(transactionLogCursor, timeLimit);
+                                        transactionLogCursor.setPosition(seqTxn);
                                     }
-                                    if (metadataChangeOp.shouldCompileDependentViews()) {
-                                        engine.enqueueCompileView(tableToken);
+
+                                    assert walId == writer.getWalTnxDetails().getWalId(seqTxn);
+                                    assert segmentId == writer.getWalTnxDetails().getSegmentId(seqTxn);
+
+                                    final byte walTxnType = writer.getWalTnxDetails().getWalTxnType(seqTxn);
+                                    if ((walTxnType == DATA || walTxnType == MAT_VIEW_DATA)
+                                            && !writer.isDeltaWalApplyReady(seqTxn)) {
+                                        isLastApplyStoppedByDeltaPressure = true;
+                                        finishedAll = false;
+                                        break WHILE_TRANSACTION_CURSOR;
                                     }
-                                    walTelemetryFacade.store(WAL_TXN_STRUCTURE_CHANGE_APPLIED, tableToken, walId, seqTxn, -1L, -1L, microClock.getTicks() - start, Numbers.LONG_NULL, Numbers.LONG_NULL);
-                                } else {
-                                    // Something messed up in sequencer.
-                                    // There is a transaction in WAL but no structure change record.
-                                    throw CairoException.critical(0)
-                                            .put("could not apply structure change from WAL to table. WAL metadata change does not exist [structureVersion=")
-                                            .put(newStructureVersion)
-                                            .put(']');
-                                }
-                                break;
 
-                            case DROP_TABLE_WAL_ID:
-                                final TableToken dropToken = engine.getUpdatedTableTokenIfSameTable(tableToken);
-                                final TableToken effectiveDropToken = dropToken != null ? dropToken : tableToken;
-                                engine.notifyDropped(effectiveDropToken);
-                                purgeTableFiles(effectiveDropToken, writer, engine, tempPath);
-                                return;
+                                    final int txnCommitted = processWalCommit(
+                                            writer,
+                                            walId,
+                                            segmentId,
+                                            tempPath,
+                                            segmentTxn,
+                                            operationExecutor,
+                                            seqTxn,
+                                            commitTimestamp,
+                                            pressureControl
+                                    );
+                                    assert txnCommitted != 0;
 
-                            default:
-                                // Always set full path when using thread static path
-                                operationExecutor.setNowAndFixClock(commitTimestamp, writer.getTimestampType());
-                                tempPath.of(engine.getConfiguration().getDbRoot()).concat(tableToken).slash().putAscii(WAL_NAME_BASE).put(walId).slash().put(segmentId);
-                                final long start = microClock.getTicks();
-
-                                long lastLoadedTxnDetails = writer.getWalTnxDetails().getLastSeqTxn();
-                                if (seqTxn > lastLoadedTxnDetails || (lastLoadedTxnDetails < seqTxn + writer.getWalTnxDetails().getLookaheadTxnCount()
-                                        && (transactionLogCursor.getMaxTxn() > lastLoadedTxnDetails || transactionLogCursor.extend()))
-                                ) {
-                                    // Last few transactions left to process from the list
-                                    // of observed transactions built upfront in the beginning of the loop.
-                                    // The look-ahead txn count is one block's worth of txns when
-                                    // cairo.wal.apply.block.size is positive, the configured count otherwise.
-                                    // Read more transactions from the sequencer into readWalTxnDetails to continue
-                                    writer.readWalTxnDetails(transactionLogCursor, timeLimit);
-                                    transactionLogCursor.setPosition(seqTxn);
-                                }
-
-                                assert walId == writer.getWalTnxDetails().getWalId(seqTxn);
-                                assert segmentId == writer.getWalTnxDetails().getSegmentId(seqTxn);
-
-                                final byte walTxnType = writer.getWalTnxDetails().getWalTxnType(seqTxn);
-                                if ((walTxnType == DATA || walTxnType == MAT_VIEW_DATA)
-                                        && !writer.isDeltaWalApplyReady(seqTxn)) {
-                                    isLastApplyStoppedByDeltaPressure = true;
-                                    finishedAll = false;
-                                    break WHILE_TRANSACTION_CURSOR;
-                                }
-
-                                final int txnCommitted = processWalCommit(
-                                        writer,
-                                        walId,
-                                        segmentId,
-                                        tempPath,
-                                        segmentTxn,
-                                        operationExecutor,
-                                        seqTxn,
-                                        commitTimestamp,
-                                        pressureControl
-                                );
-                                assert txnCommitted != 0;
-
-                                if (txnCommitted > 0) {
-                                    insertTimespan += microClock.getTicks() - start;
-                                    rowsAdded += lastCommittedRows;
-                                    iTransaction += txnCommitted;
-                                    physicalRowsAdded += writer.getPhysicallyWrittenRowsSinceLastCommit();
-                                    if (txnCommitted > 1) {
-                                        transactionLogCursor.setPosition(writer.getAppliedSeqTxn());
+                                    if (txnCommitted > 0) {
+                                        insertTimespan += microClock.getTicks() - start;
+                                        rowsAdded += lastCommittedRows;
+                                        iTransaction += txnCommitted;
+                                        physicalRowsAdded += writer.getPhysicallyWrittenRowsSinceLastCommit();
+                                        if (txnCommitted > 1) {
+                                            transactionLogCursor.setPosition(writer.getAppliedSeqTxn());
+                                        }
+                                        // Live-view dedup-base signal: record the durably-applied range
+                                        // [seqTxn, appliedSeqTxn] and whether it diverged from raw WAL.
+                                        // These seqTxns are committed at this point, so a later apply
+                                        // failure in the batch cannot un-apply them (see design 2A.5).
+                                        seqTxnTracker.recordApplied(seqTxn, writer.getAppliedSeqTxn(), lastCommitDiverged);
                                     }
-                                    // Live-view dedup-base signal: record the durably-applied range
-                                    // [seqTxn, appliedSeqTxn] and whether it diverged from raw WAL.
-                                    // These seqTxns are committed at this point, so a later apply
-                                    // failure in the batch cannot un-apply them (see design 2A.5).
-                                    seqTxnTracker.recordApplied(seqTxn, writer.getAppliedSeqTxn(), lastCommitDiverged);
-                                }
 
-                                isTerminating = runStatus.isTerminating();
-                                if (isTerminating) {
-                                    // transaction cursor goes beyond prepared transactionMeta or termination requested. Re-run the loop.
-                                    break WHILE_TRANSACTION_CURSOR;
-                                }
+                                    isTerminating = runStatus.isTerminating();
+                                    if (isTerminating) {
+                                        // transaction cursor goes beyond prepared transactionMeta or termination requested. Re-run the loop.
+                                        break WHILE_TRANSACTION_CURSOR;
+                                    }
+                            }
                         }
+                    } finally {
+                        writer.closeWalSegmentFiles();
                     }
                     totalTransactionCount += iTransaction;
 
