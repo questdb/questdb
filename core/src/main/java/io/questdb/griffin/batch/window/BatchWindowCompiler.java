@@ -388,14 +388,14 @@ public final class BatchWindowCompiler {
             } else if (SqlKeywords.isPeriodKeyword(name)) {
                 alpha = 2.0 / (parameter + 1.0);
             } else {
-                final int position = call.argumentAt(1).getPosition();
+                final int kindPosition = call.argumentAt(1).getPosition();
                 if (base.getTimestampIndex() < 0) {
-                    throw SqlException.$(position, "a moving average that decays over time requires a designated timestamp");
+                    throw SqlException.$(kindPosition, "a moving average that decays over time requires a designated timestamp");
                 }
                 final TimestampDriver driver = ColumnType.getTimestampDriver(base.getTimestampType());
                 tau = call.getOverload().getWindowLowering() == WindowLowering.Family.VWEMA
-                        ? VwemaDoubleWindowFunctionFactory.parseTimeUnit(name, parameter, position, driver)
-                        : EmaDoubleWindowFunctionFactory.parseTimeUnit(name, parameter, position, driver);
+                        ? VwemaDoubleWindowFunctionFactory.parseTimeUnit(name, parameter, kindPosition, call.argumentAt(2).getPosition(), driver)
+                        : EmaDoubleWindowFunctionFactory.parseTimeUnit(name, parameter, kindPosition, driver);
             }
         } finally {
             Misc.free(kind);

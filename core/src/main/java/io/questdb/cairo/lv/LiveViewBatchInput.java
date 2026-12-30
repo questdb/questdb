@@ -127,6 +127,10 @@ final class LiveViewBatchInput implements NoRandomAccessRecordCursor {
         ownsFrames = true;
     }
 
+    boolean hasRowDrainBoundary() {
+        return boundaries != null && boundaries.hasRowDrain();
+    }
+
     @Nullable BatchView nextWindowInput() {
         return hasBatch() ? batch : null;
     }

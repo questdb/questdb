@@ -175,45 +175,29 @@ final class WindowDecimalKernels {
         @Override
         public int stateSize() {
             return switch (shape) {
-                case WindowFrameKernels.CURRENT, WindowFrameKernels.EMPTY -> 0;
                 case WindowFrameKernels.RANGE -> STATE_SIZE;
                 case WindowFrameKernels.ROWS -> END;
-                default -> ACCUMULATOR_SIZE;
+                case WindowFrameKernels.RUNNING -> ACCUMULATOR_SIZE;
+                default -> throw new AssertionError(shape);
             };
         }
 
         @Override
         public int stream(Batch batch, long output) {
-            switch (shape) {
-                case WindowFrameKernels.EMPTY -> {
-                    for (int i = 0; i < batch.count; i++) {
-                        WindowValues.putNull(outputTag, output + ((long) i << outputShift));
-                    }
-                }
-                case WindowFrameKernels.CURRENT -> {
-                    for (int i = 0; i < batch.count; i++) {
-                        if (!writeCurrent(value(batch.values, i), output + ((long) i << outputShift))) {
-                            return i;
-                        }
-                    }
-                }
+            return switch (shape) {
                 case WindowFrameKernels.RUNNING -> {
                     for (int i = 0; i < batch.count; i++) {
                         final long state = Unsafe.getLong(batch.states + ((long) i << 3));
                         if (!add(state, value(batch.values, i)) || !write(state, output + ((long) i << outputShift))) {
-                            return i;
+                            yield i;
                         }
                     }
+                    yield batch.count;
                 }
-                case WindowFrameKernels.ROWS -> {
-                    return streamRows(batch, output);
-                }
-                case WindowFrameKernels.RANGE -> {
-                    return streamRange(batch, output);
-                }
+                case WindowFrameKernels.ROWS -> streamRows(batch, output);
+                case WindowFrameKernels.RANGE -> streamRange(batch, output);
                 default -> throw new AssertionError(shape);
-            }
-            return batch.count;
+            };
         }
 
         /** Width of the accumulated sum in the bound legacy function, before division or rescaling. */
@@ -503,32 +487,6 @@ final class WindowDecimalKernels {
                 default -> {
                     decimal256.ofRaw(Unsafe.getLong(state), Unsafe.getLong(state + 8), Unsafe.getLong(state + 16), Unsafe.getLong(state + 24));
                     return putRescaled(decimal256, count, target);
-                }
-            }
-        }
-
-        /**
-         * Writes the result of a frame of the current row alone, as legacy's class of that frame writes it: a sum
-         * widens the value, avg() passes it on, and avg(x, scale) divides it into the target scale.
-         */
-        private boolean writeCurrent(long value, long target) {
-            if (WindowValues.isNull(inputTag, value)) {
-                WindowValues.putNull(outputTag, target);
-                return true;
-            }
-            switch (op) {
-                case SUM -> {
-                    load(decimal256, value);
-                    put(target, decimal256);
-                    return true;
-                }
-                case AVG -> {
-                    WindowValues.copy(width, value, target);
-                    return true;
-                }
-                default -> {
-                    load(decimal256, value);
-                    return putRescaled(decimal256, 1, target);
                 }
             }
         }

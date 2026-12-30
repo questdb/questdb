@@ -74,7 +74,7 @@ final class WindowValueKernels {
     static WindowKernel of(int kind, int type, WindowFrame frame, long n, boolean isPartitioned) {
         if (kind == LAST && isDelayedLastValue(frame)) {
             // The last row in this frame is always the row -hi positions back.
-            return new WindowLagKernel(type, -frame.hi, false);
+            return new WindowLagKernel(type, -frame.hi);
         }
         if ((kind == FIRST || kind == NTH) && isRunningValue(frame)) {
             return new RunningValue(kind, type, frame, kind == NTH ? n : 1);

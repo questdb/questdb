@@ -2656,6 +2656,11 @@ public class LiveViewWindow implements QuietCloseable {
                 }
             }
         } catch (Throwable t) {
+            try {
+                plan.releaseProjectionMaps();
+            } catch (Throwable suppressed) {
+                t.addSuppressed(suppressed);
+            }
             Misc.free(narrow);
             throw t;
         }
@@ -2686,7 +2691,8 @@ public class LiveViewWindow implements QuietCloseable {
     ) {
         final LiveViewAccumulatorDescriptor component = plan.getComponent(componentIndex);
         final int slotBase = plan.getComponentSlotBase(componentIndex);
-        final Map map = plan.getContributor(componentIndex).getPartitionMap();
+        final WindowFunction contributor = plan.getContributor(componentIndex);
+        final Map map = contributor.getPartitionMap();
         MapValue src = null;
         if (map != null && map.isOpen()) {
             final MapKey key = map.withKey();
@@ -2695,6 +2701,18 @@ public class LiveViewWindow implements QuietCloseable {
         }
         if (src == null) {
             component.resetState(dst, slotBase);
+            return;
+        }
+        if (contributor instanceof LiveViewKernelCall kernelCall) {
+            final MemoryCARW scratch = privateStateScratch();
+            scratch.truncate();
+            final long written = privateStateWriter.of(scratch, component.getStateLength()).freeze(kernelCall, src);
+            if (written != component.getStateLength()) {
+                throw CairoException.critical(0)
+                        .put("live view checkpoint component state length mismatch [expected=")
+                        .put(component.getStateLength()).put(", actual=").put(written).put(']');
+            }
+            component.restoreStateFrom(privateStateReader.of(scratch, 0, written), 0, dst, slotBase);
             return;
         }
         // A private partition map lays the component's fields out from slot 0 - that
@@ -2754,6 +2772,9 @@ public class LiveViewWindow implements QuietCloseable {
     ) {
         final LiveViewAccumulatorProjection projection = plan.getProjection(projectionIndex);
         final WindowFunction function = plan.getProjectionFunction(projectionIndex);
+        if (function instanceof LiveViewKernelCall kc && kc.hasSharedStateOwner()) {
+            return;
+        }
         final Map map = function.getPartitionMap();
         if (map == null || !map.isOpen()) {
             return;
@@ -2761,6 +2782,31 @@ public class LiveViewWindow implements QuietCloseable {
         final MapKey key = map.withKey();
         key.put(fusedRecord, fusedKeySink);
         final MapValue value = key.createValue();
+        if (function instanceof LiveViewKernelCall kc) {
+            final MemoryCARW scratch = privateStateScratch();
+            scratch.truncate();
+            if (projection.isPartitionKeyGuarded()) {
+                scratch.putLong(
+                        isPartitionKeyPresent(fusedRecord)
+                                ? fusedValue.getLong(projection.getNonNullCountSlot())
+                                : 0L
+                );
+                kc.restoreCheckpointState(privateStateReader.of(scratch, 0, Long.BYTES), 0, value);
+            } else {
+                final LiveViewAccumulatorDescriptor functionComponent = projection.getFunctionComponent();
+                final int stateLength = functionComponent.getStateLength();
+                scratch.jumpTo(stateLength);
+                functionComponent.freezeStateInto(
+                        fusedValue,
+                        projection.getFunctionSlotBase(),
+                        scratch.addressOf(0),
+                        stateLength,
+                        0
+                );
+                kc.restoreCheckpointState(privateStateReader.of(scratch, 0, stateLength), 0, value);
+            }
+            return;
+        }
         if (projection.isPartitionKeyGuarded()) {
             value.putLong(
                     0,

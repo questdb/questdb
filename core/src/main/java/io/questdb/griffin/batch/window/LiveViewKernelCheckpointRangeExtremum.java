@@ -169,19 +169,19 @@ final class LiveViewKernelCheckpointRangeExtremum implements
         final long deque = state + WindowFrameKernels.Extremum.DEQUE;
         final long rebuiltSize = Unsafe.getLong(state + WindowFrameKernels.Extremum.DEQUE_END);
         if (dequeSize < 0 || dequeSize > rebuiltSize) {
-            throw CairoException.critical(0).put("live view checkpoint extremum RANGE deque size mismatch");
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID).put("live view checkpoint extremum RANGE deque size mismatch");
         }
         final long missing = rebuiltSize - dequeSize;
         // Older DOUBLE MAX writers could evict +0 when -0 expired, then lose later nonpositive heads.
         // All active rows are still present. Match the retained suffix before using the rebuilt deque.
         if (missing > 0 && (!recoverLegacyMax
                 || Unsafe.getDouble(WindowRing.addressOf(deque, kernel.entrySize, 0) + Long.BYTES) > 0)) {
-            throw CairoException.critical(0).put("live view checkpoint extremum RANGE deque size mismatch");
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID).put("live view checkpoint extremum RANGE deque size mismatch");
         }
         for (long i = missing; i < rebuiltSize; i++) {
             final long value = WindowRing.addressOf(deque, kernel.entrySize, i) + Long.BYTES;
             if (!matchesPageValue(source, offset, value)) {
-                throw CairoException.critical(0).put("live view checkpoint extremum RANGE deque value mismatch");
+                throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID).put("live view checkpoint extremum RANGE deque value mismatch");
             }
             offset += kernel.width;
         }
@@ -205,7 +205,7 @@ final class LiveViewKernelCheckpointRangeExtremum implements
                 default -> source.forEachRow((LiveViewCheckpointRingStateSource.RowConsumer) this);
             }
             if (restoredRows != size) {
-                throw CairoException.critical(0).put("live view checkpoint extremum RANGE ring row count mismatch");
+                throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID).put("live view checkpoint extremum RANGE ring row count mismatch");
             }
             finish(state, size, activeRows);
         } finally {
@@ -216,7 +216,7 @@ final class LiveViewKernelCheckpointRangeExtremum implements
 
     private void addToDeque(long state, long position, long value, boolean active, GroupByAllocator heap) {
         if (WindowValues.isNull(kernel.tag, value)) {
-            throw CairoException.critical(0).put("live view checkpoint extremum RANGE ring value is null");
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID).put("live view checkpoint extremum RANGE ring value is null");
         }
         if (active) {
             kernel.push(state, heap, position, value);
@@ -231,7 +231,7 @@ final class LiveViewKernelCheckpointRangeExtremum implements
 
     private void checkFrameSize(long frameSize, long size) {
         if (frameSize < 0 || frameSize > size || kernel.hi == 0 && frameSize != size) {
-            throw CairoException.critical(0).put("live view checkpoint extremum RANGE frame size mismatch");
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID).put("live view checkpoint extremum RANGE frame size mismatch");
         }
     }
 

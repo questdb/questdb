@@ -47,6 +47,7 @@ final class WindowEmaKernel implements WindowKernel {
     private final long tau;
 
     WindowEmaKernel(boolean isVolumeWeighted, double alpha, long tau) {
+        assert tau >= 0 && (tau > 0 || alpha > 0.0 && alpha <= 1.0) : "invalid EMA/VWEMA kernel parameters";
         this.isVolumeWeighted = isVolumeWeighted;
         this.alpha = alpha;
         this.tau = tau;

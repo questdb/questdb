@@ -57,6 +57,8 @@ final class BoundaryFreezingCursor implements RecordCursor {
     // parks and resumes starts from the whole list again.
     private int freezeLimit;
     private ObjList<WindowFunction> functions;
+    // Whether freezeOne() ran at least once since of().
+    private boolean hasFrozenSinceOf;
     // Whether the budget refused a boundary since of().
     private boolean isFreezeDeclined;
     // The view whose batch-minimum window each freeze restarts, or null when the
@@ -65,6 +67,8 @@ final class BoundaryFreezingCursor implements RecordCursor {
     // Per-boundary row positions, one per entry in boundaries; null when the
     // caller derives the position from its own running row count instead.
     private LongList positions;
+    // The lowest row timestamp seen strictly after the newest boundary freezeOne() froze since of().
+    private long postFreezeMinSeenTs = Long.MAX_VALUE;
     private long emitFloor;
     // The merged rows a keyed replay owes below the boundary this cursor is about to
     // freeze, or null when the replay emits every row of the range itself. See RowDrain.
@@ -101,7 +105,9 @@ final class BoundaryFreezingCursor implements RecordCursor {
         rowDrain = null;
         freezeBudget = null;
         freezeLimit = 0;
+        hasFrozenSinceOf = false;
         isFreezeDeclined = false;
+        postFreezeMinSeenTs = Long.MAX_VALUE;
         supersededMinSeenTs = Long.MAX_VALUE;
     }
 
@@ -124,11 +130,26 @@ final class BoundaryFreezingCursor implements RecordCursor {
     }
 
     /**
+     * @return the lowest row timestamp seen after the newest boundary frozen since {@link #of},
+     * or {@link Long#MAX_VALUE} when no row arrived after that freeze
+     */
+    public long getPostFreezeMinSeenTs() {
+        return postFreezeMinSeenTs;
+    }
+
+    /**
      * @return the lowest batch minimum the freezes since {@link #of} restarted, or
      * {@link Long#MAX_VALUE} when none did
      */
     public long getSupersededMinSeenTs() {
         return supersededMinSeenTs;
+    }
+
+    /**
+     * @return whether at least one boundary was frozen since {@link #of}
+     */
+    public boolean hasFrozenSinceOf() {
+        return hasFrozenSinceOf;
     }
 
     @Override
@@ -246,7 +267,9 @@ final class BoundaryFreezingCursor implements RecordCursor {
         this.rowPosition = 0;
         this.freezeBudget = null;
         this.freezeLimit = boundaries.size();
+        this.hasFrozenSinceOf = false;
         this.isFreezeDeclined = false;
+        this.postFreezeMinSeenTs = Long.MAX_VALUE;
         this.supersededMinSeenTs = Long.MAX_VALUE;
     }
 
@@ -275,6 +298,10 @@ final class BoundaryFreezingCursor implements RecordCursor {
     public void setFreezeBudget(@Nullable FreezeBudget freezeBudget) {
         assert positions == null && rowDrain == null : "a freeze budget beside per-boundary positions or a row drain";
         this.freezeBudget = freezeBudget;
+    }
+
+    public boolean hasRowDrain() {
+        return rowDrain != null;
     }
 
     /**
@@ -336,6 +363,9 @@ final class BoundaryFreezingCursor implements RecordCursor {
                 && boundaries.getQuick(captured).maxTimestamp < timestamp) {
             freezeOne();
         }
+        if (hasFrozenSinceOf && timestamp < postFreezeMinSeenTs) {
+            postFreezeMinSeenTs = timestamp;
+        }
         if (positions == null && rowDrain == null && timestamp >= emitFloor) {
             rowPosition++;
         }
@@ -360,11 +390,15 @@ final class BoundaryFreezingCursor implements RecordCursor {
                 positions != null ? positions.getQuick(captured) : rowPosition
         );
         captured++;
+        hasFrozenSinceOf = true;
         if (instance != null) {
             // Ordered with the freeze, and before the next row is folded: the boundary
             // just frozen is where the batch the next seal measures begins.
-            supersededMinSeenTs = Math.min(supersededMinSeenTs, instance.getMinSeenTsSinceCheckpoint());
+            supersededMinSeenTs = Math.min(supersededMinSeenTs, Math.min(postFreezeMinSeenTs, instance.getMinSeenTsSinceCheckpoint()));
+            postFreezeMinSeenTs = Long.MAX_VALUE;
             instance.resetMinSeenTsSinceCheckpoint();
+        } else {
+            postFreezeMinSeenTs = Long.MAX_VALUE;
         }
         if (session != null) {
             session.recordProgress(captured);

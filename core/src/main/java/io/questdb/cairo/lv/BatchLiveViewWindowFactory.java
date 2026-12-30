@@ -167,6 +167,16 @@ public final class BatchLiveViewWindowFactory extends AbstractRecordCursorFactor
     }
 
     public RecordCursor openAppliedInput(LiveViewCompiledPlan plan, SqlExecutionContext context, long lo, long hi) throws SqlException {
+        return openAppliedInput(plan, null, context, lo, hi);
+    }
+
+    public RecordCursor openAppliedInput(
+            LiveViewCompiledPlan plan,
+            @Nullable LiveViewWindow anchorWindow,
+            SqlExecutionContext context,
+            long lo,
+            long hi
+    ) throws SqlException {
         final LiveViewBatchInput input = new LiveViewBatchInput();
         final LiveViewFrameScan frames = new LiveViewFrameScan();
         try {
@@ -174,6 +184,9 @@ public final class BatchLiveViewWindowFactory extends AbstractRecordCursorFactor
                     true, Long.MAX_VALUE, context);
             input.of(frames, context);
             input.ownFrames();
+            if (anchorWindow != null) {
+                input.project(null, anchorWindow, context);
+            }
         } catch (Throwable th) {
             Misc.free(frames, th);
             throw th;
@@ -316,7 +329,7 @@ public final class BatchLiveViewWindowFactory extends AbstractRecordCursorFactor
 
     @Override
     public boolean supportsWindowStateFusion() {
-        return kernels == null;
+        return true;
     }
 
     @Override

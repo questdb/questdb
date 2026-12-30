@@ -131,7 +131,7 @@ final class LiveViewKernelCheckpointValueRows implements LiveViewKernelCheckpoin
         final long next = source.getLong(offset);
         offset += Long.BYTES;
         if (next < 0 || next >= capacity) {
-            throw CairoException.critical(0).put("invalid live view value ring position or count");
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID).put("invalid live view value ring position or count");
         }
         // Without a count the NULL-filled prefix behaves like a full ring with the stored rotation.
         long row = capacity + next;
@@ -140,12 +140,12 @@ final class LiveViewKernelCheckpointValueRows implements LiveViewKernelCheckpoin
             offset += Long.BYTES;
             if (value.isIgnoreNulls) {
                 if (word < -1 || word >= capacity) {
-                    throw CairoException.critical(0).put("invalid live view first_value cached slot");
+                    throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID).put("invalid live view first_value cached slot");
                 }
                 Unsafe.putLong(state + WindowValueKernels.Value.POSITION, word == -1 ? -1 : positionOf(row, next, word));
             } else {
                 if (word < 0 || word > capacity || word < capacity && word != next) {
-                    throw CairoException.critical(0).put("invalid live view value ring position or count");
+                    throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID).put("invalid live view value ring position or count");
                 }
                 if (word < capacity) {
                     row = word;

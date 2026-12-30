@@ -1512,7 +1512,7 @@ final class JoinBinder implements Mutable {
      * the value as the visible one, by id, see {@link FunctionBinder#addValueSubquery}.
      */
     private boolean isJoinedUncorrelatedScalar(int value, OutputSchema scope, Subquery subquery, SqlExecutionContext executionContext) {
-        if (subquery.isCorrelated() || executionContext.getQueryEngine() != QueryEngine.BATCH) {
+        if (subquery.isCorrelated() || executionContext.getQueryEngine() != QueryEngine.BATCH || executionContext.isLiveViewCompile()) {
             return false;
         }
         final ExpressionNode parent = joinedSubqueries.getValueParent(value);

@@ -205,6 +205,11 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     private static final int COMPACTION_MAX_LIVE_FRACTION_PERCENT = 50;
     private static final int COMPACTION_MAX_SOURCE_SEGMENTS = 8;
     private static final int COMPACTION_MIN_SOURCE_SEGMENTS = 2;
+    // Minimum interval between in-process compile probes for a COMPILE_BLOCKED view.
+    // Long enough to avoid hot-spinning the compiler while a broken dependency is
+    // absent, short enough that repairing the dependency resumes refresh promptly
+    // without requiring a server restart.
+    private static final long COMPILE_BLOCKED_PROBE_INTERVAL_US = 5 * Micros.SECOND_MICROS;
     // Busy workers scan their registry shard at most once per second. Idle turns
     // retain the immediate fallback so quiet views need not wait for this cadence.
     private static final long LAG_SCAN_INTERVAL_US = Micros.SECOND_MICROS;
@@ -1657,17 +1662,23 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             TableReader localReader = acquireCompileReader(baseToken);
             boolean committed = false;
             try {
-                factory = compileViewSelect(instance);
-                // Decompose once, here, and hand the same plan to everything below: the
-                // anchor build, the repair planner and every refresh cycle read the
-                // window factory, the two projections and the base scan off it rather
-                // than re-walking the tree and risking a different answer. CREATE already
-                // accepted this shape, so a reject here means the recompile after a base
-                // DDL produced a shape the refresh path cannot drive - which must fail
-                // loudly rather than run on a mismatched chain. The plan keeps the base
-                // metadata the compile saw, so a later base reader that moved by SYMBOL
-                // capacity alone still serves it.
-                final LiveViewCompiledPlan plan = LiveViewCompiledPlan.of(factory, 0, executionContext.snapshotBaseMetadata());
+                final LiveViewCompiledPlan plan;
+                try {
+                    factory = compileViewSelect(instance);
+                    // Decompose once, here, and hand the same plan to everything below: the
+                    // anchor build, the repair planner and every refresh cycle read the
+                    // window factory, the two projections and the base scan off it rather
+                    // than re-walking the tree and risking a different answer. CREATE already
+                    // accepted this shape, so a reject here means the active query engine or
+                    // a recompile after a base DDL produced a shape the refresh path cannot
+                    // drive - fail loudly and stop refresh without burning flush retry budget
+                    // or durably invalidating the view. The plan keeps the base metadata the
+                    // compile saw, so a later base reader that moved by SYMBOL capacity alone
+                    // still serves it.
+                    plan = LiveViewCompiledPlan.of(factory, 0, executionContext.snapshotBaseMetadata());
+                } catch (SqlException e) {
+                    throw SelectCompileException.instance(e.getFlyweightMessage());
+                }
                 // Build the anchor machinery (anchor Function + LiveViewWindow)
                 // BEFORE caching the factory. Those are what dispatch the per-row
                 // resetPartition; without them an anchored view cannot produce
@@ -2446,6 +2457,37 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             return batchFrameScan;
         }
         return factory.getCursorInTimestampRange(executionContext, lo, hi);
+    }
+
+    private RecordCursor openBaseRangeIndexed(
+            LiveViewCompiledPlan compiledPlan,
+            long lo,
+            long hi,
+            int keyColumnIndex,
+            IntList symbolKeys,
+            long rowBudget
+    ) throws SqlException {
+        final PageFrameRecordCursorFactory factory = compiledPlan.getPageFrameFactory();
+        if (compiledPlan.isBatch()) {
+            batchFrameScan.ofAppliedRangeIndexed(
+                    compiledPlan.getBatchInputProjection(),
+                    factory,
+                    lo,
+                    hi,
+                    keyColumnIndex,
+                    symbolKeys,
+                    rowBudget,
+                    executionContext
+            );
+            return batchFrameScan;
+        }
+        return factory.getCursorInTimestampRangeForwardIndexed(
+                executionContext,
+                lo,
+                hi,
+                keyColumnIndex,
+                symbolKeys
+        );
     }
 
     private IncrementalWindowFactory getWindowFactory(LiveViewInstance instance) throws SqlException {
@@ -5664,12 +5706,13 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             if (isKeyed) {
                 // The keys the correction touched, followed through the base's posting
                 // index rather than every row above the anchor.
-                return compiledPlan.getPageFrameFactory().getCursorInTimestampRangeForwardIndexed(
-                        executionContext,
+                return openBaseRangeIndexed(
+                        compiledPlan,
                         replayLowTs,
                         plan.getScanHighTsInclusive(),
                         keyedReplay.getBaseKeyColumnIndex(),
-                        keyedReplay.getBaseSymbolKeys()
+                        keyedReplay.getBaseSymbolKeys(),
+                        Long.MAX_VALUE
                 );
             }
             return openBaseRange(
@@ -5984,8 +6027,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
      * recorded at compile time against a factory that has since been recompiled.
      */
     private static int keyedScanColumnIndex(LiveViewInstance instance, LiveViewCompiledPlan compiledPlan) {
-        if (instance.getKeyedScanGate() != LiveViewSegmentRepairEnvelope.GATE_AVAILABLE
-                || compiledPlan.isBatch()) {
+        if (instance.getKeyedScanGate() != LiveViewSegmentRepairEnvelope.GATE_AVAILABLE) {
             return -1;
         }
         final LiveViewCheckpointKeyProjector projector = compiledPlan.getWindowFactory().getCheckpointKeyProjector();
@@ -9730,8 +9772,14 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             boolean isCleanupCompleted = false;
             try {
                 // Only a published root moves the batch minimum: the splice below adopts the chain's.
-                chainMinSeenTs = instance.getMinSeenTsSinceCheckpoint();
-                instance.forceSetMinSeenTsSinceCheckpoint(Math.min(chainMinSeenTs, boundaryFreezingCursor.getSupersededMinSeenTs()));
+                // On BATCH, foldWindow() can freeze boundaries across a batch before outCursor.hasNext()
+                // stamps setLatestSeenTs() on that batch's earlier rows, so read the exact post-freeze
+                // minimum from the freeze cursor whenever it froze a boundary.
+                final long currentMinSeenTs = instance.getMinSeenTsSinceCheckpoint();
+                chainMinSeenTs = boundaryFreezingCursor.hasFrozenSinceOf()
+                        ? boundaryFreezingCursor.getPostFreezeMinSeenTs()
+                        : currentMinSeenTs;
+                instance.forceSetMinSeenTsSinceCheckpoint(Math.min(currentMinSeenTs, boundaryFreezingCursor.getSupersededMinSeenTs()));
                 // Drops the boundary schedule and the runtime this turn handed the freeze
                 // cursor; its counter is already read back into capturedBoundaries. The merge
                 // keeps the counts it ended on, which the tail below still reads.
@@ -11106,22 +11154,32 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                             session.setKeyedBoundaryPositions(openSegmentArithmeticBoundaryPositions);
                         }
                         final long replayRowBudget = mayYield ? engine.getConfiguration().getLiveViewCheckpointRepairReplayMaxRows() : Long.MAX_VALUE;
+                        // A keyed closed-segment replay with timeline capture binds a RowDrain onto
+                        // boundaryFreezingCursor so each boundary freeze drains unaffected rows up to
+                        // B.maxTimestamp and stamps the combined lvRowPosition. Folding more than one
+                        // row per batch on the batch engine would cross an internal boundary inside
+                        // foldWindow() before the outer loop has emitted, paired, and counted earlier
+                        // replayed rows.
+                        final boolean isRowByRowBatch = compiledPlan.isBatch() && timelineCapture != null && route.isKeyedClosedSegment();
+                        final long scanRowBudget = isRowByRowBatch ? 1L : (session != null ? replayRowBudget : Long.MAX_VALUE);
+                        final long windowRowBudget = isRowByRowBatch ? 1L : replayRowBudget;
                         try (RecordCursor pageCursor = route.isKeyedScan()
                                 // The keys the correction touched, followed through the base's
                                 // posting index, rather than every row of the range they landed
                                 // in. The merge above supplies the rest of the segment.
-                                ? pageFrameFactory.getCursorInTimestampRangeForwardIndexed(
-                                executionContext,
+                                ? openBaseRangeIndexed(
+                                compiledPlan,
                                 turnLowTs,
                                 scanHighTs,
                                 repairKeyedReplay.getBaseKeyColumnIndex(),
-                                repairKeyedReplay.getBaseSymbolKeys()
+                                repairKeyedReplay.getBaseSymbolKeys(),
+                                scanRowBudget
                         )
                                 : openBaseRange(
                                 compiledPlan,
                                 turnLowTs,
                                 scanHighTs,
-                                session != null ? replayRowBudget : Long.MAX_VALUE
+                                scanRowBudget
                         )) {
                             RecordCursor source = qualifyRows(pageCursor, filter, -1, Numbers.LONG_NULL, Long.MAX_VALUE);
                             if (timelineCapture != null) {
@@ -11164,7 +11222,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                 }
                             }
                             source = windowInput(compiledPlan, source, timelineCapture != null ? boundaryFreezingCursor : null, replayAnchorWindow);
-                            try (RecordCursor windowCursor = replayWindowFactory.getIncrementalCursor(source, executionContext, replayRowBudget)) {
+                            try (RecordCursor windowCursor = replayWindowFactory.getIncrementalCursor(source, executionContext, windowRowBudget)) {
                                 RecordCursor outCursor = compiledPlan.wrapWindowOutput(windowCursor, executionContext, 0, emitLowTs);
                                 Record outRecord = outCursor.getRecord();
                                 // Designated timestamp of the group the replay is inside, and
@@ -16280,6 +16338,9 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 );
             }
         } catch (Throwable t) {
+            if (t instanceof SelectCompileException sce) {
+                throw sce;
+            }
             if (t instanceof CairoException ce && ce.isCancellation()) {
                 // DROP, invalidation or engine shutdown: none of them is a failed restore to
                 // rebuild over.
@@ -16794,6 +16855,9 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // running over the half-built runtime until a later turn recovers it.
             throw drift;
         } catch (Throwable t) {
+            if (t instanceof SelectCompileException sce) {
+                throw sce;
+            }
             if (t instanceof CairoException ce && ce.isCancellation()) {
                 // DROP, invalidation or engine shutdown tripped the breaker mid-scan, and the
                 // rebuild unwound before its replacement committed. None of them is a failed
@@ -16980,6 +17044,89 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // partition covers.
             observeLostBasePartition(instance, reader, durableMinTimestamp, durableMaxTimestamp);
         }
+    }
+
+    /**
+     * Pauses a view in {@link LiveViewCheckpointRecoveryPhase#COMPILE_BLOCKED} when its
+     * SELECT fails to compile or produces an unsupported live-view plan shape under the
+     * active query engine, without burning the flush-retry budget or invalidating the
+     * view on disk. {@link #tryProbeSelectCompile} re-probes periodically so repairing a
+     * broken dependency resumes refresh in-process without a restart.
+     */
+    private @Nullable String blockForSelectCompileError(LiveViewInstance instance, SelectCompileException sce) {
+        if (windowStateDirty) {
+            markWindowStateDirty(instance);
+        }
+        final long nowUs = engine.getConfiguration().getMicrosecondClock().getTicks();
+        rearmSelectCompileBlock(instance, sce.getFlyweightMessage(), nowUs);
+        return null;
+    }
+
+    private void rearmSelectCompileBlock(LiveViewInstance instance, CharSequence error, long nowUs) {
+        final StringSink reason = Misc.getThreadLocalSink();
+        reason.put("live view query failed to compile under the active query engine [error=")
+                .put(error)
+                .put("]; refresh is paused without invalidating the view on disk and will retry automatically once the error clears");
+        final boolean isNewOrChanged = !instance.isSelectCompileBlocked()
+                || !Chars.equals(reason, instance.getCheckpointRecoveryReason());
+        instance.markSelectCompileBlocked(reason, nowUs + COMPILE_BLOCKED_PROBE_INTERVAL_US);
+        if (isNewOrChanged) {
+            LiveViewEvent.REFRESH_SELECT_COMPILE_FAILED.critical(LOG)
+                    .$("live view query failed to compile, pausing refresh without invalidating [view=")
+                    .$safe(instance.getDefinition().getViewName())
+                    .$(", error=").$safe(error).I$();
+        }
+    }
+
+    /**
+     * Re-probes compilation for a {@link LiveViewCheckpointRecoveryPhase#COMPILE_BLOCKED}
+     * view under its refresh latch once the probe interval has elapsed. Returns true when
+     * compilation succeeds and the view is unblocked to resume refresh in-process.
+     */
+    private boolean tryProbeSelectCompile(LiveViewInstance instance) {
+        final long nowUs = engine.getConfiguration().getMicrosecondClock().getTicks();
+        if (nowUs < instance.getCompileBlockedRetryNotBeforeUs()) {
+            return false;
+        }
+        final TableToken baseToken = instance.getDefinition().getBaseTableToken();
+        if (baseToken == null) {
+            return false;
+        }
+        TableReader localReader = null;
+        RecordCursorFactory probeFactory = null;
+        try {
+            localReader = acquireCompileReader(baseToken);
+            probeFactory = compileViewSelect(instance);
+            LiveViewCompiledPlan.of(probeFactory, 0, executionContext.snapshotBaseMetadata());
+        } catch (SqlException e) {
+            rearmSelectCompileBlock(instance, e.getFlyweightMessage(), nowUs);
+            return false;
+        } catch (SelectCompileException sce) {
+            rearmSelectCompileBlock(instance, sce.getFlyweightMessage(), nowUs);
+            return false;
+        } catch (CairoException e) {
+            if (!e.isCancellation()) {
+                instance.markSelectCompileBlocked(
+                        instance.getCheckpointRecoveryReason(),
+                        nowUs + COMPILE_BLOCKED_PROBE_INTERVAL_US
+                );
+            }
+            return false;
+        } finally {
+            Misc.free(probeFactory);
+            if (localReader != null) {
+                releaseCompileReader(localReader);
+            }
+        }
+        if (instance.getCompiledFactory() != null) {
+            instance.prepareForRecompile();
+            carryWindowStateDebt(instance);
+        }
+        instance.clearSelectCompileBlocked();
+        LiveViewEvent.REFRESH_SELECT_COMPILE_RECOVERED.info(LOG)
+                .$("live view query compiled again, resuming refresh [view=")
+                .$safe(instance.getDefinition().getViewName()).I$();
+        return true;
     }
 
     /**
@@ -18113,6 +18260,9 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             return true;
         } catch (Throwable t) {
             leadState.restoreIfUnchanged(restoreLeadDiscard);
+            if (t instanceof SelectCompileException sce) {
+                throw sce;
+            }
             if (t instanceof CairoException ce && ce.isCancellation()) {
                 throw ce;
             }
@@ -19447,7 +19597,9 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             final boolean needsSeeding = instance.getStateReader().getSeedState()
                     == LiveViewState.SEED_STATE_SEEDING;
             final long processedTo = instance.getLastProcessedSeqTxn();
-            if (head > processedTo || needsRestore || needsSeeding) {
+            final boolean isCompileProbeDue = instance.isSelectCompileBlocked()
+                    && engine.getConfiguration().getMicrosecondClock().getTicks() >= instance.getCompileBlockedRetryNotBeforeUs();
+            if (head > processedTo || needsRestore || needsSeeding || isCompileProbeDue) {
                 // Only count a turn that actually refreshed. refreshInstance returns false
                 // when it lost the refresh latch to another worker (or backed off), so the
                 // losing workers fall through to the idle backoff instead of rescanning the
@@ -19941,12 +20093,22 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 // trailing catch (Throwable) would have produced.
                 recompiledError = recoverFromBaseMetadataDrift(instance, false);
             } catch (Throwable recoveryFailure) {
+                if (recoveryFailure instanceof SelectCompileException sce) {
+                    markWindowStateDirty(instance);
+                    blockForSelectCompileError(instance, sce);
+                    return true;
+                }
                 LiveViewEvent.REDERIVE_FAILED.error(LOG).$("live view could not re-derive from the applied base after base WAL loss [view=")
                         .$safe(viewName)
                         .$(", error=").$(recoveryFailure).I$();
                 return false;
             }
             if (recompiledError != null) {
+                if (recompiledError instanceof SelectCompileException sce) {
+                    markWindowStateDirty(instance);
+                    blockForSelectCompileError(instance, sce);
+                    return true;
+                }
                 if (isRefusedByWalSuspension(recompiledError)) {
                     // The recompiled rebuild's write was refused by the view's suspension: a pause, which
                     // the caller must not answer with an invalidation.
@@ -19981,6 +20143,11 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     .$(", reason=").$safe(cause.getFlyweightMessage()).I$();
             return true;
         } catch (Throwable e) {
+            if (e instanceof SelectCompileException sce) {
+                markWindowStateDirty(instance);
+                blockForSelectCompileError(instance, sce);
+                return true;
+            }
             if (isRefusedByWalSuspension(e)) {
                 // The re-derive's write was refused by the view's suspension: a pause, which the caller
                 // must not answer with an invalidation.
@@ -20054,10 +20221,16 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         // A rebuild that waits for the base's apply is not a block and passes: the
         // apply-lag back-off below paces its retries. Re-checked under the latch.
         if (instance.isCheckpointRecoveryBlocked()) {
-            if (instance.isCheckpointFormatBlocked()) {
-                instance.recordCheckpointUpgradeBlocked();
+            if (instance.isSelectCompileBlocked()) {
+                if (engine.getConfiguration().getMicrosecondClock().getTicks() < instance.getCompileBlockedRetryNotBeforeUs()) {
+                    return false;
+                }
+            } else {
+                if (instance.isCheckpointFormatBlocked()) {
+                    instance.recordCheckpointUpgradeBlocked();
+                }
+                return false;
             }
-            return false;
         }
         // Apply-lag back-off: a prior cycle deferred this view (raw-WAL O3 or coupled dedup
         // drain) because ApplyWal2TableJob had not applied the base to the seqTxn the replay
@@ -20173,7 +20346,11 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // over a stopped view: the lead flush alone advances the watermarks over a lead the
             // refusal dropped from the count, with no row behind them.
             if (instance.isCheckpointRecoveryBlocked()) {
-                return false;
+                if (!instance.isSelectCompileBlocked() || !tryProbeSelectCompile(instance)) {
+                    return false;
+                }
+                windowStateDirty = instance.isWindowStateDirty();
+                attempted = true;
             }
             // Authoritative shutdown gate. The flag can rise between this worker's pre-latch read
             // and its taking the latch, and a peer's turn the shutdown cancelled meanwhile can have
@@ -20817,6 +20994,12 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // The recovery itself failed, or the breaker ended it, which the re-test below takes; account
             // for THAT error below.
         }
+        if (t instanceof SelectCompileException sce) {
+            // A query-engine compile or plan-shape error on an existing view will not clear on
+            // retries: stop refresh in memory with the real error instead of burning the flush
+            // retry budget and durably invalidating the view with a misleading budget message.
+            return blockForSelectCompileError(instance, sce);
+        }
         // Mid-drain fault with the accumulators advanced past the last durable commit:
         // put them back - restored from the timeline, or rebuilt from the applied base -
         // so the retry does not double-advance them. Skip when the drift path already
@@ -20916,6 +21099,11 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // A recovery above - the drift's or the mid-drain one - had its own write refused by the
             // view's suspension, and left its debt on the view. Only the charge is left to stop.
             return pauseForWalSuspension(instance, t);
+        }
+        if (t instanceof SelectCompileException sce) {
+            // A mid-drain recovery above hit a SELECT compile error: pause in COMPILE_BLOCKED
+            // without burning the flush-retry budget or invalidating the view on disk.
+            return blockForSelectCompileError(instance, sce);
         }
         long nowUs = engine.getConfiguration().getMicrosecondClock().getTicks();
         // Read before the record call below, which stamps the streak start when none is running:
@@ -21141,6 +21329,11 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         // Null when the rebuild healed the view or the guard refused it and stopped the view. A
         // cancellation is DROP, invalidation or engine shutdown, none of which a durable
         // invalidation should answer, and the write gate's refusal is a pause.
+        if (rebuildErr instanceof SelectCompileException sce) {
+            markWindowStateDirty(instance);
+            blockForSelectCompileError(instance, sce);
+            return true;
+        }
         if (isRefusedByWalSuspension(rebuildErr)) {
             pauseForWalSuspension(instance, rebuildErr);
             return true;
@@ -21773,6 +21966,23 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             maxTimestamp = Numbers.LONG_NULL;
             resumeDataOffset = Numbers.LONG_NULL;
             stateBytes = 0L;
+        }
+    }
+
+    /**
+     * Thrown by {@link #ensureCompiledFactory} when compiling the view's SELECT or validating its
+     * live-view plan shape fails with {@link SqlException}. Handled in {@link #handleRefreshFailure}
+     * by blocking refresh in memory with the compile error rather than burning the flush retry
+     * budget and durably invalidating the view. A fiber-local flyweight.
+     */
+    private static final class SelectCompileException extends CairoException {
+        private static final FiberLocal<SelectCompileException> tlException = new FiberLocal<>(SelectCompileException::new);
+
+        static SelectCompileException instance(CharSequence error) {
+            final SelectCompileException ex = tlException.get();
+            ex.clear(CairoException.NON_CRITICAL);
+            ex.put(error);
+            return ex;
         }
     }
 

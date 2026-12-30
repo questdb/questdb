@@ -28,13 +28,14 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.RecordSink;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapFactory;
-import io.questdb.cairo.map.OrderedMap;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapRecord;
 import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.map.MapValue;
+import io.questdb.cairo.map.OrderedMap;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.VirtualRecord;
@@ -45,11 +46,17 @@ import io.questdb.griffin.batch.BatchRecord;
 import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.BatchView;
 import io.questdb.griffin.batch.window.LiveViewWindowKernels;
+import io.questdb.griffin.engine.functions.window.AbstractStdDevDoubleWindowFunctionFactory;
 import io.questdb.griffin.engine.functions.window.BasePartitionedWindowFunction;
 import io.questdb.griffin.engine.functions.window.LiveViewWindowFunctionPlan;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.griffin.engine.groupby.GroupByAllocatorFactory;
+import io.questdb.griffin.engine.window.WindowAccumulatorDescriptor;
+import io.questdb.griffin.engine.window.WindowAccumulatorProjection;
 import io.questdb.griffin.engine.window.WindowFunction;
+import io.questdb.std.Decimal128;
+import io.questdb.std.Decimal256;
+import io.questdb.std.Decimals;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
@@ -109,8 +116,16 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
     private final BatchLiveViewWindow window;
     // the arena the frontier sweep moves the records of the partitions it keeps to, see #retainPartitions
     private GroupByAllocator compactionStates;
+    // Scratch sinks for fused count() over wide DECIMAL columns, lazily created on binding.
+    private @Nullable Decimal128 decimal128;
+    private @Nullable Decimal256 decimal256;
     // the rows of the last fold whose partition the call found, which may have changed the state
     private int foldedRows;
+    // Scalar outputs populated by projectWindowState when fusedRow < 0 (e.g., direct unit tests or failing-row dispatch).
+    private double fusedDoubleResult = Double.NaN;
+    private long fusedLongResult = Numbers.LONG_NULL;
+    // Pre-reserved native output buffer address for the current batch while fused into LiveViewWindow.
+    private long fusedOutputAddress;
     private RuntimeException keyFailure;
     // the first of resetRows that no fold applied yet
     private int resetRowsLo;
@@ -118,6 +133,11 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
     private long scalarState;
     // the arena of the state records
     private GroupByAllocator states;
+    private int windowStateArgColumnIndex = WindowAccumulatorDescriptor.NO_ARGUMENT_COLUMN_INDEX;
+    private int windowStateArgTag = ColumnType.UNDEFINED;
+    private int windowStateExtraSlot = -1;
+    private int windowStateFamily = WindowAccumulatorDescriptor.FAMILY_NONE;
+    private int windowStateProjectionKind = WindowAccumulatorProjection.PROJECTION_NONE;
 
     /**
      * Takes the call's PARTITION BY functions from the kernels and its checkpoint metadata from the compiler.
@@ -166,6 +186,118 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
         }
         if (stateOwner.map != null) {
             tombstoneValueIndex = TOMBSTONE_VALUE_INDEX;
+        }
+    }
+
+    @Override
+    public void accumulateWindowState(Record record, MapValue value) {
+        switch (windowStateFamily) {
+            case WindowAccumulatorDescriptor.FAMILY_DOUBLE_SUM_COUNT -> {
+                final double d = readDoubleArg(record);
+                if (Numbers.isFinite(d)) {
+                    value.putDouble(windowStateSumSlot, value.getDouble(windowStateSumSlot) + d);
+                    value.putLong(windowStateNonNullCountSlot, value.getLong(windowStateNonNullCountSlot) + 1);
+                }
+            }
+            case WindowAccumulatorDescriptor.FAMILY_DOUBLE_KAHAN_SUM_COUNT -> {
+                final double d = readDoubleArg(record);
+                if (Numbers.isFinite(d)) {
+                    final double sum = value.getDouble(windowStateSumSlot);
+                    final double c = value.getDouble(windowStateExtraSlot);
+                    final double y = d - c;
+                    final double t = sum + y;
+                    value.putDouble(windowStateExtraSlot, (t - sum) - y);
+                    value.putDouble(windowStateSumSlot, t);
+                    value.putLong(windowStateNonNullCountSlot, value.getLong(windowStateNonNullCountSlot) + 1);
+                }
+            }
+            case WindowAccumulatorDescriptor.FAMILY_DOUBLE_WELFORD -> {
+                final double d = readDoubleArg(record);
+                if (Numbers.isFinite(d)) {
+                    final long count = value.getLong(windowStateNonNullCountSlot) + 1;
+                    final double oldMean = value.getDouble(windowStateComponentSlotBase);
+                    final double mean = oldMean + (d - oldMean) / count;
+                    value.putDouble(windowStateComponentSlotBase, mean);
+                    value.putDouble(windowStateExtraSlot, value.getDouble(windowStateExtraSlot) + (d - mean) * (d - oldMean));
+                    value.putLong(windowStateNonNullCountSlot, count);
+                }
+            }
+            case WindowAccumulatorDescriptor.FAMILY_DOUBLE_MAX -> {
+                final double d = readDoubleArg(record);
+                if (Numbers.isFinite(d)) {
+                    final double current = value.getDouble(windowStateComponentSlotBase);
+                    if (Numbers.isNull(current) || Double.compare(d, current) > 0) {
+                        value.putDouble(windowStateComponentSlotBase, d);
+                    }
+                }
+            }
+            case WindowAccumulatorDescriptor.FAMILY_DOUBLE_MIN -> {
+                final double d = readDoubleArg(record);
+                if (Numbers.isFinite(d)) {
+                    final double current = value.getDouble(windowStateComponentSlotBase);
+                    if (Numbers.isNull(current) || Numbers.compare(d, current) < 0) {
+                        value.putDouble(windowStateComponentSlotBase, d);
+                    }
+                }
+            }
+            case WindowAccumulatorDescriptor.FAMILY_LONG_MAX -> {
+                final long l = readLongArg(record);
+                if (l != Numbers.LONG_NULL) {
+                    final long current = value.getLong(windowStateComponentSlotBase);
+                    if (current == Numbers.LONG_NULL || l > current) {
+                        value.putLong(windowStateComponentSlotBase, l);
+                    }
+                }
+            }
+            case WindowAccumulatorDescriptor.FAMILY_LONG_MIN -> {
+                final long l = readLongArg(record);
+                if (l != Numbers.LONG_NULL) {
+                    final long current = value.getLong(windowStateComponentSlotBase);
+                    if (current == Numbers.LONG_NULL || l < current) {
+                        value.putLong(windowStateComponentSlotBase, l);
+                    }
+                }
+            }
+            case WindowAccumulatorDescriptor.FAMILY_NON_NULL_COUNT -> {
+                if (isArgNotNull(record, windowStateArgColumnIndex, windowStateArgTag)) {
+                    value.putLong(windowStateNonNullCountSlot, value.getLong(windowStateNonNullCountSlot) + 1);
+                }
+            }
+            case WindowAccumulatorDescriptor.FAMILY_ROW_COUNT ->
+                    value.putLong(windowStateNonNullCountSlot, value.getLong(windowStateNonNullCountSlot) + 1);
+            default -> throw new AssertionError("unsupported fused window state family: " + windowStateFamily);
+        }
+    }
+
+    @Override
+    public void bindWindowStateSlots(@Nullable WindowAccumulatorProjection projection) {
+        super.bindWindowStateSlots(projection);
+        if (projection == null) {
+            windowStateFamily = WindowAccumulatorDescriptor.FAMILY_NONE;
+            windowStateProjectionKind = WindowAccumulatorProjection.PROJECTION_NONE;
+            windowStateArgColumnIndex = WindowAccumulatorDescriptor.NO_ARGUMENT_COLUMN_INDEX;
+            windowStateArgTag = ColumnType.UNDEFINED;
+            windowStateExtraSlot = -1;
+            fusedOutputAddress = 0;
+            return;
+        }
+        assert resultShift == 3 : "fused live view projection must emit 8-byte results";
+        final WindowAccumulatorDescriptor component = projection.getComponent();
+        windowStateFamily = component.getFamily();
+        windowStateProjectionKind = projection.getKind();
+        windowStateArgColumnIndex = component.getArgumentColumnIndex();
+        windowStateArgTag = ColumnType.tagOf(component.getArgumentColumnType());
+        windowStateExtraSlot = switch (windowStateFamily) {
+            case WindowAccumulatorDescriptor.FAMILY_DOUBLE_KAHAN_SUM_COUNT ->
+                    projection.getFieldSlot(WindowAccumulatorDescriptor.FIELD_KAHAN_COMPENSATION);
+            case WindowAccumulatorDescriptor.FAMILY_DOUBLE_WELFORD ->
+                    projection.getFieldSlot(WindowAccumulatorDescriptor.FIELD_M2);
+            default -> -1;
+        };
+        if (windowStateArgTag == ColumnType.DECIMAL128 && decimal128 == null) {
+            decimal128 = new Decimal128();
+        } else if (windowStateArgTag == ColumnType.DECIMAL256 && decimal256 == null) {
+            decimal256 = new Decimal256();
         }
     }
 
@@ -222,19 +354,41 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
     }
 
     @Override
+    public long getDate(Record rec) {
+        return fusedLongResult;
+    }
+
+    @Override
+    public double getDouble(Record rec) {
+        return fusedDoubleResult;
+    }
+
+    @Override
+    public long getLong(Record rec) {
+        return fusedLongResult;
+    }
+
+    @Override
     public String getName() {
         return name;
     }
 
     @Override
     public Map getPartitionMap() {
-        window.foldPending();
+        if (!isWindowStateOwned()) {
+            window.foldPending();
+        }
         return stateOwner.map;
     }
 
     @Override
     public int getPassCount() {
         return ZERO_PASS;
+    }
+
+    @Override
+    public long getTimestamp(Record rec) {
+        return fusedLongResult;
     }
 
     @Override
@@ -257,6 +411,9 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
      */
     @Override
     public void markPartitionAlive(Record record, boolean isFirstCadenceTouch) {
+        if (isWindowStateOwned()) {
+            return;
+        }
         if (isFirstCadenceTouch && isDirtyTracked) {
             markCheckpointPartitionDirty(record);
         }
@@ -265,6 +422,9 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
     @Override
     public void onCheckpointRestoreBegin() {
         super.onCheckpointRestoreBegin();
+        if (isWindowStateOwned() && (stateOwner.map == null || !stateOwner.map.isOpen())) {
+            return;
+        }
         if (stateOwner != this && stateOwner.map != null) {
             // The reader restores every logical root independently. Both roots describe the same physical state,
             // and each restore starts with an empty map so the reader can check its own keys for duplicates.
@@ -280,9 +440,81 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
     }
 
     @Override
+    public void projectWindowState(Record record, MapValue value) {
+        window.markAdvancedWindowState();
+        final int r = window.getFusedRow();
+        switch (windowStateProjectionKind) {
+            case WindowAccumulatorProjection.PROJECTION_SUM, WindowAccumulatorProjection.PROJECTION_KAHAN_SUM -> {
+                final double result = value.getLong(windowStateNonNullCountSlot) != 0
+                        ? value.getDouble(windowStateSumSlot)
+                        : Double.NaN;
+                emitFusedDouble(r, result);
+            }
+            case WindowAccumulatorProjection.PROJECTION_AVG -> {
+                final long count = value.getLong(windowStateNonNullCountSlot);
+                final double result = count != 0 ? value.getDouble(windowStateSumSlot) / count : Double.NaN;
+                emitFusedDouble(r, result);
+            }
+            case WindowAccumulatorProjection.PROJECTION_COUNT ->
+                    emitFusedLong(r, value.getLong(windowStateNonNullCountSlot));
+            case WindowAccumulatorProjection.PROJECTION_COUNT_PARTITION_KEY -> {
+                final long result = isGuardPartitionKeyNotNull(record)
+                        ? value.getLong(windowStateNonNullCountSlot)
+                        : 0L;
+                emitFusedLong(r, result);
+            }
+            case WindowAccumulatorProjection.PROJECTION_EXTREMUM -> {
+                if (windowStateFamily == WindowAccumulatorDescriptor.FAMILY_DOUBLE_MAX
+                        || windowStateFamily == WindowAccumulatorDescriptor.FAMILY_DOUBLE_MIN) {
+                    emitFusedDouble(r, value.getDouble(windowStateComponentSlotBase));
+                } else {
+                    emitFusedLong(r, value.getLong(windowStateComponentSlotBase));
+                }
+            }
+            case WindowAccumulatorProjection.PROJECTION_STDDEV_POP -> emitFusedDouble(
+                    r,
+                    AbstractStdDevDoubleWindowFunctionFactory.computeResultWelford(
+                            value.getDouble(windowStateExtraSlot),
+                            value.getLong(windowStateNonNullCountSlot),
+                            false,
+                            true
+                    )
+            );
+            case WindowAccumulatorProjection.PROJECTION_STDDEV_SAMP -> emitFusedDouble(
+                    r,
+                    AbstractStdDevDoubleWindowFunctionFactory.computeResultWelford(
+                            value.getDouble(windowStateExtraSlot),
+                            value.getLong(windowStateNonNullCountSlot),
+                            true,
+                            true
+                    )
+            );
+            case WindowAccumulatorProjection.PROJECTION_VAR_POP -> emitFusedDouble(
+                    r,
+                    AbstractStdDevDoubleWindowFunctionFactory.computeResultWelford(
+                            value.getDouble(windowStateExtraSlot),
+                            value.getLong(windowStateNonNullCountSlot),
+                            false,
+                            false
+                    )
+            );
+            case WindowAccumulatorProjection.PROJECTION_VAR_SAMP -> emitFusedDouble(
+                    r,
+                    AbstractStdDevDoubleWindowFunctionFactory.computeResultWelford(
+                            value.getDouble(windowStateExtraSlot),
+                            value.getLong(windowStateNonNullCountSlot),
+                            true,
+                            false
+                    )
+            );
+            default -> throw new AssertionError("unsupported fused window projection kind: " + windowStateProjectionKind);
+        }
+    }
+
+    @Override
     public void reopen() {
         super.reopen();
-        if (stateOwner != this) {
+        if (stateOwner != this || isWindowStateOwned()) {
             return;
         }
         states.reopen();
@@ -305,6 +537,9 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
      */
     @Override
     public void resetPartition(Record record) {
+        if (isWindowStateOwned()) {
+            return;
+        }
         if (map != null) {
             resetRows.add(window.getDispatchedRow());
         }
@@ -344,6 +579,9 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
      */
     @Override
     public void retainPartitions(Map survivingKeys, RecordSink survivingKeySink, boolean hasRecordedCheckpointRemovals) {
+        if (isWindowStateOwned()) {
+            return;
+        }
         window.foldPending();
         if (stateOwner != this || kernels.retainsExpiredPartitions(call)) {
             // The anchor sweeps a shared map through its contributor. LAG keeps its entire map across the sweep.
@@ -418,7 +656,7 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
     @Override
     public void toTop() {
         super.toTop();
-        if (stateOwner == this) {
+        if (stateOwner == this && !isWindowStateOwned()) {
             clearStates();
         }
     }
@@ -476,6 +714,93 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
         kernels.initialize(call, scalarState);
     }
 
+    private void emitFusedDouble(int r, double result) {
+        if (r >= 0) {
+            Unsafe.putDouble(fusedOutputAddress + ((long) r << 3), result);
+        } else {
+            fusedDoubleResult = result;
+        }
+    }
+
+    private void emitFusedLong(int r, long result) {
+        if (r >= 0) {
+            Unsafe.putLong(fusedOutputAddress + ((long) r << 3), result);
+        } else {
+            fusedLongResult = result;
+        }
+    }
+
+    private boolean isGuardPartitionKeyNotNull(Record record) {
+        final Function keyFn = partitionByRecord.getFunctions().getQuick(0);
+        return switch (ColumnType.tagOf(keyFn.getType())) {
+            case ColumnType.SYMBOL -> keyFn.getInt(record) >= 0;
+            case ColumnType.VARCHAR -> keyFn.getVarcharSize(record) != TableUtils.NULL_LEN;
+            case ColumnType.STRING -> keyFn.getStrLen(record) != TableUtils.NULL_LEN;
+            default -> throw new AssertionError("unsupported partition key guard type: " + ColumnType.nameOf(keyFn.getType()));
+        };
+    }
+
+    private boolean isArgNotNull(Record record, int col, int tag) {
+        return switch (tag) {
+            case ColumnType.BYTE, ColumnType.SHORT -> true;
+            case ColumnType.INT -> record.getInt(col) != Numbers.INT_NULL;
+            case ColumnType.LONG -> record.getLong(col) != Numbers.LONG_NULL;
+            case ColumnType.DATE -> record.getDate(col) != Numbers.LONG_NULL;
+            case ColumnType.TIMESTAMP -> record.getTimestamp(col) != Numbers.LONG_NULL;
+            case ColumnType.FLOAT -> Numbers.isFinite(record.getFloat(col));
+            case ColumnType.DOUBLE -> Numbers.isFinite(record.getDouble(col));
+            case ColumnType.SYMBOL -> record.getInt(col) >= 0;
+            case ColumnType.VARCHAR -> record.getVarcharSize(col) != TableUtils.NULL_LEN;
+            case ColumnType.STRING -> record.getStrLen(col) != TableUtils.NULL_LEN;
+            case ColumnType.DECIMAL8 -> record.getDecimal8(col) != Decimals.DECIMAL8_NULL;
+            case ColumnType.DECIMAL16 -> record.getDecimal16(col) != Decimals.DECIMAL16_NULL;
+            case ColumnType.DECIMAL32 -> record.getDecimal32(col) != Decimals.DECIMAL32_NULL;
+            case ColumnType.DECIMAL64 -> record.getDecimal64(col) != Decimals.DECIMAL64_NULL;
+            case ColumnType.DECIMAL128 -> {
+                record.getDecimal128(col, decimal128);
+                yield !decimal128.isNull();
+            }
+            case ColumnType.DECIMAL256 -> {
+                record.getDecimal256(col, decimal256);
+                yield !decimal256.isNull();
+            }
+            default -> throw new AssertionError("unsupported fused count argument type: " + ColumnType.nameOf(tag));
+        };
+    }
+
+    private double readDoubleArg(Record record) {
+        return switch (windowStateArgTag) {
+            case ColumnType.DOUBLE -> record.getDouble(windowStateArgColumnIndex);
+            case ColumnType.FLOAT -> record.getFloat(windowStateArgColumnIndex);
+            case ColumnType.LONG -> {
+                final long v = record.getLong(windowStateArgColumnIndex);
+                yield v == Numbers.LONG_NULL ? Double.NaN : v;
+            }
+            case ColumnType.INT -> {
+                final int v = record.getInt(windowStateArgColumnIndex);
+                yield v == Numbers.INT_NULL ? Double.NaN : v;
+            }
+            case ColumnType.SHORT -> record.getShort(windowStateArgColumnIndex);
+            case ColumnType.BYTE -> record.getByte(windowStateArgColumnIndex);
+            default -> throw new AssertionError("unsupported fused double argument type: " + ColumnType.nameOf(windowStateArgTag));
+        };
+    }
+
+    private long readLongArg(Record record) {
+        return switch (windowStateArgTag) {
+            case ColumnType.LONG -> record.getLong(windowStateArgColumnIndex);
+            case ColumnType.DATE -> record.getDate(windowStateArgColumnIndex);
+            case ColumnType.TIMESTAMP -> record.getTimestamp(windowStateArgColumnIndex);
+            case ColumnType.INT -> {
+                final int v = record.getInt(windowStateArgColumnIndex);
+                yield v == Numbers.INT_NULL ? Numbers.LONG_NULL : v;
+            }
+            case ColumnType.SHORT -> record.getShort(windowStateArgColumnIndex);
+            case ColumnType.BYTE -> record.getByte(windowStateArgColumnIndex);
+            default -> throw new AssertionError("unsupported fused long argument type: " + ColumnType.nameOf(windowStateArgTag));
+        };
+    }
+
     private MapKey partitionKeyAt(int row) {
         rows.setRow(row);
         partitionByRecord.of(rows);
@@ -494,8 +819,36 @@ final class LiveViewKernelCall extends BasePartitionedWindowFunction {
      */
     void clearPending() {
         keyFailure = null;
+        fusedOutputAddress = 0;
         resetRows.clear();
         resetRowsLo = 0;
+    }
+
+    void releasePrivateState() {
+        assert stateOwner == this;
+        if (map != null && map.isOpen()) {
+            map.close();
+        }
+        scalarState = 0;
+        if (states != null) {
+            states.close();
+        }
+        if (compactionStates != null) {
+            compactionStates.close();
+        }
+    }
+
+    void reopenPrivateState() {
+        assert stateOwner == this;
+        if (map != null) {
+            map.reopen();
+            map.clear();
+        }
+        clearStates();
+    }
+
+    void setFusedOutput(long address) {
+        fusedOutputAddress = address;
     }
 
     /**

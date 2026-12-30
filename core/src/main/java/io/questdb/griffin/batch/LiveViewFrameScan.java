@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
+import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -139,6 +140,42 @@ public final class LiveViewFrameScan extends LiveViewScan {
             this.cursor = cursor;
             read = input.read(rowBudget, isProjected);
             open(input.batchRows(rowBudget), input.getProjectedTimestampIndex(isProjected), context);
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
+        }
+    }
+
+    /**
+     * Reads {@code factory}'s rows in {@code [lo, hi]} for the indexed partition keys {@code symbolKeys} on
+     * {@code keyColumn} in forward table order through {@code input}'s filter and input projections.
+     */
+    public void ofAppliedRangeIndexed(
+            LiveViewInputProjection input,
+            PageFrameRecordCursorFactory factory,
+            long lo,
+            long hi,
+            int keyColumn,
+            IntList symbolKeys,
+            long rowBudget,
+            SqlExecutionContext context
+    ) throws SqlException {
+        assert read == null && this.cursor == null;
+        if (!factory.isIndexedForwardTimestampRangeSupported(keyColumn)) {
+            throw CairoException.nonCritical()
+                    .put("indexed forward timestamp range cursor requires an indexed symbol column [columnIndex=")
+                    .put(keyColumn)
+                    .put(']');
+        }
+        try {
+            this.cursor = factory.getPageFramesInTimestampRange(context, lo, hi);
+            read = input.newIndexedRead(
+                    context.getCairoEngine().getConfiguration(),
+                    factory.getMetadata(),
+                    IndexScan.forwardKeys(keyColumn, symbolKeys)
+            );
+            isReadOwned = true;
+            open(input.batchRows(rowBudget), input.getProjectedTimestampIndex(true), context);
         } catch (Throwable th) {
             Misc.free(this, th);
             throw th;

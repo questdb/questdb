@@ -32,24 +32,22 @@ import static io.questdb.griffin.batch.window.WindowValueKernels.COUNT;
 import static io.questdb.griffin.batch.window.WindowValueKernels.RING;
 
 /**
- * lag(x, k, default), the value of the row k rows before the current one in its partition, the default where there is
- * none; with IGNORE NULLS, of the k-th row before it whose value is not NULL. Offset 0 is the current row's value, as
- * legacy returns it under either NULLS clause. The frame clause does not apply. A partition keeps its last k values, or
- * its last k values that are not NULL, in a ring.
+ * Delayed last_value(x) over a preceding ROWS frame whose upper bound is {@code -offset} ({@code offset >= 1}):
+ * returns the value from {@code offset} rows earlier in the partition, or NULL before the frame contains a row.
+ * Partitioned live-view {@code lag(x, k, default)} uses {@link FixedRing} below.
  */
 final class WindowLagKernel implements WindowKernel {
     final long offset;
     final int tag;
-    private final boolean isIgnoreNulls;
     private final int shift;
     private final int width;
 
-    WindowLagKernel(int type, long offset, boolean isIgnoreNulls) {
+    WindowLagKernel(int type, long offset) {
+        assert offset >= 1 : "WindowLagKernel only serves delayed LAST_VALUE with positive offset";
         this.tag = ColumnType.tagOf(type);
         this.width = WindowValues.widthOf(type);
         this.shift = ColumnType.pow2SizeOf(type);
         this.offset = offset;
-        this.isIgnoreNulls = isIgnoreNulls;
     }
 
     /**
@@ -68,16 +66,13 @@ final class WindowLagKernel implements WindowKernel {
 
     @Override
     public int stateSize() {
-        return offset == 0 ? 0 : RING + WindowRing.SIZE;
+        return RING + WindowRing.SIZE;
     }
 
     @Override
     public int stream(Batch batch, long output) {
-        if (offset == 0) {
-            Unsafe.copyMemory(batch.values, output, (long) batch.count << shift);
-            return batch.count;
-        }
-        final boolean isSingleEntry = offset == 1 && !isIgnoreNulls;
+        assert batch.rowValue == null;
+        final boolean isSingleEntry = offset == 1;
         for (int i = 0; i < batch.count; i++) {
             final long state = Unsafe.getLong(batch.states + ((long) i << 3));
             final long ring = state + RING;
@@ -91,17 +86,13 @@ final class WindowLagKernel implements WindowKernel {
             }
             if (count >= offset) {
                 WindowValues.copy(width, WindowRing.addressOf(ring, width, count - offset), target);
-            } else if (batch.rowValue != null) {
-                batch.rowValue.write(batch.inputLo + i, target);
             } else {
                 // A delayed LAST_VALUE returns NULL before its frame contains a row.
                 WindowValues.putNull(tag, target);
             }
-            if (!isIgnoreNulls || !WindowValues.isNull(tag, value)) {
-                WindowValues.copy(width, value, WindowRing.append(ring, batch.heap, width, count));
-                Unsafe.putLong(state + COUNT, count + 1);
-                WindowRing.dropBefore(ring, count + 1 - offset);
-            }
+            WindowValues.copy(width, value, WindowRing.append(ring, batch.heap, width, count));
+            Unsafe.putLong(state + COUNT, count + 1);
+            WindowRing.dropBefore(ring, count + 1 - offset);
         }
         return batch.count;
     }

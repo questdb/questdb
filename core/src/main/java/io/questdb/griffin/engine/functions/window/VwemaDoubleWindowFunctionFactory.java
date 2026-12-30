@@ -138,7 +138,7 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
                 throw SqlException.$(argPositions.getQuick(2), "alpha must be between 0 (exclusive) and 1 (inclusive)");
             }
         } else if (!SqlKeywords.isPeriodKeyword(kind)) {
-            parseTimeUnit(kind, paramValue, argPositions.getQuick(1), timestampDriver);
+            parseTimeUnit(kind, paramValue, argPositions.getQuick(1), argPositions.getQuick(2), timestampDriver);
             windowContext.getTimestampIndex();
         }
         return 0;
@@ -238,7 +238,7 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
         } else {
             // Try to parse as time unit
             mode = MODE_TIME_WEIGHTED;
-            tau = parseTimeUnit(kind, paramValue, argPositions.getQuick(1), timestampDriver);
+            tau = parseTimeUnit(kind, paramValue, argPositions.getQuick(1), argPositions.getQuick(2), timestampDriver);
         }
 
         // Create appropriate function based on partitioning
@@ -310,24 +310,39 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
      * Note: Fractional values are truncated to integers for all time units.
      * For example, avg(price, 'hour', 2.7, volume) uses tau for 2 hours, not 2.7 hours.
      */
-    public static long parseTimeUnit(CharSequence kind, double value, int position, TimestampDriver driver) throws SqlException {
+    public static long parseTimeUnit(CharSequence kind, double value, int kindPosition, int paramPosition, TimestampDriver driver) throws SqlException {
+        final long unitScale;
         if (SqlKeywords.isMicrosecondKeyword(kind) || SqlKeywords.isMicrosecondsKeyword(kind)) {
-            return driver.fromMicros((long) value);
+            unitScale = driver.fromMicros(1L);
         } else if (SqlKeywords.isMillisecondKeyword(kind) || SqlKeywords.isMillisecondsKeyword(kind)) {
-            return driver.fromMillis((long) value);
+            unitScale = driver.fromMillis(1L);
         } else if (SqlKeywords.isSecondKeyword(kind) || SqlKeywords.isSecondsKeyword(kind)) {
-            return driver.fromSeconds((long) value);
+            unitScale = driver.fromSeconds(1L);
         } else if (SqlKeywords.isMinuteKeyword(kind) || SqlKeywords.isMinutesKeyword(kind)) {
-            return driver.fromMinutes((int) value);
+            unitScale = driver.fromMinutes(1);
         } else if (SqlKeywords.isHourKeyword(kind) || SqlKeywords.isHoursKeyword(kind)) {
-            return driver.fromHours((int) value);
+            unitScale = driver.fromHours(1);
         } else if (SqlKeywords.isDayKeyword(kind) || SqlKeywords.isDaysKeyword(kind)) {
-            return driver.fromDays((int) value);
+            unitScale = driver.fromDays(1);
         } else if (SqlKeywords.isWeekKeyword(kind) || SqlKeywords.isWeeksKeyword(kind)) {
-            return driver.fromWeeks((int) value);
+            unitScale = driver.fromWeeks(1);
         } else {
-            throw SqlException.$(position, "invalid kind parameter: expected 'alpha', 'period', or a time unit (second, minute, hour, day, week)");
+            throw SqlException.$(kindPosition, "invalid kind parameter: expected 'alpha', 'period', or a time unit (second, minute, hour, day, week)");
         }
+        if (!Numbers.isFinite(value) || value < 1.0) {
+            throw SqlException.$(paramPosition, "time constant must be at least 1 unit in native timestamp precision");
+        }
+        final double truncated = Math.floor(value);
+        if (truncated >= (double) Long.MAX_VALUE) {
+            throw SqlException.$(paramPosition, "time constant is too large for native timestamp precision");
+        }
+        final long units = (long) truncated;
+        if (units > Long.MAX_VALUE / unitScale) {
+            throw SqlException.$(paramPosition, "time constant is too large for native timestamp precision");
+        }
+        final long tau = units * unitScale;
+        assert tau > 0;
+        return tau;
     }
 
     // VWEMA with fixed alpha, with partition by

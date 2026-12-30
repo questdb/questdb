@@ -26,6 +26,7 @@
 package io.questdb.griffin.batch;
 
 import io.questdb.griffin.batch.plan.BatchPlanGenerator;
+import io.questdb.griffin.batch.scan.IndexScan;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -135,6 +136,15 @@ public final class LiveViewInputProjection implements QuietCloseable {
      */
     int getProjectedTimestampIndex(boolean isProjected) {
         return isProjected && !isIdentity ? metadata.getTimestampIndex() : -1;
+    }
+
+    /**
+     * Builds a serial indexed read over {@code base} that borrows the first driver's filter and input projections and
+     * takes ownership of {@code index}.
+     */
+    LiveViewRead newIndexedRead(CairoConfiguration configuration, RecordMetadata base, IndexScan index) {
+        final ObjList<BatchOperator> first = drivers.getQuick(0);
+        return new LiveViewRead.Serial(configuration, base, borrow(first, first.size()), false, index, filters);
     }
 
     /**

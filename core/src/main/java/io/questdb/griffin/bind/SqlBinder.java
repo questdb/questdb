@@ -515,11 +515,14 @@ public final class SqlBinder implements Mutable {
 
     /**
      * Whether the block joins the sub-query predicates of its WHERE as SEMI and ANTI steps, see
-     * {@link JoinedSubqueries}: only the batch engine runs such steps, and LATEST ON filters its input by the
-     * conjuncts of WHERE before it picks the latest rows, which a step after that input cannot.
+     * {@link JoinedSubqueries}: only the batch engine runs such steps, LATEST ON filters its input by the
+     * conjuncts of WHERE before it picks the latest rows, and live view compilation keeps predicates in WHERE
+     * so the refresh plan stays a plain windowed scan of the base table.
      */
     private static boolean isSubqueryPredicateJoined(QueryModel source, SqlExecutionContext executionContext) {
-        return executionContext.getQueryEngine() == QueryEngine.BATCH && source.getLatestBy().size() == 0;
+        return executionContext.getQueryEngine() == QueryEngine.BATCH
+                && !executionContext.isLiveViewCompile()
+                && source.getLatestBy().size() == 0;
     }
 
     /**

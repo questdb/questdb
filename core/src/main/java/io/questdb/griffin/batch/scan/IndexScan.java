@@ -27,6 +27,7 @@ package io.questdb.griffin.batch.scan;
 import io.questdb.griffin.batch.BatchDelivery;
 import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.batch.PlanAnalysis;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.SymbolMapReader;
 import io.questdb.cairo.TableUtils;
@@ -62,6 +63,7 @@ import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -135,8 +137,9 @@ public final class IndexScan implements QuietCloseable {
     private final LongList snapshots = new LongList();
     private final @Nullable KeySubquery subquery;
     private final ObjList<Function> values;
-    // the symbol key of a read of KEYS_BOUND
+    // the symbol key(s) of a read of KEYS_BOUND
     private int boundKey;
+    private @Nullable int[] boundKeys;
     private int countedCursor;
     // the rows of the keys in the claimed frame, or -1 unless the index tells, and the rows of the frame
     private long frameMatches;
@@ -200,6 +203,29 @@ public final class IndexScan implements QuietCloseable {
         final IndexScan index = new IndexScan(columnIndex, false, null, KEYS_BOUND, new ObjList<>(0), null,
                 false, null, false, false, true, false, null);
         index.boundKey = symbolKey;
+        return index;
+    }
+
+    /** The rows of the given partition keys in forward table order, already resolved against the applied-base snapshot. */
+    public static IndexScan forwardKeys(int columnIndex, IntList symbolKeys) {
+        final IndexScan index = new IndexScan(columnIndex, false, null, KEYS_BOUND, new ObjList<>(0), null,
+                false, null, false, false, false, false, null);
+        final int count = symbolKeys.size();
+        final int[] sorted = new int[count];
+        for (int i = 0; i < count; i++) {
+            final int symbolKey = symbolKeys.getQuick(i);
+            if ((symbolKey < 0 && symbolKey != SymbolTable.VALUE_IS_NULL) || symbolKey == Integer.MAX_VALUE) {
+                throw CairoException.nonCritical()
+                        .put("invalid symbol key for indexed forward scan [columnIndex=")
+                        .put(columnIndex)
+                        .put(", symbolKey=")
+                        .put(symbolKey)
+                        .put(']');
+            }
+            sorted[i] = TableUtils.toIndexKey(symbolKey);
+        }
+        Arrays.sort(sorted);
+        index.boundKeys = sorted;
         return index;
     }
 
@@ -480,12 +506,49 @@ public final class IndexScan implements QuietCloseable {
     }
 
     /**
-     * Opens a read of frames that something else opened, whose key {@link #backwardKey} bound.
+     * Opens a read of frames that something else opened, whose key(s) {@link #backwardKey} or
+     * {@link #forwardKeys} bound.
      */
     void openBound(SqlExecutionContext executionContext) {
         assert kind == KEYS_BOUND;
         begin(executionContext);
-        keys.add(TableUtils.toIndexKey(boundKey));
+        if (boundKeys != null) {
+            final int n = boundKeys.length;
+            if (n > 0) {
+                keys.ensureCapacity(n);
+                int prev = -1;
+                for (int i = 0; i < n; i++) {
+                    final int key = boundKeys[i];
+                    if (key < 0) {
+                        throw CairoException.nonCritical()
+                                .put("invalid index key for bound index scan [columnIndex=")
+                                .put(keyColumnIndex)
+                                .put(", indexKey=")
+                                .put(key)
+                                .put(']');
+                    }
+                    if (key != prev) {
+                        keys.add(key);
+                        prev = key;
+                    }
+                }
+                hasNullKey = keys.size() > 0 && keys.get(0) == 0;
+            } else {
+                hasNullKey = false;
+            }
+        } else {
+            if ((boundKey < 0 && boundKey != SymbolTable.VALUE_IS_NULL) || boundKey == Integer.MAX_VALUE) {
+                throw CairoException.nonCritical()
+                        .put("invalid symbol key for bound index scan [columnIndex=")
+                        .put(keyColumnIndex)
+                        .put(", symbolKey=")
+                        .put(boundKey)
+                        .put(']');
+            }
+            final int key = TableUtils.toIndexKey(boundKey);
+            keys.add(key);
+            hasNullKey = key == 0;
+        }
         isIndexRead = true;
     }
 
@@ -498,6 +561,10 @@ public final class IndexScan implements QuietCloseable {
         frameMatches = -1;
         if (!isIndexRead) {
             return true;
+        }
+        if (isEmpty()) {
+            frameMatches = 0;
+            return false;
         }
         if (isLatest || keyHi() - keyLo() > MAX_ESTIMATE_PROBES) {
             openPartition(frame);

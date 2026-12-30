@@ -87,6 +87,9 @@ public final class BatchLiveViewWindow implements NoRandomAccessRecordCursor {
     private BatchView foldInput;
     private RuntimeException foldFailure;
     private int foldedRow = -1;
+    // The batch-relative row index [0, count) currently dispatched to LiveViewWindow.processRow()
+    // for fused calls, or -1 outside the fused row loop.
+    private int fusedRow = -1;
     private boolean hasStatefulCalls;
     private LiveViewWindowKernels kernels;
     // the rows [pendingLo, pendingHi) of the batch that passed the boundary freeze and the anchor dispatch and wait
@@ -228,8 +231,20 @@ public final class BatchLiveViewWindow implements NoRandomAccessRecordCursor {
         }
         final int lo = source.nextRowIndex();
         int count = Math.min(batchRows, input.getRowCount() - lo);
+        boolean hasFusedCalls = false;
+        boolean hasUnfusedCalls = false;
+        if (calls != null) {
+            for (int i = 0, n = calls.size(); i < n; i++) {
+                final LiveViewKernelCall call = calls.getQuick(i);
+                if (call != null && call.isWindowStateOwned()) {
+                    hasFusedCalls = true;
+                } else {
+                    hasUnfusedCalls = true;
+                }
+            }
+        }
         // the rows before the first row whose argument fails fold, then the row raises its failure
-        final int argumentStop = kernels != null ? kernels.prepare(input, lo, count) : count;
+        final int argumentStop = kernels != null && hasUnfusedCalls ? kernels.prepare(input, lo, count) : count;
         final boolean isArgumentFailing = argumentStop < count;
         count = argumentStop;
         for (int i = 0; i < inputColumns.length; i++) {
@@ -243,22 +258,34 @@ public final class BatchLiveViewWindow implements NoRandomAccessRecordCursor {
         }
         final Record row = source.getRecord();
         clearPending();
+        if (hasFusedCalls && count > 0) {
+            for (int i = 0, n = calls.size(); i < n; i++) {
+                final LiveViewKernelCall call = calls.getQuick(i);
+                if (call != null && call.isWindowStateOwned()) {
+                    call.setFusedOutput(appendOutput(i, count));
+                }
+            }
+        }
         foldInput = input;
         foldBase = lo;
         int skip = 0;
         for (int r = 0; r < count; r++) {
             // a boundary that freezes before this row has the kernels fold the rows before it first, see foldPending,
             // and the anchor dispatch records the reset of this row's partition, see LiveViewKernelCall#resetPartition
+            fusedRow = hasFusedCalls ? r : -1;
             try {
                 source.advanceWindowRow();
             } catch (RuntimeException failure) {
+                fusedRow = -1;
                 BatchOperator.checkRowError(failure);
                 // This row's anchor may fail while earlier window results are still pending.
                 foldPending();
                 throw failure;
             }
             if (calls != null) {
-                pendingHi = r + 1;
+                if (hasUnfusedCalls) {
+                    pendingHi = r + 1;
+                }
             } else {
                 int first = 0;
                 if (!advancedWindowState && functions.size() > 0) {
@@ -283,7 +310,10 @@ public final class BatchLiveViewWindow implements NoRandomAccessRecordCursor {
                 }
             }
         }
-        foldPending();
+        fusedRow = -1;
+        if (hasUnfusedCalls) {
+            foldPending();
+        }
         if (isArgumentFailing) {
             final int failingCall = kernels.firstArgumentFailure(argumentStop);
             // Legacy dispatches the row's boundary before any call reads it.
@@ -318,6 +348,7 @@ public final class BatchLiveViewWindow implements NoRandomAccessRecordCursor {
         foldInput = null;
         foldFailure = null;
         foldedRow = -1;
+        fusedRow = -1;
         if (calls != null) {
             for (int i = 0, n = calls.size(); i < n; i++) {
                 final LiveViewKernelCall call = calls.getQuick(i);
@@ -367,6 +398,10 @@ public final class BatchLiveViewWindow implements NoRandomAccessRecordCursor {
         int stop = pendingHi - pendingLo;
         int failingCall = -1;
         for (int i = 0; i < callCount && stop > 0; i++) {
+            final LiveViewKernelCall call = calls.getQuick(i);
+            if (call != null && call.isWindowStateOwned()) {
+                continue;
+            }
             final WindowAccumulatorGroup group = kernels.getGroup(i);
             if (group != null && group.getContributorCall() != i) {
                 continue;
@@ -377,11 +412,11 @@ public final class BatchLiveViewWindow implements NoRandomAccessRecordCursor {
                     group.setProjectionAddress(p, appendOutput(group.getProjectionCall(p), stop));
                 }
             }
-            final LiveViewKernelCall call = calls.getQuick(i);
             final int completed;
             if (call == null) {
                 completed = kernels.stream(i, pendingLo, stop, 0, output, 0, null);
             } else {
+                foldStates.reopen();
                 try {
                     completed = call.fold(foldInput, foldBase + pendingLo, pendingLo, stop, foldStates.getAddress(), output);
                 } finally {
@@ -411,8 +446,20 @@ public final class BatchLiveViewWindow implements NoRandomAccessRecordCursor {
         return pendingHi;
     }
 
+    /**
+     * The batch-relative row index [0, count) currently dispatched to {@link LiveViewWindow#processRow(Record)}
+     * for fused calls, or -1 outside the fused row loop.
+     */
+    int getFusedRow() {
+        return fusedRow;
+    }
+
     boolean hasAdvancedWindowState() {
         return advancedWindowState;
+    }
+
+    void markAdvancedWindowState() {
+        advancedWindowState = true;
     }
 
     public static boolean isFoldBoundary(RecordCursor cursor) {
@@ -445,7 +492,9 @@ public final class BatchLiveViewWindow implements NoRandomAccessRecordCursor {
         retainFixedColumns = context.isLiveViewRefresh()
                 && context.getCairoEngine().getConfiguration().getLiveViewRefreshMemoryLimitBytes() == 0
                 && (tracker == null || tracker.getLimit() == 0);
-        this.batchRows = rowBudget > 0 ? (int) Math.min(rowBudget, BatchRuntime.BATCH_ROW_COUNT) : BatchRuntime.BATCH_ROW_COUNT;
+        this.batchRows = source.hasRowDrainBoundary()
+                ? 1
+                : (rowBudget > 0 ? (int) Math.min(rowBudget, BatchRuntime.BATCH_ROW_COUNT) : BatchRuntime.BATCH_ROW_COUNT);
         this.batch = windowBatch;
         this.foldInput = null;
         this.foldedRow = -1;
@@ -453,11 +502,24 @@ public final class BatchLiveViewWindow implements NoRandomAccessRecordCursor {
         this.row = -1;
         batch.open(tracker);
         if (kernels != null) {
-            if (hasStatefulCalls) {
+            if (hasStatefulCalls && hasUnfusedStatefulCalls()) {
                 foldStates.reopen();
             }
             kernels.open(source, context);
         }
+    }
+
+    private boolean hasUnfusedStatefulCalls() {
+        if (calls == null) {
+            return false;
+        }
+        for (int i = 0, n = calls.size(); i < n; i++) {
+            final LiveViewKernelCall call = calls.getQuick(i);
+            if (call != null && !call.isWindowStateOwned()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

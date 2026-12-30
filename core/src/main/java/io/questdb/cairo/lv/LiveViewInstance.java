@@ -498,6 +498,9 @@ public class LiveViewInstance implements QuietCloseable {
     // is another thread.
     private volatile int checkpointRecoveryPhase = LiveViewCheckpointRecoveryPhase.NONE;
     private volatile String checkpointRecoveryReason;
+    // Wall-clock (micros) before which the refresh worker skips re-probing a
+    // COMPILE_BLOCKED view. LONG_NULL when the view is not compile-blocked.
+    private volatile long compileBlockedRetryNotBeforeUs = Numbers.LONG_NULL;
     // Whether the view still owes the rebuild from its base table that an older checkpoint
     // format asks for, and the operator text live_views() reports while it does. A flag
     // rather than a phase: the phase is one field that a rebuild deferral overwrites and
@@ -1657,6 +1660,15 @@ public class LiveViewInstance implements QuietCloseable {
     }
 
     /**
+     * @return wall-clock (micros) before which the refresh worker skips re-probing a
+     * {@link LiveViewCheckpointRecoveryPhase#COMPILE_BLOCKED} view, or
+     * {@link Numbers#LONG_NULL} when not compile-blocked
+     */
+    public long getCompileBlockedRetryNotBeforeUs() {
+        return compileBlockedRetryNotBeforeUs;
+    }
+
+    /**
      * @return the operator text that goes with a pending upgrade rebuild, or null when
      * none is pending. See {@link #isCheckpointUpgradeRebuildPending()}
      */
@@ -2314,6 +2326,15 @@ public class LiveViewInstance implements QuietCloseable {
     }
 
     /**
+     * @return true when this view's SELECT failed to compile under the active query engine
+     * and refresh is paused in memory pending an automatic in-process compile probe.
+     * See {@link LiveViewCheckpointRecoveryPhase#COMPILE_BLOCKED}
+     */
+    public boolean isSelectCompileBlocked() {
+        return checkpointRecoveryPhase == LiveViewCheckpointRecoveryPhase.COMPILE_BLOCKED;
+    }
+
+    /**
      * @return true while a retire of this view's checkpoint timeline has run and its
      * {@code _timeline} is still on disk, or the retire could not tell whether it is. See
      * {@link #isCheckpointTimelineRetirePending}. Read on the refresh-worker thread only
@@ -2503,6 +2524,21 @@ public class LiveViewInstance implements QuietCloseable {
      */
     public void markCheckpointRebuildBlocked(@Nullable CharSequence reason) {
         markBlocked(LiveViewCheckpointRecoveryPhase.REBUILD_BLOCKED, reason);
+    }
+
+    /**
+     * Pauses refresh in memory after the view's SELECT failed to compile or produced an
+     * unsupported plan shape, without invalidating the view on disk or cancelling refresh
+     * permanently. The refresh worker re-probes compilation after {@code nextProbeUs} so
+     * repairing a broken dependency resumes refresh in-process without a restart.
+     */
+    public void markSelectCompileBlocked(@Nullable CharSequence reason, long nextProbeUs) {
+        // Reason and deadline first so any reader observing COMPILE_BLOCKED sees both.
+        // Deliberately leaves refreshCancelled untouched: refreshCancelled is terminal and
+        // would block in-process recovery once the compile error clears.
+        checkpointRecoveryReason = reason == null ? null : reason.toString();
+        compileBlockedRetryNotBeforeUs = nextProbeUs;
+        checkpointRecoveryPhase = LiveViewCheckpointRecoveryPhase.COMPILE_BLOCKED;
     }
 
     /**
@@ -2760,6 +2796,18 @@ public class LiveViewInstance implements QuietCloseable {
             // reason can then see the phase without its reason, which says less than it
             // should, but never a reason once the phase is gone.
             checkpointRecoveryReason = null;
+            checkpointRecoveryPhase = LiveViewCheckpointRecoveryPhase.NONE;
+        }
+    }
+
+    /**
+     * Ends a {@link LiveViewCheckpointRecoveryPhase#COMPILE_BLOCKED} pause after a
+     * compile probe succeeded under the refresh latch.
+     */
+    public void clearSelectCompileBlocked() {
+        if (checkpointRecoveryPhase == LiveViewCheckpointRecoveryPhase.COMPILE_BLOCKED) {
+            checkpointRecoveryReason = null;
+            compileBlockedRetryNotBeforeUs = Numbers.LONG_NULL;
             checkpointRecoveryPhase = LiveViewCheckpointRecoveryPhase.NONE;
         }
     }
@@ -4041,6 +4089,7 @@ public class LiveViewInstance implements QuietCloseable {
         // Reason first: the phase is what every reader tests, so publishing it
         // last is what makes the reason visible to anyone who sees the phase.
         checkpointRecoveryReason = reason == null ? null : reason.toString();
+        compileBlockedRetryNotBeforeUs = Numbers.LONG_NULL;
         checkpointRecoveryPhase = phase;
         // A cycle already in flight is producing output this view must not
         // publish. Cut it short, as an invalidation does.
