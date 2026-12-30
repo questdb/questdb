@@ -455,6 +455,10 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
                 .put(", errno: ").put(ex.getErrno())
                 .put(", error: ").put(ex.getFlyweightMessage());
         errorLine = line + 1;
+        if (ex.isSchemaMismatch()) {
+            // the request's rows or schema change are permanently refused: a client error
+            return Status.APPEND_ERROR;
+        }
         if (ex.isManagedZoneRefusal()) {
             // the backfill gate's refusal of a view whose REFRESH LIMIT waits in its WAL, which the WAL apply lifts
             // without user action: the client retries

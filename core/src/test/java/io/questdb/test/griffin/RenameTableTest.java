@@ -25,10 +25,26 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.pool.WalWriterPool;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlException;
+import io.questdb.std.Files;
+import io.questdb.std.FilesFacadeImpl;
+import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Path;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class RenameTableTest extends AbstractCairoTest {
 
@@ -49,6 +65,72 @@ public class RenameTableTest extends AbstractCairoTest {
 
         Assert.assertEquals(from.getDirName(), engine.verifyTableName("y").getDirName());
         Assert.assertNull(engine.getTableTokenIfExists("x"));
+    }
+
+    @Test
+    public void testApplyRenameSyncsPooledWalWriterMetadataWithoutAdoptingStaleCallerToken() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+            final TableToken tokenA = engine.verifyTableName("a");
+
+            // Prime the pool with a WalWriter whose metadata is bound to "a".
+            try (WalWriter w = engine.getWalWriter(tokenA)) {
+                TableWriter.Row row = w.newRow(1_000_000L);
+                row.putLong(0, 1);
+                row.append();
+                w.commit();
+            }
+            drainWalQueue();
+
+            // applyTableRename A -> B updates registry + sequencer without bumping structureVersion.
+            final TableToken tokenB = tokenA.renamed("b");
+            engine.applyTableRename(tokenA, tokenB);
+
+            // Borrowing with live tokenB must sync metadata to B and commit into B.
+            try (WalWriter w = engine.getWalWriter(tokenB)) {
+                Assert.assertEquals(tokenB, w.getTableToken());
+                Assert.assertEquals(tokenB, w.getMetadata().getTableToken());
+                TableWriter.Row row = w.newRow(2_000_000L);
+                row.putLong(0, 2);
+                row.append();
+                w.commit();
+            }
+            drainWalQueue();
+
+            // Now applyTableRename B -> C while a caller has already passed verifyTableToken with stale tokenB
+            // and enters WalWriterPool.get(tokenB).
+            try (WalWriterPool racePool = new WalWriterPool(configuration, engine)) {
+                // Prime racePool with a tenant on tokenB before B -> C.
+                try (WalWriter w = racePool.get(tokenB)) {
+                    Assert.assertEquals(tokenB, w.getTableToken());
+                }
+                final TableToken tokenC = tokenB.renamed("c");
+                engine.applyTableRename(tokenB, tokenC);
+
+                // Borrowing with stale tokenB must keep caller's stale tokenB for commit validation
+                // so rows meant for B are rejected rather than silently committed into C.
+                try (WalWriter w = racePool.get(tokenB)) {
+                    Assert.assertEquals(tokenB, w.getTableToken());
+                    Assert.assertEquals(tokenC, w.getMetadata().getTableToken());
+                    TableWriter.Row row = w.newRow(3_000_000L);
+                    row.putLong(0, 3);
+                    row.append();
+                    try {
+                        w.commit();
+                        Assert.fail("commit with stale tokenB after applyTableRename B->C must fail");
+                    } catch (TableReferenceOutOfDateException expected) {
+                        w.rollback();
+                    }
+                }
+            }
+            drainWalQueue();
+
+            assertQuery("SELECT x FROM c ORDER BY ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("x\n1\n2\n");
+        });
     }
 
     @Test
@@ -145,6 +227,104 @@ public class RenameTableTest extends AbstractCairoTest {
                                     """);
                 }
         );
+    }
+
+    @Test
+    public void testSqlRenameRacePreservesStaleCallerTokenOnFreshAndPooledWalWriter() throws Exception {
+        final String nameSuffix = Files.SEPARATOR + TableUtils.TABLE_NAME_FILE;
+        final AtomicBoolean parkOnNameWrite = new AtomicBoolean();
+        final AtomicReference<CountDownLatch> reachedNameWrite = new AtomicReference<>();
+        final AtomicReference<CountDownLatch> releaseRename = new AtomicReference<>();
+        final FilesFacadeImpl raceFf = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (Utf8s.endsWithAscii(name, nameSuffix) && parkOnNameWrite.compareAndSet(true, false)) {
+                    reachedNameWrite.get().countDown();
+                    try {
+                        releaseRename.get().await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return super.openRW(name, opts);
+            }
+        };
+
+        assertMemoryLeak(raceFf, () -> {
+            execute("CREATE TABLE a (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+            final TableToken tokenA = engine.verifyTableName("a");
+
+            // Prime the pool with a WalWriter for "a" (Case 1: pooled writer).
+            try (WalWriter w = engine.getWalWriter(tokenA)) {
+                TableWriter.Row row = w.newRow(1_000_000L);
+                row.putLong(0, 1);
+                row.append();
+                w.commit();
+            }
+            drainWalQueue();
+
+            // Run both Case 1 (pooled writer during RENAME a -> b) and Case 2 (fresh writer after
+            // releaseInactive during RENAME b -> c) parked deterministically inside the real rename
+            // window (after sequencer commit + addTableAlias, before registry drops the old name).
+            for (int round = 0; round < 2; round++) {
+                final String fromName = round == 0 ? "a" : "b";
+                final String toName = round == 0 ? "b" : "c";
+                if (round == 1) {
+                    engine.releaseInactive();
+                }
+
+                final CountDownLatch reached = new CountDownLatch(1);
+                final CountDownLatch release = new CountDownLatch(1);
+                reachedNameWrite.set(reached);
+                releaseRename.set(release);
+                parkOnNameWrite.set(true);
+
+                final AtomicReference<Throwable> renameErr = new AtomicReference<>();
+                final Thread renameThread = new Thread(() -> {
+                    try {
+                        execute("RENAME TABLE " + fromName + " TO " + toName);
+                    } catch (Throwable th) {
+                        renameErr.set(th);
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                });
+                renameThread.start();
+                try {
+                    Assert.assertTrue("rename must reach _name write", reached.await(10, TimeUnit.SECONDS));
+
+                    // Inside the rename window, BOTH old and new names resolve in TableNameRegistry,
+                    // while sequencer metadata already holds toName. Borrowing via the old name must
+                    // keep the caller's old token on WalWriter so commit() throws TableReferenceOutOfDateException.
+                    final TableToken staleToken = engine.verifyTableName(fromName);
+                    final TableToken liveNewToken = engine.verifyTableName(toName);
+                    try (WalWriter w = engine.getWalWriter(staleToken)) {
+                        Assert.assertEquals(staleToken, w.getTableToken());
+                        Assert.assertEquals(liveNewToken, w.getMetadata().getTableToken());
+                        TableWriter.Row row = w.newRow((round + 2L) * 1_000_000L);
+                        row.putLong(0, round + 2L);
+                        row.append();
+                        try {
+                            w.commit();
+                            Assert.fail("round " + round + ": WalWriter borrowed via old name during rename must fail commit");
+                        } catch (TableReferenceOutOfDateException expected) {
+                            w.rollback();
+                        }
+                    }
+                } finally {
+                    release.countDown();
+                    renameThread.join(10_000);
+                }
+                Assert.assertNull("rename failed: " + renameErr.get(), renameErr.get());
+                drainWalQueue();
+            }
+
+            assertQuery("SELECT x FROM c ORDER BY ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("x\n1\n");
+        });
     }
 
     private void createX() throws SqlException {
