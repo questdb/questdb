@@ -951,7 +951,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 Path liveViewDirPath = new Path();
                 BlockFileReader reader = new BlockFileReader(configuration);
                 WalEventReader walEventReader = new WalEventReader(configuration);
-                MemoryCMR txnMem = Vm.getCMRInstance(configuration.getBypassWalFdCache())
+                MemoryCMR txnMem = Vm.getCMRInstance(configuration)
         ) {
             path.of(configuration.getDbRoot());
             final int pathLen = path.size();
@@ -3309,7 +3309,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 Path path = new Path();
                 BlockFileReader reader = new BlockFileReader(configuration);
                 WalEventReader walEventReader = new WalEventReader(configuration);
-                MemoryCMR txnMem = Vm.getCMRInstance(configuration.getBypassWalFdCache())
+                MemoryCMR txnMem = Vm.getCMRInstance(configuration)
         ) {
             path.of(configuration.getDbRoot());
             final int pathLen = path.size();
@@ -4045,7 +4045,7 @@ public class CairoEngine implements Closeable, WriterSource {
     public long readLiveViewAppliedMaxBaseSeqTxn(TableToken liveViewToken) {
         try (
                 Path path = new Path();
-                MemoryCMR txnLogMem = Vm.getCMRInstance(configuration.getBypassWalFdCache());
+                MemoryCMR txnLogMem = Vm.getCMRInstance(configuration);
                 WalEventReader walEventReader = new WalEventReader(configuration)
         ) {
             path.of(configuration.getDbRoot()).concat(liveViewToken);
@@ -5924,7 +5924,9 @@ public class CairoEngine implements Closeable, WriterSource {
             // no sequencer. A short read gives -1.
             final FilesFacade ff = configuration.getFilesFacade();
             path.trimTo(pathLen).concat(viewToken).concat(WalUtils.SEQ_DIR).concat(WalUtils.TXNLOG_FILE_NAME);
-            final long fd = TableUtils.openRO(ff, path.$(), LOG);
+            final long fd = configuration.getBypassWalFdCache()
+                    ? TableUtils.openRONoCache(ff, path.$(), LOG)
+                    : TableUtils.openRO(ff, path.$(), LOG);
             final long publishedTxn;
             try {
                 publishedTxn = ff.readNonNegativeLong(fd, TableTransactionLogFile.MAX_TXN_OFFSET_64);

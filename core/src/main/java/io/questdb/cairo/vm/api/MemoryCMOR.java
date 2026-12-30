@@ -26,4 +26,7 @@ package io.questdb.cairo.vm.api;
 
 //contiguous mapped readable
 public interface MemoryCMOR extends MemoryCMR, MemoryOM {
+    default boolean isBypassedFdCache() {
+        return false;
+    }
 }
