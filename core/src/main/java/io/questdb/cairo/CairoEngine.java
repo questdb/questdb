@@ -4960,13 +4960,6 @@ public class CairoEngine implements Closeable, WriterSource {
             // residual filter Function), and rows would slip through unfiltered.
             throw SqlException.$(position, "live view select produced an indexed row cursor factory unexpectedly");
         }
-        if (pfrcf.isIntervalScan()) {
-            // A WHERE on the designated timestamp compiles into an interval scan whose
-            // predicate lives in the frame cursor rather than a residual filter Function.
-            // The incremental refresh path never sees it, so every base row would slip
-            // through. There is no residual-filter analogue to fall back on, so reject.
-            throw SqlException.$(position, "live view select cannot filter on the designated timestamp yet");
-        }
         if (pfrcf.getScanDirection() != RecordCursorFactory.SCAN_DIRECTION_FORWARD) {
             // ORDER BY <designated ts> DESC elides its Sort into a backward page frame scan, so
             // the tree keeps the shape the generic ORDER BY reject above looks for. Incremental

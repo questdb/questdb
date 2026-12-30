@@ -192,7 +192,8 @@ final class ScanFactoryGenerator {
      * it instantiates the functions of those values, and to verify the planned ones.
      */
     private static boolean isIntervalExtractionRequired(ScanPlan scan) {
-        return scan.getIntervalScan() == ScanPlan.IntervalScan.RUNTIME || ParanoiaState.PLAN_PARANOIA_MODE;
+        return !scan.hasHint(ScanPlan.HINT_NO_INTERVAL_SCAN)
+                && (scan.getIntervalScan() == ScanPlan.IntervalScan.RUNTIME || ParanoiaState.PLAN_PARANOIA_MODE);
     }
 
     private static SortDirection requestedDirection(ScanPlan scan) {
