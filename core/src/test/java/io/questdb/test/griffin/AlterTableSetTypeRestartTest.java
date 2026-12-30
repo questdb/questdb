@@ -35,9 +35,11 @@ import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.TableWriterMetadata;
 import io.questdb.cairo.TxReader;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
+import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.MemoryTag;
@@ -574,10 +576,27 @@ public class AlterTableSetTypeRestartTest extends AbstractAlterTableSetTypeResta
                 drainWalQueue(engine);
 
                 try (TableReader reader = engine.getReader("t_skip")) {
-                    assertEquals(2L, reader.getMetadata().getDedupVersion());
+                    assertEquals(TableWriter.WAL_DEDUP_VERSION_EPOCH + 2L, reader.getMetadata().getDedupVersion());
                 }
                 try (TableReader reader = engine.getReader("t_upsert")) {
-                    assertEquals(2L, reader.getMetadata().getDedupVersion());
+                    assertEquals(TableWriter.WAL_DEDUP_VERSION_EPOCH + 2L, reader.getMetadata().getDedupVersion());
+                }
+
+                // Verify txn_seq/_meta.0 written at SET TYPE WAL also preserved the pre-conversion
+                // dedupVersion so replicas initializing from _meta.0 start at the same version.
+                for (String name : new String[]{"t_skip", "t_upsert"}) {
+                    final TableToken tt = engine.verifyTableName(name);
+                    try (Path meta0Path = new Path();
+                         MemoryMARW meta0Mem = Vm.getCMARWInstance();
+                         TableWriterMetadata meta0 = new TableWriterMetadata(tt)) {
+                        meta0Path.of(engine.getConfiguration().getDbRoot())
+                                .concat(tt)
+                                .concat(WalUtils.SEQ_DIR)
+                                .concat(WalUtils.INITIAL_META_FILE_NAME);
+                        meta0Mem.smallFile(engine.getConfiguration().getFilesFacade(), meta0Path.$(), MemoryTag.MMAP_DEFAULT);
+                        meta0.reload(meta0Path, meta0Mem);
+                        assertEquals(TableWriter.WAL_DEDUP_VERSION_EPOCH + 1L, meta0.getDedupVersion());
+                    }
                 }
 
                 serverMain.execute("INSERT INTO t_skip VALUES ('2024-01-01', 1, 99)");
@@ -886,6 +905,70 @@ public class AlterTableSetTypeRestartTest extends AbstractAlterTableSetTypeResta
                                 2024-01-01T00:00:00.000000Z\t1\t30
                                 """
                 );
+            }
+        });
+    }
+
+    @Test
+    public void testWalDedupVersionDerivesFromColumnStructureVersionAcrossSymbolGrowth() throws Exception {
+        assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startWithWalApplyDisabled()) {
+                final CairoEngine engine = serverMain.getEngine();
+                serverMain.execute(
+                        "CREATE TABLE t_sym_dedup (ts TIMESTAMP, s SYMBOL CAPACITY 2, k INT, v INT) " +
+                                "TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, k)"
+                );
+                // Grow symbol capacity (bumps metadataVersion without bumping columnStructureVersion)
+                // and alter a table parameter (also bumps metadataVersion only).
+                serverMain.execute(
+                        "INSERT INTO t_sym_dedup " +
+                                "SELECT '2024-01-01T00:00:00'::TIMESTAMP + x * 1_000_000L, 'sym_' || x, x::INT, x::INT " +
+                                "FROM long_sequence(10)"
+                );
+                serverMain.execute("ALTER TABLE t_sym_dedup SET PARAM maxUncommittedRows = 1234");
+                drainWalQueue(engine);
+
+                final long csvBefore;
+                final long mvBefore;
+                try (TableReader reader = engine.getReader("t_sym_dedup")) {
+                    csvBefore = reader.getTxFile().getColumnStructureVersion();
+                    mvBefore = reader.getTxFile().getMetadataVersion();
+                    assertEquals(0L, csvBefore);
+                    assertTrue("symbol growth + SET PARAM must advance metadataVersion past csv [mv=" + mvBefore + "]", mvBefore >= 2L);
+                    assertEquals(0L, reader.getMetadata().getDedupVersion());
+                }
+
+                // Disable dedup: bumpDedupVersion reads csvBefore (0) -> EPOCH + 1, then commits csv = 1.
+                serverMain.execute("ALTER TABLE t_sym_dedup DEDUP DISABLE");
+                drainWalQueue(engine);
+                try (TableReader reader = engine.getReader("t_sym_dedup")) {
+                    final long csv = reader.getTxFile().getColumnStructureVersion();
+                    final long mv = reader.getTxFile().getMetadataVersion();
+                    assertEquals(csvBefore + 1L, csv);
+                    assertTrue("mv must stay strictly above csv [mv=" + mv + ", csv=" + csv + "]", mv > csv);
+                    assertEquals(TableWriter.WAL_DEDUP_VERSION_EPOCH + csv, reader.getMetadata().getDedupVersion());
+                }
+
+                // Add a column (bumps csv and mv), then bump mv alone with SET PARAM, then re-enable dedup.
+                serverMain.execute("ALTER TABLE t_sym_dedup ADD COLUMN extra INT");
+                serverMain.execute("ALTER TABLE t_sym_dedup SET PARAM maxUncommittedRows = 2345");
+                drainWalQueue(engine);
+                final long csvMid;
+                try (TableReader reader = engine.getReader("t_sym_dedup")) {
+                    csvMid = reader.getTxFile().getColumnStructureVersion();
+                    assertEquals(csvBefore + 2L, csvMid);
+                    assertTrue(reader.getTxFile().getMetadataVersion() > csvMid);
+                }
+
+                serverMain.execute("ALTER TABLE t_sym_dedup DEDUP ENABLE UPSERT KEYS(ts, k)");
+                drainWalQueue(engine);
+                try (TableReader reader = engine.getReader("t_sym_dedup")) {
+                    final long csv = reader.getTxFile().getColumnStructureVersion();
+                    final long mv = reader.getTxFile().getMetadataVersion();
+                    assertEquals(csvMid + 1L, csv);
+                    assertTrue(mv > csv);
+                    assertEquals(TableWriter.WAL_DEDUP_VERSION_EPOCH + csv, reader.getMetadata().getDedupVersion());
+                }
             }
         });
     }

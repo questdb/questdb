@@ -184,6 +184,7 @@ public class TableReaderMetadata extends AbstractRecordMetadata implements Table
      * The metadata version of the last dedup-setting change ({@code _meta} offset 64): enabling or disabling dedup,
      * changing its keys, dropping a key or changing a key's type. Stored dedup sort claims name this version.
      */
+    @Override
     public long getDedupVersion() {
         return dedupVersion;
     }

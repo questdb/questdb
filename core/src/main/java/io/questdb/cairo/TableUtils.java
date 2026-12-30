@@ -3770,7 +3770,7 @@ public final class TableUtils {
         mem.putInt(tableStruct.getTableFormat());
         mem.putInt(tableStruct.getDedupMode());
         mem.jumpTo(META_OFFSET_DEDUP_VERSION);
-        mem.putLong(0);
+        mem.putLong(tableStruct.getDedupVersion());
 
         mem.jumpTo(TableUtils.META_OFFSET_COLUMN_TYPES);
         assert count > 0;

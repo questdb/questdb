@@ -236,6 +236,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // Staging memory per row of a sorted WAL apply block on top of the row itself: o3TimestampMem and
     // o3TimestampMemCpy, 3 longs per row each (see processWalCommitBlock_sortWalSegmentTimestamps()).
     public static final long WAL_BLOCK_STAGING_BYTES_PER_ROW = 6 * Long.BYTES;
+    // Cluster-wide epoch floor for WAL table dedup versions. Every post-upgrade WAL dedup change
+    // lands in [WAL_DEDUP_VERSION_EPOCH + 1, ...), which is derived solely from cluster-wide
+    // columnStructureVersion (never per-node metadataVersion) and stays strictly disjoint from all
+    // pre-upgrade metadataVersion-based dedup versions (< 1L << 48).
+    public static final long WAL_DEDUP_VERSION_EPOCH = 1L << 48;
     private static final int COMPACTION_JOINED = 1;
     private static final int COMPACTION_MADE_PLAIN = 4;
     private static final int COMPACTION_MOVED_TAIL = 3;
@@ -8269,11 +8274,17 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // Every stored dedup sort claim names the dedup setting it was written under. The version moves with each
     // change of the setting, which makes the versioned claims (composite pieces, parquet row groups) stale; the
     // partition bits in _txn carry no version, so they are cleared here, for the commit that publishes the change.
-    // Strictly above dedupVersion as well as metadataVersion: SET TYPE WAL and REBASE WAL reset metadataVersion to 0
-    // while keeping _meta's dedupVersion and existing _pm/_geometry claims, so metadataVersion + 1 alone could repeat
-    // a version already stored on disk.
+    // Derived from cluster-wide columnStructureVersion (never per-node metadataVersion, which grows differently
+    // across nodes on symbol capacity scaling) and floored at WAL_DEDUP_VERSION_EPOCH on WAL tables so upgraded
+    // nodes converge immediately on the first dedup DDL and stay disjoint from pre-upgrade claims. Strictly above
+    // prev so SET TYPE WAL and REBASE WAL (which reset structureVersion to 0 while keeping _meta's dedupVersion
+    // and existing _pm/_geometry claims) never repeat a version already stored on disk.
     private void bumpDedupVersion() {
-        metadata.setDedupVersion(Math.max(metadata.getMetadataVersion(), metadata.getDedupVersion()) + 1);
+        final long base = tableToken.isWal()
+                ? WAL_DEDUP_VERSION_EPOCH + txWriter.getColumnStructureVersion() + 1L
+                : txWriter.getColumnStructureVersion() + 1L;
+        final long prev = metadata.getDedupVersion();
+        metadata.setDedupVersion(prev >= base ? prev + 1 : base);
         txWriter.clearPartitionsDedupSorted();
     }
 

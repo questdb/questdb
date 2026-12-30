@@ -46,6 +46,14 @@ public interface TableStructure {
         return TableUtils.DEDUP_MODE_UPSERT;
     }
 
+    /**
+     * Returns the dedup version ({@link TableUtils#META_OFFSET_DEDUP_VERSION}),
+     * preserved across {@code SET TYPE WAL} and sequencer metadata replication.
+     */
+    default long getDedupVersion() {
+        return 0;
+    }
+
     int getIndexBlockCapacity(int columnIndex);
 
     default int getParquetEncodingConfig(int columnIndex) {
