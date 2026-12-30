@@ -1098,7 +1098,10 @@ public final class BatchPlanGenerator {
             throw th;
         }
         final RecordMetadata outerMetadata = rowCountMetadata(outer);
-        final ExplainNode label = explainer.explain(outer).detail("keys", printer.groupingKeysText(inner)).workers(1);
+        final ExplainNode label = subqueries.withSubqueries(
+                explainer.explain(outer).detail("keys", printer.groupingKeysText(inner)),
+                inner
+        ).workers(1);
         if (drivers > 1) {
             label.note("counts merged groups");
         }
@@ -1149,7 +1152,10 @@ public final class BatchPlanGenerator {
             Misc.free(groups, th);
             throw th;
         }
-        final ExplainNode label = explainer.explain(match.topPlan).detail("keys", printer.groupingKeysText(inner)).workers(1);
+        final ExplainNode label = subqueries.withSubqueries(
+                explainer.explain(match.topPlan).detail("keys", printer.groupingKeysText(inner)),
+                inner
+        ).workers(1);
         label.appendNote(match.isTopN ? "fuses partition merge into top-N" : "fuses partition merge into outer aggregate");
         if (drivers > 1) {
             label.appendNote("merges partial groups");
@@ -1375,6 +1381,11 @@ public final class BatchPlanGenerator {
             map.add(idx);
         }
         return map;
+    }
+
+    private static boolean isForwardOnlyLimit(LimitPlan limit) {
+        final LimitBounds.Values bounds = BatchOperatorLowering.constantBounds(limit);
+        return bounds != null && bounds.isFirstN();
     }
 
     private static boolean isCombinableOuterFamily(@Nullable AggregateLowering.Family family) {
@@ -1687,7 +1698,12 @@ public final class BatchPlanGenerator {
                     spec.addProjection(operators, state.scope());
                     operators.add(PhysicalHashGroupBy.ofGroupCount(new PhysicalHashGroups(spec), outerMetadata.getColumnCount(), null));
                     PhysicalOperator.joinLast(operators, start);
-                    operators.getLast().show(explainer.explain(outer).detail("keys", printer.groupingKeysText(inner)).choice(aggregates.serialChoice(inner)));
+                    operators.getLast().show(
+                            subqueries.withSubqueries(
+                                    explainer.explain(outer).detail("keys", printer.groupingKeysText(inner)).choice(aggregates.serialChoice(inner)),
+                                    inner
+                            )
+                    );
                     metadata = outerMetadata;
                     i--;
                     attachLevel4RuntimeFilters(operators, metadata, outer);
@@ -1701,10 +1717,13 @@ public final class BatchPlanGenerator {
                         operators.add(new PhysicalHashGroupBy(fused.groups, null));
                         PhysicalOperator.joinLast(operators, start);
                         operators.getLast().show(
-                                explainer.explain(fused.topPlan)
-                                        .detail("keys", printer.groupingKeysText(inner))
-                                        .appendNote(fused.isTopN ? "fuses partition merge into top-N" : "fuses partition merge into outer aggregate")
-                                        .choice(aggregates.serialChoice(inner))
+                                subqueries.withSubqueries(
+                                        explainer.explain(fused.topPlan)
+                                                .detail("keys", printer.groupingKeysText(inner))
+                                                .appendNote(fused.isTopN ? "fuses partition merge into top-N" : "fuses partition merge into outer aggregate")
+                                                .choice(aggregates.serialChoice(inner)),
+                                        inner
+                                )
                         );
                         metadata = fused.outputMetadata;
                         i = fused.nextTop + 1;
@@ -1762,8 +1781,21 @@ public final class BatchPlanGenerator {
      * Whether {@code stage} feeds the deferred query result directly (across non-sorting LIMITs or split serial filters).
      */
     boolean feedsResult(LogicalPlan stage) {
+        return feedsResult(stage, true);
+    }
+
+    /**
+     * Whether {@code stage} feeds the query result directly without passing through a LIMIT whose tail copies rows
+     * via {@code BatchCopier} (negative or non-constant bounds).
+     */
+    boolean feedsResultDirect(LogicalPlan stage) {
+        return feedsResult(stage, false);
+    }
+
+    private boolean feedsResult(LogicalPlan stage, boolean allowsTailCopy) {
         LogicalPlan plan = state.deferredResultStage;
-        while (plan != stage && plan instanceof LimitPlan limit && !isSortLimit(limit)) {
+        while (plan != stage && plan instanceof LimitPlan limit && !isSortLimit(limit)
+                && (allowsTailCopy || isForwardOnlyLimit(limit))) {
             plan = limit.getChild();
         }
         return plan == stage || plan != null && state.serialFilters.get(plan) == stage;

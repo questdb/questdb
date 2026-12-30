@@ -929,7 +929,7 @@ pub fn parse_f64_copy(s: &[u8]) -> CsvResult<f64> {
                         sig_digits += 1;
                         mantissa = mantissa * 10 + d as u64;
                         if has_dot {
-                            frac_digits += 1;
+                            frac_digits = frac_digits.saturating_add(1);
                         }
                     } else {
                         if d != 0 {

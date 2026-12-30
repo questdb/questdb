@@ -1544,6 +1544,10 @@ impl GroupDriver {
         if distinct_bytes < self.distinct_check_bytes {
             return Ok(());
         }
+        let dist_part = part_distinct::distinct_partitioning(allocator.query_limit());
+        if !allocator.has_room(part_distinct::min_switch_room(dist_part)) {
+            return Ok(());
+        }
         let total_budget = match allocator.query_limit() {
             Some(limit) => limit / 4,
             None => DEFAULT_DRIVERS_TABLE_BUDGET,
@@ -1561,10 +1565,6 @@ impl GroupDriver {
                     .min(driver_distinct_budget);
                 return Ok(());
             }
-        }
-        let dist_part = part_distinct::distinct_partitioning(allocator.query_limit());
-        if !allocator.has_room(part_distinct::min_switch_room(dist_part)) {
-            return Ok(());
         }
         source.activate_part_distinct(spec, pd, dist_part, &allocator)?;
         self.part_distinct_compact_at = 0;

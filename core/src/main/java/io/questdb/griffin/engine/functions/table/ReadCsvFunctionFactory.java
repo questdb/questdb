@@ -153,6 +153,7 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
         long fd = -1;
         long rawBuf = 0;
         long rawBufSize = 0;
+        long statBuf = 0;
         try {
             fd = readMode.isExplicit()
                     ? (isDirect ? ff.openRODirect(path.$()) : ff.openRONoCache(path.$()))
@@ -161,6 +162,7 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
                 throw CairoException.critical(ff.errno())
                         .put("could not open csv file [path=").put(path).put(']');
             }
+            statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TEXT_PARSER_RSS);
             final long fileSize = ff.length(fd);
             if (fileSize < 0) {
                 throw CairoException.critical(ff.errno())
@@ -169,12 +171,15 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
 
             if (fileSize == 0) {
                 if (explicitMeta != null) {
+                    final ReadCsvRecordCursorFactory.FileIdentity fileIdentity =
+                            ReadCsvRecordCursorFactory.FileIdentity.capture(ff, fd, path.$(), 0, statBuf, 0, 0);
                     final byte delim = explicitDelim >= 0 ? (byte) explicitDelim : (byte) ',';
                     final boolean hasHeader = explicitHeader == CsvNativeDecoder.EXPLICIT_HEADER_TRUE;
                     final boolean hasQuotes = delim != '\t';
                     final Function result = new CursorFunction(new ReadCsvRecordCursorFactory(
                             path,
                             explicitMeta,
+                            fileIdentity,
                             delim,
                             hasHeader,
                             hasQuotes,
@@ -203,6 +208,8 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
                         .put(", read=").put(bytesRead).put(']');
             }
             final long sampleLen = Math.min(bytesRead, wantBytes);
+            final ReadCsvRecordCursorFactory.FileIdentity fileIdentity =
+                    ReadCsvRecordCursorFactory.FileIdentity.capture(ff, fd, path.$(), fileSize, statBuf, bufAddr, sampleLen);
             final boolean isFullFile = sampleLen == fileSize;
 
             final byte finalDelim;
@@ -228,6 +235,7 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
                     final Function result = new CursorFunction(new ReadCsvRecordCursorFactory(
                             path,
                             explicitMeta,
+                            fileIdentity,
                             delim,
                             hasHeader,
                             hasQuotes,
@@ -253,22 +261,45 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
 
             if (explicitMeta != null && !hasCompleteSampleRow) {
                 // First record exceeds the 256 KiB sniff sample; trust the caller's explicit schema
-                // and let streaming runtime parsing validate column counts and quotes across chunks.
+                // and let streaming runtime parsing validate column counts and quotes across chunks,
+                // while rejecting an unquoted mid-field quote in the header that would swallow rows.
                 finalDelim = candidateDelim;
                 hasResolvedHeader = explicitHeader == CsvNativeDecoder.EXPLICIT_HEADER_TRUE;
                 hasResolvedQuotes = isCandidateQuotes;
+                if (hasResolvedHeader && hasResolvedQuotes
+                        && hasMalformedHeaderQuote(bufAddr, bomLen, sampleLen, explicitDelim)) {
+                    throw SqlException.$(argPos.getQuick(0), "unterminated quoted field in CSV header");
+                }
                 finalDataStart = bomLen;
                 finalEstimatedRowBytes = Math.max(64L, sampleLen);
                 finalMeta = explicitMeta;
             } else {
-                final CsvNativeDecoder.SniffResult sniffed = CsvNativeDecoder.sniff(
-                        bufAddr,
-                        sampleLen,
-                        explicitDelim,
-                        explicitHeader,
-                        isFullFile,
-                        maxFileNameLength
-                );
+                final CsvNativeDecoder.SniffResult sniffed;
+                try {
+                    sniffed = CsvNativeDecoder.sniff(
+                            bufAddr,
+                            sampleLen,
+                            explicitDelim,
+                            explicitHeader,
+                            isFullFile,
+                            maxFileNameLength
+                    );
+                } catch (CairoException e) {
+                    if (explicitHeader != CsvNativeDecoder.EXPLICIT_HEADER_FALSE
+                            && isCandidateQuotes
+                            && ((isFullFile
+                                    && CsvNativeDecoder.findFirstUnquotedNewline(bufAddr + bomLen, sampleLen - bomLen, false, true) < 0
+                                    && CsvNativeDecoder.scanQuoteParity(bufAddr + bomLen, sampleLen - bomLen) != 0)
+                                || (!isFullFile && hasMalformedHeaderQuote(bufAddr, bomLen, sampleLen, explicitDelim)))) {
+                        throw SqlException.$(
+                                argPos.getQuick(0),
+                                explicitHeader == CsvNativeDecoder.EXPLICIT_HEADER_TRUE
+                                        ? "unterminated quoted field in CSV header"
+                                        : "unterminated quoted field in CSV"
+                        );
+                    }
+                    throw e;
+                }
                 if (explicitMeta != null) {
                     if (explicitMeta.getColumnCount() != sniffed.metadata().getColumnCount()) {
                         throw SqlException.$(schemaArgPos, "csv schema column count [")
@@ -286,11 +317,18 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
                 hasResolvedQuotes = sniffed.hasQuotes();
                 finalDataStart = sniffed.dataStartOffset();
                 finalEstimatedRowBytes = sniffed.estimatedRowBytes();
+                if (hasResolvedHeader && hasResolvedQuotes
+                        && finalDataStart > bomLen
+                        && (CsvNativeDecoder.scanQuoteParity(bufAddr + bomLen, finalDataStart - bomLen) != 0
+                        || hasMalformedHeaderQuote(bufAddr, bomLen, finalDataStart, finalDelim))) {
+                    throw SqlException.$(argPos.getQuick(0), "unterminated quoted field in CSV header");
+                }
             }
 
             final Function result = new CursorFunction(new ReadCsvRecordCursorFactory(
                     path,
                     finalMeta,
+                    fileIdentity,
                     finalDelim,
                     hasResolvedHeader,
                     hasResolvedQuotes,
@@ -309,6 +347,9 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
             throw SqlException.$(argPos.getQuick(0), "failed to read csv file: ")
                     .put(filePath).put(": ").put(message);
         } finally {
+            if (statBuf != 0) {
+                Unsafe.free(statBuf, ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TEXT_PARSER_RSS);
+            }
             if (rawBuf != 0) {
                 Unsafe.free(rawBuf, rawBufSize, MemoryTag.NATIVE_TEXT_PARSER_RSS);
             }
@@ -518,6 +559,103 @@ public class ReadCsvFunctionFactory implements FunctionFactory {
             throw SqlException.$(basePos, "csv schema specification cannot be empty");
         }
         return metadata;
+    }
+
+    /**
+     * Checks whether the header row starting at {@code start} contains a malformed quote
+     * (an unquoted mid-field {@code "} or trailing non-delimiter text after a closing {@code "})
+     * when no unquoted newline was found in the sniff sample. Properly opened quoted header fields
+     * that legitimately extend past the 256 KiB sniff sample return {@code false} and are validated
+     * at runtime when scanning to EOF.
+     */
+    public static boolean hasMalformedHeaderQuote(long bufAddr, long start, long end, byte delim) {
+        return hasMalformedHeaderQuote(bufAddr, start, end, delim, false);
+    }
+
+    public static boolean hasMalformedHeaderQuote(long bufAddr, long start, long end, byte delim, boolean isStartsInQuote) {
+        long pos = start;
+        if (isStartsInQuote) {
+            boolean isClosed = false;
+            while (pos < end) {
+                final byte b = Unsafe.getByte(bufAddr + pos++);
+                if (b == (byte) '"') {
+                    if (pos < end && Unsafe.getByte(bufAddr + pos) == (byte) '"') {
+                        pos++;
+                    } else {
+                        isClosed = true;
+                        break;
+                    }
+                }
+            }
+            if (!isClosed || pos == end) {
+                return false;
+            }
+            final byte after = Unsafe.getByte(bufAddr + pos);
+            if (after == delim) {
+                pos++;
+            } else if (after == (byte) '\n'
+                    || (after == (byte) '\r' && (pos + 1 == end || Unsafe.getByte(bufAddr + pos + 1) == (byte) '\n'))) {
+                return false;
+            } else {
+                return true;
+            }
+        }
+        while (pos < end) {
+            final byte first = Unsafe.getByte(bufAddr + pos);
+            if (first == (byte) '"') {
+                pos++;
+                boolean isClosed = false;
+                while (pos < end) {
+                    final byte b = Unsafe.getByte(bufAddr + pos++);
+                    if (b == (byte) '"') {
+                        if (pos < end && Unsafe.getByte(bufAddr + pos) == (byte) '"') {
+                            pos++;
+                        } else {
+                            isClosed = true;
+                            break;
+                        }
+                    }
+                }
+                if (!isClosed || pos == end) {
+                    return false;
+                }
+                final byte after = Unsafe.getByte(bufAddr + pos);
+                if (after == delim) {
+                    pos++;
+                    continue;
+                }
+                if (after == (byte) '\n'
+                        || (after == (byte) '\r' && (pos + 1 == end || Unsafe.getByte(bufAddr + pos + 1) == (byte) '\n'))) {
+                    return false;
+                }
+                return true;
+            }
+            while (pos < end) {
+                final byte b = Unsafe.getByte(bufAddr + pos);
+                if (b == delim) {
+                    pos++;
+                    break;
+                }
+                if (b == (byte) '\n') {
+                    return false;
+                }
+                if (b == (byte) '"') {
+                    return true;
+                }
+                pos++;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasMalformedHeaderQuote(long bufAddr, long start, long end, int explicitDelim) {
+        if (explicitDelim >= 0) {
+            return hasMalformedHeaderQuote(bufAddr, start, end, (byte) explicitDelim);
+        }
+        return hasMalformedHeaderQuote(bufAddr, start, end, (byte) ',')
+                && hasMalformedHeaderQuote(bufAddr, start, end, (byte) ';')
+                && hasMalformedHeaderQuote(bufAddr, start, end, (byte) '|')
+                && hasMalformedHeaderQuote(bufAddr, start, end, (byte) '\t');
     }
 
     /**

@@ -175,11 +175,11 @@ public final class ParquetFile {
                 }
             }
         }
-        final boolean includeIndexTail = gapBytes > 0
+        final boolean hasIndexTail = gapBytes > 0
                 && maxChunkEnd > 0
                 && maxChunkEnd <= footerOffset
                 && (footerEnd - maxChunkEnd) <= MAX_SINGLE_TAIL_READ_BYTES;
-        final long readStart = includeIndexTail ? maxChunkEnd : footerOffset;
+        final long readStart = hasIndexTail ? maxChunkEnd : footerOffset;
         final long alignment = isDirect ? Files.DIRECT_IO_ALIGNMENT : 1L;
         final long alignedLo = alignment > 1 ? (readStart & -alignment) : readStart;
         if (alignment > 1 && footerEnd > Long.MAX_VALUE - (alignment - 1)) {
@@ -224,7 +224,7 @@ public final class ParquetFile {
             final long ptr = metadata.createPageIndexFromFooter(allocator, bufAddr + (footerOffset - alignedLo), footerLen);
             if (ptr != 0) {
                 metadata.attachPageIndex(ptr);
-                if (includeIndexTail && readStart < footerOffset) {
+                if (hasIndexTail && readStart < footerOffset) {
                     if (task != null) {
                         task.detachTailBuffer();
                     }

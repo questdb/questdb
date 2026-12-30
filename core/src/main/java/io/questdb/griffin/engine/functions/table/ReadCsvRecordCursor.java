@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.BatchRecord;
 import io.questdb.griffin.batch.BatchRuntime;
@@ -63,6 +64,7 @@ final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
     private final byte delimiter;
     private final FilesFacade ff;
     private final int fileColumnCount;
+    private final ReadCsvRecordCursorFactory.FileIdentity fileIdentity;
     private final boolean hasHeader;
     private final boolean hasQuotes;
     private final DirectLongList outDesc;
@@ -83,12 +85,14 @@ final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
             FilesFacade ff,
             RecordMetadata fileMetadata,
             RecordMetadata projectedMetadata,
+            ReadCsvRecordCursorFactory.FileIdentity fileIdentity,
             byte delimiter,
             boolean hasHeader,
             boolean hasQuotes
     ) {
         this.ff = ff;
         this.fileColumnCount = fileMetadata.getColumnCount();
+        this.fileIdentity = fileIdentity;
         this.delimiter = delimiter;
         this.hasHeader = hasHeader;
         this.hasQuotes = hasQuotes;
@@ -103,8 +107,9 @@ final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
             bv = new BatchView(projCount);
             cols = new DirectIntList(Math.max(1, projCount), MemoryTag.NATIVE_TEXT_PARSER_RSS);
             types = new DirectIntList(Math.max(1, projCount), MemoryTag.NATIVE_TEXT_PARSER_RSS);
-            desc = new DirectLongList(2L + 4L * projCount, MemoryTag.NATIVE_TEXT_PARSER_RSS);
-            desc.setPos(2L + 4L * projCount);
+            final long descLen = Math.max(ParquetFooterCache.FILE_IDENTITY_LONGS, 2L + 4L * projCount);
+            desc = new DirectLongList(descLen, MemoryTag.NATIVE_TEXT_PARSER_RSS);
+            desc.setPos(descLen);
             for (int i = 0; i < projCount; i++) {
                 final String name = projectedMetadata.getColumnName(i);
                 final int fileIdx = fileMetadata.getColumnIndex(name);
@@ -168,16 +173,24 @@ final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
         final long openedFd = TableUtils.openRO(ff, path, LOG);
         long addr = 0;
         long size = 0;
+        long dataStart = 0;
         long nativeBufs = 0;
         try {
             size = ff.length(openedFd);
             if (size < 0) {
                 throw CairoException.critical(ff.errno()).put("could not read CSV file size [path=").put(path).put(']');
             }
+            if (!fileIdentity.matchesStat(ff, openedFd, path, size, outDesc.getAddress())) {
+                throw TableReferenceOutOfDateException.of(path);
+            }
             if (size > 0) {
                 addr = TableUtils.mapRO(ff, openedFd, size, MemoryTag.MMAP_IMPORT);
                 ff.madvise(addr, size, Files.POSIX_MADV_SEQUENTIAL);
+                if (!fileIdentity.matchesPrefix(addr, size)) {
+                    throw TableReferenceOutOfDateException.of(path);
+                }
             }
+            dataStart = computeDataStart(addr, size);
             final long allocator = Unsafe.getNativeAllocator(MemoryTag.NATIVE_TEXT_PARSER_RSS, tracker);
             nativeBufs = CsvNativeDecoder.createBatchBuffers(
                     allocator,
@@ -200,7 +213,7 @@ final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
         this.mapAddr = addr;
         this.fileSize = size;
         this.buffersPtr = nativeBufs;
-        this.dataStartOffset = computeDataStart(addr, size);
+        this.dataStartOffset = dataStart;
         toTop();
     }
 
@@ -273,8 +286,17 @@ final class ReadCsvRecordCursor implements NoRandomAccessRecordCursor {
         if (!hasHeader) {
             return start;
         }
+        if (hasQuotes && ReadCsvFunctionFactory.hasMalformedHeaderQuote(addr, start, size, delimiter)) {
+            throw CairoException.nonCritical().put("unterminated quoted field in CSV header");
+        }
         final long nl = CsvNativeDecoder.findFirstUnquotedNewline(addr + start, size - start, false, hasQuotes);
-        return nl < 0 ? size : start + nl + 1;
+        if (nl < 0) {
+            if (hasQuotes && CsvNativeDecoder.scanQuoteParity(addr + start, size - start) != 0) {
+                throw CairoException.nonCritical().put("unterminated quoted field in CSV header");
+            }
+            return size;
+        }
+        return start + nl + 1;
     }
 
     private boolean loadNextBatch() {

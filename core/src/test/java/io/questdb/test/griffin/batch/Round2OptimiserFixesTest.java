@@ -1411,10 +1411,21 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
             TestUtils.assertEquals(p08Expected, runSql(QueryEngine.BATCH, p08Sql));
 
             // C1: BATCH implicit aggregation with lifted uncorrelated and correlated SELECT scalar subqueries.
+            execute("CREATE TABLE t_empty (k INT, v LONG)");
+            execute("CREATE TABLE tb (b BOOLEAN)");
+            execute("INSERT INTO tb VALUES (true), (false), (true)");
+            execute("CREATE TABLE tu (id INT, u UUID)");
+            execute("INSERT INTO tu VALUES (1, '11111111-1111-1111-1111-111111111111'), (2, '22222222-2222-2222-2222-222222222222'), (3, '33333333-3333-3333-3333-333333333333')");
+            execute("CREATE TABLE uc (uk INT, v INT)");
+            execute("INSERT INTO uc VALUES (0, 0), (1, 9)");
             TestUtils.assertEquals("""
                     s\tn
                     5\t4
                     """, runSql(QueryEngine.BATCH, "SELECT 1 + (SELECT max(a) FROM u) s, count() n FROM t"));
+            TestUtils.assertEquals("""
+                    s\tn
+                    5\t0
+                    """, runSql(QueryEngine.BATCH, "SELECT 1 + (SELECT max(a) FROM u) s, count() n FROM t_empty"));
             TestUtils.assertEquals("""
                     k\tc\tn
                     0\t8\t2
@@ -1435,6 +1446,63 @@ public class Round2OptimiserFixesTest extends AbstractCairoTest {
                     0\t5\t2
                     1\t6\t2
                     """, runSql(QueryEngine.BATCH, "SELECT k, k + 1 + (SELECT max(a) FROM u) s, count() n FROM t ORDER BY k"));
+            TestUtils.assertEquals("""
+                    s\tn
+                    1\t50
+                    2\t50
+                    """, runSql(QueryEngine.BATCH, "SELECT (x % 2) + (SELECT 1) s, count() n FROM long_sequence(100) ORDER BY s"));
+            // Correlated scalar subquery inside a comparison under implicit GROUP BY.
+            TestUtils.assertEquals("""
+                    k\teq\tn
+                    0\ttrue\t2
+                    1\tfalse\t2
+                    """, runSql(QueryEngine.BATCH, "SELECT k, k = (SELECT max(uc.v) FROM uc WHERE uc.uk = t.k) eq, count() n FROM t ORDER BY k"));
+            // Non-cursor comparison types (BOOLEAN, UUID) group by the exact boolean comparison result, not the raw column.
+            TestUtils.assertEquals("""
+                    eq\tn
+                    false\t1
+                    true\t2
+                    """, runSql(QueryEngine.BATCH, "SELECT b = (SELECT true) eq, count() n FROM tb ORDER BY eq"));
+            TestUtils.assertEquals("""
+                    eq\tn
+                    false\t3
+                    """, runSql(QueryEngine.BATCH, "SELECT u = (SELECT '00000000-0000-0000-0000-000000000000'::UUID) eq, count() n FROM tu"));
+            // Computed/cast non-literal operands of non-cursor types compared against cursor-supported scalar subqueries.
+            TestUtils.assertEquals("""
+                    eq\tn
+                    false\t2
+                    true\t2
+                    """, runSql(QueryEngine.BATCH, "SELECT k::DECIMAL(10, 2) = (SELECT 1) eq, count() n FROM t ORDER BY eq"));
+            TestUtils.assertEquals("""
+                    eq\tn
+                    false\t2
+                    true\t2
+                    """, runSql(QueryEngine.BATCH, "SELECT cast(k AS IPv4) = (SELECT '0.0.0.1'::IPv4) eq, count() n FROM t ORDER BY eq"));
+            TestUtils.assertEquals("""
+                    eq\tn
+                    false\t2
+                    true\t2
+                    """, runSql(QueryEngine.BATCH, "SELECT k::DATE = (SELECT 0L) eq, count() n FROM t ORDER BY eq"));
+            TestUtils.assertEquals("""
+                    eq\tn
+                    false\t4
+                    """, runSql(QueryEngine.BATCH, "SELECT concat('00000000-0000-0000-0000-00000000000', k)::UUID = (SELECT null) eq, count() n FROM t ORDER BY eq"));
+            // Subquery on LHS of IN under both implicit GROUP BY and plain SELECT.
+            TestUtils.assertEquals("""
+                    k\tm\tn
+                    0\tfalse\t2
+                    1\ttrue\t2
+                    """, runSql(QueryEngine.BATCH, "SELECT k, (SELECT max(uk) FROM uc) IN (2, k) m, count() n FROM t ORDER BY k"));
+            TestUtils.assertEquals("""
+                    k\tm
+                    0\tfalse
+                    0\tfalse
+                    1\ttrue
+                    1\ttrue
+                    """, runSql(QueryEngine.BATCH, "SELECT k, (SELECT max(uk) FROM uc) IN (2, k) m FROM t ORDER BY k"));
+            // SAMPLE BY stays on standard cursor comparison path.
+            final String sampleSubSql = "SELECT ts, k = (SELECT 1) p, count() n FROM ts_tbl SAMPLE BY 1d";
+            TestUtils.assertEquals(runSql(QueryEngine.LEGACY, sampleSubSql), runSql(QueryEngine.BATCH, sampleSubSql));
 
             // P1-51: empty static interval combined with timestamp filter must not fail after dead timestamp pruning.
             final String p151Sql = "SELECT k, count() n FROM ts_tbl WHERE v != v AND ts >= '2024-01-02' GROUP BY k";

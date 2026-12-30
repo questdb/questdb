@@ -519,7 +519,7 @@ final class JoinBinder implements Mutable {
         return null;
     }
 
-    private static boolean isAtMostOneRowSubquery(LogicalPlan root, @Nullable QueryModel model) {
+    static boolean isAtMostOneRowSubquery(LogicalPlan root, @Nullable QueryModel model) {
         if (LogicalPlans.isAtMostOneRow(root)) {
             return true;
         }

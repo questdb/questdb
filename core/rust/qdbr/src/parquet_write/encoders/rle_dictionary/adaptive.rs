@@ -50,8 +50,6 @@ use crate::parquet_write::util::bit_width;
 /// because dictionary page header overhead outweighs compression savings.
 pub const ADAPTIVE_MIN_ROWS: usize = 64;
 
-/// Number of evenly strided samples inspected in Stage 1 across the row group.
-/// 1024 samples cleanly separate medium-cardinality dictionary columns (both periodic
 /// Number of contiguous neighbor windows sampled in Stage 1.
 const PROBE_WINDOWS: usize = 8;
 

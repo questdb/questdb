@@ -398,7 +398,9 @@ final class BindScope implements Mutable {
         final IntIntHashMap columnMappings = new IntIntHashMap();
         // the plan key of each GROUP BY list position of a ROLLUP, CUBE or GROUPING SETS block, -1 for the SAMPLE BY bucket
         final IntList groupingKeyIndexes = new IntList();
+        final ObjList<ExpressionNode> deferredScalarExpressions = new ObjList<>();
         final ObjList<ExpressionNode> groupingNodes = new ObjList<>();
+        final ObjList<ExpressionNode> postGroupScalarExpressions = new ObjList<>();
         // the select column each name of havingAliases reads
         final ObjIntHashMap<ExpressionNode> havingAliasColumns = new ObjIntHashMap<>();
         // the names of the HAVING clause that read a select alias, in the order the clause resolves them
@@ -406,6 +408,8 @@ final class BindScope implements Mutable {
         // the column of the HAVING clause's projection that computes each select column, -1 for the others
         final IntList havingColumnIds = new IntList();
         final ObjList<ExpressionNode> nodes = new ObjList<>();
+        // for window-over-aggregate ORDER BY items rewritten directly to an aggregate/key output, its column id; -1 otherwise
+        final IntList orderColumnIds = new IntList();
         final ObjList<ExpressionNode> orderExpressions = new ObjList<>();
         final ObjObjHashMap<ExpressionNode, BoundExpression> projectionExpressions = new ObjObjHashMap<>();
         final IntList projectionIndexes = new IntList();
@@ -421,9 +425,12 @@ final class BindScope implements Mutable {
         public void clear() {
             clearNodes();
             columnMappings.clear();
+            deferredScalarExpressions.clear();
             groupingKeyIndexes.clear();
             groupingNodes.clear();
+            postGroupScalarExpressions.clear();
             clearHaving();
+            orderColumnIds.clear();
             orderExpressions.clear();
             projectionExpressions.clear();
             projectionIndexes.clear();
@@ -473,12 +480,15 @@ final class BindScope implements Mutable {
 
         void measure(Meter meter) {
             meter.of(columnMappings);
+            meter.of(deferredScalarExpressions);
             meter.of(groupingKeyIndexes);
             meter.of(groupingNodes);
+            meter.of(postGroupScalarExpressions);
             meter.of(havingAliasColumns);
             meter.of(havingAliases);
             meter.of(havingColumnIds);
             meter.of(nodes);
+            meter.of(orderColumnIds);
             meter.of(orderExpressions);
             meter.of(projectionExpressions);
             meter.of(projectionIndexes);

@@ -27,6 +27,9 @@ package io.questdb.griffin.bind;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.model.QueryModel;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
@@ -34,6 +37,7 @@ import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 /**
@@ -140,6 +144,57 @@ final class LateralBinder implements Mutable {
     OutputSchema correlationScope(OutputSchema output, CharSequence alias) {
         final OutputSchema scope = scopes.next();
         scope.addColumnsFrom(output, alias);
+        return scope;
+    }
+
+    /**
+     * The correlation scope for scalar sub-queries in the SELECT list of an aggregated block: exposes only the
+     * input columns that appear as grouping keys, under their underlying input column names and qualifiers
+     * (never SELECT output aliases or hidden aggregate/HAVING columns), mapped to the grouping's output column ids.
+     */
+    OutputSchema groupingCorrelationScope(GroupingPlan aggregate, @Nullable CharSequence sourceAlias) {
+        final OutputSchema scope = scopes.next();
+        final OutputSchema inputSchema = aggregate.getChild().getOutput();
+        final OutputSchema aggOutput = aggregate.getOutput();
+        final boolean hasQualifiers = inputSchema.hasColumnQualifiers();
+        final ObjList<BoundExpression> keys = aggregate.getGroupingExpressions();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final BoundExpression key = keys.getQuick(i);
+            if (key instanceof ColumnExpression col && !col.isCast()) {
+                boolean isDuplicate = false;
+                for (int j = 0; j < i; j++) {
+                    if (keys.getQuick(j) instanceof ColumnExpression prev
+                            && !prev.isCast()
+                            && prev.getColumnId() == col.getColumnId()) {
+                        isDuplicate = true;
+                        break;
+                    }
+                }
+                if (isDuplicate) {
+                    continue;
+                }
+                final int inIdx = inputSchema.getColumnIndexById(col.getColumnId());
+                if (inIdx >= 0) {
+                    final CharSequence name = inputSchema.getColumnName(inIdx);
+                    final CharSequence qualifier = hasQualifiers ? inputSchema.getColumnQualifier(inIdx) : sourceAlias;
+                    scope.add(
+                            aggOutput.getColumnId(i),
+                            name,
+                            aggOutput.getColumnType(i),
+                            aggOutput.getMetadata(i),
+                            true,
+                            qualifier
+                    );
+                    scope.setSymbolTableStatic(scope.getColumnCount() - 1, aggOutput.isSymbolTableStatic(i));
+                    if (hasQualifiers
+                            && qualifier != null
+                            && inputSchema.getColumnIndexQuiet(null, name, 0, name.length()) == OutputSchema.COLUMN_AMBIGUOUS) {
+                        // Preserve unqualified ambiguity from FROM when another table also exposes this name.
+                        scope.add(aggOutput.getColumnId(i), name, aggOutput.getColumnType(i), null, true, null);
+                    }
+                }
+            }
+        }
         return scope;
     }
 

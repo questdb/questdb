@@ -33,11 +33,15 @@ import io.questdb.cairo.read.FileTask;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.BufferOwner;
 import io.questdb.griffin.batch.RowRetention;
+import io.questdb.griffin.engine.functions.table.ParquetFooterCache;
+import io.questdb.griffin.engine.functions.table.ReadCsvFunctionFactory;
+import io.questdb.griffin.engine.functions.table.ReadCsvRecordCursorFactory;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.engine.table.csv.CsvNativeDecoder;
 import io.questdb.log.Log;
@@ -57,6 +61,7 @@ import io.questdb.std.str.Path;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Parallel SIMD batch scan for external CSV/TSV files ({@code read_csv()}).
@@ -85,12 +90,14 @@ public final class CsvMorselScan implements MorselScan {
     private final byte delimiter;
     private final long estimatedRowBytes;
     private final RecordCursorFactory factory;
+    private final ReadCsvRecordCursorFactory.FileIdentity fileIdentity;
     private final RecordMetadata fileMetadata;
     private final boolean hasHeader;
     private final boolean hasQuotes;
     private final ObjList<ReadChunkTask> inFlightChunks = new ObjList<>();
     private final boolean isDirectIo;
     private final boolean isExplicitIo;
+    private final AtomicInteger openReaders = new AtomicInteger();
     private final ExplicitReadWait openWait = new ExplicitReadWait();
     private final Path path;
     private final DirectIntList projColTypes;
@@ -125,6 +132,7 @@ public final class CsvMorselScan implements MorselScan {
     private @Nullable MappedFileOwner mappedOwner;
     private long nextDiskOffset;
     private @Nullable FileReadQueue queue;
+    private long statBuf;
     private @Nullable MemoryTracker tracker;
     private int waveChunkCount;
     private int waveGeneration;
@@ -141,6 +149,7 @@ public final class CsvMorselScan implements MorselScan {
             RecordMetadata fileMetadata,
             RecordMetadata projectedMetadata,
             @Nullable ObjList<PushdownFilterCondition> conditions,
+            ReadCsvRecordCursorFactory.FileIdentity fileIdentity,
             byte delimiter,
             boolean hasHeader,
             boolean hasQuotes,
@@ -153,6 +162,7 @@ public final class CsvMorselScan implements MorselScan {
         }
         this.configuration = configuration;
         this.factory = factory;
+        this.fileIdentity = fileIdentity;
         this.fileMetadata = fileMetadata;
         this.projectedMetadata = projectedMetadata;
         this.conditions = conditions;
@@ -212,6 +222,10 @@ public final class CsvMorselScan implements MorselScan {
                 failure = Misc.foldCleanupFailure(failure, th);
             }
             ioFile = null;
+        }
+        if (statBuf != 0) {
+            Unsafe.free(statBuf, ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TEXT_PARSER_RSS);
+            statBuf = 0;
         }
         failure = Misc.freeBestEffort(failure, projFileCols);
         failure = Misc.freeBestEffort(failure, projColTypes);
@@ -384,9 +398,9 @@ public final class CsvMorselScan implements MorselScan {
         }
         int ready = 0;
         long activeStart = waveRawStarts[0];
-        boolean inQuote = waveParities[0] != 0;
+        boolean isInQuote = waveParities[0] != 0;
         for (int i = 1; i < waveChunkCount; i++) {
-            final long nl = inQuote ? waveFirstOddNl[i] : waveFirstEvenNl[i];
+            final long nl = isInQuote ? waveFirstOddNl[i] : waveFirstEvenNl[i];
             if (nl >= 0) {
                 final long cut = waveRawStarts[i] + nl + 1;
                 waveReadyStarts[ready] = activeStart;
@@ -394,7 +408,7 @@ public final class CsvMorselScan implements MorselScan {
                 ready++;
                 activeStart = cut;
             }
-            inQuote ^= (waveParities[i] != 0);
+            isInQuote ^= (waveParities[i] != 0);
         }
         final long waveRawEnd = waveRawEnds[waveChunkCount - 1];
         final long waveEnd;
@@ -404,7 +418,7 @@ public final class CsvMorselScan implements MorselScan {
             final long tailNl = CsvNativeDecoder.findFirstUnquotedNewline(
                     mappedOwner.addr + waveRawEnd,
                     fileSize - waveRawEnd,
-                    inQuote,
+                    isInQuote,
                     hasQuotes
             );
             waveEnd = tailNl < 0 ? fileSize : waveRawEnd + tailNl + 1;
@@ -518,8 +532,17 @@ public final class CsvMorselScan implements MorselScan {
         if (!hasHeader) {
             return start;
         }
+        if (hasQuotes && ReadCsvFunctionFactory.hasMalformedHeaderQuote(mapAddr, start, fileSize, delimiter)) {
+            throw CairoException.nonCritical().put("unterminated quoted field in CSV header");
+        }
         final long nl = CsvNativeDecoder.findFirstUnquotedNewline(mapAddr + start, fileSize - start, false, hasQuotes);
-        return nl < 0 ? fileSize : start + nl + 1;
+        if (nl < 0) {
+            if (hasQuotes && CsvNativeDecoder.scanQuoteParity(mapAddr + start, fileSize - start) != 0) {
+                throw CairoException.nonCritical().put("unterminated quoted field in CSV header");
+            }
+            return fileSize;
+        }
+        return start + nl + 1;
     }
 
     private ReadyMorsel detachCarryAsMorsel() {
@@ -677,7 +700,7 @@ public final class CsvMorselScan implements MorselScan {
                         return false;
                     }
                     final long remainingBytes = fileSize - frontierOffset;
-                    final int activeReaders = Math.max(1, readers.size());
+                    final int activeReaders = Math.max(1, openReaders.get());
                     if (!hasQuotes || activeReaders <= 1 || remainingBytes <= chunkBytes) {
                         final long mapAddr = mappedOwner.addr;
                         final long chunkStart = frontierOffset;
@@ -747,7 +770,7 @@ public final class CsvMorselScan implements MorselScan {
                 if (ioFile != null) {
                     ioFile.closePath();
                 }
-                ioFile = new IoCsvFile(configuration.getFilesFacade(), openWait::wake);
+                ioFile = new IoCsvFile(configuration.getFilesFacade(), fileIdentity, openWait::wake);
                 final boolean isOpened = ioFile.open(path, isDirectIo, queue);
                 assert isOpened;
             }
@@ -778,6 +801,14 @@ public final class CsvMorselScan implements MorselScan {
         }
     }
 
+    void onReaderOpened() {
+        openReaders.incrementAndGet();
+    }
+
+    void onReaderReleased() {
+        openReaders.decrementAndGet();
+    }
+
     private void openMapped(SqlExecutionContext executionContext) {
         final SqlExecutionCircuitBreaker breaker = executionContext.getCircuitBreaker();
         breaker.statefulThrowExceptionIfTrippedTimeThrottled();
@@ -785,6 +816,9 @@ public final class CsvMorselScan implements MorselScan {
         tracker = executionContext.getMemoryTracker();
         configuration = executionContext.getCairoEngine().getConfiguration();
         final FilesFacade ff = configuration.getFilesFacade();
+        if (statBuf == 0) {
+            statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TEXT_PARSER_RSS);
+        }
         final long fd = TableUtils.openRO(ff, path.$(), LOG);
         long addr = 0;
         long size = 0;
@@ -793,9 +827,15 @@ public final class CsvMorselScan implements MorselScan {
             if (size < 0) {
                 throw CairoException.critical(ff.errno()).put("could not read CSV file size [path=").put(path).put(']');
             }
+            if (!fileIdentity.matchesStat(ff, fd, path.$(), size, statBuf)) {
+                throw TableReferenceOutOfDateException.of(path);
+            }
             if (size > 0) {
                 addr = TableUtils.mapRO(ff, fd, size, MemoryTag.MMAP_IMPORT);
                 ff.madvise(addr, size, Files.POSIX_MADV_SEQUENTIAL);
+                if (!fileIdentity.matchesPrefix(addr, size)) {
+                    throw TableReferenceOutOfDateException.of(path);
+                }
             }
         } catch (Throwable th) {
             if (addr != 0) {
@@ -837,6 +877,9 @@ public final class CsvMorselScan implements MorselScan {
         }
 
         if (!isHeaderSkipped) {
+            if (hasQuotes && ReadCsvFunctionFactory.hasMalformedHeaderQuote(bufAddr, offset, bytesRead, delimiter, isCarryInQuote)) {
+                throw CairoException.nonCritical().put("unterminated quoted field in CSV header");
+            }
             final long nl = CsvNativeDecoder.findFirstUnquotedNewline(
                     bufAddr + offset,
                     bytesRead - offset,
@@ -847,6 +890,9 @@ public final class CsvMorselScan implements MorselScan {
                 if (hasQuotes) {
                     final boolean hasOddQuotes = CsvNativeDecoder.scanQuoteParity(bufAddr + offset, bytesRead - offset) != 0;
                     isCarryInQuote ^= hasOddQuotes;
+                    if (isLastChunk && isCarryInQuote) {
+                        throw CairoException.nonCritical().put("unterminated quoted field in CSV header");
+                    }
                 }
                 return false;
             }
@@ -1086,6 +1132,7 @@ public final class CsvMorselScan implements MorselScan {
      */
     private static final class IoCsvFile {
         private final FilesFacade ff;
+        private final ReadCsvRecordCursorFactory.FileIdentity fileIdentity;
         private final Runnable listener;
         private final OpenTask openTask = new OpenTask();
         private final Path path = new Path();
@@ -1096,10 +1143,14 @@ public final class CsvMorselScan implements MorselScan {
         private boolean isDirect;
         private boolean isHandedOff;
         private @Nullable FileReadQueue openQueue;
+        private long prefixBufCap;
+        private long prefixRawBuf;
         private int references;
+        private long statBuf;
 
-        IoCsvFile(FilesFacade ff, Runnable listener) {
+        IoCsvFile(FilesFacade ff, ReadCsvRecordCursorFactory.FileIdentity fileIdentity, Runnable listener) {
             this.ff = ff;
+            this.fileIdentity = fileIdentity;
             this.listener = listener;
         }
 
@@ -1116,6 +1167,7 @@ public final class CsvMorselScan implements MorselScan {
         synchronized void closePath() {
             isClosing = true;
             if (!isHandedOff && references == 0 && openQueue == null) {
+                freeScratchBuffers();
                 Misc.free(path);
             }
         }
@@ -1188,9 +1240,22 @@ public final class CsvMorselScan implements MorselScan {
                         .put("could not close CSV file [path=").put(path).put(", fd=").put(closed).put(']');
             }
             if (isClosing) {
+                freeScratchBuffers();
                 Misc.free(path);
             }
             return err;
+        }
+
+        private void freeScratchBuffers() {
+            if (statBuf != 0) {
+                Unsafe.free(statBuf, ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TEXT_PARSER_RSS);
+                statBuf = 0;
+            }
+            if (prefixRawBuf != 0) {
+                Unsafe.free(prefixRawBuf, prefixBufCap, MemoryTag.NATIVE_TEXT_PARSER_RSS);
+                prefixRawBuf = 0;
+                prefixBufCap = 0;
+            }
         }
 
         private final class OpenTask extends FileTask {
@@ -1231,6 +1296,36 @@ public final class CsvMorselScan implements MorselScan {
                     if (size < 0) {
                         throw CairoException.critical(ff.errno())
                                 .put("could not read CSV file size [path=").put(path).put(']');
+                    }
+                    if (statBuf == 0) {
+                        statBuf = Unsafe.malloc(ParquetFooterCache.FILE_IDENTITY_BYTES, MemoryTag.NATIVE_TEXT_PARSER_RSS);
+                    }
+                    if (!fileIdentity.matchesStat(ff, openedFd, lpsz, size, statBuf)) {
+                        throw TableReferenceOutOfDateException.of(path);
+                    }
+                    if (size > 0) {
+                        final long wantPrefix = Math.min(size, ReadCsvRecordCursorFactory.FileIdentity.PREFIX_HASH_BYTES);
+                        final long align = isDirect ? Files.DIRECT_IO_ALIGNMENT : Long.BYTES;
+                        final long readLen = align > 1 ? ((wantPrefix + align - 1) & -align) : wantPrefix;
+                        final long needCap = readLen + align;
+                        if (prefixRawBuf == 0 || prefixBufCap < needCap) {
+                            if (prefixRawBuf != 0) {
+                                Unsafe.free(prefixRawBuf, prefixBufCap, MemoryTag.NATIVE_TEXT_PARSER_RSS);
+                                prefixRawBuf = 0;
+                                prefixBufCap = 0;
+                            }
+                            prefixRawBuf = Unsafe.malloc(needCap, MemoryTag.NATIVE_TEXT_PARSER_RSS);
+                            prefixBufCap = needCap;
+                        }
+                        final long alignedPrefix = align > 1 ? ((prefixRawBuf + align - 1) & -align) : prefixRawBuf;
+                        final long bytesRead = ff.read(openedFd, alignedPrefix, readLen, 0);
+                        if (bytesRead < 0) {
+                            throw CairoException.critical(ff.errno())
+                                    .put("could not read CSV prefix [path=").put(path).put(']');
+                        }
+                        if (bytesRead < wantPrefix || !fileIdentity.matchesPrefix(alignedPrefix, wantPrefix)) {
+                            throw TableReferenceOutOfDateException.of(path);
+                        }
                     }
                     fd = openedFd;
                     fileSize = size;

@@ -37,9 +37,16 @@ import io.questdb.griffin.batch.scan.CsvMorselScan;
 import io.questdb.griffin.batch.scan.MorselScan;
 import io.questdb.griffin.batch.scan.ReadPathPolicy;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
+import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
+import io.questdb.std.Hash;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.Transient;
+import io.questdb.std.Unsafe;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import org.jetbrains.annotations.Nullable;
 
@@ -53,6 +60,7 @@ public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory i
     private final long dataStartOffset;
     private final byte delimiter;
     private final long estimatedRowBytes;
+    private final FileIdentity fileIdentity;
     private final RecordMetadata fileMetadata;
     private final boolean hasHeader;
     private final boolean hasQuotes;
@@ -62,6 +70,7 @@ public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory i
     public ReadCsvRecordCursorFactory(
             @Transient Path path,
             RecordMetadata fileMetadata,
+            FileIdentity fileIdentity,
             byte delimiter,
             boolean hasHeader,
             boolean hasQuotes,
@@ -71,6 +80,7 @@ public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory i
         super(fileMetadata);
         this.path = new Path().of(path);
         this.fileMetadata = fileMetadata;
+        this.fileIdentity = fileIdentity;
         this.delimiter = delimiter;
         this.hasHeader = hasHeader;
         this.hasQuotes = hasQuotes;
@@ -96,6 +106,7 @@ public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory i
                     configuration.getFilesFacade(),
                     fileMetadata,
                     getMetadata(),
+                    fileIdentity,
                     delimiter,
                     hasHeader,
                     hasQuotes
@@ -138,6 +149,7 @@ public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory i
                 fileMetadata,
                 metadata,
                 conditions,
+                fileIdentity,
                 delimiter,
                 hasHeader,
                 hasQuotes,
@@ -157,6 +169,7 @@ public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory i
                 fileMetadata,
                 metadata,
                 conditions,
+                fileIdentity,
                 delimiter,
                 hasHeader,
                 hasQuotes,
@@ -217,5 +230,115 @@ public class ReadCsvRecordCursorFactory extends ProjectableRecordCursorFactory i
         }
         final String hex = Integer.toHexString(b);
         return hex.length() == 1 ? "\\x0" + hex : "\\x" + hex;
+    }
+
+    /**
+     * Snapshot of a CSV file's OS identity (device, inode, size, mtime, ctime) and prefix content
+     * fingerprint captured at compile time so cached plans detect replaced or modified files on
+     * subsequent opens — including same-size in-place overwrites and same-tick renames — and
+     * trigger plan recompilation via {@code TableReferenceOutOfDateException}.
+     */
+    public static final class FileIdentity {
+        public static final int PREFIX_HASH_BYTES = 4096;
+
+        private final long ctimeNsec;
+        private final long ctimeSec;
+        private final long dev;
+        private final boolean hasStat;
+        private final long ino;
+        private final long lastModifiedMillis;
+        private final long mtimeNsec;
+        private final long mtimeSec;
+        private final long prefixHash;
+        private final long size;
+
+        public static FileIdentity capture(
+                FilesFacade ff,
+                long fd,
+                LPSZ path,
+                long fileSize,
+                long statBuf,
+                long prefixAddr,
+                long prefixLen
+        ) {
+            final long hash = prefixLen > 0 && prefixAddr != 0
+                    ? Hash.hashMem64(prefixAddr, Math.min(prefixLen, PREFIX_HASH_BYTES))
+                    : 0L;
+            if (!Os.isWindows() && ff.isCachingSafe() && statBuf != 0
+                    && ParquetFooterCache.fstatFileIdentity(Files.toOsFd(fd), statBuf) == 0) {
+                final long statSize = Unsafe.getLong(statBuf + 2L * Long.BYTES);
+                if (statSize == fileSize) {
+                    return new FileIdentity(
+                            Unsafe.getLong(statBuf),
+                            Unsafe.getLong(statBuf + Long.BYTES),
+                            statSize,
+                            Unsafe.getLong(statBuf + 3L * Long.BYTES),
+                            Unsafe.getLong(statBuf + 4L * Long.BYTES),
+                            Unsafe.getLong(statBuf + 5L * Long.BYTES),
+                            Unsafe.getLong(statBuf + 6L * Long.BYTES),
+                            -1L,
+                            hash,
+                            true
+                    );
+                }
+            }
+            return new FileIdentity(0, 0, fileSize, 0, 0, 0, 0, ff.getLastModified(path), hash, false);
+        }
+
+        private FileIdentity(
+                long dev,
+                long ino,
+                long size,
+                long mtimeSec,
+                long mtimeNsec,
+                long ctimeSec,
+                long ctimeNsec,
+                long lastModifiedMillis,
+                long prefixHash,
+                boolean hasStat
+        ) {
+            this.dev = dev;
+            this.ino = ino;
+            this.size = size;
+            this.mtimeSec = mtimeSec;
+            this.mtimeNsec = mtimeNsec;
+            this.ctimeSec = ctimeSec;
+            this.ctimeNsec = ctimeNsec;
+            this.lastModifiedMillis = lastModifiedMillis;
+            this.prefixHash = prefixHash;
+            this.hasStat = hasStat;
+        }
+
+        public boolean matchesPrefix(long prefixAddr, long availableLen) {
+            final long want = Math.min(size, PREFIX_HASH_BYTES);
+            if (want == 0) {
+                return true;
+            }
+            if (prefixAddr == 0 || availableLen < want) {
+                return false;
+            }
+            return Hash.hashMem64(prefixAddr, want) == prefixHash;
+        }
+
+        public boolean matchesStat(FilesFacade ff, long fd, LPSZ path, long currentSize, long statBuf) {
+            if (currentSize != size) {
+                return false;
+            }
+            if (hasStat) {
+                if (Os.isWindows() || !ff.isCachingSafe() || statBuf == 0
+                        || ParquetFooterCache.fstatFileIdentity(Files.toOsFd(fd), statBuf) != 0) {
+                    return false;
+                }
+                return Unsafe.getLong(statBuf) == dev
+                        && Unsafe.getLong(statBuf + Long.BYTES) == ino
+                        && Unsafe.getLong(statBuf + 2L * Long.BYTES) == size
+                        && Unsafe.getLong(statBuf + 3L * Long.BYTES) == mtimeSec
+                        && Unsafe.getLong(statBuf + 4L * Long.BYTES) == mtimeNsec
+                        && Unsafe.getLong(statBuf + 5L * Long.BYTES) == ctimeSec
+                        && Unsafe.getLong(statBuf + 6L * Long.BYTES) == ctimeNsec;
+            }
+            final long currentLastModified = ff.getLastModified(path);
+            return lastModifiedMillis >= 0 && currentLastModified == lastModifiedMillis;
+        }
     }
 }

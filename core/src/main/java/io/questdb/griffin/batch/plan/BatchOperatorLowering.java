@@ -455,9 +455,9 @@ public final class BatchOperatorLowering {
         return scan != null && PlanRules.predicateScan(filter) == scan;
     }
 
-    /** Whether a table writer reads the rows of the projection. */
+    /** Whether a table writer reads the rows of the projection directly without a tail-copying LIMIT in between. */
     private boolean isTableResult(ProjectPlan project) {
-        return generator.isTableWriterResult && generator.feedsResult(project);
+        return generator.isTableWriterResult && generator.feedsResultDirect(project);
     }
 
     /**

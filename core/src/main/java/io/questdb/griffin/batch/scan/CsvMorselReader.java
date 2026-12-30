@@ -71,6 +71,7 @@ final class CsvMorselReader implements MorselReader, LateFilterSource {
     private long claimedEnd;
     private long claimedInputAddr;
     private boolean isClaimedEof;
+    private boolean isOpen;
     private @Nullable BufferOwner claimedOwner;
     private @Nullable SqlExecutionContext context;
     private long cursorOffset;
@@ -95,6 +96,10 @@ final class CsvMorselReader implements MorselReader, LateFilterSource {
 
     @Override
     public void beginOpen(BatchOpen batchOpen) throws SqlException {
+        if (!isOpen) {
+            isOpen = true;
+            scan.onReaderOpened();
+        }
         context = batchOpen.getExecutionContext();
         circuitBreaker = context.getCircuitBreaker();
         tracker = context.getMemoryTracker();
@@ -261,6 +266,10 @@ final class CsvMorselReader implements MorselReader, LateFilterSource {
 
     @Override
     public @Nullable Throwable release(@Nullable Throwable failure) {
+        if (isOpen) {
+            isOpen = false;
+            scan.onReaderReleased();
+        }
         failure = releaseActiveAndClaimed(failure);
         failure = storages.release(failure);
         try {
