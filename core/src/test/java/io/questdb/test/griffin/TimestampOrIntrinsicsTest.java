@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.test.TestTimestampDriftFactory;
+import io.questdb.std.Chars;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.Micros;
@@ -51,6 +52,10 @@ import org.junit.Test;
  */
 public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
     private static final long DRIFT_STEP_MICROS = Micros.HOUR_MICROS;
+    // Non-constant false predicate with no timestamp reference: OrFunctionFactory.bindCall folds
+    // literal `OR false` away, whereas `now() < now()` stays a runtime-constant OR branch and
+    // forces IntervalExtractor to fall back to a full scan.
+    private static final String FULL_SCAN_ORACLE_DISJUNCT = "now() < now()";
 
     @Override
     @Before
@@ -77,21 +82,41 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                         (8, '2024-01-31T13:00:00.000000Z')
                     """);
 
-            assertSqlCursors(
+            final String dateaddGtOracle = "SELECT v, dateadd('M', 1, ts) x FROM t WHERE dateadd('M', 1, ts) > '2023-12-05T13:00:00' OR " + FULL_SCAN_ORACLE_DISJUNCT;
+            assertMatchesOracle(
                     "SELECT v, dateadd('M', 1, ts) x FROM t WHERE dateadd('M', 1, ts) > '2023-12-05T13:00:00'",
-                    "SELECT v, x FROM (SELECT v, dateadd('M', 1, ts) x FROM t) WHERE x > '2023-12-05T13:00:00'"
+                    dateaddGtOracle
             );
-            assertSqlCursors(
+            assertMatchesOracle(
+                    "SELECT v, x FROM (SELECT v, dateadd('M', 1, ts) x FROM t) WHERE x > '2023-12-05T13:00:00'",
+                    dateaddGtOracle
+            );
+            final String dateaddOrOracle = "SELECT v, dateadd('M', 1, ts) x FROM t WHERE (dateadd('M', 1, ts) > '2023-12-05T13:00:00' OR dateadd('M', 1, ts) < '2023-12-01') OR " + FULL_SCAN_ORACLE_DISJUNCT;
+            assertMatchesOracle(
                     "SELECT v, dateadd('M', 1, ts) x FROM t WHERE dateadd('M', 1, ts) > '2023-12-05T13:00:00' OR dateadd('M', 1, ts) < '2023-12-01'",
-                    "SELECT v, x FROM (SELECT v, dateadd('M', 1, ts) x FROM t) WHERE x > '2023-12-05T13:00:00' OR x < '2023-12-01'"
+                    dateaddOrOracle
             );
-            assertSqlCursors(
+            assertMatchesOracle(
+                    "SELECT v, x FROM (SELECT v, dateadd('M', 1, ts) x FROM t) WHERE x > '2023-12-05T13:00:00' OR x < '2023-12-01'",
+                    dateaddOrOracle
+            );
+            final String andOffsetGtOracle = "SELECT v, ts FROM t WHERE dateadd('M', -1, ts) > '2023-12-05T13:00:00' OR " + FULL_SCAN_ORACLE_DISJUNCT;
+            assertMatchesOracle(
                     "SELECT v, ts FROM t WHERE dateadd('M', -1, ts) > '2023-12-05T13:00:00'",
-                    "SELECT v, ts FROM t WHERE and_offset(ts > '2023-12-05T13:00:00', 'M', 1)"
+                    andOffsetGtOracle
             );
-            assertSqlCursors(
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t WHERE and_offset(ts > '2023-12-05T13:00:00', 'M', 1)",
+                    andOffsetGtOracle
+            );
+            final String andOffsetOrOracle = "SELECT v, ts FROM t WHERE (dateadd('M', -1, ts) > '2023-12-05T13:00:00' OR ts < '2023-11-01') OR " + FULL_SCAN_ORACLE_DISJUNCT;
+            assertMatchesOracle(
                     "SELECT v, ts FROM t WHERE dateadd('M', -1, ts) > '2023-12-05T13:00:00' OR ts < '2023-11-01'",
-                    "SELECT v, ts FROM t WHERE and_offset(ts > '2023-12-05T13:00:00', 'M', 1) OR ts < '2023-11-01'"
+                    andOffsetOrOracle
+            );
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t WHERE and_offset(ts > '2023-12-05T13:00:00', 'M', 1) OR ts < '2023-11-01'",
+                    andOffsetOrOracle
             );
             assertQuery("SELECT v, ts FROM t WHERE and_offset(ts > '2023-12-05T13:00:00', 'M', 1) OR ts < '2023-11-01'")
                     .noLeakCheck()
@@ -142,13 +167,13 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
             // Calendar non-injective 'M' dateadd over OR -> widened pruning + rebuilt residual matches oracle
             assertMatchesOracle(
                     "SELECT shifted, sym, v FROM (SELECT dateadd('M', 1, ts) AS shifted, sym, v FROM t) WHERE shifted IN '2024-02-01' OR shifted IN '2024-02-05'",
-                    "SELECT shifted, sym, v FROM (SELECT dateadd('M', 1, ts) AS shifted, sym, v FROM t) WHERE (shifted IN '2024-02-01' OR shifted IN '2024-02-05') OR false"
+                    "SELECT shifted, sym, v FROM (SELECT dateadd('M', 1, ts) AS shifted, sym, v FROM t) WHERE (shifted IN '2024-02-01' OR shifted IN '2024-02-05') OR " + FULL_SCAN_ORACLE_DISJUNCT
             );
 
             // Range + BETWEEN inside and_offset over OR
             assertMatchesOracle(
                     "SELECT shifted, v FROM (SELECT dateadd('h', -1, ts) AS shifted, v FROM t) WHERE (shifted >= '2024-01-01T10:00:00Z' AND shifted <= '2024-01-02T23:00:00Z') OR shifted BETWEEN '2024-01-05T00:00:00Z' AND '2024-01-06T23:00:00Z'",
-                    "SELECT shifted, v FROM (SELECT dateadd('h', -1, ts) AS shifted, v FROM t) WHERE ((shifted >= '2024-01-01T10:00:00Z' AND shifted <= '2024-01-02T23:00:00Z') OR shifted BETWEEN '2024-01-05T00:00:00Z' AND '2024-01-06T23:00:00Z') OR false"
+                    "SELECT shifted, v FROM (SELECT dateadd('h', -1, ts) AS shifted, v FROM t) WHERE ((shifted >= '2024-01-01T10:00:00Z' AND shifted <= '2024-01-02T23:00:00Z') OR shifted BETWEEN '2024-01-05T00:00:00Z' AND '2024-01-06T23:00:00Z') OR " + FULL_SCAN_ORACLE_DISJUNCT
             );
         });
     }
@@ -901,7 +926,7 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
             // Covering index (count on indexed symbol + OR timestamp)
             assertMatchesOracle(
                     "SELECT count() FROM idx_t WHERE sym = 'A' AND (ts IN '2024-01-01' OR ts IN '2024-01-05')",
-                    "SELECT count() FROM idx_t WHERE (sym = 'A' AND (ts IN '2024-01-01' OR ts IN '2024-01-05')) OR false"
+                    "SELECT count() FROM idx_t WHERE (sym = 'A' AND (ts IN '2024-01-01' OR ts IN '2024-01-05')) OR " + FULL_SCAN_ORACLE_DISJUNCT
             );
 
             // Indexed symbol INSIDE OR must NOT be hoisted to top-level keyColumn
@@ -933,11 +958,11 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                             """,
                     """
                             SELECT m.v, sum(s.px) total
-                            FROM (SELECT sym, v, ts FROM idx_t WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false) m
+                            FROM (SELECT sym, v, ts FROM idx_t WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR %s) m
                             WINDOW JOIN slave_t s
                                 ON m.sym = s.sym
                                 RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING
-                            """
+                            """.formatted(FULL_SCAN_ORACLE_DISJUNCT)
             );
         });
     }
@@ -986,10 +1011,19 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                         .withPlanContaining("Interval forward scan on: t")
                         .returns("v\tts\n");
 
-                assertSqlCursors(
-                        "SELECT v, ts FROM t WHERE ts < $1 OR ts > $2",
-                        "SELECT v, ts FROM t WHERE ts NOT IN $5 AND (ts < $1 OR ts > $2)"
-                );
+                assertQuery("SELECT v, ts FROM t WHERE ts NOT IN $5 AND (ts < $1 OR ts > $2)")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: t")
+                        .returns("""
+                                v\tts
+                                1\t2024-01-01T00:00:00.000000Z
+                                2\t2024-01-01T12:00:00.000000Z
+                                10\t2024-01-05T12:00:00.000000Z
+                                11\t2024-01-06T00:00:00.000000Z
+                                12\t2024-01-06T12:00:00.000000Z
+                                """);
+                assertMatchesOracleOn("t", "ts NOT IN $5 AND (ts < $1 OR ts > $2)");
             }
             bindVariableService.clear();
             bindVariableService.setTimestamp(0, t2);
@@ -1794,6 +1828,8 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                     RecordCursorFactory f2 = select(notBetweenNowSql);
                     RecordCursorFactory o2 = select(notBetweenNowOracle)
             ) {
+                assertOracleHasNoIntervalScan(o1, notEqNowOracle);
+                assertOracleHasNoIntervalScan(o2, notBetweenNowOracle);
                 final long[] nows = {t1, t3, t5};
                 final long[][] binds = {{t4, t3}, {t2, t3}, {tNull, t3}, {t4, tNull}, {tNull, tNull}};
                 for (long nowTs : nows) {
@@ -1823,6 +1859,8 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                     RecordCursorFactory fNotIn = select(notInStrSql);
                     RecordCursorFactory oNotIn = select(notInStrOracle)
             ) {
+                assertOracleHasNoIntervalScan(oIn, inStrOracle);
+                assertOracleHasNoIntervalScan(oNotIn, notInStrOracle);
                 final String[] strIntervals = {"2024-01-02", "2024-01-01;2d", "2024-01-01#Tue", "2024-01-06#workday", null};
                 final long[] rhsValues = {t5, t2, tNull};
                 for (String s : strIntervals) {
@@ -1878,6 +1916,7 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                     RecordCursorFactory f = select(notInTodaySql);
                     RecordCursorFactory o = select(notInTodayOracle)
             ) {
+                assertOracleHasNoIntervalScan(o, notInTodayOracle);
                 for (long nowTs : new long[]{t1, t2, t5}) {
                     setCurrentMicros(nowTs);
                     assertCompiledFactoriesEqual(o, f);
@@ -2054,7 +2093,7 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
             assertMatchesOracleOn("t", tautologyBranch + " OR (ts = '2024-01-05T00:00:00.000000Z' AND sym = 'A')");
             assertSameCompileFailure(
                     "SELECT v, ts FROM t WHERE " + tautologyBranch + " OR (ts = '2024-01-05T00:00:00.000000Z' AND no_such_col = 1)",
-                    "SELECT v, ts FROM t WHERE (" + tautologyBranch + " OR (ts = '2024-01-05T00:00:00.000000Z' AND no_such_col = 1)) OR false"
+                    "SELECT v, ts FROM t WHERE " + tautologyBranch.replace("ts", "nts") + " OR (nts = '2024-01-05T00:00:00.000000Z' AND no_such_col = 1)"
             );
 
             // 4. Exact and superset branches before tautology branch
@@ -2068,7 +2107,7 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
             );
             assertSameCompileFailure(
                     "SELECT v, ts FROM t WHERE (ts = '2024-01-05T00:00:00.000000Z' AND no_such_col = 1) OR " + tautologyBranch,
-                    "SELECT v, ts FROM t WHERE ((ts = '2024-01-05T00:00:00.000000Z' AND no_such_col = 1) OR " + tautologyBranch + ") OR false"
+                    "SELECT v, ts FROM t WHERE (nts = '2024-01-05T00:00:00.000000Z' AND no_such_col = 1) OR " + tautologyBranch.replace("ts", "nts")
             );
         });
     }
@@ -2459,6 +2498,7 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                         RecordCursorFactory actual = select(subqueryMonotonicQueries[q]);
                         RecordCursorFactory oracle = select(subqueryOracleQueries[q])
                 ) {
+                    assertOracleHasNoIntervalScan(oracle, subqueryOracleQueries[q]);
                     // First open with both OR binds NULL -> AndExpr short-circuits
                     assertCompiledFactoriesEqual(oracle, actual);
 
@@ -2518,25 +2558,22 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                     """;
             final String driftOracleSql = """
                     SELECT v, ts FROM t
-                    WHERE (ts >= '2024-01-05T00:00:00.000000Z' AND sym = 'A')
-                       OR (ts IN '2024-01-01' AND sym = 'B')
-                    """;
+                    WHERE ((ts >= '2024-01-05T00:00:00.000000Z' AND sym = 'A')
+                       OR (ts IN '2024-01-01' AND sym = 'B'))
+                       OR %s
+                    """.formatted(FULL_SCAN_ORACLE_DISJUNCT);
             assertQuery(driftMixedSql)
                     .noLeakCheck()
                     .assertsPlanContaining("Interval forward scan on: t", "scalar_subquery_bound");
 
-            // Verify exact result matches frozen first-evaluation oracle AND opens subquery exactly once
+            // Verify exact result matches frozen first-evaluation full-scan oracle AND opens subquery exactly once
             try (
                     RecordCursorFactory oracle = select(driftOracleSql);
                     RecordCursorFactory factory = select(driftMixedSql)
             ) {
+                assertOracleHasNoIntervalScan(oracle, driftOracleSql);
                 TestTimestampDriftFactory.OPENS.set(0);
-                try (
-                        RecordCursor expected = oracle.getCursor(sqlExecutionContext);
-                        RecordCursor actual = factory.getCursor(sqlExecutionContext)
-                ) {
-                    TestUtils.assertEquals(expected, oracle.getMetadata(), actual, factory.getMetadata(), false);
-                }
+                assertCompiledFactoriesEqual(oracle, factory);
                 Assert.assertEquals("subquery must be opened exactly once per execution", 1, TestTimestampDriftFactory.OPENS.get());
             }
 
@@ -2570,13 +2607,13 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                     .assertsPlanContaining("Frame forward scan on: t");
             assertMatchesOracle(
                     "SELECT v, ts FROM t WHERE (ts >= (SELECT max(ts) FROM b) AND sym = 'A') OR (ts = ts + v)",
-                    "SELECT v, ts FROM t WHERE ((ts >= (SELECT max(ts) FROM b) AND sym = 'A') OR (ts = ts + v)) OR false"
+                    "SELECT v, ts FROM t WHERE ((ts >= (SELECT max(ts) FROM b) AND sym = 'A') OR (ts = ts + v)) OR " + FULL_SCAN_ORACLE_DISJUNCT
             );
 
             // 5. Empty branch after shared subquery inside AND branch rolls back holder cleanly
             assertMatchesOracle(
                     "SELECT v, ts FROM t WHERE (ts >= (SELECT max(ts) FROM b) AND ts > '2024-01-09' AND ts < '2024-01-08' AND sym = 'A') OR (ts IN '2024-01-01' AND sym = 'B')",
-                    "SELECT v, ts FROM t WHERE ((ts >= (SELECT max(ts) FROM b) AND ts > '2024-01-09' AND ts < '2024-01-08' AND sym = 'A') OR (ts IN '2024-01-01' AND sym = 'B')) OR false"
+                    "SELECT v, ts FROM t WHERE ((ts >= (SELECT max(ts) FROM b) AND ts > '2024-01-09' AND ts < '2024-01-08' AND sym = 'A') OR (ts IN '2024-01-01' AND sym = 'B')) OR " + FULL_SCAN_ORACLE_DISJUNCT
             );
 
             // 6. Copied join filter (isScanFilterCopy): scalar subquery inside OR in join filter stays safe
@@ -2593,8 +2630,8 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                             SELECT l.v, r.k
                             FROM t l
                             JOIN j_rhs r ON l.sym = r.sym AND l.ts = r.ts
-                            WHERE (l.ts = (SELECT max(ts) FROM b) OR l.ts IN '2024-01-01') OR false
-                            """
+                            WHERE (l.ts = (SELECT max(ts) FROM b) OR l.ts IN '2024-01-01') OR %s
+                            """.formatted(FULL_SCAN_ORACLE_DISJUNCT)
             );
 
             // 7. Deep nested speculative subqueries (> MAX_SPECULATIVE_SCALAR_BOUND_DEPTH = 4) stay bounded and exact
@@ -2611,7 +2648,10 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                         ) OR ts IN '2024-01-06'
                     ) OR ts IN '2024-01-01'
                     """;
-            assertMatchesOracle(deepSub, "SELECT v, ts FROM t WHERE ts IN '2024-01-01' OR ts = '2024-01-06T12:00:00.000000Z'");
+            assertMatchesOracle(
+                    deepSub,
+                    "SELECT v, ts FROM t WHERE (ts IN '2024-01-01' OR ts = '2024-01-06T12:00:00.000000Z') OR " + FULL_SCAN_ORACLE_DISJUNCT
+            );
         });
     }
 
@@ -2741,6 +2781,7 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                     RecordCursorFactory actual = select(fullDomainOrSql);
                     RecordCursorFactory oracle = select(fullDomainOrOracle)
             ) {
+                assertOracleHasNoIntervalScan(oracle, fullDomainOrOracle);
                 assertCompiledFactoriesEqual(oracle, actual);
                 execute("TRUNCATE TABLE sub");
                 execute("INSERT INTO sub VALUES ('2024-01-06T00:00:00.000000Z')");
@@ -2783,9 +2824,9 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                     """;
             final String nestedSubOracle = """
                     SELECT v, ts FROM t
-                    WHERE (nts >= (SELECT max(ts) FROM idx_sub WHERE sym = 'X' AND (ts IN '2024-01-02' OR ts IN '2024-01-04')) AND sym = 'A')
+                    WHERE (nts >= (SELECT max(ts) FROM idx_sub WHERE (sym = 'X' AND (ts IN '2024-01-02' OR ts IN '2024-01-04')) OR %s) AND sym = 'A')
                        OR (nts IN '2024-01-01' AND sym = 'B')
-                    """;
+                    """.formatted(FULL_SCAN_ORACLE_DISJUNCT);
             assertMatchesOracle(nestedSubSql, nestedSubOracle);
             assertQuery(nestedSubSql)
                     .noLeakCheck()
@@ -2862,7 +2903,7 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
             assertMatchesOracleOn("comp_t", "ts IN '2024-01-01' OR (ts >= '2024-01-02T04:55:00Z' AND ts <= '2024-01-02T05:10:00Z') OR ts IN '2024-01-05'");
             assertMatchesOracle(
                     "SELECT v, ts FROM comp_t WHERE ts IN '2024-01-02' OR ts IN '2024-01-05' ORDER BY ts DESC",
-                    "SELECT v, ts FROM comp_t WHERE (ts IN '2024-01-02' OR ts IN '2024-01-05') OR false ORDER BY ts DESC"
+                    "SELECT v, ts FROM comp_t WHERE (ts IN '2024-01-02' OR ts IN '2024-01-05') OR " + FULL_SCAN_ORACLE_DISJUNCT + " ORDER BY ts DESC"
             );
 
             // 2. Split partitions + Parquet partitions
@@ -2886,11 +2927,11 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
             assertMatchesOracleOn("stor_t", "(ts >= '2024-01-02T08:55:00Z' AND ts <= '2024-01-02T09:10:00Z') OR (ts IN '2024-01-06' AND sym = 'B')");
             assertMatchesOracle(
                     "SELECT count() FROM stor_t WHERE ts IN '2024-01-02' OR ts IN '2024-01-05'",
-                    "SELECT count() FROM stor_t WHERE (ts IN '2024-01-02' OR ts IN '2024-01-05') OR false"
+                    "SELECT count() FROM stor_t WHERE (ts IN '2024-01-02' OR ts IN '2024-01-05') OR " + FULL_SCAN_ORACLE_DISJUNCT
             );
             assertMatchesOracle(
                     "SELECT v, ts FROM stor_t WHERE ts IN '2024-01-02' OR ts IN '2024-01-05' ORDER BY ts DESC",
-                    "SELECT v, ts FROM stor_t WHERE (ts IN '2024-01-02' OR ts IN '2024-01-05') OR false ORDER BY ts DESC"
+                    "SELECT v, ts FROM stor_t WHERE (ts IN '2024-01-02' OR ts IN '2024-01-05') OR " + FULL_SCAN_ORACLE_DISJUNCT + " ORDER BY ts DESC"
             );
         });
     }
@@ -3009,8 +3050,8 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                             FROM trades t
                             WINDOW JOIN prices p ON (t.sym = p.sym)
                             RANGE BETWEEN 2 minute PRECEDING AND 2 minute FOLLOWING EXCLUDE PREVAILING
-                            WHERE (t.ts IN '2024-01-15' OR t.ts < now()) OR false
-                            """
+                            WHERE (t.ts IN '2024-01-15' OR t.ts < now()) OR %s
+                            """.formatted(FULL_SCAN_ORACLE_DISJUNCT)
             );
 
             // Indexed SYMBOL single-partition ORDER BY sym avoids Encode sort light
@@ -3045,7 +3086,7 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
             // Pure OR across partitions still returns sorted results matching oracle (single-key and multi-key)
             assertMatchesOracle(
                     "SELECT sym, v, ts FROM t_idx WHERE sym = 'A' AND (ts IN '2024-01-15' OR ts < now()) ORDER BY sym, ts",
-                    "SELECT sym, v, ts FROM t_idx WHERE sym = 'A' AND ((ts IN '2024-01-15' OR ts < now()) OR false) ORDER BY sym, ts"
+                    "SELECT sym, v, ts FROM t_idx WHERE (sym = 'A' AND (ts IN '2024-01-15' OR ts < now())) OR " + FULL_SCAN_ORACLE_DISJUNCT + " ORDER BY sym, ts"
             );
             assertQuery("SELECT sym, v, ts FROM t_idx WHERE sym IN ('A', 'B') AND (ts IN '2024-01-15' OR ts < now()) ORDER BY sym, ts")
                     .noLeakCheck()
@@ -3060,7 +3101,7 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                             """);
             assertMatchesOracle(
                     "SELECT sym, v, ts FROM t_idx WHERE sym IN ('A', 'B') AND (ts IN '2024-01-15' OR ts < now()) ORDER BY sym, ts",
-                    "SELECT sym, v, ts FROM t_idx WHERE sym IN ('A', 'B') AND ((ts IN '2024-01-15' OR ts < now()) OR false) ORDER BY sym, ts"
+                    "SELECT sym, v, ts FROM t_idx WHERE (sym IN ('A', 'B') AND (ts IN '2024-01-15' OR ts < now())) OR " + FULL_SCAN_ORACLE_DISJUNCT + " ORDER BY sym, ts"
             );
         });
     }
@@ -3079,27 +3120,27 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                     // Forward, backward (ORDER BY ts DESC), LIMIT, negative LIMIT, count(*), LATEST ON, SAMPLE BY
                     assertMatchesOracle(
                             "SELECT v, ts FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05' ORDER BY ts DESC",
-                            "SELECT v, ts FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false ORDER BY ts DESC"
+                            "SELECT v, ts FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR " + FULL_SCAN_ORACLE_DISJUNCT + " ORDER BY ts DESC"
                     );
                     assertMatchesOracle(
                             "SELECT v, ts FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05' LIMIT 2",
-                            "SELECT v, ts FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false LIMIT 2"
+                            "SELECT v, ts FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR " + FULL_SCAN_ORACLE_DISJUNCT + " LIMIT 2"
                     );
                     assertMatchesOracle(
                             "SELECT v, ts FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05' LIMIT -2",
-                            "SELECT v, ts FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false LIMIT -2"
+                            "SELECT v, ts FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR " + FULL_SCAN_ORACLE_DISJUNCT + " LIMIT -2"
                     );
                     assertMatchesOracle(
                             "SELECT count() FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05'",
-                            "SELECT count() FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false"
+                            "SELECT count() FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR " + FULL_SCAN_ORACLE_DISJUNCT
                     );
                     assertMatchesOracle(
                             "SELECT sym, v, ts FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05' LATEST ON ts PARTITION BY sym",
-                            "SELECT sym, v, ts FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false LATEST ON ts PARTITION BY sym"
+                            "SELECT sym, v, ts FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR " + FULL_SCAN_ORACLE_DISJUNCT + " LATEST ON ts PARTITION BY sym"
                     );
                     assertMatchesOracle(
                             "SELECT ts, sum(v) FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05' SAMPLE BY 1d",
-                            "SELECT ts, sum(v) FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false SAMPLE BY 1d"
+                            "SELECT ts, sum(v) FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR " + FULL_SCAN_ORACLE_DISJUNCT + " SAMPLE BY 1d"
                     );
                 }
             }
@@ -3985,6 +4026,7 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                 RecordCursorFactory actual = select(actualSql);
                 RecordCursorFactory oracle = select(oracleSql)
         ) {
+            assertOracleHasNoIntervalScan(oracle, oracleSql);
             for (long[] combo : bindCombinations) {
                 for (int i = 0; i < combo.length; i++) {
                     bindVariableService.setTimestamp(i, combo[i]);
@@ -3995,13 +4037,30 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
     }
 
     private void assertMatchesOracle(String actualSql, String oracleSql) throws Exception {
-        assertSqlCursors(oracleSql, actualSql);
+        try (
+                RecordCursorFactory oracle = select(oracleSql);
+                RecordCursorFactory actual = select(actualSql)
+        ) {
+            assertOracleHasNoIntervalScan(oracle, oracleSql);
+            assertCompiledFactoriesEqual(oracle, actual);
+        }
     }
 
     private void assertMatchesOracleOn(String tableName, String whereExpr) throws Exception {
         final String actualSql = "SELECT v, ts FROM " + tableName + " WHERE " + whereExpr;
-        final String oracleSql = "SELECT v, ts FROM " + tableName + " WHERE (" + whereExpr + ") OR false";
-        assertSqlCursors(oracleSql, actualSql);
+        final String oracleSql = "SELECT v, ts FROM " + tableName + " WHERE (" + whereExpr + ") OR " + FULL_SCAN_ORACLE_DISJUNCT;
+        assertMatchesOracle(actualSql, oracleSql);
+    }
+
+    private void assertOracleHasNoIntervalScan(RecordCursorFactory oracle, String oracleSql) {
+        final String plan = planText(oracle);
+        Assert.assertFalse(
+                "oracle query unexpectedly used interval pruning:\n" + oracleSql + "\nplan:\n" + plan,
+                Chars.contains(plan, "Interval forward scan")
+                        || Chars.contains(plan, "Interval backward scan")
+                        || Chars.contains(plan, "Empty table")
+                        || Chars.contains(plan, "CoveringIndex")
+        );
     }
 
     private void assertSameCompileFailure(String actualSql, String oracleSql) {
