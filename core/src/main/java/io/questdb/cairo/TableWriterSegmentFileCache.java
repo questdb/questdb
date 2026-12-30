@@ -38,7 +38,6 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
-import io.questdb.std.ObjectFactory;
 import io.questdb.std.Transient;
 import io.questdb.std.Unsafe;
 import io.questdb.std.WeakClosableObjectPool;
@@ -61,18 +60,19 @@ public class TableWriterSegmentFileCache {
     private final WeakClosableObjectPool<LongList> walFdCacheListPool = new WeakClosableObjectPool<>(LongList::new, 5, true);
     private final LongObjHashMap.LongObjConsumer<LongList> walFdCloseCachedFdAction;
     private final ObjList<MemoryCMOR> walMappedColumns = new ObjList<>();
-    private int walFdCacheSize;
-
+    // True while walMappedColumns holds files opened with the cache bypassed. A dynamic
+    // bypass-off transition before close must not cache those descriptors.
+    private boolean hasBypassedFiles;
 
     public TableWriterSegmentFileCache(TableToken tableToken, CairoConfiguration configuration) {
         this.tableToken = tableToken;
         this.configuration = configuration;
-        ObjectFactory<MemoryCMOR> memoryFactory = configuration.getBypassWalFdCache()
-                ? TableWriterSegmentFileCache::openMemoryCMORBypassFdCache
-                : TableWriterSegmentFileCache::openMemoryCMORNormal;
-
         FilesFacade ff = configuration.getFilesFacade();
-        walColumnMemoryPool = new WeakClosableObjectPool<>(memoryFactory, configuration.getWalMaxSegmentFileDescriptorsCache(), true);
+        walColumnMemoryPool = new WeakClosableObjectPool<>(
+                this::openMemoryCMOR,
+                Math.max(30, configuration.getWalMaxSegmentFileDescriptorsCache()),
+                true
+        );
         walFdCloseCachedFdAction = (_, fdList) -> {
             for (int i = 0, n = fdList.size(); i < n; i++) {
                 long fd = fdList.get(i);
@@ -91,15 +91,13 @@ public class TableWriterSegmentFileCache {
                 .I$();
 
         int key = walFdCache.keyIndex(walSegmentId);
-        boolean cacheIsDisabled = configuration.getBypassWalFdCache();
-        boolean cacheIsFull = walFdCacheSize >= configuration.getWalMaxSegmentFileDescriptorsCache();
+        boolean cacheIsDisabled = hasBypassedFiles || configuration.getBypassWalFdCache();
+        boolean cacheIsFull = walFdCache.size() >= configuration.getWalMaxSegmentFileDescriptorsCache();
         if (isLastSegmentUsage || cacheIsFull || cacheIsDisabled) {
             if (key < 0) {
                 LongList fds = walFdCache.valueAt(key);
                 walFdCache.removeAt(key);
-                walFdCacheSize--;
-                fds.clear();
-                walFdCacheListPool.push(fds);
+                walFdCloseCachedFdAction.accept(walSegmentId, fds);
             }
 
             for (int col = lo, n = walMappedColumns.size(); col < n; col++) {
@@ -110,29 +108,43 @@ public class TableWriterSegmentFileCache {
                 }
             }
             walMappedColumns.setPos(lo);
-        } else {
-            LongList fds = null;
+        } else if (lo < walMappedColumns.size()) {
+            LongList fds;
             if (key > -1) {
                 // Add FDs to a new FD cache list
                 fds = walFdCacheListPool.pop();
                 walFdCache.putAt(key, walSegmentId, fds);
-                walFdCacheSize++;
+            } else {
+                assert false : "walSegmentId already in cache: " + walSegmentId;
+                // Close any stale cached FDs before replacing them in place
+                fds = walFdCache.valueAt(key);
+                FilesFacade ff = configuration.getFilesFacade();
+                for (int i = 0, n = fds.size(); i < n; i++) {
+                    ff.close(fds.getQuick(i));
+                }
+                fds.clear();
             }
 
             for (int col = lo, n = walMappedColumns.size(); col < n; col++) {
                 MemoryCMOR mappedColumnMem = walMappedColumns.getQuick(col);
                 if (mappedColumnMem != null) {
                     long fd = mappedColumnMem.detachFdClose();
-                    if (fds != null) {
-                        fds.add(fd);
-                    }
+                    assert fd > -1;
+                    fds.add(fd);
                     walColumnMemoryPool.push(mappedColumnMem);
                 }
             }
             walMappedColumns.setPos(lo);
+            if (fds.size() == 0) {
+                walFdCache.remove(walSegmentId);
+                walFdCacheListPool.push(fds);
+            }
         }
 
-        if (cacheIsFull && lo == 0) {
+        if (lo == 0) {
+            hasBypassedFiles = false;
+        }
+        if ((cacheIsFull || cacheIsDisabled) && lo == 0) {
             // Close all cached FDs.
             // It is possible to use more complicated algo and evict only those which
             // will not be used in the near future, but it's non-trivial
@@ -142,7 +154,7 @@ public class TableWriterSegmentFileCache {
         }
     }
 
-    public void closeWalFiles(TableWriterSegmentCopyInfo segmentCopyInfo, int writerColumnCount) {
+    public void closeWalFiles(TableWriterSegmentCopyInfo segmentCopyInfo, int writerColumnCount, boolean success) {
         if (getWalMappedColumns().size() == 0) {
             // Everything is already closed.
             return;
@@ -154,9 +166,9 @@ public class TableWriterSegmentFileCache {
             boolean isLastSegmentUse = segmentCopyInfo.isLastSegmentUse(seg);
 
             int lo = getWalMappedColumns().size() - writerColumnCount * 2;
-            closeWalFiles(isLastSegmentUse, walIdSegmentId, lo);
+            closeWalFiles(isLastSegmentUse || !success, walIdSegmentId, lo);
 
-            // When cache is full, all wal columns are closed, no need to check the rest of the segments.
+            // All mapped columns are closed; skip any remaining segments.
             if (getWalMappedColumns().size() == 0) {
                 break;
             }
@@ -164,9 +176,23 @@ public class TableWriterSegmentFileCache {
     }
 
     public void closeWalFiles() {
+        if (walFdCache.size() == 0) {
+            return;
+        }
         walFdCache.forEach(walFdCloseCachedFdAction);
         walFdCache.clear();
-        walFdCacheSize = 0;
+    }
+
+    public void closeWalSegmentFiles(long walSegmentId) {
+        if (walFdCache.size() == 0) {
+            return;
+        }
+        int key = walFdCache.keyIndex(walSegmentId);
+        if (key < 0) {
+            LongList fds = walFdCache.valueAt(key);
+            walFdCache.removeAt(key);
+            walFdCloseCachedFdAction.accept(walSegmentId, fds);
+        }
     }
 
     // Copies the address of the column in all the open segments into a dense pre-allocated buffer.
@@ -203,10 +229,15 @@ public class TableWriterSegmentFileCache {
                 .I$();
         int walPathLen = walPath.size();
         final int columnCount = metadata.getColumnCount();
+        if (configuration.getBypassWalFdCache()) {
+            closeWalFiles();
+            hasBypassedFiles = true;
+        }
         int fdCacheKey = walFdCache.keyIndex(walSegmentId);
         LongList fds = null;
         if (fdCacheKey < 0) {
             fds = walFdCache.valueAt(fdCacheKey);
+            walFdCache.removeAt(fdCacheKey);
         }
         int initialSize = walMappedColumns.size();
         // The cached fds go to the column memories in list order. A memory owns its fd from the
@@ -282,6 +313,9 @@ public class TableWriterSegmentFileCache {
                                 CairoConfiguration.O_NONE
                         );
                         untakenDataFd = -1;
+                        if (auxMem.isBypassedFdCache() || dataMem.isBypassedFdCache()) {
+                            hasBypassedFiles = true;
+                        }
                     } else {
                         MemoryCMOR primary = walColumnMemoryPool.pop();
                         walMappedColumns.add(primary);
@@ -306,6 +340,9 @@ public class TableWriterSegmentFileCache {
                                 MemoryTag.MMAP_TABLE_WRITER,
                                 CairoConfiguration.O_NONE
                         );
+                        if (primary.isBypassedFdCache()) {
+                            hasBypassedFiles = true;
+                        }
                     }
                     walPath.trimTo(walPathLen);
                 } else {
@@ -313,10 +350,13 @@ public class TableWriterSegmentFileCache {
                     walMappedColumns.add(null);
                 }
             }
+            assert fds == null || file == fds.size();
+            if (configuration.getBypassWalFdCache()) {
+                hasBypassedFiles = true;
+            }
         } catch (Throwable th) {
             if (fds != null) {
-                // closeWalFiles() drops the cached list without closing it: close the fds no
-                // memory owns, or they leak.
+                // Close the fds no memory owns yet, or they leak.
                 final FilesFacade ff = configuration.getFilesFacade();
                 // Close the data fd only while its data memory has not adopted it yet. Once dataMem
                 // owns it (its mapLazy asserted under -ea right after adoption), closeWalFiles()
@@ -331,20 +371,8 @@ public class TableWriterSegmentFileCache {
             }
             closeWalFiles(true, walSegmentId, initialSize);
             walMappedColumns.setPos(initialSize); // already done by closeWalFiles(); kept for clarity
-            // closeWalFiles() removed the cache entry and pooled its list: the finally block must
-            // do neither again. A second removeAt() at the same slot would erase whichever
-            // segment's entry the first removal moved into it.
-            fdCacheKey = 0;
-            fds = null;
             throw th;
         } finally {
-            // Now that the FDs are used in the column objects, remove them from the cache.
-            // to avoid double close in case of exceptions.
-            if (fdCacheKey < 0) {
-                walFdCache.removeAt(fdCacheKey);
-                walFdCacheSize--;
-            }
-
             if (fds != null) {
                 fds.clear();
                 walFdCacheListPool.push(fds);
@@ -379,6 +407,7 @@ public class TableWriterSegmentFileCache {
             } catch (Throwable th) {
                 // Close all the columns without placing into the cache.
                 Misc.freeObjListAndClear(walMappedColumns);
+                hasBypassedFiles = false;
                 closeWalFiles();
                 throw th;
             }
@@ -387,11 +416,7 @@ public class TableWriterSegmentFileCache {
         }
     }
 
-    private static MemoryCMOR openMemoryCMORBypassFdCache() {
-        return Vm.getMemoryCMOR(true);
-    }
-
-    private static MemoryCMOR openMemoryCMORNormal() {
-        return Vm.getMemoryCMOR(false);
+    private MemoryCMOR openMemoryCMOR() {
+        return Vm.getMemoryCMOR(configuration);
     }
 }
